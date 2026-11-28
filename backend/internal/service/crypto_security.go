@@ -117,6 +117,9 @@ func (s *CryptoSecurityService) CurrentOperator(ctx context.Context, userID int6
 	if s == nil {
 		return nil, ErrCryptoAdminRequired
 	}
+	if AdminRoleFullAccessEnabled() {
+		return s.CurrentAdmin(ctx, userID)
+	}
 	if _, allowed := s.operators[userID]; !allowed {
 		return nil, ErrCryptoOperatorRequired
 	}

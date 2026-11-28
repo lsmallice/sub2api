@@ -56,6 +56,20 @@ const fakeAuthResponse = {
 }
 
 describe('administrator observer access', () => {
+  it('uses server permissions for multiple full administrators and revocation', () => {
+    setActivePinia(createPinia())
+    const store = useAuthStore()
+    for (const id of [1, 7, 41]) {
+      store.user = { ...fakeUser, id, role: 'admin', admin_access: 'full' }
+      expect(store.isAdmin).toBe(true)
+      expect(store.isAdminObserver).toBe(false)
+      store.user = { ...store.user, admin_access: 'observer' }
+      expect(store.isAdminObserver).toBe(true)
+      store.user = { ...store.user, role: 'user', admin_access: 'full' }
+      expect(store.isAdmin).toBe(false)
+      expect(store.isAdminObserver).toBe(false)
+    }
+  })
   it.each([[1, 'admin', false], [2, 'admin', true], [3, 'admin', true], [2, 'user', false]] as const)('classifies user %s with role %s', (id, role, observer) => {
     setActivePinia(createPinia())
     const store = useAuthStore()

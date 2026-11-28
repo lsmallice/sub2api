@@ -752,6 +752,7 @@ export default {
       allTypes: 'All Types',
       typeBalance: 'Balance (Redeem)',
       typeCryptoBalance: 'Balance (Crypto Deposit)',
+      typePaymentBalance: 'Balance (Payment)',
       typeCryptoRevoke: 'Balance (Crypto deposit reversed)',
       typeAffiliateBalance: 'Balance (Affiliate Transfer)',
       typeAdminBalance: 'Balance (Admin)',

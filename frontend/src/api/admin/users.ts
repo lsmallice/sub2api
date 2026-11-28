@@ -303,6 +303,7 @@ export interface BalanceHistoryItem {
   id: number
   code: string
   type: string
+  payment_type?: string
   value: number
   status: string
   used_by: number | null

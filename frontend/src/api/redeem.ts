@@ -10,6 +10,7 @@ export interface RedeemHistoryItem {
   id: number
   code: string
   type: string
+  payment_type?: string
   value: number
   status: string
   used_at: string

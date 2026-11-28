@@ -14,6 +14,7 @@ type User struct {
 	Email         string     `json:"email"`
 	Username      string     `json:"username"`
 	Role          string     `json:"role"`
+	AdminAccess   string     `json:"admin_access,omitempty"`
 	Balance       float64    `json:"balance"`
 	FrozenBalance float64    `json:"frozen_balance"`
 	Concurrency   int        `json:"concurrency"`
@@ -613,14 +614,15 @@ type RedeemCode struct {
 	Code string `json:"code"`
 	// CodePrefix 是落库的展示前缀（前 8 位）。它不是凭据，只用于后台识别与搜索；
 	// 短于 8 位的自定义卡密没有前缀。
-	CodePrefix string     `json:"code_prefix,omitempty"`
-	Type       string     `json:"type"`
-	Value      float64    `json:"value"`
-	Status     string     `json:"status"`
-	UsedBy     *int64     `json:"used_by"`
-	UsedAt     *time.Time `json:"used_at"`
-	CreatedAt  time.Time  `json:"created_at"`
-	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	CodePrefix  string     `json:"code_prefix,omitempty"`
+	Type        string     `json:"type"`
+	PaymentType string     `json:"payment_type,omitempty"`
+	Value       float64    `json:"value"`
+	Status      string     `json:"status"`
+	UsedBy      *int64     `json:"used_by"`
+	UsedAt      *time.Time `json:"used_at"`
+	CreatedAt   time.Time  `json:"created_at"`
+	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
 
 	GroupID      *int64 `json:"group_id"`
 	ValidityDays int    `json:"validity_days"`

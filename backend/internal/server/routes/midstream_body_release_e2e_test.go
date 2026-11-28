@@ -343,7 +343,7 @@ func TestMidStreamBodyRelease_FullMiddlewareHandlerServiceChain(t *testing.T) {
 		c.Next()
 	})
 	router.Use(servermiddleware.RequestCapture(captureMgr))
-	router.Use(servermiddleware.GroupModelAllowlist())
+	router.Use(servermiddleware.GroupModelAllowlist(cfg.Gateway.MaxBodySize))
 	router.Use(servermiddleware.RejectConflictingRequestFields())
 	router.Use(func(c *gin.Context) {
 		if pb, ok := c.Request.Body.(*pkghttputil.PrereadBody); ok && len(pb.Bytes()) > 0 {

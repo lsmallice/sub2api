@@ -20,13 +20,15 @@ type RedeemCode struct {
 	// CodePrefix 是展示用前缀（前 8 位），列表/日志/审计只能用它识别卡密。
 	CodePrefix string
 	Type       string
-	Value      float64
-	Status     string
-	UsedBy     *int64
-	UsedAt     *time.Time
-	Notes      string
-	CreatedAt  time.Time
-	ExpiresAt  *time.Time
+	// PaymentType is read-only history metadata from an exactly matched, owned payment order.
+	PaymentType string
+	Value       float64
+	Status      string
+	UsedBy      *int64
+	UsedAt      *time.Time
+	Notes       string
+	CreatedAt   time.Time
+	ExpiresAt   *time.Time
 
 	GroupID      *int64
 	ValidityDays int

@@ -7,8 +7,8 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// PrimaryAdminUserID is the sole operator authorized to change administration
-// state or read account/customer secrets. Other administrators are observers.
+// PrimaryAdminUserID is the legacy administrator identity for machine keys and
+// installations that have not enabled role-based full administration.
 const PrimaryAdminUserID int64 = 1
 
 func IsPrimaryAdmin(c *gin.Context) bool {
@@ -17,12 +17,15 @@ func IsPrimaryAdmin(c *gin.Context) bool {
 	}
 	subject, ok := GetAuthSubjectFromContext(c)
 	role, _ := GetUserRoleFromContext(c)
-	return ok && subject.UserID == PrimaryAdminUserID && role == "admin"
+	return ok && service.AdministratorAccessLevel(subject.UserID, role) == "full"
 }
 
 func IsAdminObserver(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
 	subject, ok := GetAuthSubjectFromContext(c)
-	return ok && subject.UserID > 0 && subject.UserID != PrimaryAdminUserID
+	return ok && subject.UserID > 0 && subject.UserID != PrimaryAdminUserID && !IsPrimaryAdmin(c)
 }
 
 // An exact allowlist is intentional: GET endpoints can export secrets, return
@@ -33,7 +36,12 @@ func enforceAdminObserverAccess(c *gin.Context) bool {
 		AbortWithError(c, http.StatusUnauthorized, "UNAUTHORIZED", "Authorization required")
 		return false
 	}
-	if subject.UserID == PrimaryAdminUserID {
+	role, _ := GetUserRoleFromContext(c)
+	if role != service.RoleAdmin || c.GetString("auth_method") == service.AuditAuthMethodUserAPIKey {
+		AbortWithError(c, http.StatusForbidden, "FORBIDDEN", "Administrator access required")
+		return false
+	}
+	if IsPrimaryAdmin(c) {
 		return true
 	}
 	if c.Request.Method == http.MethodGet && !isWebSocketUpgradeRequest(c) {

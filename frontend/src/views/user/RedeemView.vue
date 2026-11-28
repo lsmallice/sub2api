@@ -317,6 +317,7 @@
 </template>
 
 <script setup lang="ts">
+import { balanceRechargeTitle } from '@/utils/balanceHistory'
 import { ref, computed, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAuthStore } from '@/stores/auth'
@@ -394,10 +395,8 @@ const isAdminAdjustment = (type: string) => {
 const isRevokeType = (type: string) => type === 'crypto_revoke'
 
 const getHistoryItemTitle = (item: RedeemHistoryItem) => {
-  if (item.type === 'balance') {
-    return t('redeem.balanceAddedRedeem')
-  } else if (item.type === 'payment_balance') {
-    return t('redeem.balanceAddedCrypto')
+  if (item.type === 'balance' || item.type === 'payment_balance') {
+    return t(balanceRechargeTitle(item))
   } else if (item.type === 'affiliate_balance') {
     return t('redeem.balanceAddedAffiliate')
   } else if (item.type === 'admin_balance') {

@@ -32,13 +32,32 @@ async function openDialog() {
 }
 
 describe('UserBalanceHistoryModal request ordering', () => {
-  it('labels deterministic chain deposit balance entries instead of unknown', async () => {
+  it('uses a generic payment label when the provider is unavailable', async () => {
     mocks.getUserBalanceHistory.mockResolvedValueOnce(cryptoResult())
     const wrapper = await openDialog()
     await flushPromises()
-    expect(wrapper.text()).toContain('redeem.balanceAddedCrypto')
+    expect(wrapper.text()).toContain('redeem.balanceAddedPayment')
+    expect(wrapper.text()).not.toContain('redeem.balanceAddedCrypto')
     expect(wrapper.text()).not.toContain('common.unknown')
     expect(wrapper.text()).toContain('+$6700.00')
+  })
+
+  it.each([
+    ['balance', 'alipay', 'Alipay'],
+    ['payment_balance', 'alipay', 'Alipay'],
+    ['balance', 'wxpay', 'Wechat'],
+    ['payment_balance', 'crypto', 'Crypto'],
+    ['balance', undefined, 'Redeem'],
+    ['balance', 'unknown-provider', 'Payment']
+  ])('labels %s from the verified %s source', async (type, payment_type, label) => {
+    mocks.getUserBalanceHistory.mockResolvedValueOnce({
+      items: [{ id: 1, code: 'PAY-****', type, payment_type, value: 100 }],
+      total: 1, total_recharged: 100
+    })
+    const wrapper = await openDialog()
+    await flushPromises()
+    expect(wrapper.text()).toContain(`redeem.balanceAdded${label}`)
+    expect(wrapper.text()).toContain('+$100.00')
   })
 
   it('clears the previous user history when switching users without closing, even if the new request fails', async () => {

@@ -161,7 +161,9 @@ export const useAuthStore = defineStore('auth', () => {
     return user.value?.role === 'admin'
   })
 
-  const isAdminObserver = computed(() => isAdmin.value && user.value?.id !== 1)
+  const isAdminObserver = computed(() => isAdmin.value && (
+    user.value?.admin_access ? user.value.admin_access !== 'full' : user.value?.id !== 1
+  ))
 
   const isSimpleMode = computed(() => runMode.value === 'simple')
   const hasPendingAuthSession = computed(() => pendingAuthSession.value !== null)

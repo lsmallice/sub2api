@@ -58,6 +58,7 @@
 import { ref, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { adminAPI, type BalanceHistoryItem } from '@/api/admin'
+import { balanceRechargeTitle } from '@/utils/balanceHistory'
 import { formatDateTime } from '@/utils/format'
 import type { AdminUser } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
@@ -84,7 +85,7 @@ const totalPages = computed(() => Math.ceil(total.value / pageSize) || 1)
 const typeOptions = computed(() => [
   { value: '', label: t('admin.users.allTypes') },
   { value: 'balance', label: t('admin.users.typeBalance') },
-  { value: 'payment_balance', label: t('admin.users.typeCryptoBalance') },
+  { value: 'payment_balance', label: t('admin.users.typePaymentBalance') },
   { value: 'affiliate_balance', label: t('admin.users.typeAffiliateBalance') },
   { value: 'admin_balance', label: t('admin.users.typeAdminBalance') },
   { value: 'crypto_revoke', label: t('admin.users.typeCryptoRevoke') },
@@ -152,9 +153,8 @@ const getIconName = (item: BalanceHistoryItem) => {
 const getItemTitle = (item: BalanceHistoryItem) => {
   switch (item.type) {
     case 'balance':
-      return t('redeem.balanceAddedRedeem')
     case 'payment_balance':
-      return t('redeem.balanceAddedCrypto')
+      return t(balanceRechargeTitle(item))
     case 'affiliate_balance':
       return t('redeem.balanceAddedAffiliate')
     case 'admin_balance':

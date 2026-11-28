@@ -18,6 +18,7 @@ func UserFromServiceShallow(u *service.User) *User {
 		Email:                      u.Email,
 		Username:                   u.Username,
 		Role:                       u.Role,
+		AdminAccess:                service.AdministratorAccessLevel(u.ID, u.Role),
 		Balance:                    u.Balance,
 		FrozenBalance:              u.FrozenBalance,
 		Concurrency:                u.Concurrency,
@@ -794,6 +795,7 @@ func redeemCodeFromServiceBase(rc *service.RedeemCode) RedeemCode {
 		// 前缀只对「真实卡密」有意义；合成展示行（返利流水）没有凭据前缀。
 		CodePrefix:   displayPrefixForDTO(rc),
 		Type:         rc.Type,
+		PaymentType:  rc.PaymentType,
 		Value:        rc.Value,
 		Status:       rc.Status,
 		UsedBy:       rc.UsedBy,

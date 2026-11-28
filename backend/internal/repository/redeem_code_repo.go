@@ -446,7 +446,11 @@ func (r *redeemCodeRepository) ListByUser(ctx context.Context, userID int64, lim
 		return nil, err
 	}
 
-	return redeemCodeEntitiesToService(codes), nil
+	items := redeemCodeEntitiesToService(codes)
+	if err := r.populateHistoryPaymentTypes(ctx, userID, items); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 // ListByUserPaginated returns paginated balance/concurrency history for a user.
@@ -485,7 +489,11 @@ func (r *redeemCodeRepository) ListByUserPaginated(ctx context.Context, userID i
 		return nil, nil, err
 	}
 
-	return redeemCodeEntitiesToService(codes), paginationResultFromTotal(int64(total), params), nil
+	items := redeemCodeEntitiesToService(codes)
+	if err := r.populateHistoryPaymentTypes(ctx, userID, items); err != nil {
+		return nil, nil, err
+	}
+	return items, paginationResultFromTotal(int64(total), params), nil
 }
 
 // SumPositiveBalanceByUser returns total recharged amount from positive balance, admin balance, and payment balance records.

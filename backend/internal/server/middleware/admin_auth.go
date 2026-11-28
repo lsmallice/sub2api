@@ -125,15 +125,15 @@ func adminAuth(
 }
 
 // setAdminAccountOwnerScope is called only after administrator authentication.
-// ID 1 always owns the full pool. The legacy owner scope cannot grant a
-// secondary administrator access past the observer boundary above.
+// Full administrators share the pool while retaining their own actor identity.
+// Observer and scoped machine-key boundaries are enforced before this point.
 func setAdminAccountOwnerScope(c *gin.Context, cfg *config.Config) {
 	subject, ok := GetAuthSubjectFromContext(c)
 	if !ok || subject.UserID <= 0 {
 		return
 	}
-	if subject.UserID == PrimaryAdminUserID {
-		c.Request = c.Request.WithContext(service.WithAccountOwnerScope(c.Request.Context(), subject.UserID, PrimaryAdminUserID))
+	if IsPrimaryAdmin(c) {
+		c.Request = c.Request.WithContext(service.WithAccountOwnerScope(c.Request.Context(), subject.UserID, subject.UserID))
 		return
 	}
 	if cfg == nil || cfg.Security.AccountPoolOwnerUserID <= 0 {

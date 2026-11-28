@@ -20,9 +20,7 @@ import (
 )
 
 func ipAuditAdministrator(c *gin.Context) bool {
-	subject, ok := middleware.GetAuthSubjectFromContext(c)
-	role, _ := middleware.GetUserRoleFromContext(c)
-	if !ok || subject.UserID != middleware.PrimaryAdminUserID || role != service.RoleAdmin {
+	if !middleware.IsPrimaryAdmin(c) {
 		response.Forbidden(c, "Administrator access required")
 		return false
 	}

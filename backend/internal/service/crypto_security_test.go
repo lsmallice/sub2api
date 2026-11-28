@@ -258,6 +258,21 @@ func TestCryptoSecurityRequiresDeploymentPinnedPaymentAdministrator(t *testing.T
 	require.ErrorIs(t, err, ErrCryptoOperatorRequired)
 }
 
+func TestCryptoSecurityRoleAdministratorsStillRequireCurrentRoleAndTOTP(t *testing.T) {
+	t.Setenv("SUB2API_ADMIN_ROLE_FULL_ACCESS", "true")
+	security, _, repo, _ := newCryptoSecurityTestServicesWithOperators(t, true, "1")
+	_, err := security.CurrentOperator(t.Context(), 7)
+	require.NoError(t, err)
+	require.ErrorIs(t, security.VerifyRisk(t.Context(), 7, ""), ErrCryptoTotpRequired)
+	require.NoError(t, security.VerifyRisk(t.Context(), 7, cryptoSecurityTestCode(t, cryptoSecurityTestSecret)))
+	repo.user.Role = RoleUser
+	_, err = security.CurrentOperator(t.Context(), 7)
+	require.ErrorIs(t, err, ErrCryptoAdminRequired)
+	repo.user.Role, repo.user.Status = RoleAdmin, StatusDisabled
+	_, err = security.CurrentOperator(t.Context(), 7)
+	require.ErrorIs(t, err, ErrCryptoAdminRequired)
+}
+
 func TestCryptoSecurityUnlistedAdminRetainsOrdinaryTotpEnrollmentAndDisable(t *testing.T) {
 	security, svc, repo, _ := newCryptoSecurityTestServicesWithOperators(t, false, "8")
 	setup, err := svc.InitiateSetup(t.Context(), 7, "", "setup-password")
