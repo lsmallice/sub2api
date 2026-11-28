@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	servermiddleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -23,9 +24,10 @@ import (
 )
 
 type OpsWSProxyConfig struct {
-	TrustProxy     bool
-	TrustedProxies []netip.Prefix
-	OriginPolicy   string
+	TrustProxy             bool
+	TrustedProxies         []netip.Prefix
+	TrustedProxiesExplicit bool
+	OriginPolicy           string
 }
 
 const (
@@ -314,7 +316,7 @@ func closeWS(conn *websocket.Conn, code int, reason string) {
 // QPSWSHandler handles realtime QPS push via WebSocket.
 // GET /api/v1/admin/ops/ws/qps
 func (h *OpsHandler) QPSWSHandler(c *gin.Context) {
-	clientIP := requestClientIP(c.Request)
+	clientIP := opsWSClientIP(c)
 
 	if h == nil || h.opsService == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "ops service not initialized"})
@@ -552,84 +554,121 @@ func isAllowedOpsWSOrigin(r *http.Request) bool {
 		}
 	}
 	parsed, err := url.Parse(origin)
-	if err != nil || parsed.Hostname() == "" {
+	if err != nil || !parsed.IsAbs() || parsed.Opaque != "" || parsed.User != nil ||
+		parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return false
 	}
-	originHost := strings.ToLower(parsed.Hostname())
-
-	trustProxyHeaders := shouldTrustOpsWSProxyHeaders(r)
-	reqHost := hostWithoutPort(r.Host)
-	if trustProxyHeaders {
-		xfHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
-		if xfHost != "" {
-			xfHost = strings.TrimSpace(strings.Split(xfHost, ",")[0])
-			if xfHost != "" {
-				reqHost = hostWithoutPort(xfHost)
-			}
-		}
+	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return false
 	}
-	reqHost = strings.ToLower(reqHost)
+	validOriginHost, ok := ip.ValidateRequestHost(parsed.Host)
+	if !ok {
+		return false
+	}
+	originHost := strings.ToLower(hostWithoutPort(validOriginHost))
+	if originHost == "" {
+		return false
+	}
+
+	// Match Origin strictly against the request's validated Host header.
+	// Do not read X-Forwarded-Host here: reverse proxies commonly pass
+	// client-supplied X-Forwarded-Host values through to loopback upstreams.
+	validReqHost, ok := ip.ValidateRequestHost(r.Host)
+	if !ok {
+		return false
+	}
+	reqHost := strings.ToLower(hostWithoutPort(validReqHost))
 	if reqHost == "" {
 		return false
 	}
 	return originHost == reqHost
 }
 
-func shouldTrustOpsWSProxyHeaders(r *http.Request) bool {
-	if r == nil {
-		return false
-	}
-	if !opsWSProxyConfig.TrustProxy {
-		return false
-	}
-	peerIP, ok := requestPeerIP(r)
-	if !ok {
-		return false
-	}
-	return isAddrInTrustedProxies(peerIP, opsWSProxyConfig.TrustedProxies)
-}
-
-func requestPeerIP(r *http.Request) (netip.Addr, bool) {
-	if r == nil {
-		return netip.Addr{}, false
-	}
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err != nil {
-		host = strings.TrimSpace(r.RemoteAddr)
-	}
-	host = strings.TrimPrefix(host, "[")
-	host = strings.TrimSuffix(host, "]")
-	if host == "" {
-		return netip.Addr{}, false
-	}
-	addr, err := netip.ParseAddr(host)
-	if err != nil {
-		return netip.Addr{}, false
-	}
-	return addr.Unmap(), true
-}
-
-func requestClientIP(r *http.Request) string {
-	if r == nil {
+// opsWSClientIP resolves the authoritative client IP for WebSocket per-IP
+// connection limiting. By default it delegates to middleware.SecurityClientIP,
+// which enforces server.trusted_proxies and walks X-Forwarded-For right-to-left.
+// When OPS_WS_TRUST_PROXY=false is set, forwarded headers are ignored and the
+// direct TCP peer IP is returned. When OPS_WS_TRUSTED_PROXIES is explicitly
+// configured and matches the TCP peer, X-Forwarded-For is walked right-to-left
+// skipping those trusted proxies so client-spoofed left-most hops are ignored.
+func opsWSClientIP(c *gin.Context) string {
+	if c == nil {
 		return ""
 	}
-
-	trustProxyHeaders := shouldTrustOpsWSProxyHeaders(r)
-	if trustProxyHeaders {
-		xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For"))
-		if xff != "" {
-			// Use the left-most entry (original client). If multiple proxies add values, they are comma-separated.
-			xff = strings.TrimSpace(strings.Split(xff, ",")[0])
-			xff = strings.TrimPrefix(xff, "[")
-			xff = strings.TrimSuffix(xff, "]")
-			if addr, err := netip.ParseAddr(xff); err == nil && addr.IsValid() {
-				return addr.Unmap().String()
+	if !opsWSProxyConfig.TrustProxy {
+		return opsWSPeerIP(c)
+	}
+	if opsWSProxyConfig.TrustedProxiesExplicit {
+		if peerIP := opsWSPeerIP(c); peerIP != "" {
+			if peerAddr, err := netip.ParseAddr(peerIP); err == nil &&
+				isAddrInTrustedProxies(peerAddr.Unmap(), opsWSProxyConfig.TrustedProxies) {
+				var xffRaw string
+				if c.Request != nil {
+					xffRaw = strings.Join(c.Request.Header.Values("X-Forwarded-For"), ",")
+				}
+				if resolved := rightmostUntrustedXFF(xffRaw, opsWSProxyConfig.TrustedProxies); resolved != "" {
+					return resolved
+				}
+				if xRealIP := parseOpsWSIP(c.GetHeader("X-Real-IP")); xRealIP != "" {
+					return xRealIP
+				}
+				return peerIP
 			}
 		}
 	}
+	return servermiddleware.SecurityClientIP(c)
+}
 
-	if peer, ok := requestPeerIP(r); ok && peer.IsValid() {
-		return peer.String()
+func opsWSPeerIP(c *gin.Context) string {
+	if c == nil || c.Request == nil {
+		return ""
+	}
+	remoteAddr := strings.TrimSpace(c.Request.RemoteAddr)
+	if remoteAddr == "" {
+		return ""
+	}
+	host := remoteAddr
+	if parsedHost, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		host = parsedHost
+	}
+	return parseOpsWSIP(host)
+}
+
+func parseOpsWSIP(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(raw); err == nil {
+		raw = host
+	}
+	raw = strings.Trim(raw, "[]")
+	addr, err := netip.ParseAddr(raw)
+	if err != nil || !addr.IsValid() {
+		return ""
+	}
+	return addr.Unmap().String()
+}
+
+func rightmostUntrustedXFF(raw string, trusted []netip.Prefix) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	parts := strings.Split(raw, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		candidate := parseOpsWSIP(parts[i])
+		if candidate == "" {
+			continue
+		}
+		addr, err := netip.ParseAddr(candidate)
+		if err != nil || !addr.IsValid() {
+			continue
+		}
+		if isAddrInTrustedProxies(addr.Unmap(), trusted) {
+			continue
+		}
+		return addr.Unmap().String()
 	}
 	return ""
 }
@@ -639,6 +678,9 @@ func isAddrInTrustedProxies(addr netip.Addr, trusted []netip.Prefix) bool {
 		return false
 	}
 	for _, p := range trusted {
+		if p.Bits() == 0 {
+			continue
+		}
 		if p.Contains(addr) {
 			return true
 		}
@@ -667,6 +709,7 @@ func loadOpsWSProxyConfigFromEnv() OpsWSProxyConfig {
 			logger.LegacyPrintf("handler.admin.ops_ws", "[OpsWS] invalid %s entries ignored: %s", envOpsWSTrustedProxies, strings.Join(invalid, ", "))
 		}
 		cfg.TrustedProxies = prefixes
+		cfg.TrustedProxiesExplicit = true
 	}
 
 	if v := strings.TrimSpace(os.Getenv(envOpsWSOriginPolicy)); v != "" {
@@ -736,9 +779,17 @@ func parseTrustedProxyList(raw string) (prefixes []netip.Prefix, invalid []strin
 			}
 		}
 
-		if err != nil || !p.IsValid() {
+		if err != nil || !p.IsValid() || p.Bits() == 0 {
 			invalid = append(invalid, item)
 			continue
+		}
+		if p.Addr().Is4In6() {
+			bits := p.Bits() - 96
+			if bits <= 0 {
+				invalid = append(invalid, item)
+				continue
+			}
+			p = netip.PrefixFrom(p.Addr().Unmap(), bits)
 		}
 
 		prefixes = append(prefixes, p.Masked())

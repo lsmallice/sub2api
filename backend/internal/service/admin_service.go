@@ -250,6 +250,7 @@ type CreateGroupInput struct {
 	RateMultiplier            float64
 	IsExclusive               bool
 	SubscriptionType          string   // standard/subscription
+	DailyResetMode            string   // calendar/anchored_24h
 	DailyLimitUSD             *float64 // 日限额 (USD)
 	WeeklyLimitUSD            *float64 // 周限额 (USD)
 	MonthlyLimitUSD           *float64 // 月限额 (USD)
@@ -347,6 +348,7 @@ type UpdateGroupInput struct {
 	IsExclusive               *bool
 	Status                    string
 	SubscriptionType          string   // standard/subscription
+	DailyResetMode            *string  // calendar/anchored_24h
 	DailyLimitUSD             *float64 // 日限额 (USD)
 	WeeklyLimitUSD            *float64 // 周限额 (USD)
 	MonthlyLimitUSD           *float64 // 月限额 (USD)
@@ -762,6 +764,16 @@ type adminServiceImpl struct {
 	compositeResolver    *CompositeRouteResolver
 	// 分组平台变更后用来失效渠道缓存；可为 nil（缓存会在 TTL 到期后自然重建）
 	channelCacheInvalidator ChannelCacheInvalidator
+	// 分组改价后异步通知订阅该分组的用户；可为 nil
+	groupPriceChangeNotifier GroupPriceChangeNotifier
+}
+
+// SetGroupPriceChangeNotifier wires optional group price-change watch notifications.
+func (s *adminServiceImpl) SetGroupPriceChangeNotifier(n GroupPriceChangeNotifier) {
+	if s == nil {
+		return
+	}
+	s.groupPriceChangeNotifier = n
 }
 
 // ChannelCacheInvalidator 失效渠道缓存。

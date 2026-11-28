@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { nextTick } from 'vue'
+import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import DocsView from '../DocsView.vue'
 import english from '@/i18n/locales/en/docs'
@@ -27,7 +28,13 @@ vi.mock('vue-i18n', async (importOriginal) => ({
   ...await importOriginal<typeof import('vue-i18n')>(),
   useI18n: () => ({
     locale: { value: 'en' },
-    t: (key: string) => key === 'nav.docs' ? 'Docs' : key.split('.').reduce<unknown>((value, part) => (value as Record<string, unknown>)?.[part], english) || key,
+    t: (key: string, params?: Record<string, unknown>) => {
+      const raw = key === 'nav.docs'
+        ? 'Docs'
+        : key.split('.').reduce<unknown>((value, part) => (value as Record<string, unknown>)?.[part], english) || key
+      if (typeof raw !== 'string' || !params) return String(raw)
+      return raw.replace(/\{(\w+)\}/g, (_, name: string) => String(params[name] ?? ''))
+    },
   }),
 }))
 
@@ -78,6 +85,8 @@ function mediaDocs(): DocsPage[] {
 }
 
 async function openDocs(query = 'quick-start', options: { attachTo?: boolean } = {}) {
+  const pinia = createPinia()
+  setActivePinia(pinia)
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
@@ -89,7 +98,7 @@ async function openDocs(query = 'quick-start', options: { attachTo?: boolean } =
   await router.isReady()
   const wrapper = mount(DocsView, {
     attachTo: options.attachTo ? document.body : undefined,
-    global: { plugins: [router], stubs: { LocaleSwitcher: true } },
+    global: { plugins: [pinia, router], stubs: { LocaleSwitcher: true } },
   })
   await flushPromises()
   return { wrapper, router }
@@ -97,6 +106,7 @@ async function openDocs(query = 'quick-start', options: { attachTo?: boolean } =
 
 describe('public API documentation page', () => {
   beforeEach(() => {
+    localStorage.clear()
     mocks.copy.mockClear()
     mocks.docs = null
     mocks.settings.apiBaseUrl = ''
@@ -382,20 +392,29 @@ describe('public API documentation page', () => {
     wrapper.unmount()
   })
 
-  it('renders the interactive Agent Setup Guide in the client setup category and navigates into per-agent guides', async () => {
+  it('renders the interactive Agent Setup Guide in the client setup category and navigates into per-agent guides without losing the active key', async () => {
     const { wrapper, router } = await openDocs('agent-setup')
     expect(wrapper.find('[data-testid="agent-setup-guide"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="site-ccswitch-workflow"]').exists()).toBe(true)
     expect(wrapper.find('.docs-category[aria-current="page"]').text()).toBe('Client setup')
 
+    const demoKey = 'demo-persist-key-9988'
+    await wrapper.get('[data-testid="docs-apikey-paste-input"]').setValue(demoKey)
+    await wrapper.get('[data-testid="docs-apikey-apply-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="docs-apikey-display"]').text()).toBe(demoKey)
+
     await router.push('/docs?page=agent-setup&agent=claude-code')
     await flushPromises()
     expect(wrapper.get('[data-testid="agent-detail-header"]').text()).toContain('Claude Code + Example gateway')
+    expect(wrapper.get('[data-testid="docs-apikey-display"]').text()).toBe(demoKey)
+    expect(wrapper.text()).not.toContain('YOUR_API_KEY')
 
     await wrapper.get('[data-testid="agent-back-all"]').trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.query.agent).toBeUndefined()
     expect(wrapper.find('[data-testid="site-ccswitch-workflow"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="docs-apikey-display"]').text()).toBe(demoKey)
     wrapper.unmount()
   })
 
@@ -557,5 +576,118 @@ describe('public API documentation page', () => {
     expect(authed.wrapper.get('[data-testid="docs-quick-manage-keys"]').attributes('href')).toBe('/keys')
     expect(authed.wrapper.get('[data-testid="docs-section-action-console-create"]').attributes('href')).toBe('/keys?action=create')
     authed.wrapper.unmount()
+  })
+
+  it('opens the Cmd/Ctrl+K full-text search modal, highlights matches, and navigates to matched sections via keyboard', async () => {
+    const { wrapper, router } = await openDocs('quick-start', { attachTo: true })
+
+    // Open with Ctrl+K shortcut
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }))
+    await flushPromises()
+    const modal = document.body.querySelector('[data-testid="docs-search-modal"]')
+    expect(modal).not.toBeNull()
+
+    const input = document.body.querySelector('[data-testid="docs-search-modal-input"]') as HTMLInputElement
+    input.value = 'previous_response_id'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+
+    const firstHit = document.body.querySelector('[data-testid="docs-search-result-0"]') as HTMLButtonElement
+    expect(firstHit).not.toBeNull()
+    expect(firstHit.textContent).toContain('Responses')
+
+    // Press Enter to navigate straight to the matched page/section and close modal
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await flushPromises()
+    expect(router.currentRoute.value.query.page).toBe('responses')
+    expect(document.body.querySelector('[data-testid="docs-search-modal"]')).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('syncs selected HTTP code tab preference across sections and pages (Starlight/Docusaurus syncKey pattern)', async () => {
+    const { wrapper, router } = await openDocs('quick-start')
+    const firstReq = wrapper.get('section#first-request')
+    const pythonBtn = firstReq.findAll('button').find((b) => b.text() === 'Python')!
+    await pythonBtn.trigger('click')
+    await flushPromises()
+
+    // Navigate to another multi-language API page and verify Python is already active
+    await router.push('/docs?page=image-generation')
+    await flushPromises()
+    const imgReq = wrapper.get('section#image-request')
+    const activeTab = imgReq.find('button[role="tab"][aria-selected="true"]')
+    expect(activeTab.text()).toBe('Python')
+    wrapper.unmount()
+  })
+
+  it('renders breadcrumbs, semantic callouts, stepped quick-start guide, and collapsible mobile TOC', async () => {
+    const { wrapper, router } = await openDocs('quick-start')
+    expect(wrapper.find('[data-testid="docs-breadcrumbs"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="docs-breadcrumb-category"]').text()).toBe('Get started')
+    expect(wrapper.find('[data-testid="docs-callout-connection"]').exists()).toBe(true)
+    expect(wrapper.find('.docs-steps').exists()).toBe(true)
+
+    const mobileTocBtn = wrapper.get('[data-testid="docs-mobile-toc-toggle"]')
+    expect(mobileTocBtn.attributes('aria-expanded')).toBe('false')
+    await mobileTocBtn.trigger('click')
+    expect(mobileTocBtn.attributes('aria-expanded')).toBe('true')
+    await wrapper.get('#docs-mobile-toc-list a[href="#read-response"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.hash).toBe('#read-response')
+    expect(mobileTocBtn.attributes('aria-expanded')).toBe('false')
+    wrapper.unmount()
+  })
+
+  it('prevents password-manager autofill on /docs?page=agent-setup by avoiding password inputs and guarding sidebar search', async () => {
+    const { wrapper } = await openDocs('agent-setup', { attachTo: true })
+
+    // No type="password" input may be mounted on /docs?page=agent-setup, otherwise Chromium
+    // classifies the preceding sidebar search input as a login username/email field.
+    expect(wrapper.findAll('input[type="password"]')).toHaveLength(0)
+
+    const pasteInput = wrapper.get('[data-testid="docs-apikey-paste-input"]')
+    expect(pasteInput.attributes('type')).toBe('text')
+    expect(pasteInput.classes()).toContain('secret-mask-input')
+    expect(pasteInput.attributes('autocomplete')).toBe('off')
+    expect(pasteInput.attributes('data-lpignore')).toBe('true')
+    expect(pasteInput.attributes('data-1p-ignore')).toBe('true')
+    expect(pasteInput.attributes('data-form-type')).toBe('other')
+
+    const sidebarSearch = wrapper.get('[data-testid="docs-search"]')
+    expect(sidebarSearch.attributes('type')).toBe('search')
+    expect(sidebarSearch.attributes('name')).toBe('docs-sidebar-filter')
+    expect(sidebarSearch.attributes('autocomplete')).toBe('off')
+    expect(sidebarSearch.attributes('autocorrect')).toBe('off')
+    expect(sidebarSearch.attributes('autocapitalize')).toBe('off')
+    expect(sidebarSearch.attributes('spellcheck')).toBe('false')
+    expect(sidebarSearch.attributes('data-lpignore')).toBe('true')
+    expect(sidebarSearch.attributes('data-1p-ignore')).toBe('true')
+    expect(sidebarSearch.attributes('data-form-type')).toBe('other')
+    // Starts readonly until the visitor interacts, then unlocks synchronously and re-arms on empty blur.
+    expect(sidebarSearch.attributes('readonly')).toBeDefined()
+
+    await sidebarSearch.trigger('focus')
+    expect(sidebarSearch.attributes('readonly')).toBeUndefined()
+    await sidebarSearch.setValue('Web fetch')
+    expect(wrapper.get('#docs-sidebar').text()).toContain('Web fetch')
+    await sidebarSearch.trigger('blur')
+    expect(sidebarSearch.attributes('readonly')).toBeUndefined()
+
+    await sidebarSearch.setValue('')
+    await sidebarSearch.trigger('blur')
+    expect(sidebarSearch.attributes('readonly')).toBeDefined()
+
+    // Command search modal input must also advertise anti-autofill semantics.
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }))
+    await flushPromises()
+    const modalInput = document.body.querySelector('[data-testid="docs-search-modal-input"]') as HTMLInputElement
+    expect(modalInput.getAttribute('type')).toBe('search')
+    expect(modalInput.getAttribute('name')).toBe('docs-modal-search')
+    expect(modalInput.getAttribute('autocomplete')).toBe('off')
+    expect(modalInput.getAttribute('data-lpignore')).toBe('true')
+    expect(modalInput.getAttribute('data-1p-ignore')).toBe('true')
+    expect(modalInput.getAttribute('data-form-type')).toBe('other')
+
+    wrapper.unmount()
   })
 })

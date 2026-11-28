@@ -56,6 +56,9 @@ type openaiStreamingResult struct {
 	// produced in that case. It is 0 when the stream reached a terminal frame or
 	// produced nothing.
 	incompleteOutputTokens int
+	// hasFinalOutput is true once a terminal frame reported an authoritative
+	// OutputTokens figure; incomplete-stream estimation preserves it verbatim.
+	hasFinalOutput bool
 }
 
 type openaiNonStreamingResult struct {
@@ -66,6 +69,8 @@ type openaiNonStreamingResult struct {
 	imageOutputSizes         []string
 	searchCount              int
 	nonBillableUpstreamError bool
+	incompleteOutputTokens   int
+	balanceAborted           bool
 }
 
 func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, startTime time.Time, originalModel, mappedModel string) (*openaiStreamingResult, error) {
@@ -189,6 +194,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	if !ok {
 		return nil, errors.New("streaming not supported")
 	}
+	if isPreOutputFailoverDisabled(ctx) && !isCompactFallbackPossible(ctx) {
+		TriggerRequestBodyRelease(ctx, c, account)
+	}
 	maxLineSize := defaultMaxLineSize
 	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 		maxLineSize = s.cfg.Gateway.MaxLineSize
@@ -218,15 +226,15 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		}
 		return int64(bufferedWriter.Buffered())
 	}
-	flushBuffered := func() error {
+	commitBuffered := func() error {
 		if firstOutputStage != nil && !firstOutputStage.closed {
-			if err := firstOutputStage.CommitTo(w); err != nil {
-				return err
-			}
-		} else {
-			if err := bufferedWriter.Flush(); err != nil {
-				return err
-			}
+			return firstOutputStage.CommitTo(w)
+		}
+		return bufferedWriter.Flush()
+	}
+	flushBuffered := func() error {
+		if err := commitBuffered(); err != nil {
+			return err
 		}
 		flusher.Flush()
 		return nil
@@ -237,7 +245,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	responseID := ""
 	// 流式预扣补扣：仅当请求持有带 tracker 的活动预扣 guard 时非空；逐帧仅整数
 	// 累加，跨输出窗口时才原子补扣一次，补扣失败中止上游流。
-	streamBalanceGuard, _ := BalancePreauthorizationGuardFromContext(ctx)
+	streamBalanceGuardCtx, streamBalanceGuard := balancePreauthorizationGuardForRequest(ctx, c)
 	var firstOutputScanGuard atomic.Bool
 	firstOutputScanGuard.Store(stageFirstOutput)
 	scanner := bufio.NewScanner(resp.Body)
@@ -382,9 +390,13 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				applyAttemptResponseHeaders()
 			}
 			if shouldFlush {
-				if err := flushBuffered(); err != nil {
+				if err := commitBuffered(); err != nil {
 					handlePendingWriteError(err)
 				} else {
+					if !clientOutputStarted {
+						TriggerRequestBodyRelease(ctx, c, account)
+					}
+					flusher.Flush()
 					clientOutputStarted = true
 					lastDownstreamWriteAt = time.Now()
 				}
@@ -406,7 +418,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		s.markOpenAIStreamFinalFailure(c, account, false, upstreamRequestID, false)
 		errorEventSent = true
 		payload := `{"type":"error","sequence_number":0,"error":{"type":"upstream_error","message":` + strconv.Quote(reason) + `,"code":` + strconv.Quote(reason) + `}}`
-		if err := flushBuffered(); err != nil {
+		if err := commitBuffered(); err != nil {
 			onClientDisconnect()
 			return
 		}
@@ -414,10 +426,14 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			onClientDisconnect()
 			return
 		}
-		if err := flushBuffered(); err != nil {
+		if err := commitBuffered(); err != nil {
 			onClientDisconnect()
 			return
 		}
+		if !clientOutputStarted {
+			TriggerRequestBodyRelease(ctx, c, account)
+		}
+		flusher.Flush()
 		clientOutputStarted = true
 		lastDownstreamWriteAt = time.Now()
 	}
@@ -438,7 +454,8 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	var streamSearchSeen = make(map[string]struct{})
 	searchSkipFunctionTools := openAINativeSearchSkipFunctionTools(c)
 	resultWithUsage := func() *openaiStreamingResult {
-		incompleteStream := !sawTerminalEvent && !nonBillableUpstreamError
+		balanceAborted := isBalanceHoldTopUpError(streamEarlyErr)
+		incompleteStream := (!sawTerminalEvent && !nonBillableUpstreamError) || balanceAborted
 		incompleteOutputTokens := 0
 		if incompleteStream {
 			// No terminal frame means no real usage can arrive. Keep a lower-bound
@@ -456,17 +473,22 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			clientDisconnect:         clientDisconnected,
 			incompleteStream:         incompleteStream,
 			incompleteOutputTokens:   incompleteOutputTokens,
+			hasFinalOutput:           sawTerminalEvent && terminalEventType != "error" && usage.OutputTokens > 0,
 		}
 	}
 	flushPending := func(disconnectMessage string) {
 		if clientDisconnected || pendingBytes() == 0 {
 			return
 		}
-		if err := flushBuffered(); err != nil {
+		if err := commitBuffered(); err != nil {
 			onClientDisconnect()
 			logger.LegacyPrintf("service.openai_gateway", "%s", disconnectMessage)
 			return
 		}
+		if !clientOutputStarted {
+			TriggerRequestBodyRelease(ctx, c, account)
+		}
+		flusher.Flush()
 		clientOutputStarted = true
 		lastDownstreamWriteAt = time.Now()
 	}
@@ -968,14 +990,23 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 					handlePendingWriteError(err)
 				} else {
 					eventInProgress = true
-					// 可见输出帧计量：累加已承诺字节作 token 上界，跨预扣窗口时补扣。
-					// 补扣失败通过 streamEarlyErr 中止：后续行被 processSSELine 顶部的
-					// 守卫跳过，scanner 循环结束后按该错误返回并关闭上游连接。
+					// 语义输出增量计量：仅提取真实输出 delta 字节（不计 JSON 信封、.done、
+					// output_item.done、response.completed 或 [DONE]），跨预扣窗口时补扣。
+					// 补扣失败通过 streamEarlyErr 中止：补齐当前 SSE 事件空行分隔符并刷出，
+					// 后续行被 processSSELine 顶部守卫跳过，scanner 循环结束后返回并关闭上游连接。
 					// tracker 为 nil 时整体零开销。
-					if startsVisibleOutput && streamEarlyErr == nil {
-						if topUpErr := streamBalanceGuard.ObserveStreamingOutput(ctx, len(line)); topUpErr != nil {
-							streamEarlyErr = wrapStreamOutputHoldTopUpFailure(topUpErr)
-							s.reportOpenAIStreamOutputHoldTopUpFailure(c, account, "OpenAI responses", topUpErr)
+					if streamEarlyErr == nil {
+						if observedBytes := responsesSSEDataOutputBytes(eventType, dataBytes); observedBytes > 0 {
+							if topUpErr := streamBalanceGuard.ObserveStreamingOutput(streamBalanceGuardCtx, observedBytes); topUpErr != nil {
+								terminateOpenEvent()
+								if !clientDisconnected {
+									_ = flushBuffered()
+								}
+								nonBillableUpstreamError = false
+								sawTerminalEvent = false
+								streamEarlyErr = wrapStreamOutputHoldTopUpFailure(topUpErr)
+								s.reportOpenAIStreamOutputHoldTopUpFailure(c, account, "OpenAI responses", topUpErr)
+							}
 						}
 					}
 				}
@@ -1051,9 +1082,13 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			} else {
 				eventInProgress = line != ""
 				if shouldFlush {
-					if err := flushBuffered(); err != nil {
+					if err := commitBuffered(); err != nil {
 						handlePendingWriteError(err)
 					} else {
+						if !clientOutputStarted {
+							TriggerRequestBodyRelease(ctx, c, account)
+						}
+						flusher.Flush()
 						clientOutputStarted = true
 						lastDownstreamWriteAt = time.Now()
 					}
@@ -1643,26 +1678,49 @@ func logOpenAISuccessMissingUsage(ctx context.Context, c *gin.Context, account *
 }
 
 func extractOpenAIUsageFromJSONBytes(body []byte) (OpenAIUsage, bool) {
-	if len(body) == 0 || !gjson.ValidBytes(body) {
+	if len(body) == 0 {
 		return OpenAIUsage{}, false
 	}
+	if !bytes.Contains(body, []byte(`"usage"`)) && !bytes.Contains(body, []byte(`\u`)) {
+		return OpenAIUsage{}, false
+	}
+	if !validJSON(body) && !gjson.ValidBytes(body) {
+		return OpenAIUsage{}, false
+	}
+	root := parseRawJSONView(body)
+	mayHaveImageUsage := bytes.Contains(body, []byte("tool_usage")) || bytes.Contains(body, []byte(`\u`))
 	// 部分 OpenAI 兼容上游（例如 Cline API）会将标准响应包在 data 字段中：
 	// {"data":{"choices": [...], "usage": {...}}, "success":true}。
 	// 按优先级先保留原有路径，再尝试兼容层 data 包装，
 	// 避免同步请求能正常返回但用量被静默记录为 0。
-	candidates := []struct {
-		usagePath      string
-		imageUsagePath string
-	}{
-		{usagePath: "usage", imageUsagePath: "tool_usage.image_gen"},
-		{usagePath: "response.usage", imageUsagePath: "response.tool_usage.image_gen"},
-		{usagePath: "data.usage", imageUsagePath: "data.tool_usage.image_gen"},
-		{usagePath: "data.response.usage", imageUsagePath: "data.response.tool_usage.image_gen"},
+	if usage, ok := openAIUsageFromGJSON(root.Get("usage")); ok {
+		if mayHaveImageUsage {
+			mergeHostedImageGenToolUsage(root.Get("tool_usage.image_gen"), &usage)
+		}
+		return usage, true
 	}
-	for _, candidate := range candidates {
-		if usage, ok := openAIUsageFromGJSON(gjson.GetBytes(body, candidate.usagePath)); ok {
-			mergeHostedImageGenToolUsage(gjson.GetBytes(body, candidate.imageUsagePath), &usage)
+	if resp := root.Get("response"); resp.IsObject() {
+		if usage, ok := openAIUsageFromGJSON(resp.Get("usage")); ok {
+			if mayHaveImageUsage {
+				mergeHostedImageGenToolUsage(resp.Get("tool_usage.image_gen"), &usage)
+			}
 			return usage, true
+		}
+	}
+	if data := root.Get("data"); data.IsObject() {
+		if usage, ok := openAIUsageFromGJSON(data.Get("usage")); ok {
+			if mayHaveImageUsage {
+				mergeHostedImageGenToolUsage(data.Get("tool_usage.image_gen"), &usage)
+			}
+			return usage, true
+		}
+		if resp := data.Get("response"); resp.IsObject() {
+			if usage, ok := openAIUsageFromGJSON(resp.Get("usage")); ok {
+				if mayHaveImageUsage {
+					mergeHostedImageGenToolUsage(resp.Get("tool_usage.image_gen"), &usage)
+				}
+				return usage, true
+			}
 		}
 	}
 	return OpenAIUsage{}, false
@@ -1924,11 +1982,28 @@ func openAICacheCreationTTLTokensFromUsage(value gjson.Result, aggregate int) (i
 }
 
 func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, originalModel, mappedModel string) (*openaiNonStreamingResult, error) {
-	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
+	inspectSSE := isEventStreamResponse(resp.Header) || (account != nil && account.Type == AccountTypeOAuth)
+	body, partialUsage, incompleteOutputTokens, err := readUpstreamResponseBodyWithBalanceGuard(ctx, resp, s.cfg, c, openAITooLargeError, inspectSSE)
 	if errors.Is(err, errOpenAIUpstreamWaitLimit) && openAIStreamSilenceHasCompletedJSON(body) {
 		err = nil
 	}
 	if err != nil {
+		if isBalanceHoldTopUpError(err) {
+			s.reportOpenAIStreamOutputHoldTopUpFailure(c, account, "OpenAI responses buffered", err)
+			if c != nil && c.Writer != nil && !c.Writer.Written() {
+				status, errType, message := balanceHoldAbortClientError(err)
+				writeResponsesError(c, status, errType, message)
+			}
+			if partialUsage == nil {
+				partialUsage = &OpenAIUsage{}
+			}
+			return &openaiNonStreamingResult{
+				OpenAIUsage:            partialUsage,
+				usage:                  partialUsage,
+				incompleteOutputTokens: incompleteOutputTokens,
+				balanceAborted:         true,
+			}, err
+		}
 		if errors.Is(err, errOpenAIUpstreamWaitLimit) {
 			if openAIStreamSilenceHasSuccessfulTerminal(body) {
 				return s.handleSSEToJSON(resp, c, account, body, originalModel, mappedModel)

@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -119,7 +120,7 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeAnthropicEndpoint(
 
 	clientCtx := openAIClientContext(ctx, c)
 	upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, clientStream)
-	upstreamReq, _, err := s.buildNativeAnthropicUpstreamRequest(upstreamCtx, c, account, body, apiKey, targetURL)
+	upstreamReq, rewrittenBody, err := s.buildNativeAnthropicUpstreamRequest(upstreamCtx, c, account, body, apiKey, targetURL)
 	releaseUpstreamCtx()
 	if err != nil {
 		return nil, err
@@ -158,10 +159,15 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeAnthropicEndpoint(
 		return s.handleAnthropicErrorResponse(resp, c, account, billingModel)
 	}
 
-	// Keep the body that went upstream: a request that ends without a usage report is
-	// billed for the input it really sent (see applyCompatIncompleteUsage).
-	stashCompatUpstreamRequestBody(c, account, body)
+	// Keep the estimated input tokens of the body that went upstream: a request that
+	// ends without a usage report is billed for the input it really sent (see applyCompatIncompleteUsage).
+	stashCompatUpstreamRequestBody(c, account, rewrittenBody)
 	if clientStream {
+		ctx, releaseNativeMsg := PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
+			body = nil
+			rewrittenBody = nil
+		})
+		defer releaseNativeMsg()
 		return s.handleNativeAnthropicStreamingResponse(ctx, resp, c, account, originalModel, billingModel, upstreamModel, reasoningEffort, startTime)
 	}
 	return s.handleNativeAnthropicBufferedResponse(ctx, resp, c, account, originalModel, billingModel, upstreamModel, reasoningEffort, startTime)
@@ -302,6 +308,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicBufferedResponse(
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
 	}
+	body = normalizeNativeAnthropicBufferedMessageID(body)
 	observer.ObserveAnthropic(body)
 
 	var raw json.RawMessage
@@ -394,6 +401,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 	if !ok {
 		return nil, errors.New("streaming not supported")
 	}
+	TriggerRequestBodyRelease(ctx, c, account)
 
 	usage := &ClaudeUsage{}
 	var firstTokenMs *int
@@ -414,6 +422,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 	watch := newCompatClientWatch(c, resp.Body)
 	defer watch.Stop()
 	var tally compatAnthropicTally
+	guardCtx, streamBalanceGuard := balancePreauthorizationGuardForRequest(ctx, c)
 	clientCancelCh := watch.Done()
 	var graceTimer *time.Timer
 	var graceCh <-chan time.Time
@@ -571,6 +580,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 			}
 
 			line := ev.line
+			observedBytes := 0
 			if eventType, ok := extractOpenAISSEEventLine(line); ok && eventType == "error" {
 				sawError = true
 				nonBillableUpstreamError = true
@@ -591,6 +601,13 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 					}
 					return buildResult(), nil
 				}
+				if normalizedData, changed := normalizeNativeAnthropicMessageStartID(trimmed, root); changed {
+					prefix := line[:len(line)-len(data)]
+					data = normalizedData
+					trimmed = normalizedData
+					line = prefix + normalizedData
+					root = gjson.Parse(trimmed)
+				}
 				observer.ObserveAnthropic([]byte(trimmed))
 				if trimmed == "[DONE]" || root.Get("type").String() == "message_stop" {
 					sawTerminalEvent = true
@@ -604,7 +621,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 					firstTokenMs = &ms
 				}
 				parseSSEUsagePassthrough(data, usage)
-				tally.AddData(data)
+				observedBytes = tally.AddData(data)
 			} else {
 				trimmed := strings.TrimSpace(line)
 				if strings.HasPrefix(trimmed, "event:") && anthropicStreamEventIsTerminal(strings.TrimSpace(strings.TrimPrefix(trimmed, "event:")), "") {
@@ -634,6 +651,22 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 					inPartialEvent = false
 				} else {
 					inPartialEvent = true
+				}
+			}
+			if observedBytes > 0 {
+				if topUpErr := streamBalanceGuard.ObserveStreamingOutput(guardCtx, observedBytes); topUpErr != nil {
+					if !clientDisconnected {
+						if inPartialEvent {
+							_, _ = io.WriteString(w, "\n")
+						}
+						flusher.Flush()
+					}
+					s.reportOpenAIStreamOutputHoldTopUpFailure(c, account, "OpenAI native anthropic messages", topUpErr)
+					_ = resp.Body.Close()
+					nonBillableUpstreamError = false
+					abortErr := wrapStreamOutputHoldTopUpFailure(topUpErr)
+					res, _ := finishIncomplete(abortErr)
+					return res, abortErr
 				}
 			}
 
@@ -729,34 +762,47 @@ type compatAnthropicTally struct {
 	sawFinalOutput bool
 }
 
-// AddData reads one SSE data payload.
-func (t *compatAnthropicTally) AddData(data string) {
+// AddData reads one SSE data payload and returns the billable output bytes added.
+func (t *compatAnthropicTally) AddData(data string) int {
 	switch gjson.Get(data, "type").String() {
 	case "content_block_start":
 		block := gjson.Get(data, "content_block")
 		switch block.Get("type").String() {
 		case "text":
-			_, _ = t.text.WriteString(block.Get("text").String())
+			s := block.Get("text").String()
+			_, _ = t.text.WriteString(s)
+			return len(s)
 		case "thinking":
-			_, _ = t.thinking.WriteString(block.Get("thinking").String())
+			s := block.Get("thinking").String()
+			_, _ = t.thinking.WriteString(s)
+			return len(s)
 		case "tool_use", "server_tool_use":
-			_, _ = t.tools.WriteString(block.Get("name").String())
+			s := block.Get("name").String()
+			_, _ = t.tools.WriteString(s)
+			return len(s)
 		}
 	case "content_block_delta":
 		delta := gjson.Get(data, "delta")
 		switch delta.Get("type").String() {
 		case "text_delta":
-			_, _ = t.text.WriteString(delta.Get("text").String())
+			s := delta.Get("text").String()
+			_, _ = t.text.WriteString(s)
+			return len(s)
 		case "thinking_delta":
-			_, _ = t.thinking.WriteString(delta.Get("thinking").String())
+			s := delta.Get("thinking").String()
+			_, _ = t.thinking.WriteString(s)
+			return len(s)
 		case "input_json_delta":
-			_, _ = t.tools.WriteString(delta.Get("partial_json").String())
+			s := delta.Get("partial_json").String()
+			_, _ = t.tools.WriteString(s)
+			return len(s)
 		}
 	case "message_delta":
 		if v := gjson.Get(data, "usage.output_tokens"); v.Exists() && v.Type != gjson.Null {
 			t.sawFinalOutput = true
 		}
 	}
+	return 0
 }
 
 // EstimateTokens estimates the output tokens of everything tallied; 0 when nothing was
@@ -783,4 +829,56 @@ func claudeUsageToOpenAIUsage(u *ClaudeUsage) OpenAIUsage {
 		CacheCreation1hTokens:    u.CacheCreation1hTokens,
 		CacheReadInputTokens:     u.CacheReadInputTokens,
 	}
+}
+
+func normalizeNativeAnthropicBufferedMessageID(body []byte) []byte {
+	if !gjson.ValidBytes(body) {
+		return body
+	}
+	if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(body, "type").String()), "error") {
+		return body
+	}
+	idRes := gjson.GetBytes(body, "id")
+	if idRes.Type != gjson.String {
+		return body
+	}
+	rawID := strings.TrimSpace(idRes.String())
+	if rawID == "" {
+		return body
+	}
+	normalizedID := apicompat.NormalizeAnthropicMessageID(rawID)
+	if normalizedID == "" || normalizedID == idRes.String() {
+		return body
+	}
+	updated, err := sjson.SetBytes(body, "id", normalizedID)
+	if err != nil {
+		return body
+	}
+	return updated
+}
+
+func normalizeNativeAnthropicMessageStartID(trimmed string, root gjson.Result) (string, bool) {
+	if !gjson.Valid(trimmed) {
+		return "", false
+	}
+	if root.Get("type").String() != "message_start" {
+		return "", false
+	}
+	idRes := root.Get("message.id")
+	if idRes.Type != gjson.String {
+		return "", false
+	}
+	rawID := strings.TrimSpace(idRes.String())
+	if rawID == "" {
+		return "", false
+	}
+	normalizedID := apicompat.NormalizeAnthropicMessageID(rawID)
+	if normalizedID == "" || normalizedID == idRes.String() {
+		return "", false
+	}
+	updated, err := sjson.Set(trimmed, "message.id", normalizedID)
+	if err != nil {
+		return "", false
+	}
+	return updated, true
 }

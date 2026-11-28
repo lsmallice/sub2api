@@ -3,6 +3,9 @@
 package service
 
 import (
+	"bytes"
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -45,7 +48,9 @@ func TestEstimateRequestInputTokens_PicksTheEstimatorByRequestShape(t *testing.T
 
 	require.Greater(t, estimateRequestInputTokens(responses), 0)
 	require.Greater(t, estimateRequestInputTokens(anthropic), 0)
-	require.Equal(t, estimateTokensForText(text), estimateRequestInputTokens(gemini))
+	geminiGot := estimateRequestInputTokens(gemini)
+	geminiExact := estimateTokensForText(text)
+	require.InDelta(t, float64(geminiExact), float64(geminiGot), float64(geminiExact)*0.25, "gemini fast=%d exact=%d", geminiGot, geminiExact)
 
 	for name, body := range map[string][]byte{
 		"empty":         nil,
@@ -67,13 +72,13 @@ func TestSplitIncompleteInput_OfARequestEstimate(t *testing.T) {
 }
 
 // The preauthorization reserve keeps its byte-length floor for shapes the shared
-// estimator cannot read.
+// estimator cannot read, and its raw tiktoken bound for known shapes.
 func TestEstimateBalancePreauthorizationInputTokens_KeepsTheByteFallback(t *testing.T) {
 	unknown := []byte(`{"model":"x","prompt":"hello there"}`)
 	require.Equal(t, len(unknown), estimateBalancePreauthorizationInputTokens(unknown))
 	require.Zero(t, estimateBalancePreauthorizationInputTokens(nil))
 	known := []byte(`{"model":"gpt-5.4","input":"hello there"}`)
-	require.Equal(t, estimateRequestInputTokens(known), estimateBalancePreauthorizationInputTokens(known))
+	require.Equal(t, estimateRequestInputTokensRaw(known), estimateBalancePreauthorizationInputTokens(known))
 }
 
 func TestAddOpenAIUsage_KeepsTheEstimatedCacheReadMark(t *testing.T) {
@@ -159,4 +164,153 @@ func TestOpenAIIncompleteInputCacheReadPolicy(t *testing.T) {
 
 	// Legacy helper remains fixed at 95% for historical comparison tests.
 	require.Equal(t, 95, splitIncompleteInput(100).CacheRead)
+}
+
+func TestEstimateRequestInputTokens_CalibratedAndZeroAlloc(t *testing.T) {
+	t.Run("responses_mixed_code_cjk_tools", func(t *testing.T) {
+		chunk := "func step(x int) int { return x + 1 } // 中文注释 🚀\n"
+		largeText := strings.Repeat(chunk, 4000) // ~220 KiB
+		body, err := json.Marshal(map[string]any{
+			"model":        "gpt-5.4",
+			"instructions": "Be concise.\nFollow rules.",
+			"input": []any{
+				map[string]any{
+					"role":    "user",
+					"type":    "message",
+					"content": []any{map[string]any{"type": "input_text", "text": largeText}},
+				},
+				map[string]any{
+					"type":      "function_call",
+					"call_id":   "call_1",
+					"name":      "run_step",
+					"arguments": `{"n":42}`,
+				},
+				map[string]any{
+					"type":    "function_call_output",
+					"call_id": "call_1",
+					"output":  `{"ok":true}`,
+				},
+			},
+			"tools": []any{
+				map[string]any{
+					"type":        "function",
+					"name":        "run_step",
+					"description": "Execute step",
+					"parameters":  map[string]any{"type": "object"},
+				},
+			},
+			"tool_choice": "auto",
+		})
+		require.NoError(t, err)
+
+		exact, err := EstimateOpenAIResponsesInputTokens(body)
+		require.NoError(t, err)
+		got, err := estimateIncompleteResponsesInput(body)
+		require.NoError(t, err)
+		require.Equal(t, got, estimateRequestInputTokens(body))
+		require.InDelta(t, float64(exact), float64(got), float64(exact)*0.20, "fast=%d exact=%d", got, exact)
+		require.Zero(t, testing.AllocsPerRun(20, func() {
+			if estimateRequestInputTokens(body) != got {
+				t.Fatal("non-deterministic estimate")
+			}
+		}), "hot-path fast estimator must allocate zero bytes")
+	})
+
+	t.Run("anthropic_messages_cjk_and_english", func(t *testing.T) {
+		body, err := json.Marshal(map[string]any{
+			"model":      "claude-sonnet-4",
+			"max_tokens": 64,
+			"system":     "You are a precise assistant helping review Go gateway code.",
+			"messages": []any{
+				map[string]any{"role": "user", "content": strings.Repeat("请检查网关计费和流式断开处理逻辑，确保不会重复扣费。 ", 400)},
+			},
+		})
+		require.NoError(t, err)
+
+		exact, err := EstimateAnthropicCountTokens(body)
+		require.NoError(t, err)
+		got := estimateRequestInputTokens(body)
+		require.InDelta(t, float64(exact), float64(got), float64(exact)*0.25, "fast=%d exact=%d", got, exact)
+		require.Zero(t, testing.AllocsPerRun(20, func() {
+			if estimateRequestInputTokens(body) != got {
+				t.Fatal("non-deterministic estimate")
+			}
+		}))
+	})
+
+	t.Run("smuggled_empty_foreign_shape_never_zeros_real_shape", func(t *testing.T) {
+		body := []byte(`{"model":"claude-sonnet-4","contents":[],"messages":[{"role":"user","content":"` + strings.Repeat("hello world ", 100) + `"}]}`)
+		require.Greater(t, estimateRequestInputTokens(body), 150)
+	})
+
+	t.Run("anthropic_tool_use_counts_input_keys_and_scalars", func(t *testing.T) {
+		emptyInput := []byte(`{"model":"claude-sonnet-4","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"tu_1","name":"query_orders","input":{}}]}]}`)
+		richInput := []byte(`{"model":"claude-sonnet-4","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"tu_1","name":"query_orders","input":{"limit":123456789,"status":"processing","include_archived":true}}]}]}`)
+		require.Greater(t, estimateRequestInputTokens(richInput), estimateRequestInputTokens(emptyInput)+8)
+	})
+
+	t.Run("large_16MiB_clamped_deterministically", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body []byte
+		}{
+			{
+				name: "16MiB_plain_string_input",
+				body: []byte(`{"model":"gpt-5.4","stream":true,"input":"` + strings.Repeat("token ", 2_800_000) + `"}`),
+			},
+			{
+				name: "16MiB_escaped_code_items",
+				body: []byte(`{"model":"gpt-5.4","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"` + strings.Repeat(`func step(x int) int { return x + 1 }\n`, 430_000) + `"}]}]}`),
+			},
+			{
+				name: "16MiB_anthropic_messages",
+				body: []byte(`{"model":"claude-sonnet-4","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"` + strings.Repeat("reasoning-and-context ", 800_000) + `"}]}`),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				require.Greater(t, len(tc.body), 15<<20)
+				require.Equal(t, maxIncompleteInputTokens, estimateRequestInputTokens(tc.body))
+			})
+		}
+	})
+
+	t.Run("invalid_json_or_missing_model_errors", func(t *testing.T) {
+		badJSON := append([]byte(`{"model":"gpt-5.4","input":"`+strings.Repeat("a ", 300_000)), []byte(`"`)...)
+		_, err := estimateIncompleteResponsesInput(badJSON)
+		require.Error(t, err)
+
+		noModel := []byte(`{"input":"` + strings.Repeat("hello ", 100_000) + `"}`)
+		_, err = estimateIncompleteResponsesInput(noModel)
+		require.Error(t, err)
+
+		// Leading UTF-8 BOM + trailing whitespace must still parse cleanly.
+		withBOM := append(append([]byte(nil), utf8BOM...), bytes.Repeat([]byte(" "), 16)...)
+		withBOM = append(withBOM, []byte(`{"model":"gpt-5.4","input":"hello world"}   `)...)
+		require.Greater(t, estimateRequestInputTokens(withBOM), 0)
+	})
+}
+
+func BenchmarkEstimateRequestInputTokens_256KiB(b *testing.B) {
+	chunk := "func step(x int) int { return x + 1 } // 中文注释\n"
+	body, err := json.Marshal(map[string]any{
+		"model":        "gpt-5.4",
+		"instructions": "Be concise.",
+		"input": []any{
+			map[string]any{
+				"role":    "user",
+				"type":    "message",
+				"content": []any{map[string]any{"type": "input_text", "text": strings.Repeat(chunk, 4500)}},
+			},
+		},
+	})
+	require.NoError(b, err)
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(body)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if estimateRequestInputTokens(body) <= 0 {
+			b.Fatal("expected positive estimate")
+		}
+	}
 }

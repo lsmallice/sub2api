@@ -683,6 +683,164 @@ func TestAPIKeyAuthMarksOnlyExpectedIngressRejections(t *testing.T) {
 	}
 }
 
+func TestAPIKeyAuthAnthropicMessagesRoutesReturnAnthropic401Format(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	disabledUser := &service.User{ID: 88, Role: service.RoleUser, Status: service.StatusDisabled}
+	activeUser := &service.User{ID: 89, Role: service.RoleUser, Status: service.StatusActive, Balance: 10}
+	disabledKey := &service.APIKey{ID: 501, UserID: activeUser.ID, Key: "disabled-key", Status: service.StatusDisabled, User: activeUser}
+	inactiveUserKey := &service.APIKey{ID: 502, UserID: disabledUser.ID, Key: "inactive-user-key", Status: service.StatusActive, User: disabledUser}
+
+	anthropicPaths := []string{
+		"/v1/messages",
+		"/v1/messages/count_tokens",
+		"/messages",
+		"/messages/count_tokens",
+		"/anthropic/v1/messages",
+		"/antigravity/v1/messages",
+		"/antigravity/v1/messages/count_tokens",
+	}
+
+	cases := []struct {
+		name        string
+		xAPIKey     string
+		authHeader  string
+		wantMessage string
+		wantReason  IngressRejectReason
+	}{
+		{
+			name:        "invalid key",
+			xAPIKey:     "bad-key",
+			wantMessage: "Invalid API key",
+			wantReason:  IngressRejectInvalidAPIKey,
+		},
+		{
+			name:        "missing key",
+			wantMessage: "API key is required in Authorization header (Bearer scheme), x-api-key header, or x-goog-api-key header",
+			wantReason:  IngressRejectAPIKeyRequired,
+		},
+		{
+			name:        "malformed authorization header",
+			authHeader:  "Basic not-bearer",
+			wantMessage: "API key is required in Authorization header (Bearer scheme), x-api-key header, or x-goog-api-key header",
+			wantReason:  IngressRejectInvalidAPIKey,
+		},
+		{
+			name:        "oversized x-api-key",
+			xAPIKey:     strings.Repeat("a", service.MaxAPIKeyCredentialBytes+1),
+			wantMessage: "Invalid API key",
+			wantReason:  IngressRejectInvalidAPIKey,
+		},
+		{
+			name:        "oversized authorization header",
+			authHeader:  "Bearer " + strings.Repeat("b", maxAPIKeyAuthorizationHeaderBytes+1),
+			wantMessage: "Invalid API key",
+			wantReason:  IngressRejectInvalidAPIKey,
+		},
+		{
+			name:        "disabled key",
+			xAPIKey:     disabledKey.Key,
+			wantMessage: "API key is disabled",
+			wantReason:  IngressRejectAPIKeyDisabled,
+		},
+		{
+			name:        "inactive user",
+			xAPIKey:     inactiveUserKey.Key,
+			wantMessage: "User account is not active",
+			wantReason:  IngressRejectUserInactive,
+		},
+	}
+
+	repo := &stubApiKeyRepo{getByKey: func(_ context.Context, key string) (*service.APIKey, error) {
+		switch key {
+		case disabledKey.Key:
+			clone := *disabledKey
+			return &clone, nil
+		case inactiveUserKey.Key:
+			clone := *inactiveUserKey
+			return &clone, nil
+		default:
+			return nil, service.ErrAPIKeyNotFound
+		}
+	}}
+	cfg := &config.Config{RunMode: config.RunModeSimple}
+	apiKeyService := service.NewAPIKeyService(repo, nil, nil, nil, nil, nil, cfg)
+
+	router := gin.New()
+	var gotReason IngressRejectReason
+	var gotRejected bool
+	router.Use(func(c *gin.Context) {
+		gotReason = ""
+		gotRejected = false
+		c.Next()
+		gotReason, gotRejected = GetIngressRejectReason(c)
+	})
+	router.Use(gin.HandlerFunc(NewAPIKeyAuthMiddleware(apiKeyService, nil, cfg)))
+	ok := func(c *gin.Context) { c.Status(http.StatusOK) }
+	for _, p := range anthropicPaths {
+		router.POST(p, ok)
+	}
+	router.POST("/v1/chat/completions", ok)
+	router.POST("/v1/responses", ok)
+	router.GET("/v1/models", ok)
+
+	for _, path := range anthropicPaths {
+		for _, tc := range cases {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				w := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodPost, path, nil)
+				if tc.xAPIKey != "" {
+					req.Header.Set("x-api-key", tc.xAPIKey)
+				}
+				if tc.authHeader != "" {
+					req.Header.Set("Authorization", tc.authHeader)
+				}
+				router.ServeHTTP(w, req)
+
+				require.Equal(t, http.StatusUnauthorized, w.Code)
+				require.True(t, gotRejected)
+				require.Equal(t, tc.wantReason, gotReason)
+
+				var body struct {
+					Type  string `json:"type"`
+					Error struct {
+						Type    string `json:"type"`
+						Message string `json:"message"`
+					} `json:"error"`
+					Code string `json:"code"`
+				}
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+				require.Equal(t, "error", body.Type)
+				require.Equal(t, "authentication_error", body.Error.Type)
+				require.Equal(t, tc.wantMessage, body.Error.Message)
+				require.Empty(t, body.Code)
+			})
+		}
+	}
+
+	// Non-Anthropic routes must keep their existing custom error shape unchanged.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/v1/chat/completions"},
+		{http.MethodPost, "/v1/responses"},
+		{http.MethodGet, "/v1/models"},
+	} {
+		t.Run("non-anthropic/"+tc.path, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			req.Header.Set("Authorization", "Bearer bad-key")
+			router.ServeHTTP(w, req)
+
+			require.Equal(t, http.StatusUnauthorized, w.Code)
+			require.True(t, gotRejected)
+			require.Equal(t, IngressRejectInvalidAPIKey, gotReason)
+			require.JSONEq(t, `{"code":"INVALID_API_KEY","message":"Invalid API key"}`, w.Body.String())
+		})
+	}
+}
+
 func TestAPIKeyAuthSetsOpsFallbackKeyOnEarlyAbort(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -1235,7 +1393,6 @@ func TestAPIKeyAuthBillingInfoSkipsBillingAndSideEffects(t *testing.T) {
 		Balance:     0,
 		Concurrency: 3,
 	}
-	expiredAt := time.Now().Add(-time.Hour)
 	apiKey := &service.APIKey{
 		ID:        100,
 		UserID:    user.ID,
@@ -1246,7 +1403,6 @@ func TestAPIKeyAuthBillingInfoSkipsBillingAndSideEffects(t *testing.T) {
 		Group:     group,
 		Quota:     1,
 		QuotaUsed: 1,
-		ExpiresAt: &expiredAt,
 	}
 
 	touchCalls := 0
@@ -1568,6 +1724,11 @@ func newAuthTestRouter(apiKeyService *service.APIKeyService, subscriptionService
 	router.GET("/v1/models", ok)
 	router.GET("/v1beta/models", ok)
 	router.GET("/v1/sub2api/billing", ok)
+	router.GET("/v1/sub2api/key", ok)
+	router.GET("/v1/sub2api/groups", ok)
+	router.GET("/v1/sub2api/usage", ok)
+	router.GET("/v1/sub2api/account", ok)
+	router.GET("/v1/images/tasks/task_1", ok)
 	return router
 }
 
@@ -1875,4 +2036,105 @@ func (r *stubUserSubscriptionRepo) IncrementUsage(ctx context.Context, id int64,
 
 func (r *stubUserSubscriptionRepo) BatchUpdateExpiredStatus(ctx context.Context) (int64, error) {
 	return 0, errors.New("not implemented")
+}
+
+func TestAPIKeyAuthRejectsExpiredKeysAcrossAllEndpointsAndSimpleMode(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	past := time.Now().Add(-time.Hour)
+	paths := []string{
+		"/v1/sub2api/key",
+		"/v1/sub2api/account",
+		"/v1/sub2api/groups",
+		"/v1/sub2api/usage",
+		"/v1/sub2api/billing",
+		"/v1/models",
+		"/v1/usage",
+		"/v1/images/tasks/task_1",
+	}
+	for _, runMode := range []string{config.RunModeStandard, config.RunModeSimple} {
+		for _, tc := range []struct {
+			name   string
+			status string
+			exp    *time.Time
+		}{
+			{name: "status_expired", status: service.StatusAPIKeyExpired},
+			{name: "runtime_expired", status: service.StatusActive, exp: &past},
+		} {
+			t.Run(runMode+"/"+tc.name, func(t *testing.T) {
+				user := &service.User{ID: 7, Role: service.RoleUser, Status: service.StatusActive, Balance: 100}
+				apiKey := &service.APIKey{
+					ID:        201,
+					UserID:    user.ID,
+					Key:       "expired-key-check",
+					Status:    tc.status,
+					ExpiresAt: tc.exp,
+					User:      user,
+				}
+				repo := &stubApiKeyRepo{
+					getByKey: func(context.Context, string) (*service.APIKey, error) {
+						clone := *apiKey
+						return &clone, nil
+					},
+				}
+				cfg := &config.Config{RunMode: runMode}
+				router := newAuthTestRouter(service.NewAPIKeyService(repo, nil, nil, nil, nil, nil, cfg), nil, cfg)
+				for _, p := range paths {
+					w := httptest.NewRecorder()
+					req := httptest.NewRequest(http.MethodGet, p, nil)
+					req.Header.Set("x-api-key", apiKey.Key)
+					router.ServeHTTP(w, req)
+					require.Equal(t, http.StatusForbidden, w.Code, "mode=%s path=%s", runMode, p)
+					requireAPIKeyAuthError(t, w, "API_KEY_EXPIRED", "API key 已过期")
+				}
+			})
+		}
+	}
+}
+
+func TestAPIKeyAuthQuotaExhaustedDeniedOnAccountButAllowedOnKeyAndUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name   string
+		mutate func(*service.APIKey)
+	}{
+		{name: "status_quota_exhausted", mutate: func(k *service.APIKey) { k.Status = service.StatusAPIKeyQuotaExhausted }},
+		{name: "runtime_quota_exhausted", mutate: func(k *service.APIKey) { k.Status = service.StatusActive; k.Quota = 10; k.QuotaUsed = 10 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			user := &service.User{ID: 7, Role: service.RoleUser, Status: service.StatusActive, Balance: 100}
+			apiKey := &service.APIKey{
+				ID:     202,
+				UserID: user.ID,
+				Key:    "quota-exhausted-key",
+				Status: service.StatusActive,
+				User:   user,
+			}
+			tc.mutate(apiKey)
+			repo := &stubApiKeyRepo{
+				getByKey: func(context.Context, string) (*service.APIKey, error) {
+					clone := *apiKey
+					return &clone, nil
+				},
+			}
+			cfg := &config.Config{RunMode: config.RunModeStandard}
+			router := newAuthTestRouter(service.NewAPIKeyService(repo, nil, nil, nil, nil, nil, cfg), nil, cfg)
+
+			// /v1/sub2api/account must reject quota-exhausted keys
+			wAcc := httptest.NewRecorder()
+			reqAcc := httptest.NewRequest(http.MethodGet, "/v1/sub2api/account", nil)
+			reqAcc.Header.Set("x-api-key", apiKey.Key)
+			router.ServeHTTP(wAcc, reqAcc)
+			require.Equal(t, http.StatusTooManyRequests, wAcc.Code)
+			requireAPIKeyAuthError(t, wAcc, "API_KEY_QUOTA_EXHAUSTED", "API key 额度已用完")
+
+			// /v1/sub2api/key and /v1/usage remain readable for quota-exhausted keys
+			for _, p := range []string{"/v1/sub2api/key", "/v1/usage"} {
+				w := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodGet, p, nil)
+				req.Header.Set("x-api-key", apiKey.Key)
+				router.ServeHTTP(w, req)
+				require.Equal(t, http.StatusOK, w.Code, "path=%s", p)
+			}
+		})
+	}
 }

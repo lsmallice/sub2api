@@ -35,6 +35,7 @@ func (s *GatewayService) handleBedrockStreamingResponse(
 	if !ok {
 		return nil, errors.New("streaming not supported")
 	}
+	TriggerRequestBodyRelease(ctx, c, account)
 
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
@@ -51,6 +52,7 @@ func (s *GatewayService) handleBedrockStreamingResponse(
 	clientDisconnected := false
 	sawTerminal := false
 	progress := &anthropicStreamProgress{}
+	guardCtx, streamBalanceGuard := balancePreauthorizationGuardForRequest(ctx, c)
 	clientWatch := newAnthropicClientWatch(ctx, c, resp.Body)
 	defer clientWatch.stop()
 	// 没有终帧就结束的流不会再有 usage；调用方据此按已产出内容估算。
@@ -175,7 +177,7 @@ func (s *GatewayService) handleBedrockStreamingResponse(
 
 			// 解析 SSE 事件数据提取 usage
 			parseSSEUsagePassthrough(string(sseData), usage)
-			progress.observeData(string(sseData))
+			observedBytes := progress.observeData(string(sseData))
 
 			// 确定 SSE event type
 			eventType := gjson.GetBytes(sseData, "type").String()
@@ -196,6 +198,19 @@ func (s *GatewayService) handleBedrockStreamingResponse(
 					markClientGone("client write failed")
 				} else {
 					flusher.Flush()
+					if observedBytes > 0 {
+						if topUpErr := streamBalanceGuard.ObserveStreamingOutput(guardCtx, observedBytes); topUpErr != nil {
+							_ = resp.Body.Close()
+							logger.LegacyPrintf("service.gateway", "[Bedrock] Stream output hold top-up failed, aborting upstream: account=%d error=%v", account.ID, topUpErr)
+							return &streamingResult{
+								usage:            usage,
+								firstTokenMs:     firstTokenMs,
+								clientDisconnect: clientDisconnected,
+								incompleteStream: !sawTerminal,
+								progress:         progress,
+							}, wrapStreamOutputHoldTopUpFailure(topUpErr)
+						}
+					}
 				}
 			}
 

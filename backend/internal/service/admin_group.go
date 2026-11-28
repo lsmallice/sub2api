@@ -474,6 +474,13 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	if subscriptionType == "" {
 		subscriptionType = SubscriptionTypeStandard
 	}
+	if err := ValidateDailyResetMode(input.DailyResetMode); err != nil {
+		return nil, infraerrors.BadRequest("INVALID_DAILY_RESET_MODE", err.Error())
+	}
+	dailyResetMode := DailyResetModeCalendar
+	if subscriptionType == SubscriptionTypeSubscription {
+		dailyResetMode = NormalizeDailyResetMode(input.DailyResetMode)
+	}
 
 	// 限额字段：nil/负数 表示"无限制"，0 表示"不允许用量"，正数表示具体限额
 	dailyLimit := normalizeLimit(input.DailyLimitUSD)
@@ -637,6 +644,7 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		IsExclusive:                     input.IsExclusive,
 		Status:                          StatusActive,
 		SubscriptionType:                subscriptionType,
+		DailyResetMode:                  dailyResetMode,
 		DailyLimitUSD:                   dailyLimit,
 		WeeklyLimitUSD:                  weeklyLimit,
 		MonthlyLimitUSD:                 monthlyLimit,
@@ -918,6 +926,8 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 
 	// 渠道缓存里存了 groupID → platform 的映射，改了平台要让它失效（见函数末尾）
 	previousPlatform := group.Platform
+	// 在就地修改字段前保留改价对比快照，供落库成功后通知分组订阅用户。
+	beforePricing := SnapshotGroupPricing(group)
 
 	if group.Platform == PlatformDeepseek || NormalizeGroupPlatform(input.Platform) == PlatformDeepseek {
 		if err := validateDeepSeekAudioPrices(input.AudioTTSPricePerMillionChars, input.AudioSTTPricePerHour); err != nil {
@@ -959,6 +969,17 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	// 订阅相关字段
 	if input.SubscriptionType != "" {
 		group.SubscriptionType = input.SubscriptionType
+	}
+	if input.DailyResetMode != nil {
+		if err := ValidateDailyResetMode(*input.DailyResetMode); err != nil {
+			return nil, infraerrors.BadRequest("INVALID_DAILY_RESET_MODE", err.Error())
+		}
+		group.DailyResetMode = NormalizeDailyResetMode(*input.DailyResetMode)
+	}
+	if group.SubscriptionType != SubscriptionTypeSubscription {
+		group.DailyResetMode = DailyResetModeCalendar
+	} else {
+		group.DailyResetMode = NormalizeDailyResetMode(group.DailyResetMode)
 	}
 	// 限额字段：nil 表示不修改，负数表示"无限制"，0 表示"不允许用量"，正数表示具体限额。
 	if input.DailyLimitUSD != nil {
@@ -1287,6 +1308,10 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	// 期间定价查不到会静默回落到 LiteLLM 价格表、映射与白名单也不生效。
 	if group.Platform != previousPlatform && s.channelCacheInvalidator != nil {
 		s.channelCacheInvalidator.InvalidateCache()
+	}
+
+	if s.groupPriceChangeNotifier != nil {
+		s.groupPriceChangeNotifier.NotifyGroupPriceChanged(ctx, beforePricing, SnapshotGroupPricing(group))
 	}
 
 	// 如果指定了复制账号的源分组，同步绑定（替换当前分组的账号）

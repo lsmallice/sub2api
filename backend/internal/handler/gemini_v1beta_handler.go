@@ -457,6 +457,16 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		c.Request = c.Request.WithContext(service.WithGeminiCachedContentBound(c.Request.Context()))
 	}
 
+	var precomputedRequestPayloadHash string
+	hookCtx, releaseHook := service.WithRequestBodyReleaseHook(c.Request.Context(), c, func(_ *service.Account) {
+		if len(body) > 0 && precomputedRequestPayloadHash == "" {
+			precomputedRequestPayloadHash = service.HashUsageRequestPayload(body)
+		}
+		body = nil
+	})
+	c.Request = c.Request.WithContext(hookCtx)
+	defer releaseHook.Clear(c)
+
 	// Get subscription (may be nil)
 	subscription, _ := middleware.GetSubscriptionFromContext(c)
 
@@ -500,6 +510,13 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	// reservation here (after eligibility and before account selection) closes
 	// the race where concurrent low-balance Gemini requests all pass the legacy
 	// snapshot check and incur upstream cost before asynchronous settlement.
+	// Gemini distinguishes streaming (:streamGenerateContent) from non-streaming
+	// (:generateContent) via URL action rather than JSON "stream". Always attach
+	// the transport-level stream hint so EstimateBalancePreauthorizationTokensForContext
+	// selects the right default output window (256 for streaming, 4096 for
+	// non-streaming, including when thinkingBudget is set without maxOutputTokens)
+	// while never clobbering an explicit output limit.
+	c.Request = c.Request.WithContext(service.WithBalancePreauthorizationStreamHint(c.Request.Context(), stream))
 	balanceGuard, err := preauthorizeTextGatewayRequest(
 		c.Request.Context(), h.balancePreauthorizer, h.gatewayService,
 		apiKey, subscription, body,
@@ -858,13 +875,17 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		if result != nil {
 			// 结果里的字符串可能是请求体的子串：复制后，排队的计费任务不再钉住请求体。
 			result.DetachRequestStrings()
+			payloadHash := precomputedRequestPayloadHash
+			if payloadHash == "" && len(body) > 0 {
+				payloadHash = service.HashUsageRequestPayload(body)
+			}
 			usageInput := &service.RecordUsageInput{
 				Result: result, APIKey: apiKey, User: apiKey.User, Account: account,
 				Subscription: subscription, PricingAt: pricingAt,
 				QuotaPlatform:   service.QuotaPlatform(c.Request.Context(), apiKey),
 				InboundEndpoint: GetInboundEndpoint(c), UpstreamEndpoint: GetUpstreamEndpoint(c, account.Platform),
 				UserAgent: c.GetHeader("User-Agent"), IPAddress: ip.GetClientIP(c),
-				RequestPayloadHash: service.HashUsageRequestPayload(body), ForceCacheBilling: fs.ForceCacheBilling,
+				RequestPayloadHash: payloadHash, ForceCacheBilling: fs.ForceCacheBilling,
 				APIKeyService: h.apiKeyService, SessionID: service.ExtractClientSessionID(c),
 				ChannelUsageFields: clientRequestedUsageFields(c, channelMapping, reqModel, result.UpstreamModel).Detached(),
 			}
@@ -880,6 +901,20 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			})
 		}
 		if err != nil {
+			if service.IsBalanceHoldTopUpError(err) {
+				if !service.IsResponseCommitted(c) && !c.Writer.Written() && !failoverClientGone(c) {
+					status, _, message, retryAfter := billingErrorDetails(err)
+					if retryAfter > 0 {
+						c.Header("Retry-After", strconv.Itoa(retryAfter))
+					}
+					googleError(c, status, message)
+				}
+				reqLog.Warn("gemini.balance_hold_topup_aborted",
+					zap.Int64("account_id", account.ID),
+					zap.Error(err),
+				)
+				return
+			}
 			h.gatewayService.InvalidateUpstreamAffinity(c.Request.Context(), apiKey.GroupID, sessionKey, account, err)
 			var failoverErr *service.UpstreamFailoverError
 			if result == nil && errors.As(err, &failoverErr) {
