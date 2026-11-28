@@ -59,15 +59,16 @@ func fmtStartup(v any) string {
 }
 
 func startOptionalBackgroundServices(startPluginManager, startPromptAudit func(context.Context) error) {
-	if service.BackgroundJobsDisabled() {
-		return
-	}
-	if startPluginManager != nil {
+	disabled := service.BackgroundJobsDisabled()
+	if !disabled && startPluginManager != nil {
 		if err := startPluginManager(context.Background()); err != nil {
 			log.Printf("Plugin manager started in degraded state: %v", err)
 		}
 	}
-	if startPromptAudit != nil {
+	// A serving canary still needs audit configuration and request enforcement.
+	// Its shared queue uses row locks; financial/maintenance workers stay disabled.
+	requestAudit := !service.CryptoAdminTestMode() && strings.EqualFold(strings.TrimSpace(os.Getenv("SUB2API_ENABLE_REQUEST_AUDIT")), "true")
+	if (!disabled || requestAudit) && startPromptAudit != nil {
 		if err := startPromptAudit(context.Background()); err != nil {
 			// Keep request serving available; persisted blocking intent still fails closed.
 			log.Printf("Prompt Audit started in degraded state: %v", err)
