@@ -85,7 +85,7 @@ func RegisterGatewayRoutes(
 
 	// 分组级模型白名单准入：在 apiKeyAuth 之后、compositeTarget 之前，
 	// 保证校验发生在合成路由改写与调度之前，且只看客户端书写的模型名。
-	groupModelAllowlist := middleware.GroupModelAllowlist()
+	groupModelAllowlist := middleware.GroupModelAllowlist(cfg.Gateway.MaxBodySize)
 
 	// 请求体同名字段歧义拒绝（GHSA-p3r4-jcm3-2hph）：一次性解析器取第一个 model 计费，
 	// 重写路径取最后一个转发，两者分叉就能低价计费、高价调用。紧跟白名单之后、

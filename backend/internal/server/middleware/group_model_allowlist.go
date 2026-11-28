@@ -29,7 +29,7 @@ import (
 //     `model`/`session.model` 或 multipart `model`/`session` 后回填请求体。
 //   - 拒绝：按入口协议格式返回 404，并标记运维业务限流原因
 //     local_model_configuration 与 ingress 拒绝原因 model_not_allowed。
-func GroupModelAllowlist() gin.HandlerFunc {
+func GroupModelAllowlist(maxBodySize int64) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		apiKey, ok := GetAPIKeyFromContext(c)
 		if !ok || apiKey == nil || apiKey.Group == nil || (!apiKey.Group.ModelAllowlistEnabled() && apiKey.ConcurrencyLimit <= 0) {
@@ -55,7 +55,7 @@ func GroupModelAllowlist() gin.HandlerFunc {
 		} else {
 			switch c.Request.Method {
 			case http.MethodPost, http.MethodPut, http.MethodPatch:
-				candidates, done := groupModelAllowlistModelsFromBody(c)
+				candidates, done := groupModelAllowlistModelsFromBody(c, maxBodySize)
 				if !done {
 					// 请求体读取失败（如超限 413）已写出响应。
 					return
@@ -119,7 +119,7 @@ func isResponsesWebSocketRoute(c *gin.Context) bool {
 // 下游同时存在 gjson（首个、大小写敏感）、encoding/json 绑定（末值、大小写
 // 不敏感）与 multipart 表单（首/末字段）三类解析器，这里返回「任一解析器可能
 // 绑定到的全部模型值」，调用方必须逐一校验，任一未命中即拒绝。
-func groupModelAllowlistModelsFromBody(c *gin.Context) ([]string, bool) {
+func groupModelAllowlistModelsFromBody(c *gin.Context, maxBodySize int64) ([]string, bool) {
 	body, err := httputil.ReadRequestBodyWithPrealloc(c.Request)
 	if err != nil {
 		status := http.StatusBadRequest
@@ -141,9 +141,18 @@ func groupModelAllowlistModelsFromBody(c *gin.Context) ([]string, bool) {
 	// binary and must not be rewritten.
 	contentType := strings.ToLower(c.GetHeader("Content-Type"))
 	if !strings.Contains(contentType, "multipart/") {
-		normalized, normalizeErr := httputil.NormalizeLenientJSONRequestBody(body, int64(len(body)))
+		// Escaping control bytes can expand the body; use the gateway limit,
+		// not the length of the unnormalized request.
+		normalized, normalizeErr := httputil.NormalizeLenientJSONRequestBody(body, maxBodySize)
 		if normalizeErr != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": "Failed to normalize request body"}})
+			status := http.StatusBadRequest
+			message := "Failed to normalize request body"
+			var maxErr *http.MaxBytesError
+			if errors.As(normalizeErr, &maxErr) {
+				status = http.StatusRequestEntityTooLarge
+				message = "Request body is too large"
+			}
+			c.JSON(status, gin.H{"error": gin.H{"type": "invalid_request_error", "message": message}})
 			c.Abort()
 			return nil, false
 		}

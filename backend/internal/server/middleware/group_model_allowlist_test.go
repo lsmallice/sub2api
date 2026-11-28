@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -25,7 +26,7 @@ func newGroupModelAllowlistTestRouter(apiKey *service.APIKey, pathPrefix string)
 		}
 		c.Next()
 	})
-	router.Use(GroupModelAllowlist())
+	router.Use(GroupModelAllowlist(0))
 	register := func(method, path string) {
 		router.Handle(method, path, func(c *gin.Context) {
 			calls = append(calls, "handler:"+path)
@@ -107,7 +108,7 @@ func TestGroupModelAllowlistEnabledModelFreeRequestRestoresBody(t *testing.T) {
 		c.Set(string(ContextKeyAPIKey), allowlistAPIKey(true, "claude-sonnet-4.5"))
 		c.Next()
 	})
-	router.Use(GroupModelAllowlist())
+	router.Use(GroupModelAllowlist(0))
 	router.POST("/v1/messages", func(c *gin.Context) {
 		body, err := httputil.ReadRequestBodyWithPrealloc(c.Request)
 		if err != nil {
@@ -161,6 +162,57 @@ func TestGroupModelAllowlistJSONBodyAllowed(t *testing.T) {
 	}
 }
 
+func TestGroupModelAllowlistNormalizesControlBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		allowlist bool
+		model     string
+		input     string
+		wantCode  int
+	}{
+		{"raw newline", true, "gpt-5.4", "first\nsecond", http.StatusOK},
+		{"legal JSON DEL", true, "gpt-5.4", "first\x7fsecond", http.StatusOK},
+		{"queue permissions", false, "gpt-5.4", "first\tsecond", http.StatusOK},
+		{"blocked model", true, "gpt-blocked", "first\nsecond", http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			router := gin.New()
+			key := allowlistAPIKey(tc.allowlist, "gpt-5.4")
+			key.ConcurrencyLimit = 1
+			router.Use(func(c *gin.Context) {
+				c.Set(string(ContextKeyAPIKey), key)
+				c.Next()
+			}, GroupModelAllowlist(4096))
+			called := false
+			router.POST("/v1/responses", func(c *gin.Context) {
+				called = true
+				body, err := httputil.ReadRequestBodyWithPrealloc(c.Request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var payload struct{ Model, Input string }
+				if err := json.Unmarshal(body, &payload); err != nil {
+					t.Fatalf("handler received invalid JSON: %v", err)
+				}
+				if payload.Model != tc.model || payload.Input != tc.input {
+					t.Fatalf("normalization changed content: %+v", payload)
+				}
+				permissions := service.APIKeyQueueRequestPermissionsFromContext(c.Request.Context())
+				if len(permissions.Models) != 1 || permissions.Models[0] != tc.model {
+					t.Fatalf("unexpected queue permissions: %+v", permissions)
+				}
+				c.Status(http.StatusOK)
+			})
+			body := `{"model":"` + tc.model + `","input":"` + tc.input + `"}`
+			w := doJSON(t, router, http.MethodPost, "/v1/responses", body)
+			if w.Code != tc.wantCode || called != (tc.wantCode == http.StatusOK) {
+				t.Fatalf("status=%d handler=%v, want %d: %s", w.Code, called, tc.wantCode, w.Body.String())
+			}
+		})
+	}
+}
+
 func TestGroupModelAllowlistJSONBodyDeniedOpenAIFormat(t *testing.T) {
 	router, calls := newGroupModelAllowlistTestRouter(allowlistAPIKey(true, "claude-sonnet-4.5"), "/v1")
 
@@ -176,6 +228,36 @@ func TestGroupModelAllowlistJSONBodyDeniedOpenAIFormat(t *testing.T) {
 	}
 	if len(*calls) != 0 {
 		t.Fatalf("expected handler not to run, got %v", *calls)
+	}
+}
+
+func TestGroupModelAllowlistNormalizedSizeLimit(t *testing.T) {
+	body := "{\"model\":\"gpt-5.4\",\"input\":\"a\nb\"}"
+	for _, tc := range []struct {
+		name     string
+		limit    int64
+		wantCode int
+	}{
+		{"default", 0, http.StatusOK},
+		{"exact normalized size", int64(len(body) + 5), http.StatusOK},
+		{"normalization exceeds limit", int64(len(body) + 4), http.StatusRequestEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router := gin.New()
+			router.Use(func(c *gin.Context) {
+				c.Set(string(ContextKeyAPIKey), allowlistAPIKey(true, "gpt-5.4"))
+				c.Next()
+			}, GroupModelAllowlist(tc.limit))
+			called := false
+			router.POST("/v1/responses", func(c *gin.Context) {
+				called = true
+				c.Status(http.StatusOK)
+			})
+			w := doJSON(t, router, http.MethodPost, "/v1/responses", body)
+			if w.Code != tc.wantCode || called != (tc.wantCode == http.StatusOK) {
+				t.Fatalf("status=%d handler=%v, want %d: %s", w.Code, called, tc.wantCode, w.Body.String())
+			}
+		})
 	}
 }
 
@@ -300,7 +382,7 @@ func TestGroupModelAllowlistBodyRestoredForHandler(t *testing.T) {
 		c.Set(string(ContextKeyAPIKey), allowlistAPIKey(true, "claude-sonnet-4.5"))
 		c.Next()
 	})
-	router.Use(GroupModelAllowlist())
+	router.Use(GroupModelAllowlist(0))
 	router.POST("/v1/messages", func(c *gin.Context) {
 		body, err := io.ReadAll(c.Request.Body)
 		if err != nil {
@@ -327,7 +409,7 @@ func TestGroupModelAllowlistWebSocketUpgradeSkipsBodyExtraction(t *testing.T) {
 		c.Set(string(ContextKeyAPIKey), allowlistAPIKey(true, "claude-sonnet-4.5"))
 		c.Next()
 	})
-	router.Use(GroupModelAllowlist())
+	router.Use(GroupModelAllowlist(0))
 	router.GET("/v1/responses", func(c *gin.Context) {
 		c.Status(http.StatusSwitchingProtocols)
 	})
@@ -404,7 +486,7 @@ func TestGroupModelAllowlistMarksRejectionReasons(t *testing.T) {
 		c.Set(string(ContextKeyAPIKey), allowlistAPIKey(true, "claude-sonnet-4.5"))
 		c.Next()
 	})
-	router.Use(GroupModelAllowlist())
+	router.Use(GroupModelAllowlist(0))
 	router.POST("/v1/responses", func(c *gin.Context) { c.Status(http.StatusOK) })
 
 	w := doJSON(t, router, http.MethodPost, "/v1/responses", `{"model":"gpt-5.4"}`)
