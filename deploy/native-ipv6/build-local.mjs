@@ -5,6 +5,8 @@ import { createHash } from 'node:crypto'
 
 const source = process.cwd()
 const root = process.argv[2]
+const version = process.argv[3] || fs.readFileSync(path.join(source, 'backend/cmd/server/VERSION'), 'utf8').trim()
+if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('Release version must be numeric major.minor.patch')
 if (!root || !path.isAbsolute(root) || fs.existsSync(root)) throw new Error('Provide a new absolute build directory')
 fs.mkdirSync(root, { recursive: true })
 const git = (...args) => execFileSync('git', args, { cwd: source, maxBuffer: 512 * 1024 * 1024 })
@@ -44,7 +46,7 @@ await run('pnpm', ['run', 'build'], path.join(root, 'frontend'), 'frontend-build
 console.log('Frontend build verified')
 fs.mkdirSync(path.join(root, 'package'))
 await run('go', ['build', '-tags', 'embed', '-trimpath', '-ldflags',
-  `-s -w -X main.Version=2.4.10-ai2jarvis.2-ipv6 -X main.Commit=${revision} -X main.Date=${new Date().toISOString()} -X main.BuildType=release`,
+  `-s -w -X main.Version=${version} -X main.Commit=${revision} -X main.Date=${new Date().toISOString()} -X main.BuildType=release`,
   '-o', path.join(root, 'package/sub2api'), './cmd/server'], path.join(root, 'backend'), 'backend-build.log',
 { CGO_ENABLED: '0', GOOS: 'linux', GOARCH: 'amd64' })
 fs.cpSync(path.join(root, 'backend/internal/web/dist'), path.join(root, 'package/web'), { recursive: true })

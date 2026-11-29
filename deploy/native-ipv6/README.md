@@ -1,6 +1,6 @@
 # Built-in Ipv6
 
-OpenAI OAuth accounts can use a stable local IPv6 address without a separate
+Accounts on all supported platforms can use a stable local IPv6 address without a separate
 proxy service. HTTP, native Responses WebSocket, refresh, quota and privacy
 requests reuse the existing account proxy plumbing; `ipv6://[address]` selects
 a local source address rather than a listening proxy. SmartWS is separate work.
@@ -24,9 +24,11 @@ a local source address rather than a listening proxy. SmartWS is separate work.
   The application process itself retains no effective capabilities. Keep the
   root filesystem read-only and never mount the Docker socket for this feature.
 
-Ipv6 settings appear in Proxies and beside the OAuth account templates. They
-share one revision-checked policy. The global switch applies only to new OpenAI
-OAuth accounts. The template can inherit it or explicitly select direct/Ipv6.
+Ipv6 management owns the revision-checked global automatic assignment switch.
+Proxy and WS columns live in the existing OAuth defaults table. A template
+can inherit the global proxy default or explicitly select direct/Ipv6/a proxy.
+Create, edit and bulk-edit account forms share the same proxy selector. Only
+new accounts inherit the global default; editing preserves existing bindings.
 An explicit account proxy or direct choice wins. Existing accounts do not move.
 Allocation during OAuth/refresh-token import is returned as `proxy_id`; clients
 must retain it when creating the account. Account JSON import without a proxy

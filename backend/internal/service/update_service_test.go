@@ -29,12 +29,14 @@ func (s *updateServiceCacheStub) SetUpdateInfo(_ context.Context, data string, _
 }
 
 type updateServiceGitHubClientStub struct {
+	requestedRepo  string
 	release        *GitHubRelease
 	recentReleases []*GitHubRelease
 	recentErr      error
 }
 
-func (s *updateServiceGitHubClientStub) FetchLatestRelease(context.Context, string) (*GitHubRelease, error) {
+func (s *updateServiceGitHubClientStub) FetchLatestRelease(_ context.Context, repo string) (*GitHubRelease, error) {
+	s.requestedRepo = repo
 	return s.release, nil
 }
 
@@ -48,6 +50,21 @@ func (s *updateServiceGitHubClientStub) DownloadFile(context.Context, string, st
 
 func (s *updateServiceGitHubClientStub) FetchChecksumFile(context.Context, string) ([]byte, error) {
 	panic("FetchChecksumFile should not be called when no update is available")
+}
+
+func TestUpdateServiceOwnNumericReleaseAndCacheIsolation(t *testing.T) {
+	client := &updateServiceGitHubClientStub{release: &GitHubRelease{TagName: "2.4.11", HTMLURL: "https://github.com/lsmallice/sub2api/releases/tag/2.4.11"}}
+	cache := &updateServiceCacheStub{data: `{"latest":"99.0.0","timestamp":9999999999,"repository":"kiss-kedaya/sub2api"}`}
+	svc := NewUpdateService(cache, client, "2.4.10-ai2jarvis.1", "release")
+	info, err := svc.CheckUpdate(context.Background(), false)
+	require.NoError(t, err)
+	require.Equal(t, "lsmallice/sub2api", client.requestedRepo)
+	require.Equal(t, "2.4.11", info.LatestVersion)
+	require.True(t, info.HasUpdate)
+	info, err = svc.CheckUpdate(context.Background(), false)
+	require.NoError(t, err)
+	require.True(t, info.Cached)
+	require.Equal(t, "2.4.11", info.LatestVersion)
 }
 
 func TestUpdateServicePerformUpdateNoUpdateReturnsSentinel(t *testing.T) {

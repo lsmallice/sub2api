@@ -2,7 +2,7 @@
 #
 # Sub2API Installation Script
 # Sub2API 安装脚本
-# Usage: curl -sSL https://raw.githubusercontent.com/kiss-kedaya/sub2api/main/deploy/install.sh | bash
+# Usage: download deploy/install.sh from the desired lsmallice/sub2api release tag.
 #
 
 set -e
@@ -31,7 +31,7 @@ CYAN='\033[0;36m'
 NC='\033[0m' # No Color
 
 # Configuration
-GITHUB_REPO="kiss-kedaya/sub2api"
+GITHUB_REPO="lsmallice/sub2api"
 INSTALL_DIR="/opt/sub2api"
 SERVICE_NAME="sub2api"
 SERVICE_USER="sub2api"
@@ -579,9 +579,10 @@ validate_version() {
         exit 1
     fi
 
-    # Ensure version starts with 'v'
-    if [[ ! "$version" =~ ^v ]]; then
-        version="v$version"
+    # Preserve the actual tag; new releases use numeric tags without a prefix.
+    if ! [[ "$version" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.+-]+)?$ ]]; then
+        print_error "Invalid release version" >&2
+        exit 1
     fi
 
     print_info "$(msg 'validating_version') $version" >&2
@@ -746,7 +747,7 @@ install_service() {
     cat > /etc/systemd/system/sub2api.service << EOF
 [Unit]
 Description=Sub2API - AI API Gateway Platform
-Documentation=https://github.com/kiss-kedaya/sub2api
+Documentation=https://github.com/lsmallice/sub2api
 After=network.target postgresql.service redis.service
 Wants=postgresql.service redis.service
 

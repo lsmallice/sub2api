@@ -155,26 +155,9 @@ func (s *OpenAIOAuthService) ExchangeCode(ctx context.Context, input *OpenAIExch
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_INVALID_STATE", "invalid oauth state")
 	}
 
-	// Get proxy URL: prefer input.ProxyID, fallback to session.ProxyURL
-	proxyURL := session.ProxyURL
-	effectiveProxyID := session.ProxyID
-	if strings.HasPrefix(session.ProxyURL, "ipv6:") && input.ProxyID != nil && (session.ProxyID == nil || *input.ProxyID != *session.ProxyID) {
-		return nil, infraerrors.BadRequest("IPV6_OAUTH_SOURCE_CHANGED", "Ipv6 OAuth exchange must use the original source")
-	}
-	if input.ProxyID != nil && *input.ProxyID > 0 {
-		proxy, err := s.proxyRepo.GetByID(ctx, *input.ProxyID)
-		if err != nil {
-			return nil, infraerrors.Newf(http.StatusBadRequest, "OPENAI_OAUTH_PROXY_NOT_FOUND", "proxy not found: %v", err)
-		}
-		if proxy != nil {
-			proxyURL = proxy.URL()
-			effectiveProxyID = input.ProxyID
-		} else {
-			return nil, ErrProxyNotFound
-		}
-	} else if input.ProxyID != nil && *input.ProxyID == 0 {
-		proxyURL = ""
-		effectiveProxyID = input.ProxyID
+	effectiveProxyID, proxyURL, err := sessionOAuthEgress(ctx, s.proxyRepo, session.ProxyID, session.ProxyURL, input.ProxyID)
+	if err != nil {
+		return nil, err
 	}
 
 	// Use redirect URI from session or input

@@ -8,10 +8,11 @@ on:
   push:
     tags:
       - 'v*'
+      - '[0-9]*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to release (e.g., v1.0.0)'
+        description: 'Tag to release (e.g., 2.4.11)'
         required: true
         type: string
       simple_release:
@@ -53,7 +54,7 @@ jobs:
   # immutable commit. This is important for workflow_dispatch and create
   # events, where actions/checkout's implicit ref can be the default branch.
   resolve_release_ref:
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref_name, 'v')) || (github.event_name == 'create' && github.event.ref_type == 'tag' && startsWith(github.event.ref, 'v')) }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag') }}
     runs-on: ubuntu-latest
     outputs:
       commit_sha: ${{ steps.resolve.outputs.commit_sha }}
@@ -74,11 +75,10 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Tag names are untrusted workflow input. Keep the existing v* release
-          # convention, but reject control characters and invalid Git refs before
-          # using the value in any Git command.
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+(\.[0-9]+){2}([+-][0-9A-Za-z.+-]+)?$ ]]; then
-            echo "::error::RELEASE_TAG must be a valid semantic v-prefixed tag"
+          # New releases use numeric tags. Retain v-prefixed upstream tags for
+          # compatibility, and validate before using workflow input in Git.
+          if [[ ! "$RELEASE_TAG" =~ ^v?[0-9]+(\.[0-9]+){2}$ ]]; then
+            echo "::error::RELEASE_TAG must be a numeric major.minor.patch tag (optional v prefix)"
             exit 1
           fi
 
@@ -99,7 +99,7 @@ jobs:
 
   # Update VERSION file with tag version
   update-version:
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref_name, 'v')) || (github.event_name == 'create' && github.event.ref_type == 'tag' && startsWith(github.event.ref, 'v')) }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag') }}
     needs: [resolve_release_ref]
     permissions:
       contents: read
@@ -129,7 +129,7 @@ jobs:
           retention-days: 1
 
   build-frontend:
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref_name, 'v')) || (github.event_name == 'create' && github.event.ref_type == 'tag' && startsWith(github.event.ref, 'v')) }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag') }}
     needs: [resolve_release_ref, update-version]
     permissions:
       contents: read
@@ -184,7 +184,7 @@ jobs:
           retention-days: 1
 
   release:
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref_name, 'v')) || (github.event_name == 'create' && github.event.ref_type == 'tag' && startsWith(github.event.ref, 'v')) }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag') }}
     needs: [resolve_release_ref, update-version, build-frontend]
     permissions:
       # GoReleaser creates the GitHub release and publishes GHCR images.
@@ -423,7 +423,7 @@ jobs:
 
       # Send Telegram notification
       - name: Send Telegram Notification
-        if: ${{ env.SIMPLE_RELEASE != 'true' }}
+        if: ${{ env.SIMPLE_RELEASE != 'true' && vars.RELEASE_TELEGRAM_ENABLED == 'true' }}
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -496,7 +496,7 @@ jobs:
 
   sync-version-file:
     needs: [resolve_release_ref, release]
-    if: ${{ needs.release.result == 'success' && needs.resolve_release_ref.result == 'success' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref_name, 'v')) || (github.event_name == 'create' && github.event.ref_type == 'tag' && startsWith(github.event.ref, 'v'))) }}
+    if: ${{ vars.RELEASE_SYNC_DEFAULT_VERSION == 'true' && needs.release.result == 'success' && needs.resolve_release_ref.result == 'success' }}
     permissions:
       # This maintenance job commits the released VERSION to the default branch.
       contents: write

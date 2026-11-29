@@ -157,7 +157,13 @@ const oauthColumns = computed<TableColumn<api.OAuthDefaults>[]>(() => [
   { id: 'load_factor', header: t('opsAutomation.loadFactor') }, { id: 'groups', header: t('opsAutomation.groups') },
   { id: 'proxy', header: t('opsAutomation.proxy') }, { id: 'ws', header: t('opsAutomation.ws') },
 ])
-const wsOptions = computed(() => ['inherit', 'off', 'ctx_pool', 'passthrough', 'http_bridge'].map(value => ({ value, label: t('opsAutomation.ws_' + value) })))
+const wsOptions = computed(() => [
+  { value: 'inherit', label: t('opsAutomation.ws_inherit') },
+  { value: 'off', label: t('opsAutomation.ws_off') },
+  { value: 'ctx_pool', label: t('opsAutomation.ws_ctx_pool') },
+  { value: 'passthrough', label: t('opsAutomation.ws_passthrough') },
+  { value: 'http_bridge', label: t('opsAutomation.ws_http_bridge') },
+])
 const proxyOptions = ref<Proxy[]>([])
 async function loadProxies() { try { proxyOptions.value = await proxiesApi.getAll() } catch (e) { if (alive) error.value = message(e) } }
 const planColumns = computed<TableColumn<api.LocalReasoningPlan>[]>(() => [
