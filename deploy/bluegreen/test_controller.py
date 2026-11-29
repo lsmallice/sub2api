@@ -76,6 +76,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(json.loads(self.path.read_text())['candidate'], 'blue')
 
     def test_idempotency_survives_restart_and_stale_revision(self):
+        self.c.save_changes({'candidate': 'blue'})
         req = self.request('traffic', slot='blue', percent=5)
         result = self.c.submit(req); self.c.worker.join(5)
         restarted = Controller(self.path, self.host)
@@ -94,6 +95,38 @@ class ControllerTests(unittest.TestCase):
         for percent in (-1, 101, 1.5, True):
             with self.assertRaises(Rejected): self.c.submit(self.request('traffic', slot='blue', percent=percent))
 
+    def test_traffic_requires_prepared_candidate(self):
+        for action in ('traffic', 'rollout'):
+            with self.assertRaisesRegex(Rejected, '请先准备版本'):
+                self.c.submit(self.request(action, slot='blue', percent=5, observe_seconds=30))
+        self.assertFalse(self.host.calls)
+        self.assertEqual(self.c.snapshot()['green_percent'], 100)
+
+    def test_wrong_target_cannot_invert_traffic_or_start_rollout(self):
+        for candidate in ('blue', 'green'):
+            other = 'green' if candidate == 'blue' else 'blue'
+            share = 100 if candidate == 'blue' else 0
+            self.c.save_changes({'candidate': candidate, 'green_percent': share})
+            for action in ('traffic', 'rollout'):
+                with self.assertRaisesRegex(Rejected, '目标与本次候选实例不一致'):
+                    self.c.submit(self.request(action, slot=other, percent=5, observe_seconds=30))
+            self.assertEqual(self.c.snapshot()['green_percent'], share)
+        self.assertFalse(self.host.calls)
+
+    def test_green_candidate_receives_requested_share(self):
+        self.c.save_changes({'candidate': 'green', 'green_percent': 0})
+        self.run_job('traffic', slot='green', percent=5)
+        self.assertEqual(self.c.snapshot()['green_percent'], 5)
+        self.run_job('rollback')
+        self.assertEqual(self.c.snapshot()['green_percent'], 0)
+
+    def test_resume_revalidates_candidate(self):
+        request = self.request('rollout', slot='green', percent=5, observe_seconds=30)
+        self.c.save_changes({'candidate': 'blue', 'job': dict(action='rollout', status='paused', request=request)})
+        with self.assertRaisesRegex(Rejected, '目标与本次候选实例不一致'):
+            self.c.submit(self.request('resume'))
+        self.assertFalse(self.host.calls)
+
     def test_exclusive_worker(self):
         self.host.block = threading.Event()
         self.c.submit(self.request('prepare', tag='v2.4.12'))
@@ -108,6 +141,7 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(self.host.calls)
 
     def test_rollback_restores_original_share(self):
+        self.c.save_changes({'candidate': 'blue'})
         self.run_job('traffic', slot='blue', percent=25)
         self.run_job('traffic', slot='blue', percent=50)
         self.run_job('rollback')
@@ -115,6 +149,7 @@ class ControllerTests(unittest.TestCase):
         self.assertIsNone(self.c.snapshot()['rollback'])
 
     def test_failed_route_does_not_claim_success(self):
+        self.c.save_changes({'candidate': 'blue'})
         self.host.fail = True
         self.run_job('traffic', slot='blue', percent=100)
         self.assertEqual(self.c.snapshot()['green_percent'], 100)
@@ -156,6 +191,7 @@ class ControllerTests(unittest.TestCase):
             with self.assertRaises(Rejected): self.c.submit(self.request(action, slot='blue', percent=100))
 
     def test_pause_stops_progression(self):
+        self.c.save_changes({'candidate': 'blue'})
         entered, release = threading.Event(), threading.Event()
         original = self.host.route
         def route(state, green):

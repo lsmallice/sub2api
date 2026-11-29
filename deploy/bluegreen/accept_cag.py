@@ -44,7 +44,7 @@ def protected():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=['baseline', 'verify', 'status', 'prepare', 'traffic', 'rollout', 'pause', 'resume', 'rollback', 'finalize'])
-    parser.add_argument('--tag', default='v2.4.12')
+    parser.add_argument('--tag', default='v2.4.13')
     parser.add_argument('--slot', default='blue', choices=['blue', 'green'])
     parser.add_argument('--percent', type=int, default=5)
     args = parser.parse_args()
@@ -66,10 +66,12 @@ def main():
         from native_ipv6_release import request
         actors = json.loads(sql("SELECT json_agg(t) FROM (SELECT DISTINCT ON(role) id,email,role FROM users WHERE deleted_at IS NULL AND status='active' AND role IN ('admin','user') AND id<>1 ORDER BY role,id)t"))
         results = []
+        expected_version = args.tag.removeprefix('v')
+        assert any(item['version'] == expected_version for item in state['slots'].values()), 'Expected version is not running'
         for actor in actors:
             token = issue(actor['email'])
             for slot, item in state['slots'].items():
-                if item['version'] != '2.4.12': continue
+                if item['version'] != expected_version: continue
                 code, body = request(item['port'], '/api/v1/admin/system/deployments', token)
                 assert code == (200 if actor['role'] == 'admin' else 403), code
                 if code == 200:
@@ -80,7 +82,7 @@ def main():
                     assert request(item['port'], '/api/v1/admin/system/deployments/actions', token, {}, 'POST')[0] == 403
                 assert request(item['port'], '/api/v1/auth/me', token)[0] == 200
         for slot, item in state['slots'].items():
-            if item['version'] != '2.4.12': continue
+            if item['version'] != expected_version: continue
             assert request(item['port'], '/api/v1/admin/system/deployments')[0] == 401
             keys = json.loads(sql("SELECT coalesce(json_agg(t),'[]') FROM (SELECT k.key FROM api_keys k JOIN users u ON u.id=k.user_id JOIN groups g ON g.id=k.group_id WHERE k.deleted_at IS NULL AND k.key<>'' AND k.status='active' AND g.deleted_at IS NULL AND g.status='active' AND u.deleted_at IS NULL AND u.status='active' AND u.balance>10 AND k.quota=0 AND (k.expires_at IS NULL OR k.expires_at>NOW()) ORDER BY k.id LIMIT 3)t"))
             assert len(keys) == 3

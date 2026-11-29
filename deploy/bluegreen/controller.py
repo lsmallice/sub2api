@@ -136,6 +136,11 @@ class Controller:
             if action in ('traffic', 'rollout'):
                 if request.get('slot') not in ('blue', 'green') or type(request.get('percent')) is not int or not 0 <= request['percent'] <= 100:
                     raise Rejected('流量比例必须为 0 至 100 的整数', 400)
+                candidate = self.state['candidate']
+                if not candidate:
+                    raise Rejected('请先准备版本；当前没有可切流的候选实例')
+                if request['slot'] != candidate:
+                    raise Rejected('目标与本次候选实例不一致，未改变流量；请刷新发布状态')
                 if action == 'rollout' and (type(request.get('observe_seconds')) is not int or not 30 <= request['observe_seconds'] <= 1800):
                     raise Rejected('观察时间必须为 30 至 1800 秒', 400)
                 if self.state.get('handoff'):

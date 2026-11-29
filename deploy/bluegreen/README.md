@@ -7,6 +7,15 @@ This controller manages the CAG main site only.
 
 ## Operations
 
+The UI follows Prepare, Verify and roll out, and Finalize. Preparing automatically
+selects the idle slot; there is no editable target selector. Both automatic rollout
+and manual traffic changes require that exact prepared candidate in the host
+controller. Requests from old pages with the other slot, or with no candidate,
+are rejected before routing changes. Advanced manual traffic controls only the
+candidate share and shows the resulting blue/green allocation before confirmation.
+Existing-version preparation is disabled in the normal UI. After undoing traffic,
+a zero-traffic candidate can be replaced under advanced operations.
+
 - Prepare: download a numeric or `v`-prefixed stable release from
   `lsmallice/sub2api`, verify the checksum and GitHub asset digest, build a pinned
   runtime image, validate migrations read-only, start a zero-traffic candidate,
