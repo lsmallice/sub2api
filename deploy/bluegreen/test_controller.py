@@ -120,6 +120,16 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(self.c.snapshot()['green_percent'], 100)
         self.assertEqual(self.c.status()['job']['status'], 'failed')
 
+    def test_rollback_after_drain_timeout_restores_original_instance(self):
+        self.c.save_changes({'green_percent': 0, 'candidate': 'blue', 'drain_source': 'green', 'rollback': {'green_percent': 100}})
+        original = self.host.route
+        def route(state, green):
+            self.assertIsNone(state.get('drain_source'))
+            return original(state, green)
+        self.host.route = route
+        self.run_job('rollback')
+        self.assertEqual(self.c.snapshot()['green_percent'], 100)
+
     def test_private_error_is_not_exposed(self):
         self.host.fail = True
         self.run_job('prepare', tag='v2.4.12')
@@ -225,6 +235,15 @@ class RoutingTests(unittest.TestCase):
         self.host.cmd = cmd
         with self.assertRaises(Rejected): self.host.apply(self.state, self.host.render(self.state, 25))
         self.assertEqual(original, {p: Path(p).read_text() for p in original})
+
+    def test_undo_drain_restores_preview_and_websocket_ports(self):
+        self.state['drain_source'] = 'green'
+        files = self.host.render(self.state, 0)
+        for p, content in files.items(): Path(p).write_text(content)
+        self.state['drain_source'] = None
+        restored = self.host.render(self.state, 100)
+        self.assertIn('green 127.0.0.1:18103;', restored[self.host.config['route']])
+        self.assertIn('127.0.0.1:18103', restored[self.host.config['slot_paths']['green'][0]])
 
 
 if __name__ == '__main__': unittest.main()

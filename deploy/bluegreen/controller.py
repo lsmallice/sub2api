@@ -197,6 +197,7 @@ class Controller:
             elif action == 'traffic':
                 self.route(request['slot'], request['percent'])
             elif action == 'rollback':
+                self.save_changes({'drain_source': None})
                 self.route('green', self.snapshot()['rollback']['green_percent'])
                 self.save_changes({'rollback': None})
             elif action == 'rollout':

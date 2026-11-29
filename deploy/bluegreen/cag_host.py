@@ -175,7 +175,8 @@ class CAGHost:
                                         lambda m: m[1] + str(effective[slot]['port']) + ';', files[route])
             if count != 1: raise Rejected('WebSocket 分流配置结构变化，拒绝覆盖')
             for p in self.config['slot_paths'][slot]:
-                files[p] = re.sub(r'127\.0\.0\.1:' + str(slots[slot]['port']) + r'\b',
+                known_ports = set(self.config.get('ports', [])) | {item['port'] for item in slots.values()}
+                files[p] = re.sub(r'127\.0\.0\.1:(?:' + '|'.join(str(p) for p in sorted(known_ports)) + r')\b',
                                   '127.0.0.1:' + str(effective[slot]['port']), files[p])
         # The original green preview served a static acceptance index. Follow
         # the actual green binary for HTML, while shared hashed assets stay intact.
