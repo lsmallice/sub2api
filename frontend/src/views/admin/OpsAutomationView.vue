@@ -15,6 +15,11 @@
             <template #priority-cell="{ row }"><UInput v-model.number="row.original.priority" type="number" min="0" max="10000" class="w-24" :aria-label="t('opsAutomation.priority')" /></template>
             <template #load_factor-cell="{ row }"><UInput v-model.number="row.original.load_factor" type="number" min="1" max="10000" class="w-24" :aria-label="t('opsAutomation.loadFactor')" /></template>
             <template #groups-cell="{ row }"><div class="min-w-64"><GroupSelector v-model="row.original.group_ids" :groups="groupOptions.filter(g => g.platform === row.original.platform)" :searchable="true" /></div></template>
+            <template #proxy-cell="{ row }"><div class="min-w-60"><ProxySelector :model-value="row.original.proxy_id ?? null" :proxies="proxyOptions" allow-ipv6 inherit-default template @update:model-value="row.original.proxy_id = $event" /></div></template>
+            <template #ws-cell="{ row }">
+              <USelect v-if="row.original.platform === 'openai'" :model-value="row.original.ws_mode || 'inherit'" :items="wsOptions" class="w-48" :aria-label="t('opsAutomation.ws')" @update:model-value="row.original.ws_mode = $event === 'inherit' ? '' : String($event)" />
+              <span v-else class="text-sm text-muted">{{ t('opsAutomation.unsupported') }}</span>
+            </template>
           </UTable>
         </UPageCard>
         <UPageCard variant="outline" :ui="{ container: 'gap-y-0' }">
@@ -128,6 +133,8 @@
   </AppLayout>
 </template>
 <script setup lang="ts">
+import ProxySelector from '@/components/common/ProxySelector.vue'
+import * as proxiesApi from '@/api/admin/proxies'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { TableColumn } from '@nuxt/ui'
@@ -139,7 +146,7 @@ import Select from '@/components/common/Select.vue'
 import SettingRow from '@/components/common/SettingRow.vue'
 import * as groupsApi from '@/api/admin/groups'
 import * as accountsApi from '@/api/admin/accounts'
-import type { AdminGroup } from '@/types'
+import type { AdminGroup, Proxy } from '@/types'
 import * as api from '@/api/admin/opsAutomation'
 import { extractApiErrorMessage } from '@/utils/apiError'
 import { opsAutomationMessages } from '@/components/admin/operations/opsAutomationMessages'
@@ -148,7 +155,11 @@ const oauthColumns = computed<TableColumn<api.OAuthDefaults>[]>(() => [
   { id: 'enabled', header: t('opsAutomation.enabled') }, { accessorKey: 'platform', header: t('opsAutomation.platform') },
   { id: 'concurrency', header: t('opsAutomation.concurrency') }, { id: 'priority', header: t('opsAutomation.priority') },
   { id: 'load_factor', header: t('opsAutomation.loadFactor') }, { id: 'groups', header: t('opsAutomation.groups') },
+  { id: 'proxy', header: t('opsAutomation.proxy') }, { id: 'ws', header: t('opsAutomation.ws') },
 ])
+const wsOptions = computed(() => ['inherit', 'off', 'ctx_pool', 'passthrough', 'http_bridge'].map(value => ({ value, label: t('opsAutomation.ws_' + value) })))
+const proxyOptions = ref<Proxy[]>([])
+async function loadProxies() { try { proxyOptions.value = await proxiesApi.getAll() } catch (e) { if (alive) error.value = message(e) } }
 const planColumns = computed<TableColumn<api.LocalReasoningPlan>[]>(() => [
   { id: 'id', header: 'ID' }, { id: 'account', header: t('opsAutomation.account') }, { accessorKey: 'model', header: t('opsAutomation.model') },
   { id: 'enabled', header: t('opsAutomation.enabled') }, { id: 'outcome', header: t('opsAutomation.outcome') }, { id: 'actions', header: t('opsAutomation.actions') },
@@ -173,6 +184,6 @@ async function savePlan() { if (editPlan.value) await action(async () => { await
 async function run(plan: api.LocalReasoningPlan) { await action(() => api.runReasoningPlan(plan.id)) }
 async function review(plan: api.LocalReasoningPlan) { await action(async () => { ownership.value = await api.getReasoningOwnership(plan.id) }) }
 async function reconcile(remove: boolean) { if (ownership.value) await action(async () => { const v = ownership.value!; await api.updateReasoningOwnership(v.plan_id, v.fence, v.owned && v.can_restore, remove); ownership.value = null }) }
-onMounted(() => { void load(); void loadGroups(); void searchAccounts() })
+onMounted(() => { void load(); void loadGroups(); void loadProxies(); void searchAccounts() })
 onBeforeUnmount(() => { alive = false; sequence++ })
 </script>

@@ -131,10 +131,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	}
 
 	// 9. Get proxy URL
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
-	}
+	proxyURL := boundAccountProxyURL(account)
 
 	// Extract reasoning effort from CC request body. It is a pure function of the
 	// request, computed before the upstream call because the result of a request the

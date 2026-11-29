@@ -50,10 +50,7 @@ func (s *OpenAIGatewayService) forwardSelectedExcelBPS(ctx context.Context, c *g
 	}
 	upstreamCtx, releaseUpstream := detachUpstreamContext(ctx)
 	defer releaseUpstream()
-	proxy := ""
-	if account.Proxy != nil {
-		proxy = account.Proxy.URL()
-	}
+	proxy := boundAccountProxyURL(account)
 	SetActualOpenAIUpstreamEndpoint(c, "/basispoints/api/responses")
 	SetOpsUpstreamModel(c, gjson.GetBytes(body, "model").String())
 	// BPS has its own resource-server grant. Codex OAuth plugins, ticket

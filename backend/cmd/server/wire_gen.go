@@ -59,7 +59,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	if err != nil {
 		return nil, err
 	}
-	proxyRepository := repository.ProvideManagedProxyRepository(client, db, secretEncryptor)
+	proxyRepository := repository.ProvideManagedProxyRepository(client, db, secretEncryptor, settingRepository)
 	settingCacheInvalidationBus := repository.NewSettingCacheInvalidationBus(redisClient)
 	settingService := service.ProvideSettingService(scopedAdminKeyRepository, settingRepository, groupRepository, proxyRepository, configConfig, settingCacheInvalidationBus)
 	emailCache := repository.NewEmailCache(redisClient)

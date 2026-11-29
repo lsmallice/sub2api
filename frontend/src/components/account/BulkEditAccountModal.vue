@@ -36,7 +36,7 @@
       <!-- Proxy -->
       <SettingRow
         :label="t('admin.accounts.proxy')"
-        :summary="proxyId == null ? t('admin.accounts.noProxy') : (proxies.find((p) => p.id === proxyId)?.name ?? `#${proxyId}`)"
+        :summary="proxyId === -1 ? t('ipv6.automatic') : proxyId == null ? t('admin.accounts.noProxy') : (proxies.find((p) => p.id === proxyId)?.name ?? `#${proxyId}`)"
         :on="enableProxy"
         test-id="bulk-edit-row-proxy"
       >
@@ -48,6 +48,7 @@
         <div id="bulk-edit-proxy-body" :class="!enableProxy && 'pointer-events-none opacity-50'">
           <ProxySelector
             v-model="proxyId"
+            allow-ipv6
             :proxies="proxies"
             aria-labelledby="bulk-edit-proxy-label"
           />

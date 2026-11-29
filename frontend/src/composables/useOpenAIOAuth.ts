@@ -8,6 +8,7 @@ export interface OpenAITokenInfo {
   access_token?: string
   refresh_token?: string
   client_id?: string
+  proxy_id?: number
   id_token?: string
   token_type?: string
   expires_in?: number
@@ -35,12 +36,14 @@ export function useOpenAIOAuth() {
   // State
   const authUrl = ref('')
   const sessionId = ref('')
+  const egressProxyId = ref<number>()
   const oauthState = ref('')
   const loading = ref(false)
   const error = ref('')
 
   // Reset state
   const resetState = () => {
+    egressProxyId.value = undefined
     authUrl.value = ''
     sessionId.value = ''
     oauthState.value = ''
@@ -58,10 +61,11 @@ export function useOpenAIOAuth() {
     sessionId.value = ''
     oauthState.value = ''
     error.value = ''
+    egressProxyId.value = undefined
 
     try {
       const payload: Record<string, unknown> = {}
-      if (proxyId) {
+      if (proxyId != null) {
         payload.proxy_id = proxyId
       }
       if (redirectUri) {
@@ -74,6 +78,7 @@ export function useOpenAIOAuth() {
       )
       authUrl.value = response.auth_url
       sessionId.value = response.session_id
+      egressProxyId.value = response.proxy_id
       try {
         const parsed = new URL(response.auth_url)
         oauthState.value = parsed.searchParams.get('state') || ''
@@ -111,7 +116,7 @@ export function useOpenAIOAuth() {
         code: code.trim(),
         state: state.trim()
       }
-      if (proxyId) {
+      if (proxyId != null) {
         payload.proxy_id = proxyId
       }
 
@@ -227,6 +232,7 @@ export function useOpenAIOAuth() {
     // State
     authUrl,
     sessionId,
+    egressProxyId,
     oauthState,
     loading,
     error,

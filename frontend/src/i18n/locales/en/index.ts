@@ -1,4 +1,5 @@
 import adminAccessKeys from './adminAccessKeys'
+import { ipv6Messages } from '@/components/admin/proxy/ipv6Messages'
 import opsCenter from './opsCenter'
 import landing from './landing'
 import common from './common'
@@ -27,6 +28,7 @@ import { opsAutomationMessages } from '@/components/admin/operations/opsAutomati
 import { serverlessMessages } from '@/components/admin/operations/serverlessMessages'
 
 export default {
+ ipv6: ipv6Messages.en,
  serverless: serverlessMessages.en.serverless,
   opsAutomation: opsAutomationMessages.en.opsAutomation,
   accountOps, channelOps, opsCenter,

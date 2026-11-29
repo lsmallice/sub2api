@@ -76,6 +76,15 @@ describe('useOpenAIOAuth.buildCredentials', () => {
 })
 
 describe('useOpenAIOAuth.exchangeAuthCode', () => {
+  it('retains the server allocated Ipv6 proxy and sends explicit direct mode', async () => {
+    vi.mocked(adminAPI.accounts.generateAuthUrl).mockResolvedValueOnce({ auth_url: 'https://auth.openai.com/?state=test', session_id: 'session', proxy_id: 17 })
+    const oauth = useOpenAIOAuth()
+    expect(await oauth.generateAuthUrl(0)).toBe(true)
+    expect(adminAPI.accounts.generateAuthUrl).toHaveBeenLastCalledWith('/admin/openai/generate-auth-url', { proxy_id: 0 })
+    expect(oauth.egressProxyId.value).toBe(17)
+    oauth.resetState()
+    expect(oauth.egressProxyId.value).toBeUndefined()
+  })
   it('shows a clear proxy hint when code exchange fails without a proxy', async () => {
     vi.mocked(adminAPI.accounts.exchangeCode).mockRejectedValueOnce({
       status: 502,

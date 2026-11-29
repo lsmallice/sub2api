@@ -40,6 +40,9 @@ func (p *Proxy) IsExpired(now time.Time) bool {
 }
 
 func (p *Proxy) URL() string {
+	if p.Protocol == "ipv6" {
+		return (&url.URL{Scheme: "ipv6", Host: "[" + p.Host + "]"}).String()
+	}
 	u := &url.URL{
 		Scheme: p.Protocol,
 		Host:   net.JoinHostPort(p.Host, strconv.Itoa(p.Port)),

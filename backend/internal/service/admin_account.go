@@ -305,6 +305,18 @@ func (s *adminServiceImpl) DuplicateAccount(ctx context.Context, id int64, actor
 		// Proxy fallback is transient runtime state; duplicate the configured origin.
 		proxyID = source.ProxyFallbackOriginID
 	}
+	if proxyID != nil && nativeIPv6For(s.proxyRepo) != nil {
+		p, e := s.proxyRepo.GetByID(ctx, *proxyID)
+		if e != nil {
+			return nil, e
+		}
+		if p.Protocol == "ipv6" {
+			proxyID, e = prepareNativeIPv6Proxy(ctx, s.proxyRepo, source.Platform, source.Type, nil, "ipv6")
+			if e != nil {
+				return nil, e
+			}
+		}
+	}
 	input := &CreateAccountInput{
 		Name:                  duplicateAccountName(source.Name),
 		Notes:                 cloneAccountValuePointer(source.Notes),
@@ -541,6 +553,12 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	}
 	// Never persist ephemeral SSO/password secrets after OAuth conversion.
 	input.Credentials = SanitizeStoredCredentials(input.Platform, input.Credentials)
+	if nativeIPv6For(s.proxyRepo) != nil || input.ProxyMode == "ipv6" || input.ProxyID != nil && *input.ProxyID < 0 {
+		input.ProxyID, err = prepareNativeIPv6Proxy(ctx, s.proxyRepo, input.Platform, input.Type, input.ProxyID, input.ProxyMode)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	account, err := buildAccountForCreate(input, accountExtra)
 	if err != nil {
@@ -772,6 +790,17 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	// 影子代理恒继承母账号(由 propagateProxyToShadows 同步),不接受独立编辑——外审 B/P1;
 	// 否则要等母账号下次改 proxy 才被覆盖,期间影子会出现"有时继承、有时独立"的漂移。
 	if input.ProxyID != nil && !account.IsCredentialShadow() {
+		if nativeIPv6For(s.proxyRepo) != nil || *input.ProxyID < 0 {
+			resolved, err := existingAccountIPv6Selection(ctx, s.proxyRepo, account, input.ProxyID)
+			if err != nil {
+				return nil, err
+			}
+			if resolved == nil {
+				direct := int64(0)
+				resolved = &direct
+			}
+			input.ProxyID = resolved
+		}
 		// 0 表示清除代理（前端发送 0 而不是 null 来表达清除意图）
 		if *input.ProxyID == 0 {
 			account.ProxyID = nil
@@ -1185,8 +1214,28 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		repoUpdates.Schedulable = input.Schedulable
 	}
 
-	// Run bulk update for column/jsonb fields first.
-	if _, err := s.accountRepo.BulkUpdate(ctx, input.AccountIDs, repoUpdates); err != nil {
+	// Allocate per account; a batch must never share a single source address.
+	autoIPv6 := input.ProxyID != nil && *input.ProxyID == AutoIPv6ProxyID
+	if autoIPv6 {
+		for _, accountID := range input.AccountIDs {
+			account := targetsByID[accountID]
+			if account == nil {
+				return nil, ErrAccountNotFound
+			}
+			resolved, err := existingAccountIPv6Selection(ctx, s.proxyRepo, account, input.ProxyID)
+			if err != nil {
+				return nil, err
+			}
+			update := repoUpdates
+			update.ProxyID = resolved
+			if _, err := s.accountRepo.BulkUpdate(ctx, []int64{accountID}, update); err != nil {
+				return nil, err
+			}
+			if err := s.propagateProxyToShadows(ctx, accountID, resolved); err != nil {
+				return nil, err
+			}
+		}
+	} else if _, err := s.accountRepo.BulkUpdate(ctx, input.AccountIDs, repoUpdates); err != nil {
 		return nil, err
 	}
 
@@ -1194,7 +1243,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	ctx = accounttimer.WithoutManualIntent(ctx)
 
 	// 将 proxy 变更传播到每个目标账号的 spark 影子账号
-	if repoUpdates.ProxyID != nil {
+	if repoUpdates.ProxyID != nil && !autoIPv6 {
 		var effectiveProxyID *int64
 		if *repoUpdates.ProxyID != 0 {
 			effectiveProxyID = repoUpdates.ProxyID
@@ -1723,11 +1772,9 @@ func (s *adminServiceImpl) EnsureOpenAIPrivacy(ctx context.Context, account *Acc
 		return ""
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil {
-		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
-			proxyURL = p.URL()
-		}
+	proxyURL, proxyErr := loadBoundAccountProxyURL(ctx, s.proxyRepo, account)
+	if proxyErr != nil {
+		return ""
 	}
 
 	mode := disableOpenAITraining(ctx, s.privacyClientFactory, token, proxyURL)
@@ -1757,11 +1804,9 @@ func (s *adminServiceImpl) ForceOpenAIPrivacy(ctx context.Context, account *Acco
 		return ""
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil {
-		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
-			proxyURL = p.URL()
-		}
+	proxyURL, proxyErr := loadBoundAccountProxyURL(ctx, s.proxyRepo, account)
+	if proxyErr != nil {
+		return ""
 	}
 
 	mode := disableOpenAITraining(ctx, s.privacyClientFactory, token, proxyURL)
@@ -1800,11 +1845,9 @@ func (s *adminServiceImpl) EnsureAntigravityPrivacy(ctx context.Context, account
 
 	projectID, _ := account.Credentials["project_id"].(string)
 
-	var proxyURL string
-	if account.ProxyID != nil {
-		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
-			proxyURL = p.URL()
-		}
+	proxyURL, proxyErr := loadBoundAccountProxyURL(ctx, s.proxyRepo, account)
+	if proxyErr != nil {
+		return ""
 	}
 
 	mode := setAntigravityPrivacy(ctx, token, projectID, proxyURL)
@@ -1833,11 +1876,9 @@ func (s *adminServiceImpl) ForceAntigravityPrivacy(ctx context.Context, account 
 
 	projectID, _ := account.Credentials["project_id"].(string)
 
-	var proxyURL string
-	if account.ProxyID != nil {
-		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
-			proxyURL = p.URL()
-		}
+	proxyURL, proxyErr := loadBoundAccountProxyURL(ctx, s.proxyRepo, account)
+	if proxyErr != nil {
+		return ""
 	}
 
 	mode := setAntigravityPrivacy(ctx, token, projectID, proxyURL)

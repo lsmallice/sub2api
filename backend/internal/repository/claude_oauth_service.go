@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/nativeipv6"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/oauth"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -268,11 +269,18 @@ func createReqClient(proxyURL string) (*req.Client, error) {
 		ImpersonateChrome().
 		SetCookieJar(nil) // 禁用 CookieJar
 
-	trimmed, _, err := proxyurl.Parse(proxyURL)
+	trimmed, parsed, err := proxyurl.Parse(proxyURL)
 	if err != nil {
 		return nil, err
 	}
-	if trimmed != "" {
+	if parsed != nil && parsed.Scheme == nativeipv6.Scheme {
+		dial, err := nativeipv6.Dialer(parsed)
+		if err != nil {
+			return nil, err
+		}
+		client.GetTransport().Proxy = nil
+		client.GetTransport().SetDial(dial)
+	} else if trimmed != "" {
 		client.SetProxyURL(trimmed)
 	}
 

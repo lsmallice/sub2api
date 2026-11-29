@@ -9,6 +9,7 @@ import type { GrokBillingSummary, GrokQuotaWindow, WindowStats } from '@/types'
 export type { GrokBillingSummary, GrokQuotaWindow } from '@/types'
 
 export interface GrokAuthUrlResponse {
+  proxy_id?: number
   auth_url: string
   session_id: string
   state: string
@@ -39,6 +40,7 @@ export interface GrokExchangeCodeRequest {
 }
 
 export interface GrokTokenInfo {
+  proxy_id?: number
   access_token?: string
   refresh_token?: string
   token_type?: string
@@ -153,7 +155,7 @@ export async function refreshGrokToken(
   proxyId?: number | null
 ): Promise<GrokTokenInfo> {
   const payload: Record<string, unknown> = { refresh_token: refreshToken }
-  if (proxyId) payload.proxy_id = proxyId
+  if (proxyId != null) payload.proxy_id = proxyId
 
   const { data } = await apiClient.post<GrokTokenInfo>(
     '/admin/grok/oauth/refresh-token',
@@ -187,7 +189,7 @@ export async function validateSSOToken(
   proxyId?: number | null
 ): Promise<GrokTokenInfo> {
   const payload: Record<string, unknown> = { sso_token: ssoToken }
-  if (proxyId) payload.proxy_id = proxyId
+  if (proxyId != null) payload.proxy_id = proxyId
   const { data } = await apiClient.post<GrokTokenInfo>('/admin/grok/oauth/sso-token', payload, {
     timeout: GROK_AUTHORIZATION_TIMEOUT_MS
   })
@@ -208,7 +210,7 @@ export async function authorizePassword(
   const email = (idx >= 0 ? emailAndPassword.slice(0, idx) : emailAndPassword).trim()
   const password = idx >= 0 ? emailAndPassword.slice(idx + sep.length) : ''
   const payload: Record<string, unknown> = { email, password }
-  if (proxyId) payload.proxy_id = proxyId
+  if (proxyId != null) payload.proxy_id = proxyId
   const { data } = await apiClient.post<GrokTokenInfo>('/admin/grok/oauth/password', payload, {
     timeout: GROK_AUTHORIZATION_TIMEOUT_MS
   })

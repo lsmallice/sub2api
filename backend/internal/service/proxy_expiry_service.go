@@ -47,6 +47,9 @@ func (s *ProxyExpiryService) Stop() {
 	}
 	s.stopOnce.Do(func() { close(s.stopCh) })
 	s.wg.Wait()
+	if r, ok := s.proxyRepo.(interface{ StopNativeIPv6() }); ok {
+		r.StopNativeIPv6()
+	}
 }
 
 func (s *ProxyExpiryService) runOnce() {

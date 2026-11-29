@@ -464,9 +464,13 @@ func (s *OpenAIQuotaService) prepareUpstreamCall(ctx context.Context, accountID 
 		case account.Proxy != nil:
 			proxyURL = account.Proxy.URL()
 		case s.proxyRepo != nil:
-			if proxy, perr := s.proxyRepo.GetByID(ctx, *account.ProxyID); perr == nil && proxy != nil {
-				proxyURL = proxy.URL()
+			var perr error
+			proxyURL, perr = loadBoundAccountProxyURL(ctx, s.proxyRepo, account)
+			if perr != nil {
+				return "", "", "", false, perr
 			}
+		default:
+			return "", "", "", false, fmt.Errorf("bound proxy is unavailable")
 		}
 	}
 

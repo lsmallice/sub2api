@@ -11,6 +11,7 @@
             <UButton icon="i-lucide-plus" :label="t('admin.proxies.createProxy')" @click="showCreateModal = true" />
           </template>
         </AdminPageHeader>
+        <Ipv6Settings />
         <!-- Toolbar row (template customers page) -->
         <PageToolbar>
           <template #left>
@@ -140,14 +141,14 @@
               v-if="value"
               :color="value.startsWith('socks5') ? 'primary' : 'neutral'"
               variant="subtle"
-              :label="value.toUpperCase()"
+              :label="value === 'ipv6' ? 'Ipv6' : value.toUpperCase()"
             />
             <span v-else class="text-dimmed">-</span>
           </template>
 
           <template #cell-address="{ row }">
             <div class="flex items-center gap-1">
-              <code class="font-mono text-xs text-default">{{ row.host }}:{{ row.port }}</code>
+              <code class="break-all font-mono text-xs text-default">{{ row.protocol === 'ipv6' ? '[' + row.host + ']' : row.host + ':' + row.port }}</code>
               <!-- Click copies the URL; right click lists the other formats -->
               <UContextMenu :items="copyFormatMenuItems(row)">
                 <UButton
@@ -482,20 +483,21 @@
           <UInput v-model="editForm.name" required class="w-full" />
         </UFormField>
         <UFormField :label="t('admin.proxies.protocol')">
-          <Select v-model="editForm.protocol" :options="protocolSelectOptions" />
+          <span v-if="editingProxy.protocol === 'ipv6'">Ipv6</span>
+          <Select v-else v-model="editForm.protocol" :options="protocolSelectOptions" />
         </UFormField>
         <div class="grid grid-cols-2 gap-4">
           <UFormField :label="t('admin.proxies.host')" required>
-            <UInput v-model="editForm.host" required class="w-full" />
+            <UInput v-model="editForm.host" :disabled="editingProxy.protocol === 'ipv6'" required class="w-full" />
           </UFormField>
-          <UFormField :label="t('admin.proxies.port')" required>
+          <UFormField v-if="editingProxy.protocol !== 'ipv6'" :label="t('admin.proxies.port')" required>
             <UInput v-model.number="editForm.port" type="number" required min="1" max="65535" class="w-full" />
           </UFormField>
         </div>
-        <UFormField :label="t('admin.proxies.username')">
+        <UFormField v-if="editingProxy.protocol !== 'ipv6'" :label="t('admin.proxies.username')">
           <UInput v-model="editForm.username" class="w-full" />
         </UFormField>
-        <UFormField :label="t('admin.proxies.password')">
+        <UFormField v-if="editingProxy.protocol !== 'ipv6'" :label="t('admin.proxies.password')">
           <UInput
             v-model="editForm.password"
             :type="editPasswordVisible ? 'text' : 'password'"
@@ -519,7 +521,7 @@
         <UFormField :label="t('admin.proxies.status')">
           <Select v-model="editForm.status" :options="editStatusOptions" />
         </UFormField>
-        <UFormField :label="t('admin.proxies.expiresAt')">
+        <UFormField v-if="editingProxy.protocol !== 'ipv6'" :label="t('admin.proxies.expiresAt')">
           <div class="space-y-2">
             <div class="flex flex-wrap gap-1.5">
               <UButton
@@ -536,7 +538,7 @@
             <UInput v-model="editForm.expires_at" type="date" max="9999-12-31" class="w-full" />
           </div>
         </UFormField>
-        <UCollapsible :unmount-on-hide="false" class="flex flex-col gap-4">
+        <UCollapsible v-if="editingProxy.protocol !== 'ipv6'" :unmount-on-hide="false" class="flex flex-col gap-4">
           <UButton
             color="neutral"
             variant="link"
@@ -710,6 +712,7 @@ import EmptyState from '@/components/common/EmptyState.vue'
 import ImportDataModal from '@/components/admin/proxy/ImportDataModal.vue'
 import Select from '@/components/common/Select.vue'
 import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
+import Ipv6Settings from '@/components/admin/proxy/Ipv6Settings.vue'
 import AdminPageHeader from '@/components/admin/page/AdminPageHeader.vue'
 import PageToolbar from '@/components/layout/PageToolbar.vue'
 import AdminRowAction from '@/components/admin/page/AdminRowAction.vue'
@@ -787,6 +790,7 @@ const fallbackModeOptions = computed(() => [
 
 // Filter options
 const protocolOptions = computed(() => [
+  { value: 'ipv6', label: 'Ipv6' },
   { value: '', label: t('admin.proxies.allProtocols') },
   { value: 'http', label: 'HTTP' },
   { value: 'https', label: 'HTTPS' },
@@ -1213,7 +1217,7 @@ const handleUpdateProxy = async () => {
     appStore.showError(t('admin.proxies.hostRequired'))
     return
   }
-  if (editForm.port < 1 || editForm.port > 65535) {
+  if (editingProxy.value.protocol !== 'ipv6' && (editForm.port < 1 || editForm.port > 65535)) {
     appStore.showError(t('admin.proxies.portInvalid'))
     return
   }
@@ -1238,7 +1242,9 @@ const handleUpdateProxy = async () => {
       updateData.password = editForm.password.trim() || null
     }
 
-    await adminAPI.proxies.update(editingProxy.value.id, updateData)
+    await adminAPI.proxies.update(editingProxy.value.id, editingProxy.value.protocol === 'ipv6'
+      ? { name: editForm.name.trim(), status: editForm.status }
+      : updateData)
     appStore.showSuccess(t('admin.proxies.proxyUpdated'))
     closeEditModal()
     loadProxies()
@@ -1806,6 +1812,7 @@ function buildAuthPart(row: any): string {
 }
 
 function buildProxyUrl(row: any): string {
+  if (row.protocol === 'ipv6') return `ipv6://[${row.host}]`
   return `${row.protocol}://${buildAuthPart(row)}${row.host}:${row.port}`
 }
 

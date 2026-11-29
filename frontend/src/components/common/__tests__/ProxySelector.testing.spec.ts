@@ -5,6 +5,10 @@ import type { Proxy } from '@/types'
 import { bodyFindAll, bodyGet } from './overlay-helpers'
 
 const testProxy = vi.hoisted(() => vi.fn())
+const allocateIpv6 = vi.hoisted(() => vi.fn())
+const getIpv6Status = vi.hoisted(() => vi.fn().mockResolvedValue({ policy: { auto_assign: true } }))
+vi.mock('@/api/admin/nativeIpv6', () => ({ allocateIpv6, getIpv6Status }))
+vi.mock('@/api/admin/opsAutomation', () => ({ getAutomation: vi.fn().mockResolvedValue({ oauth: [] }) }))
 vi.mock('@/api/admin', () => ({ adminAPI: { proxies: { testProxy } } }))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
 // The menu is teleported to <body>: unmount first (registered last), then clear what is left.
@@ -30,6 +34,31 @@ async function openSelector() {
 }
 
 describe('proxy connection tests', () => {
+  it('keeps inheritance separate from explicit direct egress', async () => {
+    const wrapper = await openSelector()
+    await wrapper.setProps({ allowIpv6: true, inheritDefault: true })
+    await flushPromises()
+    expect(wrapper.get('[data-test="proxy-selector"]').text()).toContain('ipv6.globalDirect')
+    await bodyFindAll('[role="option"]').find(option => option.text().includes('ipv6.direct'))!.trigger('click')
+    expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual([0])
+  })
+
+  it('selects automatic allocation without reserving an address while editing', async () => {
+    const wrapper = await openSelector()
+    await wrapper.setProps({ allowIpv6: true })
+    await flushPromises()
+    await bodyFindAll('[role="option"]').find(option => option.text().includes('ipv6.automatic'))!.trigger('click')
+    expect(allocateIpv6).not.toHaveBeenCalled()
+    expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual([-1])
+  })
+  it.each([true, false])('reflects the global auto-assignment switch (%s) without writing', async automatic => {
+    getIpv6Status.mockResolvedValueOnce({ policy: { auto_assign: automatic } })
+    const wrapper = mount(ProxySelector, { props: { modelValue: null, proxies: [], allowIpv6: true, inheritDefault: true } })
+    await flushPromises()
+    expect(wrapper.text()).toContain(automatic ? 'ipv6.globalAutomatic' : 'ipv6.globalDirect')
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    expect(allocateIpv6).not.toHaveBeenCalled()
+  })
   it('does not restart an individual test when a batch is started', async () => {
     let finish!: (result: object) => void
     testProxy.mockImplementation((id: number) => id === 1

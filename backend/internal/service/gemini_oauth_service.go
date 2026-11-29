@@ -93,6 +93,7 @@ func (s *GeminiOAuthService) GetOAuthConfig() *GeminiOAuthCapabilities {
 }
 
 type GeminiAuthURLResult struct {
+	ProxyID   *int64 `json:"proxy_id,omitempty"`
 	AuthURL   string `json:"auth_url"`
 	SessionID string `json:"session_id"`
 	State     string `json:"state"`
@@ -113,12 +114,9 @@ func (s *GeminiOAuthService) GenerateAuthURL(ctx context.Context, proxyID *int64
 		return nil, fmt.Errorf("failed to generate session ID: %w", err)
 	}
 
-	var proxyURL string
-	if proxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *proxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	proxyID, proxyURL, err := prepareOAuthEgress(ctx, s.proxyRepo, PlatformGemini, proxyID)
+	if err != nil {
+		return nil, err
 	}
 
 	// OAuth client selection:
@@ -140,6 +138,7 @@ func (s *GeminiOAuthService) GenerateAuthURL(ctx context.Context, proxyID *int64
 		State:        state,
 		CodeVerifier: codeVerifier,
 		ProxyURL:     proxyURL,
+		ProxyID:      proxyID,
 		RedirectURI:  redirectURI,
 		ProjectID:    strings.TrimSpace(projectID),
 		TierID:       canonicalGeminiTierIDForOAuthType(oauthType, tierID),
@@ -177,6 +176,7 @@ func (s *GeminiOAuthService) GenerateAuthURL(ctx context.Context, proxyID *int64
 	}
 
 	return &GeminiAuthURLResult{
+		ProxyID:   proxyID,
 		AuthURL:   authURL,
 		SessionID: sessionID,
 		State:     state,
@@ -195,6 +195,7 @@ type GeminiExchangeCodeInput struct {
 }
 
 type GeminiTokenInfo struct {
+	ProxyID      *int64         `json:"proxy_id,omitempty"`
 	AccessToken  string         `json:"access_token"`
 	RefreshToken string         `json:"refresh_token"`
 	ExpiresIn    int64          `json:"expires_in"`
@@ -410,10 +411,7 @@ func (s *GeminiOAuthService) RefreshAccountGoogleOneTier(
 	}
 
 	// 获取 proxy URL
-	var proxyURL string
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
-	}
+	proxyURL := boundAccountProxyURL(account)
 
 	// 调用 Drive API
 	tierID, storageInfo, err := s.FetchGoogleOneTier(ctx, accessToken, proxyURL)
@@ -456,12 +454,9 @@ func (s *GeminiOAuthService) ExchangeCode(ctx context.Context, input *GeminiExch
 		return nil, fmt.Errorf("invalid state")
 	}
 
-	proxyURL := session.ProxyURL
-	if input.ProxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *input.ProxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	proxyID, proxyURL, err := sessionOAuthEgress(ctx, s.proxyRepo, session.ProxyID, session.ProxyURL, input.ProxyID)
+	if err != nil {
+		return nil, err
 	}
 	logger.LegacyPrintf("service.gemini_oauth", "[GeminiOAuth] ProxyURL: %s", proxyURL)
 
@@ -623,6 +618,7 @@ func (s *GeminiOAuthService) ExchangeCode(ctx context.Context, input *GeminiExch
 		// Store Drive info in extra field for caching
 		if storageInfo != nil {
 			tokenInfo := &GeminiTokenInfo{
+				ProxyID:      proxyID,
 				AccessToken:  tokenResp.AccessToken,
 				RefreshToken: tokenResp.RefreshToken,
 				TokenType:    tokenResp.TokenType,
@@ -657,6 +653,7 @@ func (s *GeminiOAuthService) ExchangeCode(ctx context.Context, input *GeminiExch
 	logger.LegacyPrintf("service.gemini_oauth", "[GeminiOAuth] ========== Account Type Detection END ==========")
 
 	result := &GeminiTokenInfo{
+		ProxyID:      proxyID,
 		AccessToken:  tokenResp.AccessToken,
 		RefreshToken: tokenResp.RefreshToken,
 		TokenType:    tokenResp.TokenType,
@@ -746,12 +743,9 @@ func (s *GeminiOAuthService) RefreshAccountToken(ctx context.Context, account *A
 		oauthType = "code_assist"
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *account.ProxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	proxyURL, err := loadBoundAccountProxyURL(ctx, s.proxyRepo, account)
+	if err != nil {
+		return nil, err
 	}
 
 	tokenInfo, err := s.RefreshToken(ctx, oauthType, refreshToken, proxyURL)

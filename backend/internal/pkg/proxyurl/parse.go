@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/nativeipv6"
 )
 
 // allowedSchemes 代理协议白名单
@@ -18,6 +20,7 @@ var allowedSchemes = map[string]bool{
 	"https":   true,
 	"socks5":  true,
 	"socks5h": true,
+	"ipv6":    true,
 }
 
 // Parse 解析并验证代理 URL。
@@ -50,6 +53,15 @@ func Parse(raw string) (trimmed string, parsed *url.URL, err error) {
 	}
 
 	scheme := strings.ToLower(parsed.Scheme)
+	if scheme == nativeipv6.Scheme {
+		parsed.Scheme = scheme
+		address, e := nativeipv6.ParseSource(parsed)
+		if e != nil {
+			return "", nil, e
+		}
+		parsed.Host = "[" + address.String() + "]"
+		return parsed.String(), parsed, nil
+	}
 	if !allowedSchemes[scheme] {
 		return "", nil, fmt.Errorf("unsupported proxy scheme %q (allowed: http, https, socks5, socks5h)", scheme)
 	}

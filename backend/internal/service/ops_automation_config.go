@@ -12,6 +12,8 @@ import (
 const OpsAutomationSettingsKey = "ops_automation_v1"
 
 type OAuthDefaults struct {
+	WSMode      string  `json:"ws_mode"`
+	ProxyID     *int64  `json:"proxy_id"`
 	Enabled     bool    `json:"enabled"`
 	Platform    string  `json:"platform"`
 	Concurrency int     `json:"concurrency"`
@@ -83,6 +85,12 @@ func ValidateOpsAutomationConfig(c OpsAutomationConfig) error {
 			return errors.New("invalid or duplicate OAuth platform")
 		}
 		seen[v.Platform] = true
+		if v.ProxyID != nil && *v.ProxyID < AutoIPv6ProxyID {
+			return errors.New("invalid OAuth template proxy")
+		}
+		if v.WSMode != "" && (v.Platform != PlatformOpenAI || !slices.Contains([]string{"off", "ctx_pool", "passthrough", "http_bridge"}, v.WSMode)) {
+			return errors.New("invalid WS mode for OAuth platform")
+		}
 		if v.Concurrency < 1 || v.Concurrency > 10000 || v.Priority < 0 || v.Priority > 10000 || v.LoadFactor < 1 || v.LoadFactor > 10000 {
 			return errors.New("invalid OAuth initial fields")
 		}
@@ -166,6 +174,13 @@ func (s *adminServiceImpl) ApplyOAuthDefaults(ctx context.Context, input *Create
 			lf := v.LoadFactor
 			input.LoadFactor = &lf
 			input.GroupIDs = append([]int64(nil), v.GroupIDs...)
+			if v.WSMode != "" {
+				if input.Extra == nil {
+					input.Extra = make(map[string]any)
+				}
+				input.Extra["openai_oauth_responses_websockets_v2_mode"] = v.WSMode
+				input.Extra["openai_oauth_responses_websockets_v2_enabled"] = v.WSMode != "off"
+			}
 			return nil
 		}
 	}

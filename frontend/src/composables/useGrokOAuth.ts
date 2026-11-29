@@ -32,7 +32,7 @@ export function useGrokOAuth() {
 
     try {
       const payload: Record<string, unknown> = {}
-      if (proxyId) payload.proxy_id = proxyId
+      if (proxyId != null) payload.proxy_id = proxyId
 
       const response = await adminAPI.grok.generateAuthUrl(payload)
       authUrl.value = response.auth_url
@@ -69,7 +69,7 @@ export function useGrokOAuth() {
         state: params.state,
         code
       }
-      if (params.proxyId) payload.proxy_id = params.proxyId
+      if (params.proxyId != null) payload.proxy_id = params.proxyId
 
       return await adminAPI.grok.exchangeCode(payload as any)
     } catch (err: any) {

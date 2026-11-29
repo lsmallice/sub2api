@@ -39,6 +39,7 @@ func (s *OpenAIOAuthService) SetPrivacyClientFactory(factory PrivacyClientFactor
 type OpenAIAuthURLResult struct {
 	AuthURL   string `json:"auth_url"`
 	SessionID string `json:"session_id"`
+	ProxyID   *int64 `json:"proxy_id,omitempty"`
 }
 
 // GenerateAuthURL generates an OpenAI OAuth authorization URL
@@ -63,6 +64,10 @@ func (s *OpenAIOAuthService) GenerateAuthURL(ctx context.Context, proxyID *int64
 	}
 
 	// Get proxy URL if specified
+	proxyID, err = prepareNativeIPv6Proxy(ctx, s.proxyRepo, PlatformOpenAI, AccountTypeOAuth, proxyID, "")
+	if err != nil {
+		return nil, err
+	}
 	var proxyURL string
 	if proxyID != nil {
 		proxy, err := s.proxyRepo.GetByID(ctx, *proxyID)
@@ -82,12 +87,17 @@ func (s *OpenAIOAuthService) GenerateAuthURL(ctx context.Context, proxyID *int64
 	clientID, _ := openai.OAuthClientConfigByPlatform(normalizedPlatform)
 
 	// Store session
+	if proxyID == nil {
+		zero := int64(0)
+		proxyID = &zero
+	}
 	session := &openai.OAuthSession{
 		State:        state,
 		CodeVerifier: codeVerifier,
 		ClientID:     clientID,
 		RedirectURI:  redirectURI,
 		ProxyURL:     proxyURL,
+		ProxyID:      proxyID,
 		CreatedAt:    time.Now(),
 	}
 	s.sessionStore.Set(sessionID, session)
@@ -98,6 +108,7 @@ func (s *OpenAIOAuthService) GenerateAuthURL(ctx context.Context, proxyID *int64
 	return &OpenAIAuthURLResult{
 		AuthURL:   authURL,
 		SessionID: sessionID,
+		ProxyID:   proxyID,
 	}, nil
 }
 
@@ -112,6 +123,7 @@ type OpenAIExchangeCodeInput struct {
 
 // OpenAITokenInfo represents the token information for OpenAI
 type OpenAITokenInfo struct {
+	ProxyID               *int64 `json:"proxy_id,omitempty"`
 	AccessToken           string `json:"access_token"`
 	RefreshToken          string `json:"refresh_token"`
 	IDToken               string `json:"id_token,omitempty"`
@@ -145,14 +157,24 @@ func (s *OpenAIOAuthService) ExchangeCode(ctx context.Context, input *OpenAIExch
 
 	// Get proxy URL: prefer input.ProxyID, fallback to session.ProxyURL
 	proxyURL := session.ProxyURL
-	if input.ProxyID != nil {
+	effectiveProxyID := session.ProxyID
+	if strings.HasPrefix(session.ProxyURL, "ipv6:") && input.ProxyID != nil && (session.ProxyID == nil || *input.ProxyID != *session.ProxyID) {
+		return nil, infraerrors.BadRequest("IPV6_OAUTH_SOURCE_CHANGED", "Ipv6 OAuth exchange must use the original source")
+	}
+	if input.ProxyID != nil && *input.ProxyID > 0 {
 		proxy, err := s.proxyRepo.GetByID(ctx, *input.ProxyID)
 		if err != nil {
 			return nil, infraerrors.Newf(http.StatusBadRequest, "OPENAI_OAUTH_PROXY_NOT_FOUND", "proxy not found: %v", err)
 		}
 		if proxy != nil {
 			proxyURL = proxy.URL()
+			effectiveProxyID = input.ProxyID
+		} else {
+			return nil, ErrProxyNotFound
 		}
+	} else if input.ProxyID != nil && *input.ProxyID == 0 {
+		proxyURL = ""
+		effectiveProxyID = input.ProxyID
 	}
 
 	// Use redirect URI from session or input
@@ -186,6 +208,7 @@ func (s *OpenAIOAuthService) ExchangeCode(ctx context.Context, input *OpenAIExch
 	s.sessionStore.Delete(input.SessionID)
 
 	tokenInfo := &OpenAITokenInfo{
+		ProxyID:      effectiveProxyID,
 		AccessToken:  tokenResp.AccessToken,
 		RefreshToken: tokenResp.RefreshToken,
 		IDToken:      tokenResp.IDToken,
@@ -205,6 +228,23 @@ func (s *OpenAIOAuthService) ExchangeCode(ctx context.Context, input *OpenAIExch
 	s.enrichTokenInfo(ctx, tokenInfo, proxyURL)
 
 	return tokenInfo, nil
+}
+
+// PrepareNewEgress reserves the same source for import validation and account creation.
+func (s *OpenAIOAuthService) PrepareNewEgress(ctx context.Context, id *int64) (*int64, string, error) {
+	id, err := prepareNativeIPv6Proxy(ctx, s.proxyRepo, PlatformOpenAI, AccountTypeOAuth, id, "")
+	if err != nil {
+		return nil, "", err
+	}
+	if id == nil {
+		zero := int64(0)
+		return &zero, "", nil
+	}
+	p, err := s.proxyRepo.GetByID(ctx, *id)
+	if err != nil {
+		return nil, "", err
+	}
+	return id, p.URL(), nil
 }
 
 // RefreshToken refreshes an OpenAI OAuth token
@@ -344,12 +384,9 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_INVALID_ACCOUNT_TYPE", "account is not an OAuth account")
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil && s.proxyRepo != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *account.ProxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	proxyURL, err := loadBoundAccountProxyURL(ctx, s.proxyRepo, account)
+	if err != nil {
+		return nil, err
 	}
 
 	accessToken := account.GetCredential("access_token")

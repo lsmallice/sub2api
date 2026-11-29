@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -22,6 +23,23 @@ type OpenAIOAuthHandler struct {
 	adminService       service.AdminService
 	quotaService       openAIQuotaService
 	rateLimitService   openAIAccountStateRecoverer
+}
+
+func (h *OpenAIOAuthHandler) prepareImportEgress(ctx context.Context, id *int64) (*int64, string, error) {
+	if id != nil && *id > 0 {
+		p, err := h.adminService.GetProxy(ctx, *id)
+		if err != nil {
+			return nil, "", err
+		}
+		if p == nil {
+			return nil, "", infraerrors.BadRequest("OPENAI_OAUTH_PROXY_NOT_FOUND", "proxy not found")
+		}
+		if p.Status != "" && !p.IsActive() {
+			return nil, "", infraerrors.BadRequest("OPENAI_OAUTH_PROXY_UNAVAILABLE", "proxy is inactive")
+		}
+		return id, p.URL(), nil
+	}
+	return h.openaiOAuthService.PrepareNewEgress(ctx, id)
 }
 
 type openAIQuotaService interface {
@@ -204,18 +222,10 @@ func (h *OpenAIOAuthHandler) RefreshToken(c *gin.Context) {
 		return
 	}
 
-	var proxyURL string
-	if req.ProxyID != nil {
-		proxy, err := h.adminService.GetProxy(c.Request.Context(), *req.ProxyID)
-		if err != nil {
-			response.ErrorFrom(c, err)
-			return
-		}
-		if proxy == nil {
-			response.BadRequest(c, "OPENAI_OAUTH_PROXY_NOT_FOUND: proxy not found")
-			return
-		}
-		proxyURL = proxy.URL()
+	proxyID, proxyURL, err := h.prepareImportEgress(c.Request.Context(), req.ProxyID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
 	}
 
 	// 未指定 client_id 时，根据请求路径平台自动设置默认值，避免 repository 层盲猜
@@ -231,6 +241,7 @@ func (h *OpenAIOAuthHandler) RefreshToken(c *gin.Context) {
 		return
 	}
 
+	tokenInfo.ProxyID = proxyID
 	response.Success(c, tokenInfo)
 }
 
@@ -331,6 +342,9 @@ func (h *OpenAIOAuthHandler) CreateAccountFromOAuth(c *gin.Context) {
 	}
 
 	// Build credentials from token info
+	if tokenInfo.ProxyID != nil {
+		req.ProxyID = tokenInfo.ProxyID
+	}
 	credentials := h.openaiOAuthService.BuildAccountCredentials(tokenInfo)
 
 	platform := oauthPlatformFromPath(c)
@@ -393,17 +407,12 @@ func (h *OpenAIOAuthHandler) CreateAccountFromCodexPAT(c *gin.Context) {
 		return
 	}
 
-	var proxyURL string
-	if req.ProxyID != nil {
-		proxy, err := h.adminService.GetProxy(c.Request.Context(), *req.ProxyID)
-		if err != nil {
-			response.ErrorFrom(c, err)
-			return
-		}
-		if proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	proxyID, proxyURL, err := h.prepareImportEgress(c.Request.Context(), req.ProxyID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
 	}
+	req.ProxyID = proxyID
 
 	tokenInfo, err := h.openaiOAuthService.ValidateCodexPersonalAccessToken(c.Request.Context(), req.AccessToken, proxyURL)
 	if err != nil {

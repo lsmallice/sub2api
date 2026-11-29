@@ -222,10 +222,7 @@ func doWebSearch(ctx context.Context, account *Account, query string) (*websearc
 }
 
 func resolveAccountProxyURL(account *Account) string {
-	if account.ProxyID != nil && account.Proxy != nil {
-		return account.Proxy.URL()
-	}
-	return ""
+	return boundAccountProxyURL(account)
 }
 
 // --- SSE streaming response ---

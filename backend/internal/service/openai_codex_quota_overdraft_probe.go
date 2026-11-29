@@ -673,10 +673,7 @@ func (c *CodexQuotaOverdraftCoordinator) runProbeAttempt(ctx context.Context, ac
 	enforceCodexIdentityHeadersWithUA(req.Header, account.GetOpenAIUserAgent())
 	account.ApplyHeaderOverrides(req.Header)
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
-	}
+	proxyURL := boundAccountProxyURL(account)
 	var tlsProfile = (*tlsfingerprint.Profile)(nil)
 	if c.tlsFPProfileService != nil {
 		tlsProfile = c.tlsFPProfileService.ResolveTLSProfile(account)

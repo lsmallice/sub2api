@@ -26,6 +26,7 @@ export interface OAuthState {
 }
 
 export interface TokenInfo {
+  proxy_id?: number
   org_uuid?: string
   account_uuid?: string
   email_address?: string
@@ -64,7 +65,7 @@ export function useAccountOAuth() {
     error.value = ''
 
     try {
-      const proxyConfig = proxyId ? { proxy_id: proxyId } : {}
+      const proxyConfig = proxyId != null ? { proxy_id: proxyId } : {}
       const endpoint =
         addMethod === 'oauth'
           ? '/admin/accounts/generate-auth-url'
@@ -97,7 +98,7 @@ export function useAccountOAuth() {
     error.value = ''
 
     try {
-      const proxyConfig = proxyId ? { proxy_id: proxyId } : {}
+      const proxyConfig = proxyId != null ? { proxy_id: proxyId } : {}
       const endpoint =
         addMethod === 'oauth'
           ? '/admin/accounts/exchange-code'
@@ -134,7 +135,7 @@ export function useAccountOAuth() {
     error.value = ''
 
     try {
-      const proxyConfig = proxyId ? { proxy_id: proxyId } : {}
+      const proxyConfig = proxyId != null ? { proxy_id: proxyId } : {}
       const endpoint =
         addMethod === 'oauth'
           ? '/admin/accounts/cookie-auth'

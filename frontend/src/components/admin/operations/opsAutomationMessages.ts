@@ -1,4 +1,5 @@
 const zh = {
+  proxy: '代理设置', ws: 'WS 设置', unsupported: '不支持', ws_inherit: '沿用账号设置', ws_off: '关闭', ws_ctx_pool: '上下文池', ws_passthrough: 'WS 透传', ws_http_bridge: 'HTTP 转 WS',
   fallback: 'OAuth 额度优先与 API 后备', fallbackHint: '只在相同分组、优先级与协议层内优先使用质量合格、额度新鲜且有容量的 OAuth。缺失证据时沿用原序；API 账号继续作为后备。', minimumQuality: '最低质量通过率（0～1）', minimumQuota: '最低剩余额度（%）', maximumLoad: '最大负载（%）', admission: '新 OAuth 先检测再放行', admissionHint: '仅影响之后新建的 OAuth 账号。创建时先保持不可调度，随机题检测通过后才解除自己的准入暂停。失败或不确定不放行。', admissionPlatforms: '平台（英文逗号分隔）', admissionModel: '准入检测模型', scope: '隔离范围', scopeModel: '仅失败模型', scopeGroup: '指定组内模型，全部失败后摘组', scopeAccount: '整个账号', targetGroup: '目标分组',
   title: '账号自动化', description: '按需启用新账号模板、成功升并发和组内排序。', refresh: '刷新', enabled: '启用',
   oauth: 'OAuth 新账号默认模板', oauthHint: '只影响新建的 OAuth 账号。倍率、模型映射和凭据沿用原设置。',
@@ -18,6 +19,7 @@ const zh = {
   passed: '通过', failed: '未通过', inconclusive: '不确定', saved: '已完成', failedMessage: '操作失败，请刷新后重试。'
 }
 const en: typeof zh = {
+  proxy: 'Proxy', ws: 'WebSocket', unsupported: 'Not supported', ws_inherit: 'Keep account setting', ws_off: 'Off', ws_ctx_pool: 'Context pool', ws_passthrough: 'WS passthrough', ws_http_bridge: 'HTTP to WS',
   fallback: 'OAuth quota preference and API fallback', fallbackHint: 'Prefer quality-verified OAuth accounts with fresh quota and available capacity only within the existing group, priority and protocol stratum. Missing evidence preserves the original order. API accounts remain fallback candidates.', minimumQuality: 'Minimum quality pass ratio (0–1)', minimumQuota: 'Minimum remaining quota (%)', maximumLoad: 'Maximum load (%)', admission: 'Test new OAuth accounts before admission', admissionHint: 'Applies only to subsequently created OAuth accounts. New accounts stay unschedulable until a randomized check passes. Failed or inconclusive checks never release the admission hold.', admissionPlatforms: 'Platforms (comma separated)', admissionModel: 'Admission test model', scope: 'Isolation scope', scopeModel: 'Failed model only', scopeGroup: 'Models in one group; detach only when all fail', scopeAccount: 'Entire account', targetGroup: 'Target group ID',
   title: 'Account automation', description: 'Opt in to new-account defaults, success ramping and within-group ranking.', refresh: 'Refresh', enabled: 'Enabled',
   oauth: 'New OAuth account defaults', oauthHint: 'Applies only to new OAuth accounts. Existing rates, mappings and credentials are preserved.',

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/nativeipv6"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyutil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
@@ -1636,11 +1637,18 @@ func buildUpstreamTransportWithTLSFingerprintTimeout(settings poolSettings, prox
 	// net/http.Transport 在设置 DialTLSContext 后会忽略 Transport.TLSHandshakeTimeout，
 	// 因此必须在自定义 DialTLSContext 路径中显式施加握手超时并在握手完成后解除 deadline，
 	// 避免对端停滞在 TLS 握手阶段同时不影响后续长流式传输。
-	if proxyURL == nil {
+	if proxyURL == nil || proxyURL.Scheme == nativeipv6.Scheme {
 		// 直连：使用 TLSFingerprintDialer（TCP 拨号复用标准超时与 keepalive，
 		// 拨号成功后仅在 TLS 握手窗口设置连接 deadline，握手完成立即清除）。
 		slog.Debug("tls_fingerprint_transport_direct")
 		baseDial := publicHostsOnlyDialContext(newUpstreamDialer().DialContext)
+		if proxyURL != nil {
+			var err error
+			baseDial, err = nativeipv6.Dialer(proxyURL)
+			if err != nil {
+				return nil, err
+			}
+		}
 		dialWithHandshakeDeadline := func(ctx context.Context, network, addr string) (net.Conn, error) {
 			conn, err := baseDial(ctx, network, addr)
 			if err != nil {

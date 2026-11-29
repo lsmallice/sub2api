@@ -1217,7 +1217,7 @@ export interface UpdateGroupRequest {
 export type AccountPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'grok' | 'kimi' | 'zhipu' | 'deepseek' | 'minimax' | 'cline' | 'command_code' | 'typesafe'
 export type AccountType = 'oauth' | 'setup-token' | 'apikey' | 'cloudflare' | 'upstream' | 'bedrock' | 'service_account'
 export type OAuthAddMethod = 'oauth' | 'setup-token'
-export type ProxyProtocol = 'http' | 'https' | 'socks5' | 'socks5h'
+export type ProxyProtocol = 'http' | 'https' | 'socks5' | 'socks5h' | 'ipv6'
 
 // Claude Model type (returned by /v1/models and account models API)
 export interface ClaudeModel {

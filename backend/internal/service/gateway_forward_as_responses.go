@@ -165,10 +165,7 @@ func (s *GatewayService) ForwardAsResponses(
 	}
 
 	// 9. Get proxy URL
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
-	}
+	proxyURL := boundAccountProxyURL(account)
 
 	// 10. Build upstream request. The call ends with the client: a departed client
 	// closes the upstream at once, also while the response headers are awaited.

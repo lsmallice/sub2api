@@ -99,7 +99,7 @@ func TestVertexServiceAccountProxyURL(t *testing.T) {
 
 	require.Equal(t, "http://proxy.example.com:8080", vertexServiceAccountProxyURL(account))
 	require.Empty(t, vertexServiceAccountProxyURL(&Account{Proxy: account.Proxy}))
-	require.Empty(t, vertexServiceAccountProxyURL(&Account{ProxyID: &proxyID}))
+	require.Equal(t, "unavailable://bound-proxy", vertexServiceAccountProxyURL(&Account{ProxyID: &proxyID}))
 }
 
 func TestVertexServiceAccountHTTPClientRecordsDependency(t *testing.T) {

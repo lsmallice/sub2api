@@ -24,6 +24,7 @@ func NewAntigravityOAuthService(proxyRepo ProxyRepository) *AntigravityOAuthServ
 
 // AntigravityAuthURLResult is the result of generating an authorization URL
 type AntigravityAuthURLResult struct {
+	ProxyID   *int64 `json:"proxy_id,omitempty"`
 	AuthURL   string `json:"auth_url"`
 	SessionID string `json:"session_id"`
 	State     string `json:"state"`
@@ -46,18 +47,16 @@ func (s *AntigravityOAuthService) GenerateAuthURL(ctx context.Context, proxyID *
 		return nil, fmt.Errorf("生成 session_id 失败: %w", err)
 	}
 
-	var proxyURL string
-	if proxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *proxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	proxyID, proxyURL, err := prepareOAuthEgress(ctx, s.proxyRepo, PlatformAntigravity, proxyID)
+	if err != nil {
+		return nil, err
 	}
 
 	session := &antigravity.OAuthSession{
 		State:        state,
 		CodeVerifier: codeVerifier,
 		ProxyURL:     proxyURL,
+		ProxyID:      proxyID,
 		CreatedAt:    time.Now(),
 	}
 	s.sessionStore.Set(sessionID, session)
@@ -66,6 +65,7 @@ func (s *AntigravityOAuthService) GenerateAuthURL(ctx context.Context, proxyID *
 	authURL := antigravity.BuildAuthorizationURL(state, codeChallenge)
 
 	return &AntigravityAuthURLResult{
+		ProxyID:   proxyID,
 		AuthURL:   authURL,
 		SessionID: sessionID,
 		State:     state,
@@ -82,6 +82,7 @@ type AntigravityExchangeCodeInput struct {
 
 // AntigravityTokenInfo token 信息
 type AntigravityTokenInfo struct {
+	ProxyID          *int64 `json:"proxy_id,omitempty"`
 	AccessToken      string `json:"access_token"`
 	RefreshToken     string `json:"refresh_token"`
 	ExpiresIn        int64  `json:"expires_in"`
@@ -106,12 +107,9 @@ func (s *AntigravityOAuthService) ExchangeCode(ctx context.Context, input *Antig
 	}
 
 	// 确定代理 URL
-	proxyURL := session.ProxyURL
-	if input.ProxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *input.ProxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	proxyID, proxyURL, err := sessionOAuthEgress(ctx, s.proxyRepo, session.ProxyID, session.ProxyURL, input.ProxyID)
+	if err != nil {
+		return nil, err
 	}
 
 	client, err := antigravity.NewClient(proxyURL)
@@ -132,6 +130,7 @@ func (s *AntigravityOAuthService) ExchangeCode(ctx context.Context, input *Antig
 	expiresAt := time.Now().Unix() + tokenResp.ExpiresIn - 300
 
 	result := &AntigravityTokenInfo{
+		ProxyID:      proxyID,
 		AccessToken:  tokenResp.AccessToken,
 		RefreshToken: tokenResp.RefreshToken,
 		ExpiresIn:    tokenResp.ExpiresIn,
@@ -213,12 +212,9 @@ func (s *AntigravityOAuthService) RefreshToken(ctx context.Context, refreshToken
 
 // ValidateRefreshToken 用 refresh token 验证并获取完整的 token 信息（含 email 和 project_id）
 func (s *AntigravityOAuthService) ValidateRefreshToken(ctx context.Context, refreshToken string, proxyID *int64) (*AntigravityTokenInfo, error) {
-	var proxyURL string
-	if proxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *proxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	proxyID, proxyURL, err := prepareOAuthEgress(ctx, s.proxyRepo, PlatformAntigravity, proxyID)
+	if err != nil {
+		return nil, err
 	}
 
 	// 刷新 token
@@ -228,6 +224,7 @@ func (s *AntigravityOAuthService) ValidateRefreshToken(ctx context.Context, refr
 	}
 
 	// 获取用户信息（email）
+	tokenInfo.ProxyID = proxyID
 	client, err := antigravity.NewClient(proxyURL)
 	if err != nil {
 		return nil, fmt.Errorf("create antigravity client failed: %w", err)
@@ -285,12 +282,9 @@ func (s *AntigravityOAuthService) RefreshAccountToken(ctx context.Context, accou
 		return nil, fmt.Errorf("无可用的 refresh_token")
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *account.ProxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	proxyURL, err := loadBoundAccountProxyURL(ctx, s.proxyRepo, account)
+	if err != nil {
+		return nil, err
 	}
 
 	tokenInfo, err := s.RefreshToken(ctx, refreshToken, proxyURL)
@@ -441,12 +435,9 @@ func resolveDefaultTierID(loadRaw map[string]any) string {
 
 // FillProjectID 仅获取 project_id，不刷新 OAuth token
 func (s *AntigravityOAuthService) FillProjectID(ctx context.Context, account *Account, accessToken string) (string, error) {
-	var proxyURL string
-	if account.ProxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *account.ProxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	proxyURL, err := loadBoundAccountProxyURL(ctx, s.proxyRepo, account)
+	if err != nil {
+		return "", err
 	}
 	result, err := s.loadProjectIDWithRetry(ctx, accessToken, proxyURL, 3)
 	if result != nil {

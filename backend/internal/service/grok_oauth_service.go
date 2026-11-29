@@ -60,6 +60,7 @@ func (s *GrokOAuthService) passwordAuthEnabled() bool {
 }
 
 type GrokAuthURLResult struct {
+	ProxyID   *int64 `json:"proxy_id,omitempty"`
 	AuthURL   string `json:"auth_url"`
 	SessionID string `json:"session_id"`
 	State     string `json:"state"`
@@ -83,7 +84,7 @@ func (s *GrokOAuthService) GenerateAuthURL(ctx context.Context, proxyID *int64, 
 		return nil, infraerrors.Newf(http.StatusInternalServerError, "GROK_OAUTH_SESSION_FAILED", "failed to generate session ID: %v", err)
 	}
 
-	proxyURL, err := s.proxyURL(ctx, proxyID)
+	proxyID, proxyURL, err := prepareOAuthEgress(ctx, s.proxyRepo, PlatformGrok, proxyID)
 	if err != nil {
 		return nil, err
 	}
@@ -102,11 +103,13 @@ func (s *GrokOAuthService) GenerateAuthURL(ctx context.Context, proxyID *int64, 
 		ClientID:      xai.EffectiveClientID(),
 		Scope:         xai.EffectiveScope(),
 		ProxyURL:      proxyURL,
+		ProxyID:       proxyID,
 		RedirectURI:   redirectURI,
 		CreatedAt:     time.Now(),
 	})
 
 	return &GrokAuthURLResult{
+		ProxyID:   proxyID,
 		AuthURL:   authURL,
 		SessionID: sessionID,
 		State:     state,
@@ -122,6 +125,7 @@ type GrokExchangeCodeInput struct {
 }
 
 type GrokTokenInfo struct {
+	ProxyID           *int64 `json:"proxy_id,omitempty"`
 	AccessToken       string `json:"access_token"`
 	RefreshToken      string `json:"refresh_token,omitempty"`
 	IDToken           string `json:"id_token,omitempty"`
@@ -173,13 +177,9 @@ func (s *GrokOAuthService) ExchangeCode(ctx context.Context, input *GrokExchange
 		return nil, infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_REDIRECT_URI_MISMATCH", "redirect_uri does not match the OAuth session")
 	}
 
-	proxyURL := session.ProxyURL
-	if input.ProxyID != nil {
-		var err error
-		proxyURL, err = s.proxyURL(ctx, input.ProxyID)
-		if err != nil {
-			return nil, err
-		}
+	proxyID, proxyURL, err := sessionOAuthEgress(ctx, s.proxyRepo, session.ProxyID, session.ProxyURL, input.ProxyID)
+	if err != nil {
+		return nil, err
 	}
 	if err := s.requireOAuthClient(); err != nil {
 		return nil, err
@@ -195,7 +195,9 @@ func (s *GrokOAuthService) ExchangeCode(ctx context.Context, input *GrokExchange
 	if err := validateGrokTokenResponse(tokenResp); err != nil {
 		return nil, err
 	}
-	return s.tokenInfoFromResponse(tokenResp, session.ClientID, nil), nil
+	info := s.tokenInfoFromResponse(tokenResp, session.ClientID, nil)
+	info.ProxyID = proxyID
+	return info, nil
 }
 
 func (s *GrokOAuthService) requireOAuthClient() error {
@@ -228,11 +230,15 @@ func (s *GrokOAuthService) RefreshToken(ctx context.Context, refreshToken, proxy
 }
 
 func (s *GrokOAuthService) ValidateRefreshToken(ctx context.Context, refreshToken string, proxyID *int64) (*GrokTokenInfo, error) {
-	proxyURL, err := s.proxyURL(ctx, proxyID)
+	proxyID, proxyURL, err := prepareOAuthEgress(ctx, s.proxyRepo, PlatformGrok, proxyID)
 	if err != nil {
 		return nil, err
 	}
-	return s.RefreshToken(ctx, refreshToken, proxyURL, xai.EffectiveClientID())
+	info, err := s.RefreshToken(ctx, refreshToken, proxyURL, xai.EffectiveClientID())
+	if info != nil {
+		info.ProxyID = proxyID
+	}
+	return info, err
 }
 
 // ValidateSSOToken converts a Web SSO cookie into Build OAuth tokens.
@@ -245,7 +251,7 @@ func (s *GrokOAuthService) ValidateSSOToken(ctx context.Context, ssoToken string
 	if err := s.requireOAuthClient(); err != nil {
 		return nil, err
 	}
-	proxyURL, err := s.proxyURL(ctx, proxyID)
+	proxyID, proxyURL, err := prepareOAuthEgress(ctx, s.proxyRepo, PlatformGrok, proxyID)
 	if err != nil {
 		return nil, err
 	}
@@ -256,7 +262,9 @@ func (s *GrokOAuthService) ValidateSSOToken(ctx context.Context, ssoToken string
 	if err := validateGrokTokenResponse(tokenResp); err != nil {
 		return nil, err
 	}
-	return s.tokenInfoFromResponse(tokenResp, xai.DefaultClientID, nil), nil
+	info := s.tokenInfoFromResponse(tokenResp, xai.DefaultClientID, nil)
+	info.ProxyID = proxyID
+	return info, nil
 }
 
 // ConvertFromSSO is the batch-import entry point; same semantics as ValidateSSOToken.
@@ -280,7 +288,7 @@ func (s *GrokOAuthService) AuthorizePassword(ctx context.Context, email, passwor
 	if err := s.requireOAuthClient(); err != nil {
 		return nil, err
 	}
-	proxyURL, err := s.proxyURL(ctx, proxyID)
+	proxyID, proxyURL, err := prepareOAuthEgress(ctx, s.proxyRepo, PlatformGrok, proxyID)
 	if err != nil {
 		return nil, err
 	}
@@ -316,7 +324,7 @@ func (s *GrokOAuthService) RefreshAccountToken(ctx context.Context, account *Acc
 		return nil, infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_INVALID_ACCOUNT_TYPE", "account is not an OAuth account")
 	}
 
-	proxyURL, err := s.proxyURL(ctx, account.ProxyID)
+	proxyURL, err := loadBoundAccountProxyURL(ctx, s.proxyRepo, account)
 	if err != nil {
 		return nil, err
 	}

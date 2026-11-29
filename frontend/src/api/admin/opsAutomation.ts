@@ -1,5 +1,5 @@
 import { apiClient } from '../client'
-export interface OAuthDefaults { enabled: boolean; platform: string; concurrency: number; priority: number; load_factor: number; group_ids: number[] }
+export interface OAuthDefaults { enabled: boolean; platform: string; concurrency: number; priority: number; load_factor: number; group_ids: number[]; proxy_id?: number | null; ws_mode?: string }
 export interface OpsAutomationConfig {
   revision: string; updated_at: string; oauth: OAuthDefaults[]; ramp_suspended?: boolean
   oauth_fallback: { enabled: boolean; group_ids: number[]; minimum_quality: number; minimum_quota_percent: number; maximum_load_percent: number }

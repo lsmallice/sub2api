@@ -125,6 +125,8 @@ RUN apk add --no-cache \
     tzdata \
     bash \
     curl \
+    iproute2 \
+    libcap \
     docker-cli \
     docker-cli-compose \
     su-exec \
@@ -134,6 +136,7 @@ RUN apk add --no-cache \
     krb5-libs \
     libldap \
     libedit \
+    && setcap cap_net_admin=ep /sbin/ip cap_net_admin=ep /usr/sbin/capsh \
     && rm -rf /var/cache/apk/*
 
 # Copy pg_dump and psql from the same postgres image used in docker-compose

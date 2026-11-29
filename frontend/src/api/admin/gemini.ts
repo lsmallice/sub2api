@@ -6,6 +6,7 @@
 import { apiClient } from '../client'
 
 export interface GeminiAuthUrlResponse {
+  proxy_id?: number
   auth_url: string
   session_id: string
   state: string
@@ -33,6 +34,7 @@ export interface GeminiExchangeCodeRequest {
 }
 
 export type GeminiTokenInfo = {
+  proxy_id?: number
   access_token?: string
   refresh_token?: string
   token_type?: string

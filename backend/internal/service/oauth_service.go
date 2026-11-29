@@ -60,6 +60,7 @@ func NewOAuthService(proxyRepo ProxyRepository, oauthClient ClaudeOAuthClient) *
 
 // GenerateAuthURLResult contains the authorization URL and session info
 type GenerateAuthURLResult struct {
+	ProxyID   *int64 `json:"proxy_id,omitempty"`
 	AuthURL   string `json:"auth_url"`
 	SessionID string `json:"session_id"`
 }
@@ -96,12 +97,9 @@ func (s *OAuthService) generateAuthURLWithScope(ctx context.Context, scope strin
 	}
 
 	// Get proxy URL if specified
-	var proxyURL string
-	if proxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *proxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	proxyID, proxyURL, err := prepareOAuthEgress(ctx, s.proxyRepo, PlatformAnthropic, proxyID)
+	if err != nil {
+		return nil, err
 	}
 
 	// Store session
@@ -110,6 +108,7 @@ func (s *OAuthService) generateAuthURLWithScope(ctx context.Context, scope strin
 		CodeVerifier: codeVerifier,
 		Scope:        scope,
 		ProxyURL:     proxyURL,
+		ProxyID:      proxyID,
 		CreatedAt:    time.Now(),
 	}
 	s.sessionStore.Set(sessionID, session)
@@ -118,6 +117,7 @@ func (s *OAuthService) generateAuthURLWithScope(ctx context.Context, scope strin
 	authURL := oauth.BuildAuthorizationURL(state, codeChallenge, scope)
 
 	return &GenerateAuthURLResult{
+		ProxyID:   proxyID,
 		AuthURL:   authURL,
 		SessionID: sessionID,
 	}, nil
@@ -132,6 +132,7 @@ type ExchangeCodeInput struct {
 
 // TokenInfo represents the token information stored in credentials
 type TokenInfo struct {
+	ProxyID      *int64 `json:"proxy_id,omitempty"`
 	AccessToken  string `json:"access_token"`
 	TokenType    string `json:"token_type"`
 	ExpiresIn    int64  `json:"expires_in"`
@@ -152,12 +153,9 @@ func (s *OAuthService) ExchangeCode(ctx context.Context, input *ExchangeCodeInpu
 	}
 
 	// Get proxy URL
-	proxyURL := session.ProxyURL
-	if input.ProxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *input.ProxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	proxyID, proxyURL, err := sessionOAuthEgress(ctx, s.proxyRepo, session.ProxyID, session.ProxyURL, input.ProxyID)
+	if err != nil {
+		return nil, err
 	}
 
 	// Determine if this is a setup token (scope is inference only)
@@ -171,6 +169,7 @@ func (s *OAuthService) ExchangeCode(ctx context.Context, input *ExchangeCodeInpu
 
 	// Delete session after successful exchange
 	s.sessionStore.Delete(input.SessionID)
+	tokenInfo.ProxyID = proxyID
 
 	return tokenInfo, nil
 }
@@ -185,12 +184,9 @@ type CookieAuthInput struct {
 // CookieAuth performs OAuth using sessionKey (cookie-based auto-auth)
 func (s *OAuthService) CookieAuth(ctx context.Context, input *CookieAuthInput) (*TokenInfo, error) {
 	// Get proxy URL if specified
-	var proxyURL string
-	if input.ProxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *input.ProxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	proxyID, proxyURL, err := prepareOAuthEgress(ctx, s.proxyRepo, PlatformAnthropic, input.ProxyID)
+	if err != nil {
+		return nil, err
 	}
 
 	// Determine scope and if this is a setup token
@@ -233,6 +229,7 @@ func (s *OAuthService) CookieAuth(ctx context.Context, input *CookieAuthInput) (
 	}
 
 	// Ensure org_uuid is set (from step 1 if not from token response)
+	tokenInfo.ProxyID = proxyID
 	if tokenInfo.OrgUUID == "" && orgUUID != "" {
 		tokenInfo.OrgUUID = orgUUID
 		log.Printf("[OAuth] Set org_uuid from cookie auth")
@@ -309,12 +306,9 @@ func (s *OAuthService) RefreshAccountToken(ctx context.Context, account *Account
 		return nil, fmt.Errorf("no refresh token available")
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *account.ProxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	proxyURL, err := loadBoundAccountProxyURL(ctx, s.proxyRepo, account)
+	if err != nil {
+		return nil, err
 	}
 
 	return s.RefreshToken(ctx, refreshToken, proxyURL)

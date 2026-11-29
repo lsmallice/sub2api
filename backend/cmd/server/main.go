@@ -23,6 +23,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/atrest"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/nativeipv6"
 	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -120,7 +121,15 @@ func main() {
 	resetAdminUserID := flag.Int64("user-id", 0, "Administrator user ID for -reset-admin-2fa or -issue-admin-2fa-code")
 	confirmAdmin2FAReset := flag.Bool("confirm", false, "Confirm administrator TOTP recovery or TOTP installation key export")
 	exportTOTPKey := flag.Bool("export-totp-key", false, "Print the transitional database TOTP installation key and the environment migration steps, then exit")
+	ipv6Initialize := flag.Bool("ipv6-initialize", false, "Initialize a new dedicated Ipv6 allocation directory and exit")
 	flag.Parse()
+	if *ipv6Initialize {
+		if err := nativeipv6.Initialize(nativeipv6.ConfigFromEnv()); err != nil {
+			log.Fatal(err)
+		}
+		log.Print("Ipv6 allocation state initialized")
+		return
+	}
 	if *atRestMigrate || *atRestVerify {
 		if *atRestMigrate && *atRestVerify {
 			log.Fatal("-atrest-migrate and -atrest-verify are mutually exclusive")

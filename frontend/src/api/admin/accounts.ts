@@ -498,8 +498,8 @@ export async function resetTempUnschedulable(id: number): Promise<{ message: str
 export async function generateAuthUrl(
   endpoint: string,
   config: { proxy_id?: number }
-): Promise<{ auth_url: string; session_id: string }> {
-  const { data } = await apiClient.post<{ auth_url: string; session_id: string }>(endpoint, config)
+): Promise<{ auth_url: string; session_id: string; proxy_id?: number }> {
+  const { data } = await apiClient.post<{ auth_url: string; session_id: string; proxy_id?: number }>(endpoint, config)
   return data
 }
 
@@ -839,7 +839,7 @@ export async function refreshOpenAIToken(
   const payload: { refresh_token: string; proxy_id?: number; client_id?: string } = {
     refresh_token: refreshToken
   }
-  if (proxyId) {
+  if (proxyId != null) {
     payload.proxy_id = proxyId
   }
   if (clientId) {

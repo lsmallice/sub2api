@@ -18,6 +18,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/nativeipv6"
+
 	"golang.org/x/net/proxy"
 )
 
@@ -59,6 +61,14 @@ func ConfigureTransportProxy(transport *http.Transport, proxyURL *url.URL) error
 
 	scheme := strings.ToLower(proxyURL.Scheme)
 	switch scheme {
+	case nativeipv6.Scheme:
+		dial, err := nativeipv6.Dialer(proxyURL)
+		if err != nil {
+			return err
+		}
+		transport.Proxy = nil
+		transport.DialContext = dial
+		return nil
 	case "http", "https":
 		transport.Proxy = http.ProxyURL(proxyURL)
 		return nil

@@ -916,7 +916,7 @@
             <label class="block text-sm font-medium text-default">{{ t('admin.accounts.proxy') }}</label>
             <ProxyAdBanner />
           </div>
-          <ProxySelector v-model="form.proxy_id" :proxies="proxies" />
+          <ProxySelector v-model="form.proxy_id" :proxies="proxies" allow-ipv6 />
         </div>
 
         <UpstreamRequestIdHeaderField

@@ -35,7 +35,7 @@
     </template>
 
     <template #item-label="{ item }">
-      <span v-if="(item as ProxyItem).proxy === null" class="truncate">{{ t('admin.accounts.noProxy') }}</span>
+      <span v-if="(item as ProxyItem).proxy === null" class="truncate">{{ (item as ProxyItem).label }}</span>
       <span v-else class="block min-w-0">
         <span class="flex min-w-0 items-center gap-1.5">
           <span class="truncate font-medium">{{ (item as ProxyItem).proxy!.name }}</span>
@@ -63,7 +63,7 @@
           </template>
         </span>
         <span class="block truncate text-xs text-muted">
-          {{ (item as ProxyItem).proxy!.protocol }}://{{ (item as ProxyItem).proxy!.host }}:{{ (item as ProxyItem).proxy!.port }}
+          {{ addressLabel((item as ProxyItem).proxy!) }}
         </span>
       </span>
     </template>
@@ -92,10 +92,12 @@
   </USelectMenu>
 </template>
 <script setup lang="ts">
-import { ref, reactive, computed, watch } from 'vue'
+import { ref, reactive, computed, watch, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
 import type { Proxy } from '@/types'
+import { getIpv6Status } from '@/api/admin/nativeIpv6'
+import { getAutomation } from '@/api/admin/opsAutomation'
 
 const { t } = useI18n()
 
@@ -113,6 +115,10 @@ interface Props {
   modelValue: number | null
   proxies: Proxy[]
   disabled?: boolean
+  allowIpv6?: boolean
+  inheritDefault?: boolean
+  platform?: string
+  template?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -129,6 +135,33 @@ type ProxyItem = { value: number | typeof NO_PROXY; label: string; proxy: Proxy 
 
 const isOpen = ref(false)
 const searchQuery = ref('')
+const added = ref<Proxy[]>([])
+const globalAutomatic = ref(false)
+const templates = ref<Awaited<ReturnType<typeof getAutomation>>['oauth']>([])
+onMounted(async () => {
+  if (!props.allowIpv6 || !props.inheritDefault) return
+  try { globalAutomatic.value = (await getIpv6Status()).policy.auto_assign } catch { /* Server validates unavailable defaults. */ }
+  if (!props.template && props.platform) {
+    try { templates.value = (await getAutomation()).oauth } catch { /* Keep the global default label. */ }
+  }
+})
+const defaultLabel = computed(() => {
+  const template = templates.value.find(v => v.enabled && v.platform === props.platform)
+  const id = template?.proxy_id
+  if (id === -1) return t('ipv6.automatic')
+  if (id === 0) return t('ipv6.direct')
+  if (id && id > 0) return props.proxies.find(p => p.id === id)?.name || `${t('ipv6.templateDefault')} #${id}`
+  return t(globalAutomatic.value ? 'ipv6.globalAutomatic' : 'ipv6.globalDirect')
+})
+const availableProxies = computed(() => {
+  const all = new Map([...props.proxies, ...added.value].map(p => [p.id, p]))
+  return [...all.values()].filter(p => p.protocol !== 'ipv6' || p.id === props.modelValue)
+})
+function addressLabel(p: Proxy) { return p.protocol === 'ipv6' ? `Ipv6 [${p.host}]` : `${p.protocol}://${p.host}:${p.port}` }
+watch(() => props.modelValue, async id => {
+  if (!id || id < 0 || availableProxies.value.some(p => p.id === id)) return
+  try { added.value.push(await adminAPI.proxies.getById(id)) } catch { /* Keep the selection until the administrator resolves the unavailable proxy. */ }
+}, { immediate: true })
 
 // Test state
 const testResults = reactive<Record<number, ProxyTestResult>>({})
@@ -137,23 +170,26 @@ const batchTesting = ref(false)
 
 const selectedProxy = computed(() => {
   if (props.modelValue === null) return null
-  return props.proxies.find((p) => p.id === props.modelValue) || null
+  return availableProxies.value.find((p) => p.id === props.modelValue) || null
 })
 
 const selectedLabel = computed(() => {
   if (!selectedProxy.value) {
+    if (props.modelValue === -1) return t('ipv6.automatic')
+    if (props.inheritDefault && props.modelValue === null) return defaultLabel.value
+    if (props.modelValue && props.modelValue > 0) return `#${props.modelValue}`
     return t('admin.accounts.noProxy')
   }
   const proxy = selectedProxy.value
-  return `${proxy.name} (${proxy.protocol}://${proxy.host}:${proxy.port})`
+  return `${proxy.name} (${addressLabel(proxy)})`
 })
 
 const filteredProxies = computed(() => {
   if (!searchQuery.value) {
-    return props.proxies
+    return availableProxies.value
   }
   const query = searchQuery.value.toLowerCase()
-  return props.proxies.filter((proxy) => {
+  return availableProxies.value.filter((proxy) => {
     const name = proxy.name.toLowerCase()
     const host = proxy.host.toLowerCase()
     return name.includes(query) || host.includes(query)
@@ -164,7 +200,11 @@ const filteredProxies = computed(() => {
 const items = computed<ProxyItem[]>(() => {
   const proxyItems = filteredProxies.value.map((proxy) => ({ value: proxy.id, label: proxy.name, proxy }))
   if (searchQuery.value && proxyItems.length === 0) return []
-  return [{ value: NO_PROXY, label: t('admin.accounts.noProxy'), proxy: null }, ...proxyItems]
+  const defaults: ProxyItem[] = props.inheritDefault
+    ? [{ value: NO_PROXY, label: defaultLabel.value, proxy: null }, { value: 0, label: t('ipv6.direct'), proxy: null }]
+    : [{ value: NO_PROXY, label: t('admin.accounts.noProxy'), proxy: null }]
+  if (props.allowIpv6) defaults.push({ value: -1, label: t('ipv6.automatic'), proxy: null })
+  return [...defaults, ...proxyItems]
 })
 
 watch(isOpen, (open) => {
