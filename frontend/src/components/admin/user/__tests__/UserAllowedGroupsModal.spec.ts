@@ -3,8 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import UserAllowedGroupsModal from '../UserAllowedGroupsModal.vue'
 import type { AdminUser } from '@/types'
 
-const { listGroups, updateUser, showSuccess, showError, showInfo } = vi.hoisted(() => ({
+const { listGroups, getUser, updateUser, showSuccess, showError, showInfo } = vi.hoisted(() => ({
   listGroups: vi.fn(),
+  getUser: vi.fn(),
   updateUser: vi.fn(),
   showSuccess: vi.fn(),
   showError: vi.fn(),
@@ -14,7 +15,7 @@ const { listGroups, updateUser, showSuccess, showError, showInfo } = vi.hoisted(
 vi.mock('@/api/admin', () => ({
   adminAPI: {
     groups: { list: listGroups },
-    users: { update: updateUser },
+    users: { getById: getUser, update: updateUser },
   },
 }))
 vi.mock('@/stores/app', () => ({ useAppStore: () => ({ showSuccess, showError, showInfo }) }))
@@ -95,6 +96,8 @@ function stepUpError(code: string) {
 beforeEach(() => {
   listGroups.mockReset()
   listGroups.mockResolvedValue(groupsPage())
+  getUser.mockReset()
+  getUser.mockResolvedValue({ ...targetUser })
   updateUser.mockReset()
   showSuccess.mockReset()
   showError.mockReset()
@@ -102,6 +105,43 @@ beforeEach(() => {
 })
 
 describe('user group config step-up gate', () => {
+  it('loads persisted grants and rates even when the list row omitted them', async () => {
+    getUser.mockResolvedValue({ ...targetUser, allowed_groups: [2, 99], group_rates: { 2: 0.095 } })
+    updateUser.mockResolvedValue({ id: 7 })
+    const wrapper = await mountModal()
+    expect(getUser).toHaveBeenCalledWith(7)
+    expect((wrapper.vm as any).groupConfigs[0]).toMatchObject({ isSelected: true, customRate: 0.095 })
+    await (wrapper.vm as any).handleSave()
+    expect(updateUser).toHaveBeenCalledWith(7, expect.objectContaining({
+      allowed_groups: [99, 2], group_rates: { 2: 0.095 },
+    }))
+  })
+
+  it('cannot overwrite permissions when loading the user failed', async () => {
+    getUser.mockRejectedValue(new Error('unavailable'))
+    const wrapper = await mountModal()
+    await (wrapper.vm as any).handleSave()
+    expect(updateUser).not.toHaveBeenCalled()
+    expect(showError).toHaveBeenCalledWith('admin.users.failedToLoadGroups')
+  })
+
+  it('ignores a previous user response after switching users', async () => {
+    let finishFirst!: (user: AdminUser) => void
+    getUser.mockImplementationOnce(() => new Promise<AdminUser>(resolve => { finishFirst = resolve }))
+    const wrapper = await mountModal()
+    await (wrapper.vm as any).handleSave()
+    expect(updateUser).not.toHaveBeenCalled()
+    getUser.mockResolvedValue({ ...targetUser, id: 8, allowed_groups: [2] })
+    await wrapper.setProps({ user: { ...targetUser, id: 8 } })
+    await flushPromises()
+    finishFirst({ ...targetUser, allowed_groups: [] })
+    await flushPromises()
+    expect((wrapper.vm as any).loadedUserId).toBe(8)
+    expect((wrapper.vm as any).groupConfigs[0].isSelected).toBe(true)
+    await (wrapper.vm as any).handleSave()
+    expect(updateUser).toHaveBeenCalledWith(8, expect.objectContaining({ allowed_groups: [2] }))
+  })
+
   it('requires step-up before saving rates/allowed groups and retries once verified', async () => {
     updateUser
       .mockRejectedValueOnce(stepUpError('STEP_UP_REQUIRED'))

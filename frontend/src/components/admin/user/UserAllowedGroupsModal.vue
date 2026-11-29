@@ -13,7 +13,7 @@
         <UIcon name="i-lucide-loader-circle" class="size-8 animate-spin text-dimmed" />
       </div>
 
-      <div v-else class="space-y-6">
+      <div v-else-if="loadedUserId === user.id" class="space-y-6">
         <!-- Exclusive groups -->
         <section v-if="exclusiveGroups.length > 0">
           <p class="mb-2 text-sm font-medium text-highlighted">
@@ -103,7 +103,7 @@
     <template #footer>
       <div class="flex justify-end gap-2">
         <UButton color="neutral" variant="subtle" :label="t('common.cancel')" @click="$emit('close')" />
-        <UButton :loading="submitting" :label="submitting ? t('common.saving') : t('common.save')" @click="handleSave" />
+        <UButton :loading="submitting" :disabled="loading || loadedUserId !== user?.id" :label="submitting ? t('common.saving') : t('common.save')" @click="handleSave" />
       </div>
     </template>
   </BaseDialog>
@@ -146,6 +146,9 @@ const originalGroupRates = ref<Record<number, number>>({}) // 记录原始专属
 const loading = ref(false)
 const submitting = ref(false)
 const restrictPublicGroups = ref(false)
+const loadedUserId = ref<number | null>(null)
+const hiddenAllowedGroups = ref<number[]>([])
+let loadGeneration = 0
 
 // 分离专属分组和公开分组
 const exclusiveGroups = computed(() => groups.value.filter((g) => g.is_exclusive))
@@ -154,28 +157,33 @@ const publicGroups = computed(() => groups.value.filter((g) => !g.is_exclusive))
 const exclusiveGroupConfigs = computed(() => groupConfigs.value.filter((c) => c.isExclusive))
 const publicGroupConfigs = computed(() => groupConfigs.value.filter((c) => !c.isExclusive))
 
-watch(
-  () => props.show,
-  (v) => {
-    if (v && props.user) {
-      load()
-    }
-  }
-)
-
 const load = async () => {
+  const userId = props.user?.id
+  const generation = ++loadGeneration
+  loadedUserId.value = null
+  groupConfigs.value = []
+  hiddenAllowedGroups.value = []
+  if (!props.show || !userId) {
+    loading.value = false
+    return
+  }
   loading.value = true
   try {
+    // List rows may omit permissions when the groups column is hidden.
+    const user = await adminAPI.users.getById(userId)
     const allGroups = await fetchPaginatedItems(
       (page, size) => adminAPI.groups.list(page, size), 1000, 1000
     )
+    if (generation !== loadGeneration || !props.show || props.user?.id !== userId) return
     // 只显示标准类型且活跃的分组
     groups.value = allGroups.filter((g) => g.subscription_type === 'standard' && g.status === 'active')
 
     // 初始化配置
-    const userAllowedGroups = props.user?.allowed_groups || []
-    const userGroupRates = props.user?.group_rates || {}
-    restrictPublicGroups.value = props.user?.restrict_public_groups ?? false
+    const userAllowedGroups = user.allowed_groups || []
+    const userGroupRates = user.group_rates || {}
+    restrictPublicGroups.value = user.restrict_public_groups ?? false
+    const visibleGroupIds = new Set(groups.value.map(g => g.id))
+    hiddenAllowedGroups.value = userAllowedGroups.filter(id => !visibleGroupIds.has(id))
 
     // 保存原始专属倍率，用于检测删除操作
     originalGroupRates.value = { ...userGroupRates }
@@ -192,12 +200,17 @@ const load = async () => {
       isSelected:
         g.is_exclusive || restrictPublicGroups.value ? userAllowedGroups.includes(g.id) : true,
     }))
+    loadedUserId.value = userId
   } catch (error) {
+    if (generation !== loadGeneration) return
     console.error('Failed to load groups:', error)
+    appStore.showError(t('admin.users.failedToLoadGroups'))
   } finally {
-    loading.value = false
+    if (generation === loadGeneration) loading.value = false
   }
 }
+
+watch(() => [props.show, props.user?.id], load, { immediate: true })
 
 // Rate inputs hide the number spinners (classes on the Nuxt UI input element)
 const noSpinner = '[appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none'
@@ -240,15 +253,15 @@ const updateCustomRate = (groupId: number, value: string) => {
 
 const handleSave = async () => {
   const targetUser = props.user
-  if (!targetUser) return
+  if (!targetUser || !props.show || loading.value || submitting.value || loadedUserId.value !== targetUser.id) return
   submitting.value = true
 
   try {
     // 构建 allowed_groups：专属分组中被勾选的，以及开启限制后被勾选的公开分组。
     // 未开启限制时不写入公开分组，保持该表"额外授予"的原有语义。
-    const allowedGroups = groupConfigs.value
+    const allowedGroups = [...hiddenAllowedGroups.value, ...groupConfigs.value
       .filter((c) => c.isSelected && (c.isExclusive || restrictPublicGroups.value))
-      .map((c) => c.groupId)
+      .map((c) => c.groupId)]
 
     // 构建 group_rates
     // - 有新专属倍率: 设置为该值
