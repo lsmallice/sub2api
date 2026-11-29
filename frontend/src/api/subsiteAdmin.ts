@@ -108,6 +108,23 @@ export interface VerifySubsiteDomainResponse {
   message?: string
 }
 
+export interface SubsiteDomainCNAMECheckResult {
+  domain: SubsiteDomain
+  matched: boolean
+  cname_target: string
+  resolved_cname: string
+  target_configured: boolean
+  message: string
+}
+
+export interface SubsiteDomainHTTPSCheckResult {
+  domain: SubsiteDomain
+  reachable: boolean
+  status_code: number
+  cert_status: SubsiteCertStatus
+  message: string
+}
+
 export interface SubsiteGroupConfig {
   group_id: number
   group_name: string
@@ -128,6 +145,16 @@ export interface UpdateSubsiteGroupRequest {
   description: string
   rate_multiplier: number
   sort_order?: number
+}
+
+export interface BatchSubsiteGroupItem extends UpdateSubsiteGroupRequest {
+  group_id: number
+}
+
+export interface BatchUpdateSubsiteGroupsResponse {
+  items: SubsiteGroupConfig[]
+  updated_count: number
+  max_markup_ratio?: number
 }
 
 export interface SubsiteAnnouncement {
@@ -372,6 +399,16 @@ export async function verifyDomainDNS(id: number): Promise<VerifySubsiteDomainRe
   return data
 }
 
+export async function checkDomainCNAME(id: number): Promise<SubsiteDomainCNAMECheckResult> {
+  const { data } = await apiClient.post<SubsiteDomainCNAMECheckResult>(`/subsite-admin/domains/${id}/check-cname`)
+  return data
+}
+
+export async function checkDomainHTTPS(id: number): Promise<SubsiteDomainHTTPSCheckResult> {
+  const { data } = await apiClient.post<SubsiteDomainHTTPSCheckResult>(`/subsite-admin/domains/${id}/check-https`)
+  return data
+}
+
 export async function deleteDomain(id: number): Promise<{ message: string }> {
   const { data } = await apiClient.delete<{ message: string }>(`/subsite-admin/domains/${id}`)
   return data
@@ -396,6 +433,19 @@ export async function updateGroup(
 ): Promise<SubsiteGroupConfig> {
   const { data } = await apiClient.put<SubsiteGroupConfig>(`/subsite-admin/groups/${groupId}`, payload)
   return data
+}
+
+export async function batchUpdateGroups(
+  items: BatchSubsiteGroupItem[],
+): Promise<BatchUpdateSubsiteGroupsResponse> {
+  const { data } = await apiClient.put<BatchUpdateSubsiteGroupsResponse>('/subsite-admin/groups/batch', {
+    items,
+  })
+  return {
+    items: Array.isArray(data?.items) ? data.items : [],
+    updated_count: Number(data?.updated_count ?? items.length),
+    max_markup_ratio: data?.max_markup_ratio,
+  }
 }
 
 export async function listAnnouncements(
@@ -634,9 +684,12 @@ export const subsiteAdminAPI = {
   listDomains,
   addDomain,
   verifyDomainDNS,
+  checkDomainCNAME,
+  checkDomainHTTPS,
   deleteDomain,
   listGroups,
   updateGroup,
+  batchUpdateGroups,
   listAnnouncements,
   createAnnouncement,
   updateAnnouncement,

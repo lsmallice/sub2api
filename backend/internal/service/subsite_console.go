@@ -19,6 +19,7 @@ import (
 
 const (
 	subsiteMaxRedeemBatchCount    = 100
+	subsiteMaxGroupBatchSize      = 500
 	subsiteTempPasswordLength     = 16
 	subsiteRedeemCodeAlphabet     = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 	subsiteTempUpperAlphabet      = "ABCDEFGHJKLMNPQRSTUVWXYZ"
@@ -258,6 +259,7 @@ func (s *SubsiteConsoleService) GetOwnerOverview(ctx context.Context, subsite *S
 		}
 	}
 
+	cnameTarget, _, _ := s.subsiteService.ResolveCnameTarget(ctx)
 	return &SubsiteOverviewResult{
 		Subsite:           subsite,
 		Wallet:            wallet,
@@ -265,7 +267,7 @@ func (s *SubsiteConsoleService) GetOwnerOverview(ctx context.Context, subsite *S
 		Summary:           summary,
 		DailyTrend:        trend,
 		PrimaryDomain:     primaryDomain,
-		CnameTarget:       s.subsiteService.CnameTarget(),
+		CnameTarget:       cnameTarget,
 		DomainsCount:      len(domains),
 		ActiveGroupsCount: activeGroupsCount,
 		OpenTicketsCount:  openTicketsCount,
@@ -317,6 +319,20 @@ func (s *SubsiteConsoleService) VerifyOwnerDomainDNS(ctx context.Context, subsit
 		return dom, false, "DNS record not matched yet; please confirm TXT record propagation and retry", nil
 	}
 	return nil, false, "", err
+}
+
+func (s *SubsiteConsoleService) CheckOwnerDomainCNAME(ctx context.Context, subsite *Subsite, domainID int64) (*SubsiteDomainCNAMECheckResult, error) {
+	if s == nil || s.subsiteService == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	return s.subsiteService.CheckDomainCNAME(ctx, subsite.ID, domainID)
+}
+
+func (s *SubsiteConsoleService) CheckOwnerDomainHTTPS(ctx context.Context, subsite *Subsite, domainID int64) (*SubsiteDomainHTTPSCheckResult, error) {
+	if s == nil || s.subsiteService == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	return s.subsiteService.CheckDomainHTTPS(ctx, subsite.ID, domainID)
 }
 
 // --- Owner Group Pricing ---
@@ -398,6 +414,26 @@ type SubsiteOwnerGroupUpdateInput struct {
 	SortOrder      int
 }
 
+type SubsiteOwnerGroupBatchUpdateItem struct {
+	GroupID        int64
+	Enabled        bool
+	DisplayName    string
+	Description    string
+	RateMultiplier float64
+	SortOrder      int
+}
+
+type SubsiteDistributableGroupBatchUpdateItem struct {
+	GroupID                  int64
+	SubsiteDistributable     bool
+	SubsiteMinRateMultiplier *float64
+}
+
+type subsiteBatchGroupRepository interface {
+	BatchUpsertGroupConfigs(ctx context.Context, cfgs []*SubsiteGroupConfig) error
+	BatchUpdateGroupSubsiteDistribution(ctx context.Context, items []SubsiteDistributableGroupBatchUpdateItem) error
+}
+
 func (s *SubsiteConsoleService) UpdateOwnerGroup(ctx context.Context, subsite *Subsite, groupID int64, input SubsiteOwnerGroupUpdateInput) (*SubsiteOwnerGroupView, error) {
 	repo := s.repo()
 	if repo == nil || subsite == nil {
@@ -424,7 +460,8 @@ func (s *SubsiteConsoleService) UpdateOwnerGroup(ctx context.Context, subsite *S
 		maxMarkup = 1.0
 	}
 	maxRate := floor * maxMarkup
-	if input.RateMultiplier < floor-1e-9 || input.RateMultiplier > maxRate+1e-9 || input.RateMultiplier <= 0 {
+	if math.IsNaN(input.RateMultiplier) || math.IsInf(input.RateMultiplier, 0) ||
+		input.RateMultiplier < floor-1e-9 || input.RateMultiplier > maxRate+1e-9 || input.RateMultiplier <= 0 {
 		return nil, ErrSubsiteRateOutOfBounds
 	}
 
@@ -463,6 +500,79 @@ func (s *SubsiteConsoleService) UpdateOwnerGroup(ctx context.Context, subsite *S
 		SortOrder:           cfg.SortOrder,
 		UpdatedAt:           &updatedAt,
 	}, nil
+}
+
+func (s *SubsiteConsoleService) BatchUpdateOwnerGroups(ctx context.Context, subsite *Subsite, items []SubsiteOwnerGroupBatchUpdateItem) error {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return ErrServiceUnavailable
+	}
+	if len(items) == 0 {
+		return infraerrors.BadRequest("EMPTY_BATCH", "items must not be empty")
+	}
+	if len(items) > subsiteMaxGroupBatchSize {
+		return infraerrors.BadRequest("BATCH_TOO_LARGE", fmt.Sprintf("items count exceeds maximum %d", subsiteMaxGroupBatchSize))
+	}
+
+	distGroups, err := repo.ListDistributableGroups(ctx)
+	if err != nil {
+		return err
+	}
+	distByID := make(map[int64]SubsiteDistributableGroup, len(distGroups))
+	for _, g := range distGroups {
+		distByID[g.ID] = g
+	}
+
+	maxMarkup := subsite.MaxMarkupRatio
+	if maxMarkup < 1.0 {
+		maxMarkup = 1.0
+	}
+
+	seen := make(map[int64]struct{}, len(items))
+	cfgs := make([]*SubsiteGroupConfig, 0, len(items))
+	for _, item := range items {
+		if item.GroupID <= 0 {
+			return ErrSubsiteGroupNotDistributable
+		}
+		if _, dup := seen[item.GroupID]; dup {
+			return infraerrors.BadRequest("DUPLICATE_GROUP_ID", fmt.Sprintf("duplicate group_id %d in batch", item.GroupID))
+		}
+		seen[item.GroupID] = struct{}{}
+
+		target, ok := distByID[item.GroupID]
+		if !ok {
+			return ErrSubsiteGroupNotDistributable
+		}
+		floor := ComputeSubsiteFloorRate(target.RateMultiplier, target.SubsiteMinRateMultiplier)
+		maxRate := floor * maxMarkup
+		if math.IsNaN(item.RateMultiplier) || math.IsInf(item.RateMultiplier, 0) ||
+			item.RateMultiplier < floor-1e-9 || item.RateMultiplier > maxRate+1e-9 || item.RateMultiplier <= 0 {
+			return ErrSubsiteRateOutOfBounds
+		}
+		cfgs = append(cfgs, &SubsiteGroupConfig{
+			SubsiteID:      subsite.ID,
+			GroupID:        item.GroupID,
+			Enabled:        item.Enabled,
+			DisplayName:    SanitizeSubsitePlainText(item.DisplayName, 120),
+			Description:    SanitizeSubsitePlainText(item.Description, 500),
+			RateMultiplier: item.RateMultiplier,
+			SortOrder:      item.SortOrder,
+		})
+	}
+
+	if batchRepo, ok := repo.(subsiteBatchGroupRepository); ok {
+		if err := batchRepo.BatchUpsertGroupConfigs(ctx, cfgs); err != nil {
+			return err
+		}
+	} else {
+		for _, cfg := range cfgs {
+			if err := repo.UpsertGroupConfig(ctx, cfg); err != nil {
+				return err
+			}
+		}
+	}
+	s.subsiteService.InvalidateCaches(ctx)
+	return nil
 }
 
 // --- Owner Announcements (strictly scoped to subsite_id) ---
@@ -1461,6 +1571,8 @@ func (s *SubsiteConsoleService) AdminActivateDomain(ctx context.Context, subsite
 	if dom.DNSVerifiedAt == nil {
 		return nil, infraerrors.BadRequest("SUBSITE_DOMAIN_DNS_NOT_VERIFIED", "domain DNS ownership must be verified before activation")
 	}
+	currentPrimary, pErr := repo.GetPrimaryActiveDomain(ctx, subsiteID)
+	needsPrimary := !dom.IsPrimary && (pErr != nil || currentPrimary == "")
 	now := time.Now().UTC()
 	nextCert := dom.CertStatus
 	if nextCert == "" || nextCert == SubsiteCertStatusPendingDNS || nextCert == SubsiteCertStatusError {
@@ -1469,7 +1581,7 @@ func (s *SubsiteConsoleService) AdminActivateDomain(ctx context.Context, subsite
 	if err := repo.UpdateDomainCertStatus(ctx, dom.ID, nextCert, "", now, SubsiteDomainStatusActive); err != nil {
 		return nil, err
 	}
-	if primary, pErr := repo.GetPrimaryActiveDomain(ctx, subsiteID); pErr != nil || primary == "" {
+	if needsPrimary {
 		_ = repo.SetPrimaryDomain(ctx, subsiteID, dom.ID)
 	}
 	s.subsiteService.InvalidateCaches(ctx)
@@ -1500,7 +1612,7 @@ func (s *SubsiteConsoleService) AdminUpdateDistributableGroup(ctx context.Contex
 	if repo == nil {
 		return nil, ErrServiceUnavailable
 	}
-	if minRateMultiplier != nil && *minRateMultiplier <= 0 {
+	if minRateMultiplier != nil && (math.IsNaN(*minRateMultiplier) || math.IsInf(*minRateMultiplier, 0) || *minRateMultiplier <= 0) {
 		return nil, infraerrors.BadRequest("INVALID_MIN_RATE", "subsite_min_rate_multiplier must be positive")
 	}
 	if err := repo.UpdateGroupSubsiteDistribution(ctx, groupID, distributable, minRateMultiplier); err != nil {
@@ -1517,6 +1629,60 @@ func (s *SubsiteConsoleService) AdminUpdateDistributableGroup(ctx context.Contex
 		}
 	}
 	return nil, ErrGroupNotFound
+}
+
+func (s *SubsiteConsoleService) AdminBatchUpdateDistributableGroups(ctx context.Context, items []SubsiteDistributableGroupBatchUpdateItem) ([]SubsiteDistributableGroup, error) {
+	repo := s.repo()
+	if repo == nil {
+		return nil, ErrServiceUnavailable
+	}
+	if len(items) == 0 {
+		return nil, infraerrors.BadRequest("EMPTY_BATCH", "items must not be empty")
+	}
+	if len(items) > subsiteMaxGroupBatchSize {
+		return nil, infraerrors.BadRequest("BATCH_TOO_LARGE", fmt.Sprintf("items count exceeds maximum %d", subsiteMaxGroupBatchSize))
+	}
+
+	all, err := repo.ListAllGroupsForSubsiteAdmin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	existsByID := make(map[int64]struct{}, len(all))
+	for _, g := range all {
+		existsByID[g.ID] = struct{}{}
+	}
+
+	seen := make(map[int64]struct{}, len(items))
+	for _, item := range items {
+		if item.GroupID <= 0 {
+			return nil, ErrGroupNotFound
+		}
+		if _, dup := seen[item.GroupID]; dup {
+			return nil, infraerrors.BadRequest("DUPLICATE_GROUP_ID", fmt.Sprintf("duplicate group_id %d in batch", item.GroupID))
+		}
+		seen[item.GroupID] = struct{}{}
+		if _, ok := existsByID[item.GroupID]; !ok {
+			return nil, ErrGroupNotFound
+		}
+		if item.SubsiteMinRateMultiplier != nil &&
+			(math.IsNaN(*item.SubsiteMinRateMultiplier) || math.IsInf(*item.SubsiteMinRateMultiplier, 0) || *item.SubsiteMinRateMultiplier <= 0) {
+			return nil, infraerrors.BadRequest("INVALID_MIN_RATE", "subsite_min_rate_multiplier must be positive")
+		}
+	}
+
+	if batchRepo, ok := repo.(subsiteBatchGroupRepository); ok {
+		if err := batchRepo.BatchUpdateGroupSubsiteDistribution(ctx, items); err != nil {
+			return nil, err
+		}
+	} else {
+		for _, item := range items {
+			if err := repo.UpdateGroupSubsiteDistribution(ctx, item.GroupID, item.SubsiteDistributable, item.SubsiteMinRateMultiplier); err != nil {
+				return nil, err
+			}
+		}
+	}
+	s.subsiteService.InvalidateCaches(ctx)
+	return repo.ListAllGroupsForSubsiteAdmin(ctx)
 }
 
 // --- Internal helpers ---

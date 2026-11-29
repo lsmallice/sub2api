@@ -48,8 +48,55 @@
 
       <!-- ==================== TAB 1: SUBSITES & DOMAINS ==================== -->
       <section v-show="activeTab === 'subsites'" class="space-y-5" data-testid="admin-panel-subsites">
+        <!-- CNAME Unset Warning -->
+        <UAlert
+          v-if="cnameConfigLoaded && !cnameConfig.cname_target"
+          color="warning"
+          variant="subtle"
+          icon="i-lucide-triangle-alert"
+          :title="t('admin.subsites.cnameConfig.unsetWarning')"
+          data-testid="admin-cname-unset-alert"
+        />
+
+        <!-- Configurable CNAME Target Bar -->
+        <div class="surface-card p-4" data-testid="admin-cname-config-card">
+          <form class="flex flex-col gap-3 sm:flex-row sm:items-center" @submit.prevent="handleSaveCnameConfig">
+            <div class="min-w-0 shrink-0 space-y-0.5 sm:w-56">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-sm font-semibold text-highlighted">{{ t('admin.subsites.cnameConfig.title') }}</span>
+                <UBadge
+                  :color="cnameConfig.cname_target ? 'success' : 'warning'"
+                  variant="subtle"
+                  size="xs"
+                  data-testid="admin-cname-status-badge"
+                >
+                  {{ cnameConfig.cname_target || t('subsiteAdmin.overview.noPrimaryDomain') }}
+                </UBadge>
+              </div>
+              <p v-if="cnameConfig.env_cname_target && !cnameConfig.db_cname_target" class="text-xs text-muted wrap-anywhere">
+                {{ t('admin.subsites.cnameConfig.envFallbackHint', { target: cnameConfig.env_cname_target }) }}
+              </p>
+            </div>
+            <UInput
+              v-model.trim="cnameTargetInput"
+              class="min-w-0 flex-1"
+              icon="i-lucide-link-2"
+              :placeholder="t('admin.subsites.cnameConfig.placeholder')"
+              data-testid="admin-cname-target-input"
+            />
+            <UButton
+              type="submit"
+              color="primary"
+              class="shrink-0 justify-center"
+              :loading="savingCnameConfig"
+              :label="t('admin.subsites.cnameConfig.save')"
+              data-testid="admin-cname-target-save"
+            />
+          </form>
+        </div>
+
         <!-- Summary KPI Strip -->
-        <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
           <div class="surface-card p-4 sm:p-5">
             <p class="text-xs font-medium uppercase text-muted">{{ t('admin.subsites.kpi.totalSubsites') }}</p>
             <p class="mt-1.5 text-2xl font-semibold tabular-nums text-highlighted">{{ subsitesTotal }}</p>
@@ -66,10 +113,22 @@
             <p class="text-xs font-medium uppercase text-muted">{{ t('admin.subsites.kpi.activeDomains') }}</p>
             <p class="mt-1.5 text-2xl font-semibold tabular-nums text-primary">{{ activeDomainsCount }}</p>
           </div>
+          <div
+            :class="[
+              'surface-card col-span-2 p-4 sm:col-span-1 sm:p-5',
+              awaitingDomainsCount > 0 ? 'ring-1 ring-inset ring-primary/35' : ''
+            ]"
+            data-testid="admin-kpi-awaiting-domains"
+          >
+            <p class="text-xs font-medium uppercase text-muted">{{ t('admin.subsites.kpi.awaitingDomains') }}</p>
+            <p :class="['mt-1.5 text-2xl font-semibold tabular-nums', awaitingDomainsCount > 0 ? 'text-primary' : 'text-highlighted']">
+              {{ awaitingDomainsCount }}
+            </p>
+          </div>
         </div>
 
         <div class="surface-card overflow-hidden">
-          <div class="flex flex-col gap-3 border-b border-default p-4 sm:flex-row sm:items-center">
+          <div class="flex flex-col gap-3 border-b border-default p-4 sm:flex-row sm:flex-wrap sm:items-center">
             <SearchInput
               v-model="subsitesQuery.search"
               class="min-w-0 flex-1"
@@ -86,6 +145,17 @@
               />
             </div>
             <UButton
+              v-if="awaitingDomainsCount > 0 || awaitingDomainsOnly"
+              size="sm"
+              :color="awaitingDomainsOnly ? 'primary' : 'neutral'"
+              :variant="awaitingDomainsOnly ? 'solid' : 'soft'"
+              icon="i-lucide-sparkles"
+              class="shrink-0 justify-center"
+              :label="t('admin.subsites.filters.awaitingDomainsOnly', { count: awaitingDomainsCount })"
+              data-testid="filter-awaiting-domains"
+              @click="toggleAwaitingDomainsFilter"
+            />
+            <UButton
               color="neutral"
               variant="outline"
               class="shrink-0 justify-center"
@@ -97,7 +167,7 @@
           <div class="max-md:p-3">
             <DataTable
               :columns="subsitesColumns"
-              :data="subsites"
+              :data="displayedSubsites"
               :loading="subsitesLoading"
               row-key="id"
             >
@@ -109,11 +179,11 @@
               </template>
 
               <template #cell-owner="{ row }">
-                <div class="min-w-0">
-                  <div class="text-default wrap-anywhere">
+                <div class="min-w-0 max-w-44">
+                  <div class="truncate text-default" :title="row.owner_email || t('admin.subsites.ownerUserFallback', { id: row.owner_user_id })">
                     {{ row.owner_email || t('admin.subsites.ownerUserFallback', { id: row.owner_user_id }) }}
                   </div>
-                  <div class="text-xs text-muted">{{ row.owner_username || '—' }} · #{{ row.owner_user_id }}</div>
+                  <div class="truncate text-xs text-muted">{{ row.owner_username || '—' }} · #{{ row.owner_user_id }}</div>
                 </div>
               </template>
 
@@ -125,17 +195,41 @@
 
               <template #cell-domains="{ row }">
                 <div v-if="!row.domains?.length" class="text-xs text-muted">—</div>
-                <div v-else class="max-w-60 space-y-1">
-                  <div v-for="dom in row.domains.slice(0, 2)" :key="dom.id" class="flex flex-wrap items-center gap-1.5 text-xs">
-                    <code class="font-mono text-highlighted">{{ dom.domain }}</code>
-                    <UBadge :color="subsiteDomainStatusColor(dom.status)" variant="subtle" size="xs">
-                      {{ t(`subsiteAdmin.domains.domainStatus.${dom.status}`) }}
-                    </UBadge>
-                    <UBadge :color="subsiteCertStatusColor(dom.cert_status)" variant="outline" size="xs">
-                      {{ t(`subsiteAdmin.domains.certStatus.${dom.cert_status}`) }}
-                    </UBadge>
+                <div v-else class="max-w-56 space-y-1.5">
+                  <div
+                    v-for="dom in sortedDomains(row.domains).slice(0, 3)"
+                    :key="dom.id"
+                    :class="[
+                      'flex flex-col items-start gap-1 text-xs',
+                      dom.status === 'dns_verified' ? 'rounded-md bg-primary/5 px-1.5 py-1 ring-1 ring-inset ring-primary/20' : ''
+                    ]"
+                  >
+                    <code class="max-w-full truncate font-mono text-highlighted" :title="dom.domain">{{ dom.domain }}</code>
+                    <div class="flex flex-wrap items-center gap-1">
+                      <UBadge :color="subsiteDomainStatusColor(dom.status)" variant="subtle" size="xs">
+                        {{ t(`subsiteAdmin.domains.domainStatus.${dom.status}`) }}
+                      </UBadge>
+                      <UBadge
+                        v-if="dom.status === 'active'"
+                        :color="subsiteCertStatusColor(dom.cert_status)"
+                        variant="outline"
+                        size="xs"
+                      >
+                        {{ t(`subsiteAdmin.domains.certStatus.${dom.cert_status}`) }}
+                      </UBadge>
+                      <UButton
+                        v-if="dom.status === 'dns_verified'"
+                        size="xs"
+                        color="success"
+                        variant="soft"
+                        :loading="domainBusyId === dom.id"
+                        :label="t('admin.subsites.actions.quickActivate')"
+                        :data-testid="`quick-activate-domain-${dom.id}`"
+                        @click="handleActivateDomain(row.id, dom)"
+                      />
+                    </div>
                   </div>
-                  <span v-if="row.domains.length > 2" class="text-[11px] text-muted">+{{ row.domains.length - 2 }}</span>
+                  <span v-if="row.domains.length > 3" class="text-[11px] text-muted">+{{ row.domains.length - 3 }}</span>
                 </div>
               </template>
 
@@ -245,6 +339,112 @@
         <UAlert color="primary" variant="subtle" icon="i-lucide-layers" :title="t('admin.subsites.groups.description')" />
 
         <div class="surface-card overflow-hidden">
+          <div
+            v-if="distributableGroups.length > 0"
+            class="flex flex-col gap-3 border-b border-default bg-elevated/40 px-4 py-3 lg:flex-row lg:items-center lg:justify-between"
+            data-testid="admin-groups-quick-setup"
+          >
+            <div class="flex flex-wrap items-center gap-2.5">
+              <span class="inline-flex items-center gap-1.5 text-xs font-semibold text-highlighted">
+                <UIcon name="i-lucide-sparkles" class="h-3.5 w-3.5 text-primary" />
+                {{ t('admin.subsites.groups.quickSetup.title') }}
+              </span>
+
+              <Select
+                v-model="adminQuickSetup.distribution"
+                :options="adminQuickDistributionOptions"
+                size="sm"
+                class="w-40"
+                :aria-label="t('admin.subsites.groups.quickSetup.distributionLabel')"
+                data-testid="admin-quick-distribution"
+              />
+
+              <Select
+                v-model="adminQuickSetup.floorMode"
+                :options="adminQuickFloorOptions"
+                size="sm"
+                class="w-48"
+                :aria-label="t('admin.subsites.groups.quickSetup.floorStrategyLabel')"
+                data-testid="admin-quick-floor-mode"
+              />
+
+              <UInput
+                v-if="adminQuickSetup.floorMode === 'percent'"
+                v-model="adminQuickSetup.percentInput"
+                type="number"
+                min="0"
+                step="1"
+                size="sm"
+                class="w-28"
+                :placeholder="t('admin.subsites.groups.quickSetup.percentPlaceholder')"
+                data-testid="admin-quick-floor-value"
+              >
+                <template #trailing>
+                  <span class="text-xs text-muted">%</span>
+                </template>
+              </UInput>
+
+              <UInput
+                v-else-if="adminQuickSetup.floorMode === 'fixed_delta'"
+                v-model="adminQuickSetup.deltaInput"
+                type="number"
+                min="0"
+                step="0.01"
+                size="sm"
+                class="w-28"
+                :placeholder="t('admin.subsites.groups.quickSetup.deltaPlaceholder')"
+                data-testid="admin-quick-floor-value"
+              >
+                <template #trailing>
+                  <span class="text-xs text-muted">+x</span>
+                </template>
+              </UInput>
+
+              <UInput
+                v-else-if="adminQuickSetup.floorMode === 'uniform'"
+                v-model="adminQuickSetup.uniformInput"
+                type="number"
+                min="0.01"
+                step="0.01"
+                size="sm"
+                class="w-28"
+                :placeholder="t('admin.subsites.groups.quickSetup.uniformPlaceholder')"
+                data-testid="admin-quick-floor-value"
+              >
+                <template #trailing>
+                  <span class="text-xs text-muted">x</span>
+                </template>
+              </UInput>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2">
+              <UButton
+                v-if="dirtyDistributableGroups.length > 0"
+                color="neutral"
+                variant="outline"
+                size="sm"
+                icon="i-lucide-save"
+                class="w-full sm:w-auto"
+                :loading="batchSavingGroups"
+                :disabled="savingGroupId !== null || batchSavingGroups"
+                :label="t('admin.subsites.groups.quickSetup.saveDirtyButton', { count: dirtyDistributableGroups.length })"
+                data-testid="admin-save-dirty-groups-btn"
+                @click="handleSaveDirtyDistributableGroups"
+              />
+              <UButton
+                color="primary"
+                size="sm"
+                icon="i-lucide-wand-sparkles"
+                class="w-full sm:w-auto"
+                :loading="batchSavingGroups"
+                :disabled="savingGroupId !== null || batchSavingGroups"
+                :label="t('admin.subsites.groups.quickSetup.applyButton', { count: distributableGroups.length })"
+                data-testid="admin-quick-apply-groups-btn"
+                @click="handleQuickApplyDistributableGroups"
+              />
+            </div>
+          </div>
+
           <div class="max-md:p-3">
             <DataTable
               :columns="distributableGroupColumns"
@@ -268,6 +468,7 @@
               <template #cell-subsite_distributable="{ row }">
                 <USwitch
                   :model-value="Boolean(groupDrafts[row.group_id]?.subsite_distributable)"
+                  :disabled="batchSavingGroups"
                   :data-testid="`group-distributable-${row.group_id}`"
                   @update:model-value="updateGroupDistributable(row.group_id, Boolean($event))"
                 />
@@ -281,6 +482,7 @@
                   step="0.01"
                   size="sm"
                   class="w-40"
+                  :disabled="batchSavingGroups"
                   :placeholder="t('admin.subsites.groups.floorPlaceholder')"
                   :data-testid="`group-floor-input-${row.group_id}`"
                   @update:model-value="updateGroupFloorInput(row.group_id, $event)"
@@ -299,7 +501,7 @@
                     :label="t('admin.subsites.groups.save')"
                     icon="check"
                     tone="primary"
-                    :disabled="savingGroupId === row.group_id"
+                    :disabled="savingGroupId === row.group_id || batchSavingGroups"
                     :data-testid="`save-distributable-group-${row.group_id}`"
                     @click="handleSaveDistributableGroup(row)"
                   >
@@ -623,11 +825,14 @@
           icon="i-lucide-globe"
           :title="t('admin.subsites.domainsDialog.empty')"
         />
-        <ul v-else class="record-divide rounded-xl border border-default">
+        <ul v-else class="record-divide rounded-xl border border-default overflow-hidden">
           <li
-            v-for="dom in domainsTarget.domains"
+            v-for="dom in sortedDomains(domainsTarget.domains)"
             :key="dom.id"
-            class="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between"
+            :class="[
+              'flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between',
+              dom.status === 'dns_verified' ? 'bg-primary/5' : ''
+            ]"
           >
             <div class="min-w-0 space-y-1">
               <div class="flex flex-wrap items-center gap-2">
@@ -635,26 +840,42 @@
                 <UBadge :color="subsiteDomainStatusColor(dom.status)" variant="subtle" size="xs">
                   {{ t(`subsiteAdmin.domains.domainStatus.${dom.status}`) }}
                 </UBadge>
-                <UBadge :color="subsiteCertStatusColor(dom.cert_status)" variant="outline" size="xs">
+                <UBadge
+                  v-if="dom.status === 'active'"
+                  :color="subsiteCertStatusColor(dom.cert_status)"
+                  variant="outline"
+                  size="xs"
+                >
                   {{ t(`subsiteAdmin.domains.certStatus.${dom.cert_status}`) }}
                 </UBadge>
+                <UBadge
+                  v-if="dom.status === 'dns_verified'"
+                  color="primary"
+                  variant="soft"
+                  size="xs"
+                >
+                  {{ t('admin.subsites.domainsDialog.awaitingHighlight') }}
+                </UBadge>
               </div>
-              <p class="text-xs text-muted">
+              <p class="text-xs text-muted wrap-anywhere">
                 {{ t('admin.subsites.domainsDialog.verifyToken') }}:
                 <code class="font-mono">{{ dom.verify_token }}</code>
               </p>
             </div>
             <div class="flex shrink-0 flex-wrap items-center gap-1.5">
               <UButton
-                v-if="dom.status !== 'active'"
+                v-if="dom.status === 'dns_verified' || dom.status === 'disabled'"
                 size="xs"
                 color="success"
-                variant="soft"
+                :variant="dom.status === 'dns_verified' ? 'solid' : 'soft'"
                 :loading="domainBusyId === dom.id"
                 :label="t('admin.subsites.actions.activateDomain')"
                 :data-testid="`admin-activate-domain-${dom.id}`"
                 @click="handleActivateDomain(domainsTarget.id, dom)"
               />
+              <span v-else-if="dom.status === 'pending'" class="text-xs text-muted">
+                {{ t('admin.subsites.domainsDialog.txtRequiredHint') }}
+              </span>
               <UButton
                 v-if="dom.status !== 'disabled'"
                 size="xs"
@@ -819,7 +1040,9 @@ import { useAppStore } from '@/stores'
 import {
   subsitesAPI,
   type AdminDistributableGroup,
+  type AdminSubsiteConfig,
   type AdminSubsiteItem,
+  type BatchDistributableGroupItem,
 } from '@/api/admin/subsites'
 import type {
   SubsiteAuditLogItem,
@@ -938,11 +1161,67 @@ const auditColumns = computed<Column[]>(() => [
   { key: 'detail', label: t('admin.subsites.audit.columns.detail') },
 ])
 
-// ==================== Tab 1: Subsites ====================
+// ==================== Tab 1: Subsites & Config ====================
+const cnameConfigLoaded = ref(false)
+const savingCnameConfig = ref(false)
+const cnameTargetInput = ref('')
+const cnameConfig = reactive<AdminSubsiteConfig>({
+  cname_target: '',
+  db_cname_target: '',
+  env_cname_target: '',
+  awaiting_domains_count: undefined,
+})
+
+async function loadSubsiteConfig() {
+  try {
+    const cfg = await subsitesAPI.getConfig()
+    cnameConfig.cname_target = cfg.cname_target || ''
+    cnameConfig.db_cname_target = cfg.db_cname_target || ''
+    cnameConfig.env_cname_target = cfg.env_cname_target || ''
+    cnameConfig.awaiting_domains_count =
+      typeof cfg.awaiting_domains_count === 'number' ? cfg.awaiting_domains_count : undefined
+    cnameTargetInput.value = cfg.db_cname_target || cfg.cname_target || ''
+    cnameConfigLoaded.value = true
+  } catch (error) {
+    cnameConfigLoaded.value = true
+    appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError')))
+  }
+}
+
+async function handleSaveCnameConfig() {
+  const raw = cnameTargetInput.value.trim()
+  if (raw) {
+    const normalized = normalizeAndValidateSubsiteDomain(raw)
+    if (!normalized) {
+      appStore.showError(t('admin.subsites.cnameConfig.invalidTarget'))
+      return
+    }
+    cnameTargetInput.value = normalized
+  }
+  savingCnameConfig.value = true
+  try {
+    const cfg = await subsitesAPI.updateConfig(cnameTargetInput.value.trim())
+    cnameConfig.cname_target = cfg.cname_target || ''
+    cnameConfig.db_cname_target = cfg.db_cname_target || ''
+    cnameConfig.env_cname_target = cfg.env_cname_target || ''
+    if (typeof cfg.awaiting_domains_count === 'number') {
+      cnameConfig.awaiting_domains_count = cfg.awaiting_domains_count
+    }
+    cnameTargetInput.value = cfg.db_cname_target || cfg.cname_target || ''
+    appStore.showSuccess(t('admin.subsites.cnameConfig.saveSuccess'))
+    await loadSubsites()
+  } catch (error) {
+    appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError')))
+  } finally {
+    savingCnameConfig.value = false
+  }
+}
+
 const subsites = ref<AdminSubsiteItem[]>([])
 const subsitesTotal = ref(0)
 const subsitesLoading = ref(false)
 const actionBusyId = ref<number | null>(null)
+const awaitingDomainsOnly = ref(false)
 const subsitesQuery = reactive({ page: 1, page_size: 20, search: '', status: '' })
 
 const activeSubsitesCount = computed(() => subsites.value.filter((s) => s.status === 'active').length)
@@ -950,6 +1229,34 @@ const pendingSubsitesCount = computed(() => subsites.value.filter((s) => s.statu
 const activeDomainsCount = computed(() =>
   subsites.value.reduce((sum, s) => sum + (s.domains || []).filter((d) => d.status === 'active').length, 0),
 )
+const awaitingDomainsCount = computed(() => {
+  if (typeof cnameConfig.awaiting_domains_count === 'number') {
+    return cnameConfig.awaiting_domains_count
+  }
+  return subsites.value.reduce(
+    (sum, s) =>
+      sum +
+      (typeof s.dns_verified_domains_count === 'number'
+        ? s.dns_verified_domains_count
+        : (s.domains || []).filter((d) => d.status === 'dns_verified').length),
+    0,
+  )
+})
+const displayedSubsites = computed(() => subsites.value)
+
+function toggleAwaitingDomainsFilter() {
+  awaitingDomainsOnly.value = !awaitingDomainsOnly.value
+  subsitesQuery.page = 1
+  void loadSubsites()
+}
+
+function sortedDomains(list: SubsiteDomain[] | undefined): SubsiteDomain[] {
+  if (!list?.length) return []
+  return [...list].sort((a, b) => {
+    const rank = (s: string) => (s === 'dns_verified' ? 0 : s === 'pending' ? 1 : s === 'active' ? 2 : 3)
+    return rank(a.status) - rank(b.status)
+  })
+}
 
 async function loadSubsites() {
   subsitesLoading.value = true
@@ -960,6 +1267,7 @@ async function loadSubsites() {
       page_size: subsitesQuery.page_size,
       ...(search ? { search } : {}),
       ...(subsitesQuery.status ? { status: subsitesQuery.status } : {}),
+      ...(awaitingDomainsOnly.value ? { awaiting_domains: true } : {}),
     })
     subsites.value = res.items || []
     subsitesTotal.value = res.total ?? subsites.value.length
@@ -1138,7 +1446,7 @@ async function handleActivateDomain(subsiteId: number, dom: SubsiteDomain) {
   try {
     await subsitesAPI.activateDomain(subsiteId, dom.id)
     appStore.showSuccess(t('admin.subsites.domainsDialog.activateSuccess'))
-    await loadSubsites()
+    await Promise.all([loadSubsites(), loadSubsiteConfig()])
   } catch (error) {
     appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError')))
   } finally {
@@ -1151,7 +1459,7 @@ async function handleDisableDomain(subsiteId: number, dom: SubsiteDomain) {
   try {
     await subsitesAPI.disableDomain(subsiteId, dom.id)
     appStore.showSuccess(t('admin.subsites.domainsDialog.disableSuccess'))
-    await loadSubsites()
+    await Promise.all([loadSubsites(), loadSubsiteConfig()])
   } catch (error) {
     appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError')))
   } finally {
@@ -1166,7 +1474,7 @@ async function confirmDeleteDomain() {
   try {
     await subsitesAPI.deleteDomain(target.subsiteId, target.domain.id)
     appStore.showSuccess(t('admin.subsites.domainsDialog.deleteSuccess'))
-    await loadSubsites()
+    await Promise.all([loadSubsites(), loadSubsiteConfig()])
   } catch (error) {
     appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError')))
   }
@@ -1249,23 +1557,68 @@ async function handleCloseSubsite() {
 }
 
 // ==================== Tab 2: Distributable Groups & Floor Rates ====================
+type AdminQuickDistributionMode = 'enable_all' | 'disable_all' | 'keep'
+type AdminQuickFloorMode = 'inherit' | 'percent' | 'fixed_delta' | 'uniform' | 'keep'
+
 const distributableGroups = ref<AdminDistributableGroup[]>([])
 const groupsLoading = ref(false)
 const groupsLoaded = ref(false)
 const savingGroupId = ref<number | null>(null)
+const batchSavingGroups = ref(false)
 const groupDrafts = reactive<Record<number, { subsite_distributable: boolean; floor_input: string }>>({})
+const adminQuickSetup = reactive({
+  distribution: 'enable_all' as AdminQuickDistributionMode,
+  floorMode: 'inherit' as AdminQuickFloorMode,
+  percentInput: '10',
+  deltaInput: '0.05',
+  uniformInput: '1',
+})
+
+const adminQuickDistributionOptions = computed(() => [
+  { value: 'enable_all', label: t('admin.subsites.groups.quickSetup.distributionEnableAll') },
+  { value: 'disable_all', label: t('admin.subsites.groups.quickSetup.distributionDisableAll') },
+  { value: 'keep', label: t('admin.subsites.groups.quickSetup.distributionKeep') },
+])
+
+const adminQuickFloorOptions = computed(() => [
+  { value: 'inherit', label: t('admin.subsites.groups.quickSetup.floorInherit') },
+  { value: 'percent', label: t('admin.subsites.groups.quickSetup.floorPercent') },
+  { value: 'fixed_delta', label: t('admin.subsites.groups.quickSetup.floorFixedDelta') },
+  { value: 'uniform', label: t('admin.subsites.groups.quickSetup.floorUniform') },
+  { value: 'keep', label: t('admin.subsites.groups.quickSetup.floorKeep') },
+])
+
+function roundSubsiteRate(value: number): number {
+  return Math.round(value * 10000) / 10000
+}
+
+function syncDistributableGroupDrafts(items: AdminDistributableGroup[]) {
+  for (const row of items) {
+    groupDrafts[row.group_id] = {
+      subsite_distributable: Boolean(row.subsite_distributable),
+      floor_input: row.subsite_min_rate_multiplier != null ? String(row.subsite_min_rate_multiplier) : '',
+    }
+  }
+  distributableGroups.value = items
+}
+
+const dirtyDistributableGroups = computed(() =>
+  distributableGroups.value.filter((row) => {
+    const draft = groupDrafts[row.group_id]
+    if (!draft) return false
+    if (Boolean(draft.subsite_distributable) !== Boolean(row.subsite_distributable)) {
+      return true
+    }
+    const savedFloor = row.subsite_min_rate_multiplier != null ? String(row.subsite_min_rate_multiplier) : ''
+    return String(draft.floor_input ?? '').trim() !== savedFloor
+  }),
+)
 
 async function loadDistributableGroups() {
   groupsLoading.value = true
   try {
     const items = await subsitesAPI.listDistributableGroups()
-    for (const row of items) {
-      groupDrafts[row.group_id] = {
-        subsite_distributable: Boolean(row.subsite_distributable),
-        floor_input: row.subsite_min_rate_multiplier != null ? String(row.subsite_min_rate_multiplier) : '',
-      }
-    }
-    distributableGroups.value = items
+    syncDistributableGroupDrafts(items)
     groupsLoaded.value = true
   } catch (error) {
     appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError')))
@@ -1275,12 +1628,14 @@ async function loadDistributableGroups() {
 }
 
 function updateGroupDistributable(groupId: number, enabled: boolean) {
+  if (batchSavingGroups.value) return
   const draft = groupDrafts[groupId]
   if (!draft) return
   draft.subsite_distributable = enabled
 }
 
 function updateGroupFloorInput(groupId: number, val: unknown) {
+  if (batchSavingGroups.value) return
   const draft = groupDrafts[groupId]
   if (!draft) return
   draft.floor_input = val == null ? '' : String(val)
@@ -1294,6 +1649,7 @@ function effectiveFloorPreview(row: AdminDistributableGroup): number {
 }
 
 async function handleSaveDistributableGroup(row: AdminDistributableGroup) {
+  if (batchSavingGroups.value) return
   const draft = groupDrafts[row.group_id]
   if (!draft) return
   const rawFloor = String(draft.floor_input ?? '').trim()
@@ -1322,6 +1678,137 @@ async function handleSaveDistributableGroup(row: AdminDistributableGroup) {
   } finally {
     savingGroupId.value = null
   }
+}
+
+async function submitBatchDistributableGroups(items: BatchDistributableGroupItem[]) {
+  if (!items.length) return
+  batchSavingGroups.value = true
+  try {
+    const res = await subsitesAPI.batchUpdateDistributableGroups(items)
+    if (res.items.length > 0) {
+      syncDistributableGroupDrafts(res.items)
+    } else {
+      await loadDistributableGroups()
+    }
+    appStore.showSuccess(t('admin.subsites.groups.quickSetup.batchSuccess', { count: res.updated_count || items.length }))
+  } catch (error) {
+    appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError')))
+  } finally {
+    batchSavingGroups.value = false
+  }
+}
+
+async function handleSaveDirtyDistributableGroups() {
+  const dirty = dirtyDistributableGroups.value
+  if (!dirty.length) return
+  const payload: BatchDistributableGroupItem[] = []
+  for (const row of dirty) {
+    const draft = groupDrafts[row.group_id]
+    if (!draft) continue
+    const rawFloor = String(draft.floor_input ?? '').trim()
+    let floorValue: number | null = null
+    if (rawFloor !== '') {
+      const parsed = Number(rawFloor)
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        appStore.showError(t('admin.subsites.groups.invalidFloor'))
+        return
+      }
+      floorValue = parsed
+    }
+    payload.push({
+      group_id: row.group_id,
+      subsite_distributable: Boolean(draft.subsite_distributable),
+      subsite_min_rate_multiplier: floorValue,
+    })
+  }
+  await submitBatchDistributableGroups(payload)
+}
+
+async function handleQuickApplyDistributableGroups() {
+  if (!distributableGroups.value.length) return
+  if (adminQuickSetup.distribution === 'keep' && adminQuickSetup.floorMode === 'keep') {
+    appStore.showError(t('admin.subsites.groups.quickSetup.nothingToApply'))
+    return
+  }
+
+  let percentValue = 0
+  let deltaValue = 0
+  let uniformValue = 0
+  if (adminQuickSetup.floorMode === 'percent') {
+    const raw = String(adminQuickSetup.percentInput ?? '').trim()
+    const parsed = Number(raw)
+    if (raw === '' || !Number.isFinite(parsed) || parsed < 0) {
+      appStore.showError(t('admin.subsites.groups.quickSetup.invalidPercent'))
+      return
+    }
+    percentValue = parsed
+  } else if (adminQuickSetup.floorMode === 'fixed_delta') {
+    const raw = String(adminQuickSetup.deltaInput ?? '').trim()
+    const parsed = Number(raw)
+    if (raw === '' || !Number.isFinite(parsed) || parsed < 0) {
+      appStore.showError(t('admin.subsites.groups.quickSetup.invalidDelta'))
+      return
+    }
+    deltaValue = parsed
+  } else if (adminQuickSetup.floorMode === 'uniform') {
+    const raw = String(adminQuickSetup.uniformInput ?? '').trim()
+    const parsed = Number(raw)
+    const roundedUniform = roundSubsiteRate(parsed)
+    if (raw === '' || !Number.isFinite(parsed) || !Number.isFinite(roundedUniform) || roundedUniform <= 0) {
+      appStore.showError(t('admin.subsites.groups.quickSetup.invalidUniform'))
+      return
+    }
+    uniformValue = roundedUniform
+  }
+
+  const payload: BatchDistributableGroupItem[] = []
+  for (const row of distributableGroups.value) {
+    const draft = groupDrafts[row.group_id]
+    const distributable =
+      adminQuickSetup.distribution === 'enable_all'
+        ? true
+        : adminQuickSetup.distribution === 'disable_all'
+          ? false
+          : Boolean(draft ? draft.subsite_distributable : row.subsite_distributable)
+
+    let floorValue: number | null = null
+    if (adminQuickSetup.floorMode === 'inherit') {
+      floorValue = null
+    } else if (adminQuickSetup.floorMode === 'percent') {
+      floorValue = roundSubsiteRate(row.rate_multiplier * (1 + percentValue / 100))
+      if (!Number.isFinite(floorValue) || floorValue <= 0) {
+        appStore.showError(t('admin.subsites.groups.invalidFloor'))
+        return
+      }
+    } else if (adminQuickSetup.floorMode === 'fixed_delta') {
+      floorValue = roundSubsiteRate(row.rate_multiplier + deltaValue)
+      if (!Number.isFinite(floorValue) || floorValue <= 0) {
+        appStore.showError(t('admin.subsites.groups.invalidFloor'))
+        return
+      }
+    } else if (adminQuickSetup.floorMode === 'uniform') {
+      floorValue = uniformValue
+    } else {
+      const rawFloor = String(draft?.floor_input ?? '').trim()
+      if (rawFloor !== '') {
+        const parsed = Number(rawFloor)
+        if (!Number.isFinite(parsed) || parsed <= 0) {
+          appStore.showError(t('admin.subsites.groups.invalidFloor'))
+          return
+        }
+        floorValue = parsed
+      } else {
+        floorValue = null
+      }
+    }
+
+    payload.push({
+      group_id: row.group_id,
+      subsite_distributable: distributable,
+      subsite_min_rate_multiplier: floorValue,
+    })
+  }
+  await submitBatchDistributableGroups(payload)
 }
 
 // ==================== Tab 3: Global Commission Ledger ====================
@@ -1432,7 +1919,7 @@ function handleAuditPageSizeChange(pageSize: number) {
 async function refreshActiveTab() {
   refreshing.value = true
   try {
-    if (activeTab.value === 'subsites') await loadSubsites()
+    if (activeTab.value === 'subsites') await Promise.all([loadSubsiteConfig(), loadSubsites()])
     else if (activeTab.value === 'groups') await loadDistributableGroups()
     else if (activeTab.value === 'ledger') await loadLedger()
     else if (activeTab.value === 'audit') await loadAuditLogs()
@@ -1448,6 +1935,6 @@ watch(activeTab, (tab) => {
 })
 
 onMounted(() => {
-  void loadSubsites()
+  void Promise.all([loadSubsiteConfig(), loadSubsites()])
 })
 </script>
