@@ -348,6 +348,7 @@ const adminNavItems = computed((): NavItem[] => {
         { path: '/admin/orders/plans', label: t('nav.paymentPlans') },
       ],
     },
+    { path: '/admin/deployments', label: t('deployment.title'), icon: 'i-lucide-git-pull-request' },
     { path: '/admin/usage', label: t('nav.usage'), icon: 'i-lucide-chart-column' },
     { path: '/admin/audit-logs', label: t('nav.auditLogs'), icon: 'i-lucide-scroll-text', hideInSimpleMode: true }
   ]

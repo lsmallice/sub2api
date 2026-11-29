@@ -1,4 +1,5 @@
 import adminAccessKeys from './adminAccessKeys'
+import { deploymentMessages } from '@/components/admin/operations/deploymentMessages'
 import { ipv6Messages } from '@/components/admin/proxy/ipv6Messages'
 import opsCenter from './opsCenter'
 import landing from './landing'
@@ -28,6 +29,7 @@ import { opsAutomationMessages } from '@/components/admin/operations/opsAutomati
 import { serverlessMessages } from '@/components/admin/operations/serverlessMessages'
 
 export default {
+ deployment: deploymentMessages.en,
  ipv6: ipv6Messages.en,
  serverless: serverlessMessages.en.serverless,
   opsAutomation: opsAutomationMessages.en.opsAutomation,

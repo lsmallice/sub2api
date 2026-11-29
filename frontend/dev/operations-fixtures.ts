@@ -5,6 +5,16 @@ import type { RegionalStatus } from '../src/api/admin/serverless'
 
 // Read-only, synthetic fixtures for the existing localhost-only preview. No upstream calls or writes.
 export function operationsPreviewRead(path: string, query: URLSearchParams, timestamp: string): unknown {
+  if (path === '/api/v1/admin/system/deployments') return {
+    configured: true, revision: 1, observed_at: timestamp, green_percent: 25, candidate: 'green', can_rollback: true, can_finalize: false, drift: false,
+    slots: {
+      blue: { name: 'demo-blue', version: '2.4.11', healthy: true, running: true, port: 18102, connections: 37, background: true, requests: 12480, errors: 2 },
+      green: { name: 'demo-green', version: '2.4.12', healthy: true, running: true, port: 18103, connections: 12, background: false, requests: 4160, errors: 0 },
+    },
+    job: { id: 'demo-release', action: 'rollout', status: 'paused', stage: 'observing', message: '灰度已暂停，保留当前流量比例', actor_id: 42, started_at: timestamp, updated_at: timestamp },
+    history: [{ id: 'demo-prepare', action: 'prepare', status: 'succeeded', stage: 'complete', message: '候选实例健康检查通过', actor_id: 42, started_at: timestamp, updated_at: timestamp }],
+  }
+  if (path === '/api/v1/admin/system/deployments/releases') return { releases: [{ tag: 'v2.4.12', published_at: timestamp, url: 'https://github.com/lsmallice/sub2api/releases/tag/v2.4.12' }] }
   const config: AccountOpsSettings = {
     config: { enabled: false, recipient: '', balance_low: true, weekly_quota: true, cooldown_minutes: 60, webhooks: [], groups: [], balance_thresholds: [], quota_thresholds: [] },
     smtp_configured: false, dropped_signals: 0, storage_failures: 0, encryption_key_configured: false,

@@ -893,6 +893,9 @@ func registerSystemRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAut
 		system.GET("/version", h.Admin.System.GetVersion)
 		system.GET("/check-updates", h.Admin.System.CheckUpdates)
 		system.GET("/rollback-versions", h.Admin.System.GetRollbackVersions)
+		system.GET("/deployments", h.Admin.System.DeploymentStatus)
+		system.GET("/deployments/releases", h.Admin.System.DeploymentReleases)
+		system.POST("/deployments/actions", h.Admin.System.DeploymentAction)
 		// 部署/回滚/重启是主机生命周期动作（会中断全部在途请求并更换二进制）：
 		// 此前没有任何 2FA 门控，属真实缺口；要求 step-up，机器凭据一律 403。
 		system.POST("/update", gin.HandlerFunc(stepUpAuth), h.Admin.System.PerformUpdate)

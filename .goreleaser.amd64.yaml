@@ -44,6 +44,9 @@ archives:
       - LICENSE*
       - README*
       - deploy/*
+      - src: backend/internal/web/dist/**
+        dst: web
+        strip_parent: false
       - src: backend/scripts/quality-renderer/*.mjs
         dst: renderer
         strip_parent: true
