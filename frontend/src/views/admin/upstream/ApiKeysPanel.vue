@@ -15,11 +15,14 @@
     <UAlert v-if="!channelId" color="neutral" variant="subtle" icon="i-lucide-info" :title="text('先在「渠道与凭据」里添加一个上游，再回来管理它的 API Key。', 'Add an upstream in Channels first, then manage its API keys here.')" />
     <UAlert v-if="error" color="error" variant="subtle" icon="i-lucide-circle-alert" :title="error" />
     <UAlert v-if="notice" color="success" variant="subtle" icon="i-lucide-check-circle-2" :title="notice" />
-    <UAlert v-if="revealed" color="warning" variant="subtle" icon="i-lucide-key-round" :title="text('已显示一个 Key，关闭后不会再显示', 'A key is revealed; it is hidden again when you close this')">
-      <div class="mt-1 flex flex-wrap items-center gap-2">
-        <code class="wrap-anywhere rounded bg-elevated px-2 py-1 text-xs">{{ revealed }}</code>
-        <UButton size="xs" color="neutral" variant="outline" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="text('收起', 'Hide')" @click="revealed = ''" />
-      </div>
+    <UAlert v-if="revealed" color="warning" variant="subtle" icon="i-lucide-key-round" :title="text('API Key 明文', 'Revealed API key')">
+      <template #description>
+        <div class="mt-1 flex flex-wrap items-center gap-2">
+          <code class="min-w-0 max-w-full select-all wrap-anywhere rounded bg-elevated px-2 py-1 text-xs">{{ revealed }}</code>
+          <UButton icon="i-lucide-copy" size="xs" color="neutral" variant="outline" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="text('复制 Key', 'Copy key')" @click="copyRevealed" />
+          <UButton icon="i-lucide-eye-off" size="xs" color="neutral" variant="outline" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="text('收起', 'Hide')" @click="revealed = ''" />
+        </div>
+      </template>
     </UAlert>
 
     <div class="card overflow-x-auto">
@@ -175,12 +178,13 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref, watch } from 'vue'
+import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
 import PageToolbar from '@/components/layout/PageToolbar.vue'
 import { isStepUpBlocked, isStepUpCancelled, stepUpBlockReason, useStepUp } from '@/composables/useStepUp'
+import { useClipboard } from '@/composables/useClipboard'
 import {
   createUpstreamAPIKey,
   deleteUpstreamAPIKey,
@@ -197,6 +201,7 @@ import {
 const { locale } = useI18n()
 const text = (zh: string, en: string) => (locale.value.startsWith('zh') ? zh : en)
 const stepUp = useStepUp()
+const { copyToClipboard } = useClipboard()
 
 const channels = ref<UpstreamChannel[]>([])
 const channelId = ref<number | null>(null)
@@ -213,6 +218,7 @@ const loading = ref(false)
 const error = ref('')
 const notice = ref('')
 const revealed = ref('')
+let revealGeneration = 0
 
 const dialogOpen = ref(false)
 const editingKey = ref<UpstreamAPIKey | null>(null)
@@ -414,13 +420,22 @@ async function save() {
 
 async function reveal(key: UpstreamAPIKey) {
   if (!channelId.value) return
+  const generation = ++revealGeneration
+  revealed.value = ''
+  const requestedChannelId = channelId.value
   try {
-    const result = await withStepUp(() => revealUpstreamAPIKey(channelId.value!, key.id))
+    const result = await withStepUp(() => revealUpstreamAPIKey(requestedChannelId, key.id))
     if (!result) return
+    if (generation !== revealGeneration || requestedChannelId !== channelId.value) return
     revealed.value = result.key
   } catch (err) {
+    if (generation !== revealGeneration || requestedChannelId !== channelId.value) return
     error.value = reason(err, text('读取明文 Key 失败', 'Failed to reveal the key'))
   }
+}
+
+function copyRevealed() {
+  if (revealed.value) void copyToClipboard(revealed.value, text('Key 已复制', 'Key copied'))
 }
 
 function askDelete(key: UpstreamAPIKey) {
@@ -447,6 +462,8 @@ async function confirmDelete() {
 
 let searchTimer: ReturnType<typeof setTimeout> | undefined
 watch(channelId, () => {
+  revealGeneration++
+  revealed.value = ''
   page.value = 1
   void loadGroups()
   void load(1)
@@ -467,5 +484,10 @@ onMounted(async () => {
   await loadChannels()
   await loadGroups()
   await load(1)
+})
+onBeforeUnmount(() => {
+  revealGeneration++
+  revealed.value = ''
+  clearTimeout(searchTimer)
 })
 </script>
