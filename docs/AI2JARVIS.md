@@ -1,8 +1,24 @@
 # AI2Jarvis Distribution
 
-This branch adapts Kedaya v2.4.4 for AI2Jarvis. Upstream copyright notices and the
+This branch adapts Kedaya v2.4.9 for AI2Jarvis. Upstream copyright notices and the
 LGPL license are retained. The original source snapshot is preserved on
 `kedaya-v2.4.3`; development takes place on `codex/ai2jarvis-main`.
+
+## 2.4.9 Integration
+
+The release tag `v2.4.9` resolves to
+`6cbdcf6677aec5410df3b4505c4fa619a0649a65`. The distribution version is
+`2.4.9-ai2jarvis.1`. Retain full access for administrator roles, legacy payment
+envelopes and payment-history sources, site branding, same-origin documentation,
+the Infinite Canvas menu toggle, and the serving-canary request-audit override.
+
+Migrations 352-355 replace the usage delete trigger with a statement-level
+trigger, concurrently drop redundant traffic indexes and add settlement/rollup
+indexes. Rehearse and apply these separately before starting a candidate in
+`validate` mode. Keep concurrency-slot cleanup disabled, preserve existing
+HTTP/2 windows and performance settings, and transfer maintenance/financial
+workers only after draining the previous serving instance. Do not roll back
+business data or payments when reverting an application build.
 
 ## 2.4.4 Integration
 
