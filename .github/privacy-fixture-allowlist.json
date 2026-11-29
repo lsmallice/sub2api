@@ -109,7 +109,7 @@
     },
     {
       "path": "backend/internal/service/vertex_service_account_test.go",
-      "sha256": "d1d02f5d0cf490e08f8495438cd03b1b683a02c3337f573b35f7eabaf6e403cc",
+      "sha256": "9142ea5c3caf4f53221ad5c3f5f29796cd90165f693af1cf79669f6b70b0a9a3",
       "reason": "Audited incomplete PEM text for service-account validation assertions."
     },
     {

@@ -97,6 +97,20 @@ jobs:
           printf 'release_tag=%s\n' "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           echo "Resolved $RELEASE_TAG to $commit_sha"
 
+  privacy-check:
+    needs: [resolve_release_ref]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.resolve_release_ref.outputs.commit_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python tools/check_sensitive.py --all --metadata HEAD
+      - run: python -B -m unittest discover -s tools -p test_check_sensitive.py
+
   # Update VERSION file with tag version
   update-version:
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag') }}
@@ -185,7 +199,7 @@ jobs:
 
   release:
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag') }}
-    needs: [resolve_release_ref, update-version, build-frontend]
+    needs: [resolve_release_ref, privacy-check, update-version, build-frontend]
     permissions:
       # GoReleaser creates the GitHub release and publishes GHCR images.
       contents: write
