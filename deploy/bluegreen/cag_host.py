@@ -53,6 +53,8 @@ class CAGHost:
         self.config = config
         self.root = Path(config['state_dir'])
         self.root.mkdir(parents=True, exist_ok=True)
+        self.docker_config = self.root / 'docker-config'
+        self.docker_config.mkdir(mode=0o700, exist_ok=True)
         self.log = self.root / 'operations.private.log'
         self.release_cache = None
         self.release_lock = threading.Lock()
@@ -63,7 +65,8 @@ class CAGHost:
     def cmd(self, args, timeout=60, output=False, stdin=None):
         with self.log.open('ab') as log:
             result = subprocess.run(args, stdin=stdin, stdout=subprocess.PIPE if output else log,
-                                    stderr=log, timeout=timeout, check=True)
+                                    stderr=log, timeout=timeout, check=True,
+                                    env={**os.environ, 'DOCKER_CONFIG': str(self.docker_config)})
         return result.stdout.decode() if output else None
 
     def inspect(self, name):
