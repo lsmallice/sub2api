@@ -146,8 +146,19 @@ class ControllerTests(unittest.TestCase):
             with self.assertRaises(Rejected): self.c.submit(self.request(action, slot='blue', percent=100))
 
     def test_pause_stops_progression(self):
+        entered, release = threading.Event(), threading.Event()
+        original = self.host.route
+        def route(state, green):
+            entered.set()
+            release.wait(5)
+            return original(state, green)
+        self.host.route = route
         self.c.submit(self.request('rollout', slot='blue', percent=5, observe_seconds=30))
-        self.c.submit(self.request('pause'))
+        self.assertTrue(entered.wait(5))
+        try:
+            self.c.submit(self.request('pause'))
+        finally:
+            release.set()
         self.c.worker.join(5)
         self.assertFalse(self.c.worker.is_alive())
         self.assertEqual(self.c.status()['job']['status'], 'paused')
