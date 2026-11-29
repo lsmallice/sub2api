@@ -319,8 +319,12 @@ class CAGHost:
         source = state['slots'][source_slot]
         if state['slots'][candidate]['background']: raise Rejected('空闲槽位仍运行后台任务，请先完成上次交接')
         event('image', '正在准备固定版本镜像')
+        base = 'smallice/deployment-runtime-base:' + source['image_id'].split(':', 1)[1]
+        self.cmd(['docker', 'tag', source['image_id'], base])
+        if self.inspect(base)['Id'] != source['image_id']:
+            raise Rejected('运行时基础镜像不匹配')
         dockerfile = package / 'Dockerfile'
-        dockerfile.write_text('FROM ' + source['image_id'] + '\nUSER root\nCOPY sub2api /app/sub2api\nUSER 1000:1000\nENTRYPOINT ["/app/sub2api"]\nCMD []\n')
+        dockerfile.write_text('FROM ' + base + '\nUSER root\nCOPY sub2api /app/sub2api\nUSER 1000:1000\nENTRYPOINT ["/app/sub2api"]\nCMD []\n')
         image = 'smallice/sub2api:managed-' + tag.lstrip('v') + '-' + uuid.uuid4().hex[:8]
         self.cmd(['docker', 'build', '-t', image, str(package)], timeout=600)
         image_id = self.inspect(image)['Id']
