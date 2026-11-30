@@ -1420,6 +1420,9 @@ func normalizeProxyURL(raw string) (string, *url.URL, error) {
 		hostname = strings.ToLower(hostname)
 		if port != "" {
 			parsed.Host = net.JoinHostPort(hostname, port)
+		} else if strings.Contains(hostname, ":") {
+			// IPv6 literals still need brackets when there is no port.
+			parsed.Host = "[" + hostname + "]"
 		} else {
 			parsed.Host = hostname
 		}

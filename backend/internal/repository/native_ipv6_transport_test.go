@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -13,8 +14,63 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/nativeipv6"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyutil"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
+
+func TestNormalizeProxyURLPreservesIPv6Brackets(t *testing.T) {
+	for _, tc := range []struct{ raw, want, host, port string }{
+		{"ipv6://[2001:db8:feed:300::1]", "ipv6://[2001:db8:feed:300::1]", "2001:db8:feed:300::1", ""},
+		{"ipv6://[2001:DB8:FEED:300::ABCD]", "ipv6://[2001:db8:feed:300::abcd]", "2001:db8:feed:300::abcd", ""},
+		{"http://[2001:db8::1]:80", "http://[2001:db8::1]", "2001:db8::1", ""},
+		{"https://[2001:db8::1]:443", "https://[2001:db8::1]", "2001:db8::1", ""},
+		{"http://[2001:db8::1]:8080", "http://[2001:db8::1]:8080", "2001:db8::1", "8080"},
+		{"socks5://[2001:db8::1]:1080", "socks5h://[2001:db8::1]:1080", "2001:db8::1", "1080"},
+		{"http://PROXY.local:80/path?query=1", "http://proxy.local", "proxy.local", ""},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			key, parsed, err := normalizeProxyURL(tc.raw)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, key)
+			require.Equal(t, tc.host, parsed.Hostname())
+			require.Equal(t, tc.port, parsed.Port())
+			reparsed, err := url.Parse(key)
+			require.NoError(t, err)
+			require.Equal(t, parsed.Host, reparsed.Host)
+			if parsed.Scheme == nativeipv6.Scheme {
+				_, err = nativeipv6.ParseSource(parsed)
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestNativeIPv6UpstreamClientsKeepSourceAndFailClosed(t *testing.T) {
+	for _, fingerprint := range []bool{false, true} {
+		name := "standard"
+		if fingerprint {
+			name = "tls-fingerprint"
+		}
+		t.Run(name, func(t *testing.T) {
+			s := NewHTTPUpstream(nil).(*httpUpstreamService)
+			proxy := (&service.Proxy{Protocol: nativeipv6.Scheme, Host: "2001:db8:feed:301::123"}).URL()
+			var entry *upstreamClientEntry
+			var err error
+			if fingerprint {
+				entry, err = s.getClientEntryWithTLS(proxy, 1, 1, &tlsfingerprint.Profile{Name: "test"}, service.HTTPUpstreamProfileDefault, false, false)
+			} else {
+				entry, err = s.getClientEntry(proxy, 1, 1, service.HTTPUpstreamProfileDefault, false, false, "")
+			}
+			require.NoError(t, err)
+			t.Cleanup(entry.client.CloseIdleConnections)
+			require.Equal(t, proxy, entry.proxyKey)
+			// An unbound source must fail locally instead of silently using direct egress.
+			_, err = entry.client.Get("https://127.0.0.1:1/")
+			require.ErrorContains(t, err, "Ipv6 source is not ready")
+		})
+	}
+}
 
 func TestNativeIPv6ReqClientCannotFallback(t *testing.T) {
 	c, err := getSharedReqClient(reqClientOptions{ProxyURL: "ipv6://[2001:db8:feed:300::1]", Impersonate: true, Timeout: time.Second})
@@ -59,4 +115,35 @@ func TestNativeIPv6LinuxEgress(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, reqRes.String(), "ip="+lease.Address+"\n")
 	require.True(t, strings.Contains(string(body), "http="))
+}
+
+// Use an already bound, unassigned fixture address without altering host addresses.
+func TestNativeIPv6BoundSourceUpstreamEgress(t *testing.T) {
+	source := os.Getenv("IPV6_TEST_SOURCE")
+	if source == "" {
+		t.Skip("bound, unassigned Linux Ipv6 fixture not configured")
+	}
+	nativeipv6.SetReady(source, true)
+	t.Cleanup(func() { nativeipv6.SetReady(source, false) })
+	proxy := (&service.Proxy{Protocol: nativeipv6.Scheme, Host: source}).URL()
+	for _, fingerprint := range []bool{false, true} {
+		up := NewHTTPUpstream(nil).(*httpUpstreamService)
+		var entry *upstreamClientEntry
+		var err error
+		if fingerprint {
+			entry, err = up.getClientEntryWithTLS(proxy, 1, 1, &tlsfingerprint.Profile{Name: "test"}, service.HTTPUpstreamProfileDefault, false, false)
+		} else {
+			entry, err = up.getClientEntry(proxy, 1, 1, service.HTTPUpstreamProfileDefault, false, false, "")
+		}
+		require.NoError(t, err)
+		t.Cleanup(entry.client.CloseIdleConnections)
+		entry.client.Timeout = 15 * time.Second
+		res, err := entry.client.Get("https://cloudflare.com/cdn-cgi/trace")
+		require.NoError(t, err)
+		body, err := io.ReadAll(io.LimitReader(res.Body, 8192))
+		res.Body.Close()
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, res.StatusCode)
+		require.Contains(t, string(body), "ip="+source+"\n")
+	}
 }
