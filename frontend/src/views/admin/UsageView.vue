@@ -823,12 +823,13 @@ const exportToExcel = async (format: 'xlsx' | 'csv' = 'xlsx') => {
 
 // Column visibility
 const ALWAYS_VISIBLE = ['user', 'created_at']
-const DEFAULT_HIDDEN_COLUMNS = ['reasoning_effort', 'request_id', 'upstream_request_id', 'user_agent']
+const DEFAULT_HIDDEN_COLUMNS = ['reasoning_effort', 'request_id', 'response_msg_id', 'upstream_request_id', 'user_agent']
 const HIDDEN_COLUMNS_KEY = 'usage-hidden-columns'
 const HIDDEN_COLUMNS_VERSION_KEY = 'usage-hidden-columns-version'
 // 隐藏列版本链：每级只把当级新增列加入隐藏集，不重置用户已显式打开的列。
 const HIDDEN_COLUMNS_PREV_VERSION = 'request-id-hidden-by-default'
-const HIDDEN_COLUMNS_CURRENT_VERSION = 'upstream-request-id-hidden-by-default'
+const HIDDEN_COLUMNS_UPSTREAM_VERSION = 'upstream-request-id-hidden-by-default'
+const HIDDEN_COLUMNS_CURRENT_VERSION = 'message-id-hidden-by-default'
 
 const observerHiddenColumns = new Set(['endpoint', 'request_id', 'response_msg_id', 'upstream_request_id', 'user_agent', 'ip_address'])
 const allColumns = computed(() => [
@@ -946,10 +947,13 @@ const loadSavedColumns = () => {
       })
       const savedVersion = localStorage.getItem(HIDDEN_COLUMNS_VERSION_KEY)
       if (savedVersion !== HIDDEN_COLUMNS_CURRENT_VERSION) {
-        if (savedVersion !== HIDDEN_COLUMNS_PREV_VERSION) {
-          hiddenColumns.add('request_id')
+        if (savedVersion !== HIDDEN_COLUMNS_UPSTREAM_VERSION) {
+          if (savedVersion !== HIDDEN_COLUMNS_PREV_VERSION) {
+            hiddenColumns.add('request_id')
+          }
+          hiddenColumns.add('upstream_request_id')
         }
-        hiddenColumns.add('upstream_request_id')
+        hiddenColumns.add('response_msg_id')
         localStorage.setItem(HIDDEN_COLUMNS_KEY, JSON.stringify([...hiddenColumns]))
         localStorage.setItem(HIDDEN_COLUMNS_VERSION_KEY, HIDDEN_COLUMNS_CURRENT_VERSION)
       }

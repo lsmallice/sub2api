@@ -610,7 +610,7 @@ describe('admin UsageView request ID column visibility', () => {
     vi.useRealTimers()
   })
 
-  it('keeps request ID hidden by default and allows enabling it from column settings', async () => {
+  it.each(['request_id', 'response_msg_id'])('keeps %s hidden by default and allows enabling it from column settings', async (key) => {
     const wrapper = mount(UsageView, {
       global: {
         stubs: {
@@ -638,17 +638,17 @@ describe('admin UsageView request ID column visibility', () => {
 
     const usageTable = wrapper.findComponent(UsageTableStub)
     expect(usageTable.props('columns')).not.toEqual(
-      expect.arrayContaining([expect.objectContaining({ key: 'request_id' })]),
+      expect.arrayContaining([expect.objectContaining({ key })]),
     )
 
-    await wrapper.get('[data-testid="usage-column-toggle-request_id"]').trigger('click')
+    await wrapper.get(`[data-testid="usage-column-toggle-${key}"]`).trigger('click')
 
     expect(usageTable.props('columns')).toEqual(
-      expect.arrayContaining([expect.objectContaining({ key: 'request_id', label: 'Request ID' })]),
+      expect.arrayContaining([expect.objectContaining({ key })]),
     )
     expect(localStorage.setItem).toHaveBeenCalledWith(
       'usage-hidden-columns-version',
-      'upstream-request-id-hidden-by-default',
+      'message-id-hidden-by-default',
     )
   })
 

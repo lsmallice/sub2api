@@ -1,6 +1,6 @@
 <template>
   <div class="relative">
-    <UPopover v-model:open="isOpen" :content="{ align: 'start' }" :ui="{ content: 'z-50' }">
+    <component :is="wideScreen ? UPopover : UModal" v-model:open="isOpen" v-bind="overlayProps">
       <UButton
         color="neutral"
         variant="outline"
@@ -18,72 +18,93 @@
       </UButton>
 
       <template #content>
-        <div class="flex max-w-[calc(100vw-1rem)] flex-col sm:flex-row sm:items-stretch sm:divide-x sm:divide-default" data-test="date-range-panel">
-          <!-- Quick presets -->
-          <div class="grid grid-cols-2 gap-0.5 p-1.5 sm:flex sm:flex-col sm:justify-center sm:gap-0 sm:p-0">
+        <div class="flex max-h-[inherit] min-h-0 max-w-[calc(100vw-1rem)] flex-col overflow-hidden" data-test="date-range-panel">
+          <div v-if="!wideScreen" class="flex shrink-0 items-center justify-between border-b border-default py-1 pl-4 pr-1">
+            <span class="text-sm font-semibold text-highlighted">{{ t('dates.selectDateRange') }}</span>
             <UButton
-              v-for="preset in presets"
-              :key="preset.value"
+              icon="i-lucide-x"
               color="neutral"
               variant="ghost"
-              data-test="date-range-preset"
-              :aria-pressed="isPresetActive(preset) ? 'true' : 'false'"
-              :class="['justify-center [@media(pointer:coarse)]:min-h-11 sm:justify-start sm:rounded-none sm:px-4', isPresetActive(preset) ? 'bg-elevated text-highlighted' : 'text-muted hover:bg-elevated/50']"
-              :label="t(preset.labelKey)"
-              truncate
-              @click="selectPreset(preset)"
+              class="size-11 justify-center"
+              :aria-label="t('common.close')"
+              @click="isOpen = false"
             />
           </div>
+          <div
+            class="min-h-0 overflow-y-auto overscroll-contain"
+            :class="wideScreen ? 'flex items-stretch divide-x divide-default' : 'flex flex-col'"
+            data-test="date-range-scroll"
+          >
+            <!-- Quick presets -->
+            <div :class="wideScreen ? 'flex shrink-0 flex-col justify-center' : 'grid shrink-0 grid-cols-2 gap-0.5 p-1.5'">
+              <UButton
+                v-for="preset in presets"
+                :key="preset.value"
+                color="neutral"
+                variant="ghost"
+                class="[@media(pointer:coarse)]:min-h-11"
+                data-test="date-range-preset"
+                :aria-pressed="isPresetActive(preset) ? 'true' : 'false'"
+                :class="[wideScreen ? 'justify-start rounded-none px-4' : 'min-h-11 justify-center', isPresetActive(preset) ? 'bg-elevated text-highlighted' : 'text-muted hover:bg-elevated/50']"
+                :label="t(preset.labelKey)"
+                truncate
+                @click="selectPreset(preset)"
+              />
+            </div>
 
-          <div class="flex min-w-0 flex-col">
-            <UCalendar
-              v-model="calendarRange"
-              v-model:placeholder="calendarPlaceholder"
-              range
-              class="p-2"
-              :number-of-months="monthsShown"
-              :max-value="calendarMax"
-            />
+            <div class="flex min-w-0 shrink-0 flex-col">
+              <UCalendar
+                v-model="calendarRange"
+                v-model:placeholder="calendarPlaceholder"
+                range
+                class="self-center p-2"
+                :number-of-months="monthsShown"
+                :max-value="calendarMax"
+              />
 
-            <!-- Exact range (with seconds when includeTime) -->
-            <div :class="['flex gap-2 px-3 pb-3', includeTime ? 'flex-col' : 'items-end']">
-              <UFormField :label="t('dates.startDate')" class="min-w-0 flex-1">
-                <UInput
-                  :type="includeTime ? 'datetime-local' : 'date'"
-                  :step="includeTime ? 1 : undefined"
-                  :aria-label="t('dates.startDate')"
-                  :model-value="localStartDate"
-                  :max="localEndDate || maximumDate"
-                  class="w-full"
-                  @update:model-value="setStart"
-                />
-              </UFormField>
-              <UFormField :label="t('dates.endDate')" class="min-w-0 flex-1">
-                <UInput
-                  :type="includeTime ? 'datetime-local' : 'date'"
-                  :step="includeTime ? 1 : undefined"
-                  :aria-label="t('dates.endDate')"
-                  :model-value="localEndDate"
-                  :min="localStartDate"
-                  :max="maximumDate"
-                  class="w-full"
-                  @update:model-value="setEnd"
-                />
-              </UFormField>
-              <div :class="includeTime ? 'flex justify-end' : 'shrink-0'">
-                <UButton
-                  color="primary"
-                  :label="t('dates.apply')"
-                  :disabled="!validRange"
-                  data-test="date-range-apply"
-                  @click="apply"
-                />
+              <!-- Exact range (with seconds when includeTime) -->
+              <div :class="['flex gap-2 px-3 pb-3', includeTime || !wideScreen ? 'flex-col' : 'items-end']">
+                <UFormField :label="t('dates.startDate')" class="min-w-0 flex-1">
+                  <UInput
+                    :type="includeTime ? 'datetime-local' : 'date'"
+                    :step="includeTime ? 1 : undefined"
+                    :aria-label="t('dates.startDate')"
+                    :model-value="localStartDate"
+                    :max="localEndDate || maximumDate"
+                    class="w-full"
+                    :ui="{ base: 'min-w-0' }"
+                    @update:model-value="setStart"
+                  />
+                </UFormField>
+                <UFormField :label="t('dates.endDate')" class="min-w-0 flex-1">
+                  <UInput
+                    :type="includeTime ? 'datetime-local' : 'date'"
+                    :step="includeTime ? 1 : undefined"
+                    :aria-label="t('dates.endDate')"
+                    :model-value="localEndDate"
+                    :min="localStartDate"
+                    :max="maximumDate"
+                    class="w-full"
+                    :ui="{ base: 'min-w-0' }"
+                    @update:model-value="setEnd"
+                  />
+                </UFormField>
               </div>
             </div>
           </div>
+          <div class="flex shrink-0 justify-end border-t border-default bg-default p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]" data-test="date-range-footer">
+            <UButton
+              color="primary"
+              :label="t('dates.apply')"
+              :disabled="!validRange"
+              :class="!wideScreen ? 'min-h-11 w-full justify-center' : ''"
+              data-test="date-range-apply"
+              @click="apply"
+            />
+          </div>
         </div>
       </template>
-    </UPopover>
+    </component>
   </div>
 </template>
 <script setup lang="ts">
@@ -91,6 +112,8 @@ import { ref, shallowRef, computed, watch, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useMediaQuery } from '@vueuse/core'
 import { CalendarDate, getLocalTimeZone, today as calendarToday } from '@internationalized/date'
+import UPopover from '@nuxt/ui/components/Popover.vue'
+import UModal from '@nuxt/ui/components/Modal.vue'
 
 interface DatePreset {
   labelKey: string
@@ -276,8 +299,38 @@ function sameDay(a: string, b: string) {
 }
 
 const calendarMax = computed(() => toCalendarDate(tomorrow.value))
-const wideScreen = useMediaQuery('(min-width: 640px)')
+const wideScreen = useMediaQuery('(min-width: 768px) and (min-height: 500px)')
 const monthsShown = computed(() => (wideScreen.value ? 2 : 1))
+const mobileViewportStyle = shallowRef<Record<string, string>>({})
+
+// Mobile keyboards shrink the visual viewport without necessarily changing 100dvh.
+watch([isOpen, wideScreen], ([open, wide], _, onCleanup) => {
+  if (!open || wide || !window.visualViewport) return
+  const viewport = window.visualViewport
+  const update = () => {
+    mobileViewportStyle.value = {
+      top: `${viewport.offsetTop + viewport.height / 2}px`,
+      maxHeight: `${Math.max(0, viewport.height - 16)}px`,
+    }
+  }
+  update()
+  viewport.addEventListener('resize', update)
+  viewport.addEventListener('scroll', update)
+  onCleanup(() => {
+    viewport.removeEventListener('resize', update)
+    viewport.removeEventListener('scroll', update)
+  })
+})
+const overlayProps = computed(() => wideScreen.value
+  ? {
+      content: { align: 'start' as const },
+      ui: { content: 'z-50 flex max-h-[min(calc(100dvh-1rem),var(--reka-popover-content-available-height))] flex-col overflow-hidden' },
+    }
+  : {
+      title: t('dates.selectDateRange'),
+      content: { style: mobileViewportStyle.value },
+      ui: { content: 'w-[calc(100vw-1rem)] max-w-sm max-h-[calc(100dvh-1rem)] overflow-hidden' },
+    })
 // shallowRef keeps the CalendarDate class type (ref would unwrap it); dates are replaced, never mutated.
 const calendarPlaceholder = shallowRef<CalendarDate>(calendarToday(getLocalTimeZone()))
 

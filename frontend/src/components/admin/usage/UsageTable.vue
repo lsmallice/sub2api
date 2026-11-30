@@ -11,20 +11,20 @@
         @sort="(key, order) => $emit('sort', key, order)"
       >
         <template #cell-user="{ row }">
-          <div class="text-sm">
+          <div class="usage-user-cell space-y-0.5 text-sm">
             <button
               v-if="displayUser(row)?.email && !observer"
-              class="font-medium text-primary-600 underline decoration-dashed underline-offset-2 transition-colors [@media(hover:hover)]:hover:text-primary-700 dark:text-primary-400 dark:[@media(hover:hover)]:hover:text-primary-300"
+              class="block max-w-full truncate text-left font-medium text-primary-600 underline decoration-dashed underline-offset-2 transition-colors [@media(hover:hover)]:hover:text-primary-700 dark:text-primary-400 dark:[@media(hover:hover)]:hover:text-primary-300"
               @click="$emit('userClick', row.user_id, displayUser(row)?.email)"
-              :title="t('admin.usage.clickToViewBalance')"
+              :title="`${displayUser(row)?.email} · ${t('admin.usage.clickToViewBalance')}`"
             >
               {{ displayUser(row)?.email }}
             </button>
-            <span v-else class="font-medium text-highlighted">{{ displayUser(row)?.email || '-' }}</span>
+            <span v-else class="block truncate font-medium text-highlighted" :title="displayUser(row)?.email">{{ displayUser(row)?.email || '-' }}</span>
             <span v-if="displayUser(row)?.deleted_at" class="ml-1 inline-flex items-center rounded-sm px-1 py-px text-[10px] font-medium leading-tight bg-rose-100 text-rose-600 ring-1 ring-inset ring-rose-200 dark:bg-rose-500/20 dark:text-rose-400 dark:ring-rose-500/30">
               {{ t('admin.usage.userDeletedBadge') }}
             </span>
-            <span class="ml-1 tabular-nums text-muted">#{{ row.user_id }}</span>
+            <span class="block tabular-nums text-muted">#{{ row.user_id }}</span>
           </div>
         </template>
 
@@ -99,13 +99,13 @@
 
         <template #cell-endpoint="{ row }">
           <div class="max-w-[320px] space-y-1 text-xs">
-            <div class="wrap-anywhere text-toned">
-              <span class="font-medium text-muted">{{ t('usage.inbound') }}:</span>
-              <span class="ml-1">{{ row.inbound_endpoint?.trim() || '-' }}</span>
+            <div class="flex items-start gap-1 text-toned">
+              <span class="shrink-0 whitespace-nowrap font-medium text-muted">{{ t('usage.inbound') }}:</span>
+              <span class="min-w-0 wrap-anywhere">{{ row.inbound_endpoint?.trim() || '-' }}</span>
             </div>
-            <div v-if="showUpstreamEndpoint" class="wrap-anywhere text-toned">
-              <span class="font-medium text-muted">{{ t('usage.upstream') }}:</span>
-              <span class="ml-1">{{ row.upstream_endpoint?.trim() || '-' }}</span>
+            <div v-if="showUpstreamEndpoint" class="flex items-start gap-1 text-toned">
+              <span class="shrink-0 whitespace-nowrap font-medium text-muted">{{ t('usage.upstream') }}:</span>
+              <span class="min-w-0 wrap-anywhere">{{ row.upstream_endpoint?.trim() || '-' }}</span>
             </div>
           </div>
         </template>
@@ -345,13 +345,13 @@
         </template>
 
         <template #cell-user_agent="{ row }">
-          <span v-if="row.user_agent" class="text-sm text-muted block max-w-[320px] truncate" :title="row.user_agent">{{ formatUserAgent(row.user_agent) }}</span>
+          <span v-if="row.user_agent" class="usage-metadata-cell block truncate text-sm text-muted" :title="row.user_agent">{{ formatUserAgent(row.user_agent) }}</span>
           <span v-else class="text-sm text-dimmed">-</span>
         </template>
 
         <template #cell-ip_address="{ row }">
           <div v-if="row.ip_address">
-            <span class="text-sm font-mono tabular-nums text-muted">{{ row.ip_address }}</span>
+            <span class="usage-metadata-cell block truncate text-sm font-mono tabular-nums text-muted" :title="row.ip_address">{{ row.ip_address }}</span>
           </div>
           <span v-else class="text-sm text-dimmed">-</span>
         </template>
@@ -735,9 +735,25 @@ const showAccountBilling = props.showAccountBilling
 const showUpstreamEndpoint = props.showUpstreamEndpoint
 
 const wrappingColumns = new Set(['user', 'api_key', 'account', 'model', 'endpoint', 'group'])
+const columnWidths: Record<string, string> = {
+  user: 'min-w-[208px] w-[208px]',
+  api_key: 'min-w-[144px]',
+  account: 'min-w-[144px]',
+  model: 'min-w-[160px]',
+  endpoint: 'min-w-[192px]',
+  group: 'min-w-[144px]',
+  stream: 'min-w-[72px]',
+  billing_mode: 'min-w-[88px]',
+  tokens: 'min-w-[144px]',
+  cost: 'min-w-[160px]',
+  latency: 'min-w-[152px]',
+  created_at: 'min-w-[144px]',
+  user_agent: 'w-[208px] max-w-[208px]',
+  ip_address: 'w-[208px] max-w-[208px]',
+}
 const layoutColumns = computed(() => props.columns.map(column => ({
   ...column,
-  class: [column.class, wrappingColumns.has(column.key) ? 'usage-text-column' : '', column.key === 'created_at' ? 'usage-date-column' : ''].filter(Boolean).join(' '),
+  class: [columnWidths[column.key], column.class, wrappingColumns.has(column.key) ? 'usage-text-column' : '', column.key === 'created_at' ? 'usage-date-column' : ''].filter(Boolean).join(' '),
 })))
 
 const hasReasoningEffortMapping = (row: AdminUsageLog): boolean => {
@@ -946,14 +962,21 @@ const hideTokenTooltip = () => {
 }
 
 .usage-table :deep(td.usage-text-column) {
-  min-width: 5rem;
-  max-width: 14rem;
+  max-width: 20rem;
   white-space: normal;
   overflow-wrap: anywhere;
 }
 
+.usage-table :deep(th) {
+  white-space: nowrap;
+}
+
+.usage-user-cell,
+.usage-metadata-cell {
+  max-width: 12rem;
+}
+
 .usage-table :deep(td.usage-date-column) {
-  min-width: 6.5rem;
   white-space: normal;
 }
 

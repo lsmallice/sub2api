@@ -1,11 +1,11 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { ref } from 'vue'
 
 import DateRangePicker from '../DateRangePicker.vue'
 import { bodyFindAll, bodyGet } from './overlay-helpers'
 
-// The range panel is a Nuxt UI popover teleported to <body>.
+// Both the desktop popover and mobile dialog teleport to <body>.
 // after-hooks run last-registered-first: unmount the wrappers, then clear what is left in <body>.
 afterEach(() => {
   document.body.innerHTML = ''
@@ -32,7 +32,8 @@ const messages: Record<string, string> = {
   'dates.startDate': 'Start Date',
   'dates.endDate': 'End Date',
   'dates.apply': 'Apply',
-  'dates.selectDateRange': 'Select date range'
+  'dates.selectDateRange': 'Select date range',
+  'common.close': 'Close'
 }
 
 vi.mock('vue-i18n', () => ({
@@ -128,8 +129,20 @@ describe('DateRangePicker', () => {
   })
 })
 
-describe('DateRangePicker second precision', () => {
-  afterEach(() => vi.useRealTimers())
+describe.each(['desktop', 'mobile'])('DateRangePicker second precision (%s)', (layout) => {
+  beforeEach(() => {
+    const matchMedia = window.matchMedia.bind(window)
+    vi.spyOn(window, 'matchMedia').mockImplementation(query => {
+      const result = matchMedia(query)
+      return query === '(min-width: 768px) and (min-height: 500px)'
+        ? { ...result, matches: layout === 'desktop' }
+        : result
+    })
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
 
   const mountSeconds = () => mount(DateRangePicker, {
     attachTo: document.body,
@@ -181,6 +194,21 @@ describe('DateRangePicker second precision', () => {
     expect(wrapper.emitted('change')?.[0]).toEqual([{
       startDate: '2026-10-02T15:20:37', endDate: '2026-10-03T15:20:37', preset: 'last24Hours',
     }])
+    wrapper.unmount()
+  })
+
+  it('closes without applying a pending selection on Escape', async () => {
+    const wrapper = mountSeconds()
+    await openPicker(wrapper)
+    if (layout === 'mobile') {
+      expect(bodyGet('[role="dialog"]').attributes('aria-labelledby')).toBeTruthy()
+      expect(bodyGet('button[aria-label="Close"]').exists()).toBe(true)
+    }
+    await presetButton('Last 7 Days')!.trigger('click')
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await flushPromises()
+    expect(wrapper.get('[data-test="date-range-trigger"]').attributes('aria-expanded')).toBe('false')
+    expect(wrapper.emitted('change')).toBeUndefined()
     wrapper.unmount()
   })
 })
