@@ -374,6 +374,9 @@ export default {
       failedToCopy: 'Failed to copy codes',
       types: {
         balance: 'Balance',
+        payment_balance: 'Balance (Online Payment)',
+        affiliate_balance: 'Balance (Referral)',
+        crypto_revoke: 'Crypto Deposit Reversal',
         concurrency: 'Concurrency',
         subscription: 'Subscription',
         invitation: 'Invitation',

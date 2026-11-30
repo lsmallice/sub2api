@@ -115,7 +115,7 @@
 
           <template #cell-value="{ value, row }">
             <span class="font-medium tabular-nums text-highlighted">
-              <template v-if="row.type === 'balance'">${{ value.toFixed(2) }}</template>
+              <template v-if="isBalanceType(row.type)">${{ value.toFixed(2) }}</template>
               <template v-else-if="row.type === 'subscription'">
                 {{ row.validity_days || 30 }} {{ t('admin.redeem.days') }}
                 <span v-if="row.group" class="ml-1 text-xs font-normal text-muted">({{ row.group.name }})</span>
@@ -466,6 +466,7 @@ const appStore = useAppStore()
 const stepUp = useStepUp()
 const { copyToClipboard: clipboardCopy } = useClipboard()
 const browserTimeZone = getBrowserTimeZone()
+const isBalanceType = (type: string) => ['balance', 'payment_balance', 'admin_balance', 'affiliate_balance', 'crypto_revoke'].includes(type)
 
 // 卡密的生成/改值/作废/删除/导出都会产出或带走可兑价值，后端要求 step-up 2FA。
 // 统一封装：命中 403 STEP_UP_REQUIRED 时弹 TOTP 并在验证后自动重试一次；

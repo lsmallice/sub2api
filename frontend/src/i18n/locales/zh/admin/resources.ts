@@ -313,6 +313,9 @@ export default {
       },
       types: {
         balance: '余额',
+        payment_balance: '余额（在线充值）',
+        affiliate_balance: '余额（返佣）',
+        crypto_revoke: '链上充值撤回',
         concurrency: '并发数',
         subscription: '订阅',
         invitation: '邀请码',
