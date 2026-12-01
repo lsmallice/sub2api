@@ -118,6 +118,8 @@ type APIKeyMutation struct {
 	key_hash                        *string
 	key_prefix                      *string
 	name                            *string
+	team_id                         *int64
+	addteam_id                      *int64
 	status                          *string
 	last_used_at                    *time.Time
 	key_rotated_at                  *time.Time
@@ -648,6 +650,76 @@ func (m *APIKeyMutation) GroupIDCleared() bool {
 func (m *APIKeyMutation) ResetGroupID() {
 	m.group = nil
 	delete(m.clearedFields, apikey.FieldGroupID)
+}
+
+// SetTeamID sets the "team_id" field.
+func (m *APIKeyMutation) SetTeamID(i int64) {
+	m.team_id = &i
+	m.addteam_id = nil
+}
+
+// TeamID returns the value of the "team_id" field in the mutation.
+func (m *APIKeyMutation) TeamID() (r int64, exists bool) {
+	v := m.team_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldTeamID returns the old "team_id" field's value of the APIKey entity.
+// If the APIKey object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *APIKeyMutation) OldTeamID(ctx context.Context) (v *int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldTeamID is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldTeamID requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldTeamID: %w", err)
+	}
+	return oldValue.TeamID, nil
+}
+
+// AddTeamID adds i to the "team_id" field.
+func (m *APIKeyMutation) AddTeamID(i int64) {
+	if m.addteam_id != nil {
+		*m.addteam_id += i
+	} else {
+		m.addteam_id = &i
+	}
+}
+
+// AddedTeamID returns the value that was added to the "team_id" field in this mutation.
+func (m *APIKeyMutation) AddedTeamID() (r int64, exists bool) {
+	v := m.addteam_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ClearTeamID clears the value of the "team_id" field.
+func (m *APIKeyMutation) ClearTeamID() {
+	m.team_id = nil
+	m.addteam_id = nil
+	m.clearedFields[apikey.FieldTeamID] = struct{}{}
+}
+
+// TeamIDCleared returns if the "team_id" field was cleared in this mutation.
+func (m *APIKeyMutation) TeamIDCleared() bool {
+	_, ok := m.clearedFields[apikey.FieldTeamID]
+	return ok
+}
+
+// ResetTeamID resets all changes to the "team_id" field.
+func (m *APIKeyMutation) ResetTeamID() {
+	m.team_id = nil
+	m.addteam_id = nil
+	delete(m.clearedFields, apikey.FieldTeamID)
 }
 
 // SetStatus sets the "status" field.
@@ -1864,7 +1936,7 @@ func (m *APIKeyMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *APIKeyMutation) Fields() []string {
-	fields := make([]string, 0, 30)
+	fields := make([]string, 0, 31)
 	if m.created_at != nil {
 		fields = append(fields, apikey.FieldCreatedAt)
 	}
@@ -1891,6 +1963,9 @@ func (m *APIKeyMutation) Fields() []string {
 	}
 	if m.group != nil {
 		fields = append(fields, apikey.FieldGroupID)
+	}
+	if m.team_id != nil {
+		fields = append(fields, apikey.FieldTeamID)
 	}
 	if m.status != nil {
 		fields = append(fields, apikey.FieldStatus)
@@ -1981,6 +2056,8 @@ func (m *APIKeyMutation) Field(name string) (ent.Value, bool) {
 		return m.Name()
 	case apikey.FieldGroupID:
 		return m.GroupID()
+	case apikey.FieldTeamID:
+		return m.TeamID()
 	case apikey.FieldStatus:
 		return m.Status()
 	case apikey.FieldLastUsedAt:
@@ -2050,6 +2127,8 @@ func (m *APIKeyMutation) OldField(ctx context.Context, name string) (ent.Value, 
 		return m.OldName(ctx)
 	case apikey.FieldGroupID:
 		return m.OldGroupID(ctx)
+	case apikey.FieldTeamID:
+		return m.OldTeamID(ctx)
 	case apikey.FieldStatus:
 		return m.OldStatus(ctx)
 	case apikey.FieldLastUsedAt:
@@ -2163,6 +2242,13 @@ func (m *APIKeyMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetGroupID(v)
+		return nil
+	case apikey.FieldTeamID:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetTeamID(v)
 		return nil
 	case apikey.FieldStatus:
 		v, ok := value.(string)
@@ -2319,6 +2405,9 @@ func (m *APIKeyMutation) SetField(name string, value ent.Value) error {
 // this mutation.
 func (m *APIKeyMutation) AddedFields() []string {
 	var fields []string
+	if m.addteam_id != nil {
+		fields = append(fields, apikey.FieldTeamID)
+	}
 	if m.addquota != nil {
 		fields = append(fields, apikey.FieldQuota)
 	}
@@ -2354,6 +2443,8 @@ func (m *APIKeyMutation) AddedFields() []string {
 // was not set, or was not defined in the schema.
 func (m *APIKeyMutation) AddedField(name string) (ent.Value, bool) {
 	switch name {
+	case apikey.FieldTeamID:
+		return m.AddedTeamID()
 	case apikey.FieldQuota:
 		return m.AddedQuota()
 	case apikey.FieldQuotaUsed:
@@ -2381,6 +2472,13 @@ func (m *APIKeyMutation) AddedField(name string) (ent.Value, bool) {
 // type.
 func (m *APIKeyMutation) AddField(name string, value ent.Value) error {
 	switch name {
+	case apikey.FieldTeamID:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddTeamID(v)
+		return nil
 	case apikey.FieldQuota:
 		v, ok := value.(float64)
 		if !ok {
@@ -2467,6 +2565,9 @@ func (m *APIKeyMutation) ClearedFields() []string {
 	if m.FieldCleared(apikey.FieldGroupID) {
 		fields = append(fields, apikey.FieldGroupID)
 	}
+	if m.FieldCleared(apikey.FieldTeamID) {
+		fields = append(fields, apikey.FieldTeamID)
+	}
 	if m.FieldCleared(apikey.FieldLastUsedAt) {
 		fields = append(fields, apikey.FieldLastUsedAt)
 	}
@@ -2519,6 +2620,9 @@ func (m *APIKeyMutation) ClearField(name string) error {
 		return nil
 	case apikey.FieldGroupID:
 		m.ClearGroupID()
+		return nil
+	case apikey.FieldTeamID:
+		m.ClearTeamID()
 		return nil
 	case apikey.FieldLastUsedAt:
 		m.ClearLastUsedAt()
@@ -2578,6 +2682,9 @@ func (m *APIKeyMutation) ResetField(name string) error {
 		return nil
 	case apikey.FieldGroupID:
 		m.ResetGroupID()
+		return nil
+	case apikey.FieldTeamID:
+		m.ResetTeamID()
 		return nil
 	case apikey.FieldStatus:
 		m.ResetStatus()
@@ -23226,6 +23333,7 @@ type GroupMutation struct {
 	cross_protocol_conversion_enabled       *bool
 	return_requested_model                  *bool
 	save_response_msg_id                    *bool
+	redact_upstream_errors                  *bool
 	allow_live                              *bool
 	force_openai_fast                       *bool
 	free_openai_fast                        *bool
@@ -26532,6 +26640,42 @@ func (m *GroupMutation) ResetSaveResponseMsgID() {
 	m.save_response_msg_id = nil
 }
 
+// SetRedactUpstreamErrors sets the "redact_upstream_errors" field.
+func (m *GroupMutation) SetRedactUpstreamErrors(b bool) {
+	m.redact_upstream_errors = &b
+}
+
+// RedactUpstreamErrors returns the value of the "redact_upstream_errors" field in the mutation.
+func (m *GroupMutation) RedactUpstreamErrors() (r bool, exists bool) {
+	v := m.redact_upstream_errors
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldRedactUpstreamErrors returns the old "redact_upstream_errors" field's value of the Group entity.
+// If the Group object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *GroupMutation) OldRedactUpstreamErrors(ctx context.Context) (v bool, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldRedactUpstreamErrors is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldRedactUpstreamErrors requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldRedactUpstreamErrors: %w", err)
+	}
+	return oldValue.RedactUpstreamErrors, nil
+}
+
+// ResetRedactUpstreamErrors resets all changes to the "redact_upstream_errors" field.
+func (m *GroupMutation) ResetRedactUpstreamErrors() {
+	m.redact_upstream_errors = nil
+}
+
 // SetAllowLive sets the "allow_live" field.
 func (m *GroupMutation) SetAllowLive(b bool) {
 	m.allow_live = &b
@@ -27787,7 +27931,7 @@ func (m *GroupMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *GroupMutation) Fields() []string {
-	fields := make([]string, 0, 81)
+	fields := make([]string, 0, 82)
 	if m.created_at != nil {
 		fields = append(fields, group.FieldCreatedAt)
 	}
@@ -27970,6 +28114,9 @@ func (m *GroupMutation) Fields() []string {
 	}
 	if m.save_response_msg_id != nil {
 		fields = append(fields, group.FieldSaveResponseMsgID)
+	}
+	if m.redact_upstream_errors != nil {
+		fields = append(fields, group.FieldRedactUpstreamErrors)
 	}
 	if m.allow_live != nil {
 		fields = append(fields, group.FieldAllowLive)
@@ -28161,6 +28308,8 @@ func (m *GroupMutation) Field(name string) (ent.Value, bool) {
 		return m.ReturnRequestedModel()
 	case group.FieldSaveResponseMsgID:
 		return m.SaveResponseMsgID()
+	case group.FieldRedactUpstreamErrors:
+		return m.RedactUpstreamErrors()
 	case group.FieldAllowLive:
 		return m.AllowLive()
 	case group.FieldForceOpenaiFast:
@@ -28332,6 +28481,8 @@ func (m *GroupMutation) OldField(ctx context.Context, name string) (ent.Value, e
 		return m.OldReturnRequestedModel(ctx)
 	case group.FieldSaveResponseMsgID:
 		return m.OldSaveResponseMsgID(ctx)
+	case group.FieldRedactUpstreamErrors:
+		return m.OldRedactUpstreamErrors(ctx)
 	case group.FieldAllowLive:
 		return m.OldAllowLive(ctx)
 	case group.FieldForceOpenaiFast:
@@ -28807,6 +28958,13 @@ func (m *GroupMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetSaveResponseMsgID(v)
+		return nil
+	case group.FieldRedactUpstreamErrors:
+		v, ok := value.(bool)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetRedactUpstreamErrors(v)
 		return nil
 	case group.FieldAllowLive:
 		v, ok := value.(bool)
@@ -29773,6 +29931,9 @@ func (m *GroupMutation) ResetField(name string) error {
 		return nil
 	case group.FieldSaveResponseMsgID:
 		m.ResetSaveResponseMsgID()
+		return nil
+	case group.FieldRedactUpstreamErrors:
+		m.ResetRedactUpstreamErrors()
 		return nil
 	case group.FieldAllowLive:
 		m.ResetAllowLive()
@@ -32480,6 +32641,12 @@ func (m PaymentOrderMutation) Tx() (*Tx, error) {
 	tx := &Tx{config: m.config}
 	tx.init()
 	return tx, nil
+}
+
+// SetID sets the value of the id field. Note that this
+// operation is only accepted on creation of PaymentOrder entities.
+func (m *PaymentOrderMutation) SetID(id int64) {
+	m.id = &id
 }
 
 // ID returns the ID value in the mutation. Note that the ID is only available

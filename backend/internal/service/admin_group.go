@@ -28,23 +28,54 @@ func (s *adminServiceImpl) ValidateSimpleModeGroupOperation(operation AdminGroup
 }
 
 func (s *adminServiceImpl) ListGroups(ctx context.Context, page, pageSize int, platform, status, search string, isExclusive *bool, sortBy, sortOrder string) ([]Group, int64, error) {
+	return s.ListGroupsWithFilters(ctx, page, pageSize, GroupListFilters{
+		Platform:    platform,
+		Status:      status,
+		Search:      search,
+		IsExclusive: isExclusive,
+	}, sortBy, sortOrder)
+}
+
+func (s *adminServiceImpl) ListGroupsWithFilters(ctx context.Context, page, pageSize int, filters GroupListFilters, sortBy, sortOrder string) ([]Group, int64, error) {
 	params := pagination.PaginationParams{Page: page, PageSize: pageSize, SortBy: sortBy, SortOrder: sortOrder}
+	isSimpleMode := s.cfg != nil && s.cfg.RunMode == config.RunModeSimple
+	if isSimpleMode {
+		filters.BindableOnly = true
+	}
+	if repo, ok := s.groupRepo.(interface {
+		ListWithGroupFilters(context.Context, pagination.PaginationParams, GroupListFilters) ([]Group, *pagination.PaginationResult, error)
+	}); ok {
+		groups, result, err := repo.ListWithGroupFilters(ctx, params, filters)
+		if err != nil {
+			return nil, 0, err
+		}
+		return groups, result.Total, nil
+	}
 	var groups []Group
 	var result *pagination.PaginationResult
 	var err error
-	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+	if isSimpleMode {
 		repo, ok := s.groupRepo.(interface {
 			ListBindableWithFilters(context.Context, pagination.PaginationParams, string, string, string, *bool) ([]Group, *pagination.PaginationResult, error)
 		})
 		if !ok {
 			return nil, 0, errors.New("group repository does not support simple-mode filtering")
 		}
-		groups, result, err = repo.ListBindableWithFilters(ctx, params, platform, status, search, isExclusive)
+		groups, result, err = repo.ListBindableWithFilters(ctx, params, filters.Platform, filters.Status, filters.Search, filters.IsExclusive)
 	} else {
-		groups, result, err = s.groupRepo.ListWithFilters(ctx, params, platform, status, search, isExclusive)
+		groups, result, err = s.groupRepo.ListWithFilters(ctx, params, filters.Platform, filters.Status, filters.Search, filters.IsExclusive)
 	}
 	if err != nil {
 		return nil, 0, err
+	}
+	if filters.RedactUpstreamErrors != nil {
+		filtered := make([]Group, 0, len(groups))
+		for i := range groups {
+			if groups[i].RedactUpstreamErrors == *filters.RedactUpstreamErrors {
+				filtered = append(filtered, groups[i])
+			}
+		}
+		return filtered, int64(len(filtered)), nil
 	}
 	return groups, result.Total, nil
 }
@@ -405,6 +436,13 @@ func normalizeGroupOpenAITierMultiplier(field string, value *float64) (*float64,
 	return &rounded, nil
 }
 
+func resolveCreateGroupRedactUpstreamErrors(platform string, explicit *bool) bool {
+	if explicit != nil {
+		return *explicit
+	}
+	return DefaultRedactUpstreamErrorsForPlatform(platform)
+}
+
 func normalizeCreateGroupInputForSimpleMode(input *CreateGroupInput) {
 	if input == nil {
 		return
@@ -694,6 +732,7 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		CrossProtocolConversionEnabled:  input.CrossProtocolConversionEnabled,
 		ReturnRequestedModel:            input.ReturnRequestedModel,
 		SaveResponseMsgID:               platform == PlatformAnthropic && input.SaveResponseMsgID,
+		RedactUpstreamErrors:            resolveCreateGroupRedactUpstreamErrors(platform, input.RedactUpstreamErrors),
 		AllowLive:                       input.AllowLive,
 		ForceOpenAIFast:                 input.ForceOpenAIFast,
 		FreeOpenAIFast:                  input.FreeOpenAIFast,
@@ -926,6 +965,7 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 
 	// 渠道缓存里存了 groupID → platform 的映射，改了平台要让它失效（见函数末尾）
 	previousPlatform := group.Platform
+	previousIsExclusive := group.IsExclusive
 	// 在就地修改字段前保留改价对比快照，供落库成功后通知分组订阅用户。
 	beforePricing := SnapshotGroupPricing(group)
 
@@ -1205,6 +1245,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	} else if input.SaveResponseMsgID != nil {
 		group.SaveResponseMsgID = *input.SaveResponseMsgID
 	}
+	if input.RedactUpstreamErrors != nil {
+		group.RedactUpstreamErrors = *input.RedactUpstreamErrors
+	}
 	if input.AllowLive != nil {
 		group.AllowLive = *input.AllowLive
 	}
@@ -1301,6 +1344,21 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 
 	if s.authCacheInvalidator != nil {
 		s.authCacheInvalidator.InvalidateAuthCacheByGroupID(ctx, id)
+	}
+
+	if s.subsiteService != nil && group.IsExclusive != previousIsExclusive {
+		if group.IsExclusive {
+			revokedUsers, revokeErr := s.subsiteService.RevokeUnauthorizedExclusiveGroup(ctx, id)
+			if revokeErr != nil {
+				logger.LegacyPrintf("service.admin", "failed to revoke unauthorized subsite exclusive group: group_id=%d err=%v", id, revokeErr)
+			} else if s.authCacheInvalidator != nil {
+				for _, uid := range revokedUsers {
+					s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, uid)
+				}
+			}
+		} else {
+			s.subsiteService.InvalidateCaches(ctx)
+		}
 	}
 
 	// 平台变了就失效渠道缓存：该缓存持有 groupID → platform，而渠道定价 / 模型映射 /
@@ -1776,13 +1834,15 @@ func (s *adminServiceImpl) ReplaceUserGroup(ctx context.Context, userID, oldGrou
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit transaction: %w", err)
 	}
+	var routeCleanupErr error
 	for _, id := range migratedIDs {
-		if err := s.clearAPIKeyGroupRoutes(ctx, id); err != nil {
-			return nil, err
+		if err := s.clearAPIKeyGroupRoutes(ctx, id); err != nil && routeCleanupErr == nil {
+			routeCleanupErr = err
 		}
 	}
 
 	// 失效该用户所有 Key 的认证缓存（批量查询返回 key_hash，按哈希失效）
+	// 事务已提交，即便路由清理报错也必须完成缓存失效与分站专属分组撤销。
 	if s.authCacheInvalidator != nil {
 		hashes, keyErr := s.apiKeyRepo.ListKeyHashesByUserID(ctx, userID)
 		if keyErr == nil {
@@ -1792,5 +1852,19 @@ func (s *adminServiceImpl) ReplaceUserGroup(ctx context.Context, userID, oldGrou
 		}
 	}
 
+	if s.subsiteService != nil {
+		revokedUsers, revokeErr := s.subsiteService.RevokeUnauthorizedExclusiveGroupsForOwner(ctx, userID, []int64{oldGroupID})
+		if revokeErr != nil {
+			logger.LegacyPrintf("service.admin", "failed to sync subsite exclusive groups after ReplaceUserGroup: owner_user_id=%d old_group_id=%d err=%v", userID, oldGroupID, revokeErr)
+		} else if s.authCacheInvalidator != nil {
+			for _, uid := range revokedUsers {
+				s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, uid)
+			}
+		}
+	}
+
+	if routeCleanupErr != nil {
+		return nil, routeCleanupErr
+	}
 	return &ReplaceUserGroupResult{MigratedKeys: migrated}, nil
 }

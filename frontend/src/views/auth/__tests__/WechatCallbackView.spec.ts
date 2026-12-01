@@ -59,6 +59,8 @@ const {
   appStoreState: {
     cachedPublicSettings: null as null | Record<string, unknown>,
     publicSettingsLoaded: false,
+    subsiteId: 0,
+    oauthBrokerOrigin: '',
   },
 }))
 
@@ -189,6 +191,8 @@ describe('WechatCallbackView', () => {
     routeState.query = {}
     appStoreState.cachedPublicSettings = null
     appStoreState.publicSettingsLoaded = false
+    appStoreState.subsiteId = 0
+    appStoreState.oauthBrokerOrigin = ''
     localStorage.clear()
     sessionStorage.clear()
     locationState.current = {
@@ -1189,5 +1193,224 @@ describe('WechatCallbackView', () => {
     })
     expect(setTokenMock).toHaveBeenCalledWith('wx-dual-token')
     expect(replaceMock).toHaveBeenCalledWith('/dashboard')
+  })
+
+  it('blocks cross-origin subsite bind recovery with localized error and clears processing state', async () => {
+    routeState.query = {
+      wechat_bind_existing: '1',
+      mode: 'open',
+      redirect: '/profile',
+    }
+    appStoreState.subsiteId = 42
+    appStoreState.oauthBrokerOrigin = 'https://main.example.com'
+    locationState.current.href = 'https://partner.example.test/auth/wechat/callback'
+    getAuthTokenMock.mockReturnValue('current-auth-token')
+
+    const wrapper = mount(WechatCallbackView, {
+      global: {
+        stubs: {
+          AuthLayout: { template: '<div><slot /></div>' },
+          Icon: true,
+          RouterLink: { template: '<a><slot /></a>' },
+          transition: false,
+        },
+      },
+    })
+    await flushPromises()
+
+    expect(prepareOAuthBindAccessTokenCookieMock).not.toHaveBeenCalled()
+    expect(showErrorMock).toHaveBeenCalledWith('profile.authBindings.subsiteBindUnsupported')
+    expect(wrapper.text()).toContain('Callback hint')
+    expect(locationState.current.href).toBe('https://partner.example.test/auth/wechat/callback')
+  })
+
+  it('silences STEP_UP_CANCELLED during bind cookie preparation without showing an error toast', async () => {
+    routeState.query = {
+      wechat_bind_existing: '1',
+      mode: 'open',
+      redirect: '/profile',
+    }
+    getAuthTokenMock.mockReturnValue('current-auth-token')
+    prepareOAuthBindAccessTokenCookieMock.mockRejectedValueOnce({ code: 'STEP_UP_CANCELLED' })
+
+    const wrapper = mount(WechatCallbackView, {
+      global: {
+        stubs: {
+          AuthLayout: { template: '<div><slot /></div>' },
+          Icon: true,
+          RouterLink: { template: '<a><slot /></a>' },
+          transition: false,
+        },
+      },
+    })
+    await flushPromises()
+
+    expect(prepareOAuthBindAccessTokenCookieMock).toHaveBeenCalledTimes(1)
+    expect(showErrorMock).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('Callback hint')
+  })
+
+  it('re-shows the cross-origin subsite bind error toast on repeated clicks of bind current account', async () => {
+    exchangePendingOAuthCompletionMock.mockResolvedValue({
+      step: 'bind_login_required',
+      redirect: '/profile',
+      email: 'existing@example.com',
+    })
+    appStoreState.subsiteId = 42
+    appStoreState.oauthBrokerOrigin = 'https://main.example.com'
+    locationState.current.href = 'https://partner.example.test/auth/wechat/callback'
+    getAuthTokenMock.mockReturnValue('current-auth-token')
+
+    const wrapper = mount(WechatCallbackView, {
+      global: {
+        stubs: {
+          AuthLayout: { template: '<div><slot /></div>' },
+          Icon: true,
+          RouterLink: { template: '<a><slot /></a>' },
+          transition: false,
+        },
+      },
+    })
+    await flushPromises()
+
+    const bindBtn = wrapper.get('[data-testid="existing-account-submit"]')
+    await bindBtn.trigger('click')
+    await flushPromises()
+    await bindBtn.trigger('click')
+    await flushPromises()
+
+    expect(prepareOAuthBindAccessTokenCookieMock).not.toHaveBeenCalled()
+    expect(showErrorMock).toHaveBeenCalledTimes(2)
+    expect(showErrorMock).toHaveBeenNthCalledWith(1, 'profile.authBindings.subsiteBindUnsupported')
+    expect(showErrorMock).toHaveBeenNthCalledWith(2, 'profile.authBindings.subsiteBindUnsupported')
+    expect(locationState.current.href).toBe('https://partner.example.test/auth/wechat/callback')
+  })
+
+  it('allows custom WeChat existing-account binding on a mixed-mode subsite when oauth_broker_origin is non-empty', async () => {
+    routeState.query = {
+      wechat_bind_existing: '1',
+      mode: 'open',
+      redirect: '/profile',
+    }
+    appStoreState.subsiteId = 42
+    appStoreState.oauthBrokerOrigin = 'https://main.example.com'
+    appStoreState.cachedPublicSettings = {
+      wechat_oauth_enabled: true,
+      wechat_oauth_mode: 'open',
+      oauth_custom_providers: ['wechat'],
+    }
+    appStoreState.publicSettingsLoaded = true
+    locationState.current.href = 'https://partner.example.test/auth/wechat/callback'
+    getAuthTokenMock.mockReturnValue('current-auth-token')
+    prepareOAuthBindAccessTokenCookieMock.mockResolvedValueOnce(undefined)
+
+    mount(WechatCallbackView, {
+      global: {
+        stubs: {
+          AuthLayout: { template: '<div><slot /></div>' },
+          Icon: true,
+          RouterLink: { template: '<a><slot /></a>' },
+          transition: false,
+        },
+      },
+    })
+    await flushPromises()
+
+    expect(showErrorMock).not.toHaveBeenCalled()
+    expect(prepareOAuthBindAccessTokenCookieMock).toHaveBeenCalledTimes(1)
+    expect(locationState.current.href).toBe(
+      '/api/v1/auth/oauth/wechat/bind/start?mode=open&redirect=%2Fprofile&intent=bind_current_user',
+    )
+  })
+
+  it('blocks custom WeChat existing-account binding when VITE_API_BASE_URL is a cross-origin platform URL', async () => {
+    vi.stubEnv('VITE_API_BASE_URL', 'https://main.example.com/api/v1')
+    try {
+      routeState.query = {
+        wechat_bind_existing: '1',
+        mode: 'open',
+        redirect: '/profile',
+      }
+      appStoreState.subsiteId = 42
+      appStoreState.oauthBrokerOrigin = 'https://main.example.com'
+      appStoreState.cachedPublicSettings = {
+        wechat_oauth_enabled: true,
+        wechat_oauth_mode: 'open',
+        oauth_custom_providers: ['wechat'],
+      }
+      appStoreState.publicSettingsLoaded = true
+      locationState.current.href = 'https://partner.example.test/auth/wechat/callback'
+      getAuthTokenMock.mockReturnValue('current-auth-token')
+
+      mount(WechatCallbackView, {
+        global: {
+          stubs: {
+            AuthLayout: { template: '<div><slot /></div>' },
+            Icon: true,
+            RouterLink: { template: '<a><slot /></a>' },
+            transition: false,
+          },
+        },
+      })
+      await flushPromises()
+
+      expect(prepareOAuthBindAccessTokenCookieMock).not.toHaveBeenCalled()
+      expect(showErrorMock).toHaveBeenCalledWith('profile.authBindings.subsiteBindUnsupported')
+      expect(locationState.current.href).toBe('https://partner.example.test/auth/wechat/callback')
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('performs subsite handoff when pending exchange omits access_token and fails closed on invalid target', async () => {
+    const handoffUrl =
+      'https://partner.example.test/auth/subsite-callback#ticket=wx-ticket-1&redirect=%2Fkeys'
+    const replaceLocationMock = vi.fn()
+    ;(locationState.current as unknown as { replace: (url: string) => void }).replace = replaceLocationMock
+    exchangePendingOAuthCompletionMock.mockResolvedValueOnce({
+      subsite_domain: 'partner.example.test',
+      subsite_ticket: 'wx-ticket-1',
+      subsite_handoff_url: handoffUrl,
+    })
+
+    mount(WechatCallbackView, {
+      global: {
+        stubs: {
+          AuthLayout: { template: '<div><slot /></div>' },
+          Icon: true,
+          RouterLink: { template: '<a><slot /></a>' },
+          transition: false,
+        },
+      },
+    })
+    await flushPromises()
+
+    expect(replaceLocationMock).toHaveBeenCalledWith(handoffUrl)
+    expect(setTokenMock).not.toHaveBeenCalled()
+    expect(replaceMock).not.toHaveBeenCalled()
+
+    replaceLocationMock.mockReset()
+    exchangePendingOAuthCompletionMock.mockResolvedValueOnce({
+      subsite_domain: 'partner.example.test',
+      subsite_ticket: 'wx-ticket-bad',
+      subsite_handoff_url: 'https://evil.example.test/auth/subsite-callback#ticket=wx-ticket-bad',
+    })
+
+    mount(WechatCallbackView, {
+      global: {
+        stubs: {
+          AuthLayout: { template: '<div><slot /></div>' },
+          Icon: true,
+          RouterLink: { template: '<a><slot /></a>' },
+          transition: false,
+        },
+      },
+    })
+    await flushPromises()
+
+    expect(replaceLocationMock).not.toHaveBeenCalled()
+    expect(setTokenMock).not.toHaveBeenCalled()
+    expect(replaceMock).not.toHaveBeenCalled()
+    expect(showErrorMock).toHaveBeenCalledWith('Missing login token')
   })
 })

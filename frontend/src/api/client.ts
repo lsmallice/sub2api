@@ -13,6 +13,12 @@ import {
   localizeStepUpErrorCode,
   stepUpMarkerOf,
 } from '@/utils/stepUpErrors'
+import { localizeTicketMinBalanceError } from '@/utils/ticketErrors'
+import { localizePasskeyError } from '@/utils/passkeyErrors'
+import {
+  isSubsiteLoginForbiddenCode,
+  localizeSubsiteSecurityError,
+} from '@/utils/subsiteSecurityErrors'
 import { isStepUpHostAvailable, retryWithGlobalStepUp } from '@/composables/useStepUpGate'
 import { recordStepUpSkip } from '@/composables/useStepUpSkip'
 import {
@@ -80,6 +86,18 @@ const stepUpVerificationPath = (url: string): boolean =>
  */
 function localizeStepUpMessage(marker: string, fallback?: string): string {
   return localizeStepUpErrorCode(marker) ?? fallback ?? marker
+}
+
+function localizeDomainErrorMessage(
+  payload: { code?: unknown; reason?: unknown; metadata?: unknown },
+  fallback: string,
+): string {
+  return (
+    localizeTicketMinBalanceError(payload) ??
+    localizePasskeyError(payload) ??
+    localizeSubsiteSecurityError(payload) ??
+    fallback
+  )
 }
 
 // ==================== Request Interceptor ====================
@@ -193,7 +211,10 @@ apiClient.interceptors.response.use(
         return Promise.reject({
           status: response.status,
           code: apiResponse.code,
-          message: apiResponse.message || 'Unknown error',
+          message: localizeDomainErrorMessage(
+            { code: apiResponse.code, reason: resp.reason, metadata: resp.metadata },
+            apiResponse.message || 'Unknown error',
+          ),
           reason: resp.reason,
           metadata: resp.metadata,
         })
@@ -345,6 +366,31 @@ apiClient.interceptors.response.use(
           : Object.entries(headers ?? {}).find(([name]) => name.toLowerCase() === 'retry-after')?.[1])
         : undefined
       const retryAfter = typeof rawRetryAfter === 'string' || typeof rawRetryAfter === 'number' ? String(rawRetryAfter) : undefined
+      const isSubsiteLoginBlocked =
+        status === 403 && isSubsiteLoginForbiddenCode(apiData.reason ?? apiData.code)
+      const isInteractiveAuthPath =
+        url.includes('/auth/login') ||
+        url.includes('/auth/register') ||
+        url.includes('/auth/subsite-exchange') ||
+        url.includes('/auth/oauth/') ||
+        url.includes('/auth/passkey/login')
+      if (isSubsiteLoginBlocked && !isInteractiveAuthPath && typeof window !== 'undefined') {
+        if (cookieSession) {
+          window.dispatchEvent(new CustomEvent('auth-session-expired'))
+        } else {
+          localStorage.removeItem('auth_token')
+          localStorage.removeItem('refresh_token')
+          localStorage.removeItem('auth_user')
+          localStorage.removeItem('token_expires_at')
+        }
+        if (
+          !window.location.pathname.includes('/login') &&
+          !window.location.pathname.startsWith('/auth/')
+        ) {
+          window.location.href = '/login'
+        }
+      }
+
       if (cookieSession && status === 401 && typeof window !== 'undefined') {
         const isSubsiteExchange = url.includes('/auth/subsite-exchange')
         if (!isSubsiteExchange) {
@@ -362,7 +408,11 @@ apiClient.interceptors.response.use(
       // The BFF owns HttpOnly session rotation; browser cookie expiry is handled above.
       if (typeof window === 'undefined' || cookieSession) {
         return Promise.reject({ status, ...(retryAfter ? { retryAfter } : {}), code: apiData.code, reason: apiData.reason,
-          error: apiData.error, message: apiData.message || apiData.detail || error.message,
+          error: apiData.error,
+          message: localizeDomainErrorMessage(
+            { code: apiData.code, reason: apiData.reason, metadata: apiData.metadata },
+            apiData.message || apiData.detail || error.message,
+          ),
           metadata: apiData.metadata })
       }
 
@@ -480,7 +530,10 @@ apiClient.interceptors.response.use(
         code: apiData.code,
         reason: apiData.reason,
         error: apiData.error,
-        message: apiData.message || apiData.detail || error.message,
+        message: localizeDomainErrorMessage(
+          { code: apiData.code, reason: apiData.reason, metadata: apiData.metadata },
+          apiData.message || apiData.detail || error.message,
+        ),
         metadata: apiData.metadata,
       })
     }

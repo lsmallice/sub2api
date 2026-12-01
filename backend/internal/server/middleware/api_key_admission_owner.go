@@ -18,19 +18,21 @@ import (
 
 func nextWithAPIKeyAdmissionOwner(c *gin.Context, apiKeyService *service.APIKeyService, credential string, trustedClientIP string, key *service.APIKey, googleStyle bool) {
 	var lookup func(context.Context, string) (*service.APIKey, error)
+	var subsiteCheck func(context.Context, *service.APIKey, *service.Group) bool
 	if apiKeyService != nil {
 		lookup = apiKeyService.GetByKey
 		if isResponsesWebSocketRoute(c) {
 			lookup = apiKeyService.GetByKeyUncached
 		}
+		subsiteCheck = apiKeyService.IsGroupAllowedForSubsiteAPIKey
 	}
-	nextWithAPIKeyAdmissionLookup(c, lookup, credential, trustedClientIP, key, googleStyle)
+	nextWithAPIKeyAdmissionLookupWithSubsite(c, lookup, subsiteCheck, credential, trustedClientIP, key, googleStyle)
 }
 
 // A regional lookup uses the authenticated local stream directly. Sharing the
 // owner/revalidation lifecycle preserves revocation and key-slot cancellation
 // without introducing the primary-backed API Key middleware.
-func nextWithAPIKeyAdmissionLookup(c *gin.Context, lookup func(context.Context, string) (*service.APIKey, error), credential string, trustedClientIP string, key *service.APIKey, googleStyle bool) {
+func nextWithAPIKeyAdmissionLookupWithSubsite(c *gin.Context, lookup func(context.Context, string) (*service.APIKey, error), subsiteCheck func(context.Context, *service.APIKey, *service.Group) bool, credential string, trustedClientIP string, key *service.APIKey, googleStyle bool) {
 	var writer *apiKeyAdmissionWriter
 	// A WS connection outlives one capacity decision: install the revalidator
 	// (and its lightweight control owner) even when the handshake key is
@@ -38,7 +40,7 @@ func nextWithAPIKeyAdmissionLookup(c *gin.Context, lookup func(context.Context, 
 	// HTTP non-queue requests keep their existing shape.
 	installRevalidator := key.ConcurrencyLimit > 0 || isResponsesWebSocketRoute(c)
 	if installRevalidator {
-		revalidate := newAPIKeyAuthRevalidator(lookup, credential, trustedClientIP, key)
+		revalidate := newAPIKeyAuthRevalidatorWithSubsite(lookup, subsiteCheck, credential, trustedClientIP, key)
 		base := service.WithAPIKeyQueueAuthRevalidator(
 			service.WithAPIKeyQueueRequestPermissions(c.Request.Context(), initialKeyQueuePermissions(c)),
 			revalidate,
@@ -62,7 +64,7 @@ func nextWithAPIKeyAdmissionLookup(c *gin.Context, lookup func(context.Context, 
 
 // Share all identity, permission and expiry gates between cached HTTP queue
 // revalidation and authoritative WS turn revalidation.
-func newAPIKeyAuthRevalidator(lookup func(context.Context, string) (*service.APIKey, error), credential string, trustedClientIP string, initial *service.APIKey) service.APIKeyQueueAuthRevalidator {
+func newAPIKeyAuthRevalidatorWithSubsite(lookup func(context.Context, string) (*service.APIKey, error), subsiteCheck func(context.Context, *service.APIKey, *service.Group) bool, credential string, trustedClientIP string, initial *service.APIKey) service.APIKeyQueueAuthRevalidator {
 	identity := captureAPIKeyQueueIdentity(initial)
 	return func(ctx context.Context) (int, error) {
 		if lookup == nil || credential == "" || initial == nil {
@@ -95,10 +97,33 @@ func newAPIKeyAuthRevalidator(lookup func(context.Context, string) (*service.API
 		if latest.User == nil || !latest.User.IsActive() {
 			return 0, service.NewAPIKeyQueueAuthRejected(infraerrors.Unauthorized("USER_INACTIVE", "User account is not active"))
 		}
+		if latest.TeamID != nil && *latest.TeamID > 0 {
+			if latest.Team == nil || !latest.Team.IsActive() {
+				return 0, service.NewAPIKeyQueueAuthRejected(infraerrors.Forbidden("TEAM_DISABLED", "Team is disabled or unavailable"))
+			}
+			if latest.TeamMember == nil || !latest.TeamMember.IsActive() {
+				return 0, service.NewAPIKeyQueueAuthRejected(infraerrors.Forbidden("TEAM_MEMBER_INACTIVE", "User is not an active member of this team"))
+			}
+			if !teamInt64PtrEqual(latest.Team.SubsiteID, latest.User.SubsiteID) {
+				return 0, service.NewAPIKeyQueueAuthRejected(infraerrors.Forbidden("TEAM_SUBSITE_MISMATCH", "User subsite does not match team subsite"))
+			}
+			if latest.Group != nil && latest.Group.IsSubscriptionType() {
+				return 0, service.NewAPIKeyQueueAuthRejected(infraerrors.Forbidden("TEAM_SUBSCRIPTION_NOT_SUPPORTED", "Subscription groups are not supported for team API keys"))
+			}
+			if latest.TeamMember.IsQuotaExhausted() {
+				return 0, service.NewAPIKeyQueueAuthRejected(infraerrors.TooManyRequests("TEAM_MEMBER_QUOTA_EXHAUSTED", "Team member quota exhausted"))
+			}
+			if latest.Team.IsBudgetExhausted() {
+				return 0, service.NewAPIKeyQueueAuthRejected(infraerrors.TooManyRequests("TEAM_BUDGET_EXHAUSTED", "Team budget limit exceeded"))
+			}
+			if latest.Team.Balance <= 0 {
+				return 0, service.NewAPIKeyQueueAuthRejected(infraerrors.TooManyRequests("INSUFFICIENT_TEAM_BALANCE", "Insufficient team balance"))
+			}
+		}
 		if code, message, ok := validateAPIKeyGroupAvailable(latest); !ok {
 			return 0, service.NewAPIKeyQueueAuthRejected(infraerrors.Forbidden(code, message))
 		}
-		if !validateAPIKeyGroupAllowed(latest) {
+		if !validateAPIKeyGroupAllowed(latest) || (subsiteCheck != nil && latest.Group != nil && !subsiteCheck(ctx, latest, latest.Group)) {
 			return 0, service.NewAPIKeyQueueAuthRejected(infraerrors.Forbidden("GROUP_NOT_ALLOWED", "API Key 所属专属分组不再允许当前用户使用"))
 		}
 		// IP ACL: re-run the existing rule check with the trusted IP captured at
@@ -138,6 +163,7 @@ func newAPIKeyAuthRevalidator(lookup func(context.Context, string) (*service.API
 type apiKeyQueueInitialIdentity struct {
 	keyID              int64
 	userID             int64
+	teamID             *int64
 	groupID            *int64
 	platform           string
 	subscriptionType   string
@@ -155,6 +181,10 @@ func captureAPIKeyQueueIdentity(initial *service.APIKey) apiKeyQueueInitialIdent
 	}
 	identity.keyID = initial.ID
 	identity.userID = initial.UserID
+	if initial.TeamID != nil {
+		teamID := *initial.TeamID
+		identity.teamID = &teamID
+	}
 	identity.routeGroupIDs = append([]int64(nil), initial.CandidateGroupIDs()...)
 	if initial.GroupID != nil {
 		groupID := *initial.GroupID
@@ -180,6 +210,9 @@ func apiKeyQueueCoreIdentityChanged(initial apiKeyQueueInitialIdentity, latest *
 		return true
 	}
 	if initial.userID != 0 && latest.UserID != initial.userID {
+		return true
+	}
+	if !teamInt64PtrEqual(initial.teamID, latest.TeamID) {
 		return true
 	}
 	if (initial.groupID == nil) != (latest.GroupID == nil) {

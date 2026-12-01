@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
@@ -43,6 +44,17 @@ func ProvideJWTAuthMiddleware(
 
 type jwtUserReader interface {
 	GetByID(ctx context.Context, id int64) (*service.User, error)
+}
+
+type authUserFastReader interface {
+	GetByIDForAuth(ctx context.Context, id int64) (*service.User, error)
+}
+
+func loadUserForAuth(ctx context.Context, reader jwtUserReader, id int64) (*service.User, error) {
+	if fast, ok := reader.(authUserFastReader); ok {
+		return fast.GetByIDForAuth(ctx, id)
+	}
+	return reader.GetByID(ctx, id)
 }
 
 type userActivityToucher interface {
@@ -113,8 +125,8 @@ func jwtAuthWithPersonalKey(
 			return
 		}
 
-		// 从数据库获取最新的用户信息
-		user, err := userService.GetByID(c.Request.Context(), claims.UserID)
+		// 从数据库获取最新的用户信息（鉴权路径无需加载头像表）
+		user, err := loadUserForAuth(c.Request.Context(), userService, claims.UserID)
 		if err != nil {
 			if errors.Is(err, service.ErrUserNotFound) {
 				AbortWithError(c, 401, "USER_NOT_FOUND", "User not found")
@@ -127,6 +139,10 @@ func jwtAuthWithPersonalKey(
 		// 检查用户状态
 		if !user.IsActive() {
 			AbortWithError(c, 401, "USER_INACTIVE", "User account is not active")
+			return
+		}
+		if err := service.EnsureSubsiteAllowsUser(c.Request.Context(), user); err != nil {
+			abortSubsiteLoginForbidden(c, err)
 			return
 		}
 
@@ -164,3 +180,15 @@ func jwtAuthWithPersonalKey(
 }
 
 // Deprecated: prefer GetAuthSubjectFromContext in auth_subject.go.
+
+func abortSubsiteLoginForbidden(c *gin.Context, err error) {
+	code := strings.TrimSpace(infraerrors.Reason(err))
+	if code == "" {
+		code = "ADMIN_SUBSITE_LOGIN_FORBIDDEN"
+	}
+	msg := strings.TrimSpace(infraerrors.Message(err))
+	if msg == "" {
+		msg = "Sign-in is not allowed on this subsite domain"
+	}
+	AbortWithError(c, 403, code, msg)
+}

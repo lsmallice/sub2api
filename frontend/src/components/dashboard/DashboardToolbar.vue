@@ -2,42 +2,43 @@
   <!-- The frame's toolbar row under the navbar (in place when there is no frame). -->
   <PageToolbar>
     <template #left>
-      <DateRangePicker
-        class="dash-range -ms-1"
-        :start-date="startDate"
-        :end-date="endDate"
-        @update:startDate="emit('update:startDate', $event)"
-        @update:endDate="emit('update:endDate', $event)"
-        @change="emit('dateRangeChange', $event)"
-      />
-      <USelect
-        :model-value="granularity"
-        :items="granularityItems"
-        :aria-label="granularityLabel"
-        variant="ghost"
-        class="data-[state=open]:bg-elevated"
-        :ui="{ base: 'text-sm', trailingIcon: 'group-data-[state=open]:rotate-180 transition-transform duration-200' }"
-        @update:model-value="onGranularity"
-      />
-    </template>
-    <template #right>
-      <UButton
-        color="neutral"
-        variant="ghost"
-        icon="i-lucide-refresh-cw"
-        :ui="{ leadingIcon: refreshing ? 'animate-spin' : '' }"
-        :title="refreshLabel"
-        :aria-label="refreshLabel"
-        :disabled="refreshing"
-        @click="emit('refresh')"
-      />
+      <div class="dashboard-toolbar-controls flex w-full min-w-0 items-center gap-1 sm:gap-2">
+        <DateRangePicker
+          class="dash-range min-w-0 flex-1 sm:max-w-96 sm:flex-none"
+          :start-date="startDate"
+          :end-date="endDate"
+          @update:startDate="emit('update:startDate', $event)"
+          @update:endDate="emit('update:endDate', $event)"
+          @change="emit('dateRangeChange', $event)"
+        />
+        <USelect
+          :model-value="granularity"
+          :items="granularityItems"
+          :aria-label="granularityLabel"
+          variant="ghost"
+          class="w-24 shrink-0 data-[state=open]:bg-elevated sm:w-auto"
+          :ui="{ base: 'text-sm', trailingIcon: 'group-data-[state=open]:rotate-180 transition-transform duration-200' }"
+          @update:model-value="onGranularity"
+        />
+        <UButton
+          color="neutral"
+          variant="ghost"
+          icon="i-lucide-refresh-cw"
+          class="ml-auto size-11 shrink-0 justify-center sm:size-8"
+          :ui="{ leadingIcon: refreshing ? 'animate-spin' : '' }"
+          :title="refreshLabel"
+          :aria-label="refreshLabel"
+          :disabled="refreshing"
+          @click="emit('refresh')"
+        />
+      </div>
     </template>
   </PageToolbar>
 </template>
 
 <script setup lang="ts">
 // Dashboard filters in the frame's toolbar row (the template's UDashboardToolbar):
-// date range and granularity as quiet ghost controls on the left, refresh on the right.
+// Keep these three controls together so the mobile frame does not stack refresh below the filters.
 import DateRangePicker from '@/components/common/DateRangePicker.vue'
 import PageToolbar from '@/components/layout/PageToolbar.vue'
 

@@ -138,17 +138,21 @@ func (h *SettingHandler) GetPublicSettings(c *gin.Context) {
 
 		AllowUserViewErrorRequests: settings.AllowUserViewErrorRequests,
 
+		TeamsEnabled: settings.TeamsEnabled,
+
 		ThemePrimary:     settings.SiteTheme.Primary,
 		ThemeNeutral:     settings.SiteTheme.Neutral,
 		ThemeRadius:      settings.SiteTheme.Radius,
 		ThemeFont:        settings.SiteTheme.Font,
 		ThemeDefaultMode: settings.SiteTheme.DefaultMode,
 
-		SubsiteID:         settings.SubsiteID,
-		SubsiteDomain:     settings.SubsiteDomain,
-		OAuthBrokerOrigin: settings.OAuthBrokerOrigin,
-		SubsiteFooterText: settings.SubsiteFooterText,
-		SubsiteContactURL: settings.SubsiteContactURL,
+		SubsiteID:               settings.SubsiteID,
+		SubsiteDomain:           settings.SubsiteDomain,
+		OAuthBrokerOrigin:       settings.OAuthBrokerOrigin,
+		OAuthCustomProviders:    settings.OAuthCustomProviders,
+		SubsiteFooterText:       settings.SubsiteFooterText,
+		SubsiteContactURL:       settings.SubsiteContactURL,
+		SubsiteSelfApplyEnabled: settings.SubsiteSelfApplyEnabled,
 	})
 }
 

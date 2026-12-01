@@ -437,6 +437,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		}
 
 		upstreamStart := time.Now()
+		EvictStaleBodyTopSlots(c, body)
 		resp, err = s.doOpenAIUpstreamWithHeaderCancel(clientCtx, upstreamReq, proxyURL, account)
 		releaseUpstreamRequestPayload(upstreamReq, resp)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
@@ -565,10 +566,14 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 
 		serviceTier = extractOpenAIServiceTierFromBody(c, body)
 
+		compactFallbackArmed := isExplicitOpenAICompactContext(c) && !compactModelFallbackRetried
 		if reqStream {
 			streamCtx := ctx
-			if isExplicitOpenAICompactContext(c) && !compactModelFallbackRetried {
+			if compactFallbackArmed {
 				streamCtx = WithCompactFallbackPossible(streamCtx)
+			}
+			if !isCompactFallbackPossible(streamCtx) {
+				releaseOpenAIResponsesRejectedFieldRetryBodies(c)
 			}
 			inPassthroughStream = true
 			result, handleErr := s.handleStreamingResponsePassthrough(streamCtx, resp, c, account, startTime, reqModel, upstreamPassthroughModel)
@@ -618,6 +623,9 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			nonBillableUpstreamError = result.nonBillableUpstreamError
 			clientDisconnect = result.clientDisconnect
 		} else {
+			if !compactFallbackArmed && !isCompactFallbackPossible(ctx) {
+				releaseOpenAIResponsesRejectedFieldRetryBodies(c)
+			}
 			result, handleErr := s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, upstreamPassthroughModel)
 			if handleErr != nil {
 				if result != nil && (result.balanceAborted || isBalanceHoldTopUpError(handleErr)) {
@@ -2462,7 +2470,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		if !writePendingLines() || !terminateOpenEvent() {
 			return
 		}
-		if _, err := io.WriteString(w, buildOpenAIResponseFailedSSE(responseID, originalModel, bareErrorPayload, failedMessage)); err != nil {
+		if _, err := io.WriteString(w, buildOpenAIResponseFailedSSEForContext(c, responseID, originalModel, bareErrorPayload, failedMessage)); err != nil {
 			markClientDisconnected()
 			return
 		}
@@ -2751,7 +2759,8 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				line = "data: " + string(normalizedData)
 				frame = parseTrustedOpenAISSEDataFrame(dataBytes, eventType)
 			}
-			if sanitizedData, sanitized := sanitizeOpenAIResponseFailedEventForClient(
+			if sanitizedData, sanitized := sanitizeOpenAIResponseFailedEventForClientWithContext(
+				c,
 				dataBytes,
 				eventType,
 				openAIStreamClientOutputStarted(c, clientOutputStarted),
@@ -2925,6 +2934,10 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		if errors.Is(err, bufio.ErrTooLong) {
 			if !clientDisconnected {
 				s.markOpenAIStreamFinalFailure(c, account, true, upstreamRequestID, false)
+				if openAIStreamClientOutputStarted(c, clientOutputStarted) {
+					terminateOpenEvent()
+					flushPendingOutput()
+				}
 			}
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI passthrough] SSE line too long: account=%d max_size=%d error=%v", account.ID, maxLineSize, err)
 			return resultWithUsage(), err
@@ -2944,6 +2957,8 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		}
 		s.markOpenAIStreamFinalFailure(c, account, true, upstreamRequestID, false)
 		s.recordOpenAIProxyStreamDisconnect(account, err, upstreamRequestID)
+		terminateOpenEvent()
+		flushPendingOutput()
 		logger.LegacyPrintf("service.openai_gateway",
 			"[OpenAI passthrough] 流读取异常中断: account=%d request_id=%s err=%v",
 			account.ID,
@@ -2970,6 +2985,8 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		}
 		s.markOpenAIStreamFinalFailure(c, account, true, upstreamRequestID, false)
 		s.recordOpenAIProxyStreamDisconnect(account, errors.New("stream ended before terminal event"), upstreamRequestID)
+		terminateOpenEvent()
+		flushPendingOutput()
 		return resultWithUsage(), errors.New("stream usage incomplete: missing terminal event")
 	}
 	if clientDisconnected && !sawDone && !sawTerminalEvent {
@@ -3104,7 +3121,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 	// chat.completion. Restore it before the client sees it.
 	body = repairChatCompletionMessageRole(body)
 	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
-		c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBody(resp.StatusCode, body))
+		c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBodyForContext(c, resp.StatusCode, body))
 	}
 	return &openaiNonStreamingResultPassthrough{
 		OpenAIUsage:              usage,
@@ -3207,7 +3224,7 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 		}
 	}
 	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
-		c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBody(resp.StatusCode, body))
+		c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBodyForContext(c, resp.StatusCode, body))
 	}
 
 	return &openaiNonStreamingResultPassthrough{

@@ -126,19 +126,25 @@ type OrderListParams struct {
 }
 
 type RefundPlan struct {
-	OrderID             int64
-	Order               *dbent.PaymentOrder
-	RefundAmount        float64
-	PriorRefundedAmount float64
-	RefundEventID       string
-	GatewayAmount       float64
-	Reason              string
-	Force               bool
-	DeductBalance       bool
-	DeductionType       string
-	BalanceToDeduct     float64
-	SubDaysToDeduct     int
-	SubscriptionID      int64
+	OrderID                  int64
+	Order                    *dbent.PaymentOrder
+	RefundAmount             float64
+	PriorRefundedAmount      float64
+	RefundEventID            string
+	InstallmentID            string
+	PendingAuditID           int64
+	RequirePendingAuditMatch bool
+	ConsumedRollbackMarker   string
+	RetainedBalanceDeducted  float64
+	RetainedSubDaysDeducted  int
+	GatewayAmount            float64
+	Reason                   string
+	Force                    bool
+	DeductBalance            bool
+	DeductionType            string
+	BalanceToDeduct          float64
+	SubDaysToDeduct          int
+	SubscriptionID           int64
 }
 
 type RefundResult struct {
@@ -209,6 +215,8 @@ type PaymentService struct {
 	// depositAddressResolver supplies the per-user on-chain address for the
 	// built-in crypto channel. Nil for deployments without that channel.
 	depositAddressResolver DepositAddressResolver
+	// orderIDGen overrides random payment order ID generation in tests.
+	orderIDGen func() (int64, error)
 }
 
 // DepositAddressResolver returns the user's EVM deposit address. Kept as a
@@ -238,6 +246,13 @@ func (s *PaymentService) SetConfig(cfg *config.Config) {
 
 func (s *PaymentService) SetSubsiteService(subsiteService *SubsiteService) {
 	s.subsiteService = subsiteService
+}
+
+func (s *PaymentService) SubsiteService() *SubsiteService {
+	if s == nil {
+		return nil
+	}
+	return s.subsiteService
 }
 
 // --- Provider Registry ---

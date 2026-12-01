@@ -239,7 +239,7 @@ func authenticatePersonalAPIKey(
 		return
 	}
 
-	user, err := userService.GetByID(c.Request.Context(), record.UserID)
+	user, err := loadUserForAuth(c.Request.Context(), userService, record.UserID)
 	if err != nil {
 		if errors.Is(err, service.ErrUserNotFound) {
 			AbortWithError(c, http.StatusUnauthorized, "USER_NOT_FOUND", "User not found")
@@ -250,6 +250,10 @@ func authenticatePersonalAPIKey(
 	}
 	if user == nil || !user.IsActive() {
 		AbortWithError(c, http.StatusUnauthorized, "USER_INACTIVE", "User account is not active")
+		return
+	}
+	if err := service.EnsureSubsiteAllowsUser(c.Request.Context(), user); err != nil {
+		abortSubsiteLoginForbidden(c, err)
 		return
 	}
 
@@ -351,6 +355,7 @@ func matchPersonalAPIKeyForbiddenPath(target string) bool {
 		"/api/v1/auth/revoke-all-sessions",
 		"/api/v1/auth/oauth/bind-token",
 		"/api/v1/tickets",
+		"/api/v1/teams",
 		"/api/v1/subsite-admin",
 	}
 	for _, prefix := range forbiddenPrefixes {

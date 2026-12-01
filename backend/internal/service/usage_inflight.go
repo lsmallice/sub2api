@@ -20,6 +20,7 @@ const UsageInflightRequestContextKey = "usage_inflight_request_context"
 type UsageInflightSnapshot struct {
 	RequestID        string    `json:"request_id"`
 	UserID           int64     `json:"user_id"`
+	TeamID           int64     `json:"team_id,omitempty"`
 	APIKeyID         int64     `json:"api_key_id"`
 	GroupID          int64     `json:"group_id,omitempty"`
 	AccountID        int64     `json:"account_id,omitempty"`
@@ -43,12 +44,24 @@ type UsageInflightSnapshot struct {
 	ExpiresAtMs      int64     `json:"expires_at_ms"`
 }
 
+// UsageInflightKey 标识一条在途请求记录的唯一键。
+type UsageInflightKey struct {
+	UserID    int64
+	RequestID string
+}
+
 // UsageInflightStore 在途请求的 Redis 读写。Redis 不可用时实现应直接返回，不能挡请求。
 type UsageInflightStore interface {
 	Save(ctx context.Context, snap UsageInflightSnapshot) error
 	Delete(ctx context.Context, userID int64, requestID string) error
 	ListUser(ctx context.Context, userID int64) ([]UsageInflightSnapshot, error)
 	ListAll(ctx context.Context) ([]UsageInflightSnapshot, error)
+}
+
+// UsageInflightBatchStore 是可选的批量读写扩展接口，不破坏既有 UsageInflightStore 实现与测试桩。
+type UsageInflightBatchStore interface {
+	SaveBatch(ctx context.Context, snaps []UsageInflightSnapshot) error
+	DeleteBatch(ctx context.Context, keys []UsageInflightKey) error
 }
 
 type usageInflightBox struct {
@@ -74,6 +87,11 @@ func currentUsageInflightStore() UsageInflightStore {
 	return box.store
 }
 
+// HasUsageInflightStore 返回当前是否已配置在途请求存储。
+func HasUsageInflightStore() bool {
+	return currentUsageInflightStore() != nil
+}
+
 // SaveUsageInflight 写入或刷新一条在途记录。失败只丢这一次刷新。
 func SaveUsageInflight(ctx context.Context, snap UsageInflightSnapshot) {
 	store := currentUsageInflightStore()
@@ -88,6 +106,42 @@ func SaveUsageInflight(ctx context.Context, snap UsageInflightSnapshot) {
 	_ = store.Save(saveCtx, snap)
 }
 
+// SaveUsageInflightBatch 批量写入或刷新在途记录。底层未实现批接口时自动降级为逐条 Save。
+func SaveUsageInflightBatch(ctx context.Context, snaps []UsageInflightSnapshot) error {
+	store := currentUsageInflightStore()
+	if store == nil || len(snaps) == 0 {
+		return nil
+	}
+	valid := make([]UsageInflightSnapshot, 0, len(snaps))
+	for _, snap := range snaps {
+		if snap.UserID > 0 && strings.TrimSpace(snap.RequestID) != "" {
+			valid = append(valid, snap)
+		}
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	baseCtx := context.WithoutCancel(ctx)
+	if batchStore, ok := store.(UsageInflightBatchStore); ok {
+		saveCtx, cancel := context.WithTimeout(baseCtx, 500*time.Millisecond)
+		defer cancel()
+		return batchStore.SaveBatch(saveCtx, valid)
+	}
+	var firstErr error
+	for _, snap := range valid {
+		saveCtx, cancel := context.WithTimeout(baseCtx, 200*time.Millisecond)
+		err := store.Save(saveCtx, snap)
+		cancel()
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
 // DeleteUsageInflight 请求结束时删掉在途记录。
 func DeleteUsageInflight(ctx context.Context, userID int64, requestID string) {
 	store := currentUsageInflightStore()
@@ -100,6 +154,42 @@ func DeleteUsageInflight(ctx context.Context, userID int64, requestID string) {
 	delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 200*time.Millisecond)
 	defer cancel()
 	_ = store.Delete(delCtx, userID, requestID)
+}
+
+// DeleteUsageInflightBatch 批量删除已结束的在途记录。底层未实现批接口时自动降级为逐条 Delete。
+func DeleteUsageInflightBatch(ctx context.Context, keys []UsageInflightKey) error {
+	store := currentUsageInflightStore()
+	if store == nil || len(keys) == 0 {
+		return nil
+	}
+	valid := make([]UsageInflightKey, 0, len(keys))
+	for _, key := range keys {
+		if key.UserID > 0 && strings.TrimSpace(key.RequestID) != "" {
+			valid = append(valid, key)
+		}
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	baseCtx := context.WithoutCancel(ctx)
+	if batchStore, ok := store.(UsageInflightBatchStore); ok {
+		delCtx, cancel := context.WithTimeout(baseCtx, 500*time.Millisecond)
+		defer cancel()
+		return batchStore.DeleteBatch(delCtx, valid)
+	}
+	var firstErr error
+	for _, key := range valid {
+		delCtx, cancel := context.WithTimeout(baseCtx, 200*time.Millisecond)
+		err := store.Delete(delCtx, key.UserID, key.RequestID)
+		cancel()
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // QueryIncludesUsageInflight 列表是否带上在途行。空值默认带。导出传 false。
@@ -165,6 +255,13 @@ func NormalizeUsageRequestIDKey(requestID string) string {
 	return billingRequestIDBase(requestID)
 }
 
+// UsageInflightDedupKey builds a composite (api_key_id, normalized_request_id)
+// key so settled rows from one key do not suppress another member's in-flight
+// request that happens to share the same normalized request ID.
+func UsageInflightDedupKey(apiKeyID int64, requestID string) string {
+	return strconv.FormatInt(apiKeyID, 10) + "\x00" + billingRequestIDBase(requestID)
+}
+
 func filterUsageInflight(rows []UsageInflightSnapshot, filters usagestats.UsageLogFilters, finished map[string]struct{}) []UsageInflightSnapshot {
 	if filters.BillingType != nil || strings.TrimSpace(filters.BillingMode) != "" || filters.UpstreamModelMismatch != nil {
 		return nil
@@ -181,10 +278,24 @@ func filterUsageInflight(rows []UsageInflightSnapshot, filters usagestats.UsageL
 		}
 		// 在途快照存的是裸 request id，落库行带了 "client:"/"local:" 前缀
 		// （见 resolveUsageBillingRequestID），比对前统一去掉前缀，否则去重永远失效。
-		if _, done := finished[billingRequestIDBase(row.RequestID)]; done {
+		baseID := billingRequestIDBase(row.RequestID)
+		if _, done := finished[UsageInflightDedupKey(row.APIKeyID, baseID)]; done {
+			continue
+		}
+		if _, done := finished[baseID]; done {
 			continue
 		}
 		if requestID != "" && !strings.Contains(strings.ToLower(row.RequestID), strings.ToLower(requestID)) {
+			continue
+		}
+		if filters.TeamID != nil {
+			if row.TeamID != *filters.TeamID {
+				continue
+			}
+		} else if filters.PersonalOnly && row.TeamID != 0 {
+			continue
+		}
+		if filters.UserID > 0 && row.UserID != filters.UserID {
 			continue
 		}
 		if filters.APIKeyID != 0 && row.APIKeyID != filters.APIKeyID {

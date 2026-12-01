@@ -7,6 +7,7 @@ export function updateFavicon(logoUrl: string): void {
   const sanitizedLogoUrl = sanitizeUrl(logoUrl, {
     allowRelative: true,
     allowDataUrl: true,
+    forbidSvg: true,
   })
   if (!sanitizedLogoUrl) {
     return

@@ -1,12 +1,14 @@
 package middleware
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/googleapi"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -132,6 +134,30 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 			abortWithGoogleError(c, 401, "User account is not active")
 			return
 		}
+		if apiKey.TeamID != nil && *apiKey.TeamID > 0 {
+			if apiKey.Team == nil || !apiKey.Team.IsActive() {
+				abortWithGoogleError(c, http.StatusForbidden, "Team is disabled or unavailable")
+				return
+			}
+			if apiKey.TeamMember == nil || !apiKey.TeamMember.IsActive() {
+				abortWithGoogleError(c, http.StatusForbidden, "User is not an active member of this team")
+				return
+			}
+			if !teamInt64PtrEqual(apiKey.Team.SubsiteID, apiKey.User.SubsiteID) {
+				abortWithGoogleError(c, http.StatusForbidden, "User subsite does not match team subsite")
+				return
+			}
+			if apiKey.Group != nil && apiKey.Group.IsSubscriptionType() {
+				abortWithGoogleError(c, http.StatusForbidden, "Subscription groups are not supported for team API keys")
+				return
+			}
+			ctx := context.WithValue(c.Request.Context(), ctxkey.TeamID, *apiKey.TeamID)
+			if apiKey.Team != nil && apiKey.Team.SubsiteID != nil && *apiKey.Team.SubsiteID > 0 {
+				ctx = context.WithValue(ctx, ctxkey.TeamSubsiteID, *apiKey.Team.SubsiteID)
+			}
+			c.Request = c.Request.WithContext(ctx)
+			c.Set(string(ContextKeyTeamID), *apiKey.TeamID)
+		}
 		if code, message, ok := validateAPIKeyGroupAvailable(apiKey); !ok {
 			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonAPIKeyGroupUnavailable)
 			if code == "GROUP_DELETED" {
@@ -142,8 +168,8 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 			abortWithGoogleError(c, 403, message)
 			return
 		}
-		// 专属分组授权校验：用户对该专属分组的授权被撤销后应拒绝（与主中间件一致，防止越权）。
-		if !validateAPIKeyGroupAllowed(apiKey) {
+		// 专属分组与分站分组授权校验：用户对该分组的授权被撤销后应拒绝（与主中间件一致，防止越权）。
+		if !validateAPIKeyGroupAllowed(apiKey) || !validateAPIKeyGroupAllowedForSubsite(c.Request.Context(), apiKeyService, apiKey) {
 			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonAPIKeyGroupUnavailable)
 			MarkIngressRejected(c, IngressRejectGroupNotAllowed)
 			abortWithGoogleError(c, 403, "API Key 所属专属分组不再允许当前用户使用")
@@ -171,7 +197,24 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 		}
 
 		isSubscriptionType := apiKey.Group != nil && apiKey.Group.IsSubscriptionType()
-		if isSubscriptionType && subscriptionService != nil {
+		if apiKey.TeamID != nil && *apiKey.TeamID > 0 {
+			if apiKey.TeamMember == nil || !apiKey.TeamMember.IsActive() {
+				abortWithGoogleError(c, http.StatusForbidden, "User is not an active member of this team")
+				return
+			}
+			if apiKey.TeamMember.IsQuotaExhausted() {
+				abortWithGoogleError(c, http.StatusTooManyRequests, "Team member quota exhausted")
+				return
+			}
+			if apiKey.Team == nil || apiKey.Team.IsBudgetExhausted() {
+				abortWithGoogleError(c, http.StatusTooManyRequests, "Team budget limit exceeded")
+				return
+			}
+			if apiKeyBalanceBelowAuthThreshold(apiKey.Team.Balance, cfg) {
+				abortWithGoogleError(c, http.StatusTooManyRequests, "Insufficient team balance")
+				return
+			}
+		} else if isSubscriptionType && subscriptionService != nil {
 			subscription, err := subscriptionService.GetActiveSubscription(
 				c.Request.Context(),
 				apiKey.User.ID,

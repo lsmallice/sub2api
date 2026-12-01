@@ -207,6 +207,10 @@ function formatHeaderMoney(value: number) {
   margin-inline-start: auto;
 }
 
+.console-toolbar-start:has(> .dashboard-toolbar-controls) {
+  flex: 1 1 0%;
+}
+
 /* Legacy page controls teleported into the bar get UButton / UInput md sizes (32px). */
 @media (min-width: 640px) {
   :is(.console-navbar.console-navbar, .console-toolbar.console-toolbar) :is(.btn, .select-trigger, .date-picker-trigger) {

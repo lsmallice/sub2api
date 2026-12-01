@@ -71,12 +71,23 @@ func ticketScope(actor service.TicketActor, args *[]any) string {
 	return fmt.Sprintf("t.user_id = $%d", len(*args))
 }
 
-func ticketUnread(actor service.TicketActor) string {
-	role, cursor := "admin", "user_read_id"
+func ticketUnreadCursor(actor service.TicketActor) string {
 	if actor.Admin {
-		role, cursor = "user", "admin_read_id"
+		return "admin_read_id"
 	}
-	return "m.ticket_id = t.id AND m.kind = 'reply' AND m.author_role = '" + role + "' AND m.id > t." + cursor
+	return "user_read_id"
+}
+
+func ticketUnread(actor service.TicketActor) string {
+	role := "admin"
+	if actor.Admin {
+		role = "user"
+	}
+	return "m.ticket_id = t.id AND m.kind = 'reply' AND m.author_role = '" + role + "' AND m.id > t." + ticketUnreadCursor(actor)
+}
+
+func ticketHasUnread(actor service.TicketActor) string {
+	return "t.last_message_id > t." + ticketUnreadCursor(actor) + " AND EXISTS (SELECT 1 FROM support_ticket_messages m WHERE " + ticketUnread(actor) + ")"
 }
 
 func ticketSelect(actor service.TicketActor) string {
@@ -88,7 +99,7 @@ func ticketSelect(actor service.TicketActor) string {
 	return `SELECT t.id, t.user_id, t.subject, t.contact, t.category, t.priority, t.status,
 		t.assignee_id, COALESCE(a.username, ''), ` + name + `, ` + email + `,
 		t.created_at, t.updated_at, t.last_message_at, t.last_message_preview,
-		(SELECT COUNT(*) FROM support_ticket_messages m WHERE ` + ticketUnread(actor) + `), t.last_message_id
+		CASE WHEN t.last_message_id > t.` + ticketUnreadCursor(actor) + ` THEN (SELECT COUNT(*) FROM support_ticket_messages m WHERE ` + ticketUnread(actor) + `) ELSE 0 END, t.last_message_id
 		FROM support_tickets t LEFT JOIN users u ON u.id = t.user_id
 		LEFT JOIN users a ON a.id = t.assignee_id `
 }
@@ -105,15 +116,20 @@ func scanTicket(row ticketScanner) (*service.Ticket, error) {
 }
 
 func (r *ticketRepository) List(ctx context.Context, actor service.TicketActor, filter service.TicketFilter) ([]service.Ticket, int64, error) {
+	return r.listWithMode(ctx, actor, filter, canParallelizeWave7SQLDB(r.db))
+}
+
+func (r *ticketRepository) listWithMode(ctx context.Context, actor service.TicketActor, filter service.TicketFilter, parallel bool) ([]service.Ticket, int64, error) {
 	args := []any{}
 	where := []string{ticketScope(actor, &args)}
+	needsUserJoin := false
 	for _, f := range []struct{ column, value string }{{"status", filter.Status}, {"priority", filter.Priority}, {"category", filter.Category}} {
 		if f.column == "status" && f.value == "active" {
 			where = append(where, "t.status <> 'closed'")
 			continue
 		}
 		if f.column == "status" && f.value == "unread" {
-			where = append(where, "EXISTS (SELECT 1 FROM support_ticket_messages m WHERE "+ticketUnread(actor)+")")
+			where = append(where, ticketHasUnread(actor))
 			continue
 		}
 		if f.value != "" {
@@ -140,6 +156,7 @@ func (r *ticketRepository) List(ctx context.Context, actor service.TicketActor, 
 			match := fmt.Sprintf("t.subject ILIKE $%d", len(args))
 			if actor.Admin {
 				match = fmt.Sprintf("(t.subject ILIKE $%[1]d OR u.username ILIKE $%[1]d OR u.email ILIKE $%[1]d)", len(args))
+				needsUserJoin = true
 			}
 			where = append(where, match)
 		}
@@ -151,57 +168,80 @@ func (r *ticketRepository) List(ctx context.Context, actor service.TicketActor, 
 		where = append(where, "t.assignee_id IS NULL")
 	}
 	clause := " WHERE " + strings.Join(where, " AND ")
-	var total int64
 	countFrom := "SELECT COUNT(*) FROM support_tickets t"
-	if actor.Admin {
+	if actor.Admin && needsUserJoin {
 		countFrom += " LEFT JOIN users u ON u.id = t.user_id"
 	}
-	if err := r.db.QueryRowContext(ctx, countFrom+clause, args...).Scan(&total); err != nil {
+	countArgs := append([]any(nil), args...)
+	listArgs := append(append([]any(nil), args...), filter.Limit(), filter.Offset())
+	listSQL := ticketSelect(actor) + clause + fmt.Sprintf(" ORDER BY t.updated_at DESC, t.id DESC LIMIT $%d OFFSET $%d", len(listArgs)-1, len(listArgs))
+
+	var (
+		total int64
+		items []service.Ticket
+	)
+	if err := runWave7Tasks(ctx, parallel,
+		func(taskCtx context.Context) error {
+			return r.db.QueryRowContext(taskCtx, countFrom+clause, countArgs...).Scan(&total)
+		},
+		func(taskCtx context.Context) error {
+			rows, err := r.db.QueryContext(taskCtx, listSQL, listArgs...)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = rows.Close() }()
+			local := make([]service.Ticket, 0)
+			for rows.Next() {
+				ticket, err := scanTicket(rows)
+				if err != nil {
+					return err
+				}
+				local = append(local, *ticket)
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			items = local
+			return nil
+		},
+	); err != nil {
 		return nil, 0, err
 	}
-	args = append(args, filter.Limit(), filter.Offset())
-	rows, err := r.db.QueryContext(ctx, ticketSelect(actor)+clause+fmt.Sprintf(" ORDER BY t.updated_at DESC, t.id DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args)), args...)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer func() { _ = rows.Close() }()
-	items := make([]service.Ticket, 0)
-	for rows.Next() {
-		ticket, err := scanTicket(rows)
-		if err != nil {
-			return nil, 0, err
-		}
-		items = append(items, *ticket)
-	}
-	return items, total, rows.Err()
+	return items, total, nil
 }
 
 func (r *ticketRepository) Stats(ctx context.Context, actor service.TicketActor) (*service.TicketStats, error) {
 	args := []any{}
 	where := ticketScope(actor, &args)
-	s := &service.TicketStats{}
+	s := &service.TicketStats{CanCreate: true}
+	if actor.Admin {
+		err := r.db.QueryRowContext(ctx, `SELECT COUNT(*),
+			COUNT(*) FILTER (WHERE t.status = 'open'), COUNT(*) FILTER (WHERE t.status = 'in_progress'),
+			COUNT(*) FILTER (WHERE t.status = 'waiting_user'), COUNT(*) FILTER (WHERE t.status = 'resolved'),
+			COUNT(*) FILTER (WHERE t.status = 'closed'),
+			COUNT(*) FILTER (WHERE `+ticketHasUnread(actor)+`)
+			FROM support_tickets t WHERE `+where, args...).Scan(&s.Total, &s.Open, &s.InProgress, &s.WaitingUser, &s.Resolved, &s.Closed, &s.Unread)
+		if err != nil {
+			return nil, err
+		}
+		return s, nil
+	}
+
+	var next time.Time
 	err := r.db.QueryRowContext(ctx, `SELECT COUNT(*),
 		COUNT(*) FILTER (WHERE t.status = 'open'), COUNT(*) FILTER (WHERE t.status = 'in_progress'),
 		COUNT(*) FILTER (WHERE t.status = 'waiting_user'), COUNT(*) FILTER (WHERE t.status = 'resolved'),
 		COUNT(*) FILTER (WHERE t.status = 'closed'),
-		COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM support_ticket_messages m WHERE `+ticketUnread(actor)+`))
-		FROM support_tickets t WHERE `+where, args...).Scan(&s.Total, &s.Open, &s.InProgress, &s.WaitingUser, &s.Resolved, &s.Closed, &s.Unread)
+		COUNT(*) FILTER (WHERE `+ticketHasUnread(actor)+`),
+		COUNT(*) FILTER (WHERE t.creation_day = (statement_timestamp() AT TIME ZONE 'Asia/Shanghai')::date) = 0,
+		(((statement_timestamp() AT TIME ZONE 'Asia/Shanghai')::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+		FROM support_tickets t WHERE `+where, args...).Scan(&s.Total, &s.Open, &s.InProgress, &s.WaitingUser, &s.Resolved, &s.Closed, &s.Unread, &s.CanCreate, &next)
 	if err != nil {
 		return nil, err
 	}
-	s.CanCreate = true
-	if !actor.Admin {
-		var next time.Time
-		err = r.db.QueryRowContext(ctx, `SELECT NOT EXISTS (SELECT 1 FROM support_tickets
-			WHERE user_id = $1 AND creation_day = (statement_timestamp() AT TIME ZONE 'Asia/Shanghai')::date),
-			(((statement_timestamp() AT TIME ZONE 'Asia/Shanghai')::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')`, actor.UserID).Scan(&s.CanCreate, &next)
-		if err != nil {
-			return nil, err
-		}
-		if !s.CanCreate {
-			next = next.UTC()
-			s.NextCreateAt = &next
-		}
+	if !s.CanCreate {
+		next = next.UTC()
+		s.NextCreateAt = &next
 	}
 	return s, nil
 }
@@ -217,6 +257,10 @@ func getTicket(ctx context.Context, q ticketQuerier, actor service.TicketActor, 
 }
 
 func (r *ticketRepository) Detail(ctx context.Context, actor service.TicketActor, id, before int64) (*service.TicketDetail, error) {
+	return r.detailWithMode(ctx, actor, id, before, canParallelizeWave7SQLDB(r.db))
+}
+
+func (r *ticketRepository) detailWithMode(ctx context.Context, actor service.TicketActor, id, before int64, parallel bool) (*service.TicketDetail, error) {
 	// Fix a message watermark before fetching the page; later arrivals cannot
 	// become accidentally acknowledged by the read request for this response.
 	ticket, err := getTicket(ctx, r.db, actor, id, false)
@@ -265,28 +309,74 @@ func (r *ticketRepository) Detail(ctx context.Context, actor service.TicketActor
 		messages = messages[:service.TicketMessagePageSize]
 	}
 	slices.Reverse(messages)
-	if err := r.loadMessageAttachments(ctx, messages); err != nil {
+	detail := &service.TicketDetail{Ticket: ticket, Messages: messages, HasMore: hasMore}
+	if !parallel {
+		if err := r.loadMessageAttachments(ctx, messages); err != nil {
+			return nil, err
+		}
+		if actor.Admin {
+			requester := &service.TicketRequester{}
+			err := r.db.QueryRowContext(ctx, `SELECT id, COALESCE(username, ''), email, balance, status, created_at
+				FROM users WHERE id = $1`, ticket.UserID).Scan(&requester.ID, &requester.Username, &requester.Email, &requester.Balance, &requester.Status, &requester.CreatedAt)
+			if err != nil {
+				return nil, err
+			}
+			detail.Requester = requester
+		}
+		if len(messages) > 0 {
+			_, err = r.db.ExecContext(ctx, `INSERT INTO support_ticket_views (ticket_id, viewer_id, admin_view, last_seen_id)
+				VALUES ($1, $2, $3, $4) ON CONFLICT (ticket_id, viewer_id, admin_view)
+				DO UPDATE SET last_seen_id = GREATEST(support_ticket_views.last_seen_id, EXCLUDED.last_seen_id)`, id, actor.UserID, actor.Admin, messages[len(messages)-1].ID)
+			if err != nil {
+				return nil, err
+			}
+		}
+		r.fillRequesterStats(ctx, detail.Requester)
+		return detail, nil
+	}
+
+	var (
+		requester *service.TicketRequester
+		reqStats  ticketRequesterStatsResult
+	)
+	tasks := make([]func(context.Context) error, 0, 3)
+	tasks = append(tasks, func(taskCtx context.Context) error {
+		return r.loadMessageAttachments(taskCtx, messages)
+	})
+	if actor.Admin {
+		tasks = append(tasks, func(taskCtx context.Context) error {
+			local := &service.TicketRequester{}
+			if qErr := r.db.QueryRowContext(taskCtx, `SELECT id, COALESCE(username, ''), email, balance, status, created_at
+				FROM users WHERE id = $1`, ticket.UserID).Scan(&local.ID, &local.Username, &local.Email, &local.Balance, &local.Status, &local.CreatedAt); qErr != nil {
+				return qErr
+			}
+			requester = local
+			return nil
+		})
+		if ticket.UserID > 0 {
+			now := time.Now()
+			tasks = append(tasks, func(taskCtx context.Context) error {
+				reqStats = r.loadRequesterStatsWithMode(taskCtx, ticket.UserID, now, true)
+				return nil
+			})
+		}
+	}
+	if err := runWave7Tasks(ctx, true, tasks...); err != nil {
 		return nil, err
 	}
-	detail := &service.TicketDetail{Ticket: ticket, Messages: messages, HasMore: hasMore}
-	if actor.Admin {
-		requester := &service.TicketRequester{}
-		err := r.db.QueryRowContext(ctx, `SELECT id, COALESCE(username, ''), email, balance, status, created_at
-			FROM users WHERE id = $1`, ticket.UserID).Scan(&requester.ID, &requester.Username, &requester.Email, &requester.Balance, &requester.Status, &requester.CreatedAt)
-		if err != nil {
+	// Record last_seen_id only after all read queries succeed so failed reads
+	// never mark messages as seen.
+	if len(messages) > 0 {
+		if _, err := r.db.ExecContext(ctx, `INSERT INTO support_ticket_views (ticket_id, viewer_id, admin_view, last_seen_id)
+			VALUES ($1, $2, $3, $4) ON CONFLICT (ticket_id, viewer_id, admin_view)
+			DO UPDATE SET last_seen_id = GREATEST(support_ticket_views.last_seen_id, EXCLUDED.last_seen_id)`, id, actor.UserID, actor.Admin, messages[len(messages)-1].ID); err != nil {
 			return nil, err
 		}
+	}
+	if requester != nil {
+		applyRequesterStats(requester, reqStats)
 		detail.Requester = requester
 	}
-	if len(messages) > 0 {
-		_, err = r.db.ExecContext(ctx, `INSERT INTO support_ticket_views (ticket_id, viewer_id, admin_view, last_seen_id)
-			VALUES ($1, $2, $3, $4) ON CONFLICT (ticket_id, viewer_id, admin_view)
-			DO UPDATE SET last_seen_id = GREATEST(support_ticket_views.last_seen_id, EXCLUDED.last_seen_id)`, id, actor.UserID, actor.Admin, messages[len(messages)-1].ID)
-		if err != nil {
-			return nil, err
-		}
-	}
-	r.fillRequesterStats(ctx, detail.Requester)
 	return detail, nil
 }
 
@@ -335,36 +425,69 @@ func (r *ticketRepository) EmailConversation(ctx context.Context, id, throughMes
 	return detail, nil
 }
 
+type ticketRequesterStatsResult struct {
+	todayTokens            int64
+	todayCost              float64
+	usageStatsAvailable    bool
+	recharged14d           float64
+	rechargeStatsAvailable bool
+}
+
+func applyRequesterStats(requester *service.TicketRequester, res ticketRequesterStatsResult) {
+	if requester == nil {
+		return
+	}
+	requester.TodayTokens = res.todayTokens
+	requester.TodayCost = res.todayCost
+	requester.UsageStatsAvailable = res.usageStatsAvailable
+	requester.Recharged14d = res.recharged14d
+	requester.RechargeStatsAvailable = res.rechargeStatsAvailable
+}
+
 func (r *ticketRepository) fillRequesterStatsAt(ctx context.Context, requester *service.TicketRequester, now time.Time) {
 	if r == nil || r.db == nil || requester == nil || requester.ID <= 0 {
 		return
 	}
-	requester.TodayTokens, requester.TodayCost, requester.Recharged14d = 0, 0, 0
-	requester.UsageStatsAvailable, requester.RechargeStatsAvailable = false, false
-	usageCtx, cancelUsage := context.WithTimeout(ctx, 750*time.Millisecond)
-	defer cancelUsage()
+	applyRequesterStats(requester, r.loadRequesterStatsWithMode(ctx, requester.ID, now, canParallelizeWave7SQLDB(r.db)))
+}
+
+func (r *ticketRepository) loadRequesterStatsWithMode(ctx context.Context, userID int64, now time.Time, parallel bool) ticketRequesterStatsResult {
+	var res ticketRequesterStatsResult
+	if r == nil || r.db == nil || userID <= 0 {
+		return res
+	}
 	now = now.In(ticketStatsLocation)
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, ticketStatsLocation)
-	var tokens int64
-	var cost float64
-	err := r.db.QueryRowContext(usageCtx, ticketRequesterHourlySQL, requester.ID, today, now).Scan(&tokens, &cost)
-	var pgErr *pq.Error
-	if isMissingRelationError(err) || errors.Is(err, sql.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == "42703") {
-		err = r.db.QueryRowContext(usageCtx, ticketRequesterUsageSQL, requester.ID, today, now).Scan(&tokens, &cost)
-	}
-	cancelUsage()
-	if err == nil {
-		requester.TodayTokens = tokens
-		requester.TodayCost = cost
-		requester.UsageStatsAvailable = true
-	}
-	rechargeCtx, cancelRecharge := context.WithTimeout(ctx, 750*time.Millisecond)
-	defer cancelRecharge()
-	var recharged float64
-	if err := r.db.QueryRowContext(rechargeCtx, ticketRequesterRechargeSQL, requester.ID, today.AddDate(0, 0, -13), now).Scan(&recharged); err == nil {
-		requester.Recharged14d = recharged
-		requester.RechargeStatsAvailable = true
-	}
+	_ = runWave7Tasks(ctx, parallel,
+		func(taskCtx context.Context) error {
+			usageCtx, cancelUsage := context.WithTimeout(taskCtx, 750*time.Millisecond)
+			defer cancelUsage()
+			var tokens int64
+			var cost float64
+			err := r.db.QueryRowContext(usageCtx, ticketRequesterHourlySQL, userID, today, now).Scan(&tokens, &cost)
+			var pgErr *pq.Error
+			if isMissingRelationError(err) || errors.Is(err, sql.ErrNoRows) || (errors.As(err, &pgErr) && pgErr.Code == "42703") {
+				err = r.db.QueryRowContext(usageCtx, ticketRequesterUsageSQL, userID, today, now).Scan(&tokens, &cost)
+			}
+			if err == nil {
+				res.todayTokens = tokens
+				res.todayCost = cost
+				res.usageStatsAvailable = true
+			}
+			return nil
+		},
+		func(taskCtx context.Context) error {
+			rechargeCtx, cancelRecharge := context.WithTimeout(taskCtx, 750*time.Millisecond)
+			defer cancelRecharge()
+			var recharged float64
+			if err := r.db.QueryRowContext(rechargeCtx, ticketRequesterRechargeSQL, userID, today.AddDate(0, 0, -13), now).Scan(&recharged); err == nil {
+				res.recharged14d = recharged
+				res.rechargeStatsAvailable = true
+			}
+			return nil
+		},
+	)
+	return res
 }
 
 func (r *ticketRepository) transaction(ctx context.Context, fn func(*sql.Tx) error) error {

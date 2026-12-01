@@ -21,6 +21,19 @@
           </p>
         </div>
       </div>
+      <div
+        v-if="showTeamBillingNote"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-default bg-elevated/40 px-3.5 py-2 text-xs text-muted"
+        data-test="redeem-team-billing-hint"
+      >
+        <span class="inline-flex items-center gap-2">
+          <UIcon name="i-lucide-users-round" class="size-4 shrink-0 text-primary" aria-hidden="true" />
+          {{ t('teams.adapters.fundTeamHint') }}
+        </span>
+        <UButton :to="teamBillingTarget" size="xs" color="primary" variant="link" trailing-icon="i-lucide-arrow-right">
+          {{ t('teams.adapters.goToTeamBilling') }}
+        </UButton>
+      </div>
 
       <!-- 负余额不是系统乱扣：临时入账被链上回滚 + 已消费才会为负，必须说清楚。
            不引入欠款迁移，余额口径保持为负。 -->
@@ -320,9 +333,11 @@
 import { balanceRechargeTitle } from '@/utils/balanceHistory'
 import { ref, computed, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { getActivePinia } from 'pinia'
 import { useAuthStore } from '@/stores/auth'
 import { useAppStore } from '@/stores/app'
 import { useSubscriptionStore } from '@/stores/subscriptions'
+import { useTeamsStore } from '@/stores/teams'
 import { redeemAPI, authAPI, type RedeemHistoryItem } from '@/api'
 import type { RedeemCode } from '@/types'
 import AppLayout from '@/components/layout/AppLayout.vue'
@@ -335,11 +350,25 @@ import { isKeyRotationRequiredError } from '@/api/keyRotationGate'
 import { useKeyRotationGate } from '@/composables/useKeyRotationGate'
 import TwoFactorSuggestionBanner from '@/components/user/TwoFactorSuggestionBanner.vue'
 import { formatDateTime } from '@/utils/format'
+import { extractApiErrorCode, localizeStepUpErrorCode } from '@/utils/apiError'
 
-const { t } = useI18n()
+const { t, te } = useI18n()
 const authStore = useAuthStore()
 const appStore = useAppStore()
 const subscriptionStore = useSubscriptionStore()
+const teamsStore = getActivePinia() ? useTeamsStore() : null
+const teamsEnabled = computed(() => appStore.cachedPublicSettings?.teams_enabled !== false)
+const isBillingEligibleTeam = (team: { my_role?: string } | null | undefined): boolean =>
+  team?.my_role === 'owner' || team?.my_role === 'admin'
+const billingEligibleTeam = computed(() => {
+  const active = teamsStore?.activeTeam
+  if (isBillingEligibleTeam(active)) return active!
+  return teamsStore?.myTeams.find((team) => isBillingEligibleTeam(team)) ?? null
+})
+const showTeamBillingNote = computed(() => teamsEnabled.value && billingEligibleTeam.value !== null)
+const teamBillingTarget = computed(() =>
+  billingEligibleTeam.value ? `/teams/${billingEligibleTeam.value.id}?tab=billing` : '/teams'
+)
 const { required: keyRotationRequired, status: keyRotationStatus } = useKeyRotationGate()
 const riskAckActive = computed(
   () => !keyRotationRequired.value && Boolean(keyRotationStatus.value?.risk_ack_expires_at)
@@ -437,7 +466,7 @@ const formatSignedNumber = (value: number) => `${value >= 0 ? '+' : ''}${value}`
 // cached user would double count if an automatic profile refresh already saw it.
 const refreshAccountAfterRedeem = async (type: RedeemCode['type']) => {
   try {
-    const refreshed = await authStore.refreshUser({ force: true })
+    const refreshed = await authStore.refreshUser({ force: true, bypassInflight: true })
     if (type === 'balance' && Number.isFinite(refreshed.balance)) redeemBalanceAfter.value = refreshed.balance
     if (type === 'concurrency' && Number.isFinite(refreshed.concurrency)) redeemConcurrencyAfter.value = refreshed.concurrency
   } catch (error) {
@@ -495,14 +524,37 @@ const handleRedeem = async () => {
     // 403 KEY_ROTATION_REQUIRED：页面已展示整改卡片（由全局事件驱动），
     // 不再弹“兑换失败”，否则会把安全要求说成业务错误。
     if (isKeyRotationRequiredError(error)) return
-    errorMessage.value = error.response?.data?.detail || t('redeem.failedToRedeem')
-    appStore.showError(t('redeem.redeemFailed'))
+    const errorCode = extractApiErrorCode(error)
+    const stepUpMsg = localizeStepUpErrorCode(errorCode)
+    const codeKey = errorCode ? `redeem.errors.${errorCode}` : ''
+    let localizedCodeMessage = stepUpMsg || ''
+    if (!localizedCodeMessage && errorCode) {
+      if (te?.(codeKey) || errorCode === 'REDEEM_CODE_SUBSITE_MISMATCH') {
+        localizedCodeMessage = t(codeKey)
+      } else {
+        const candidate = t(codeKey)
+        if (candidate !== codeKey) localizedCodeMessage = candidate
+      }
+    }
+    errorMessage.value =
+      localizedCodeMessage ||
+      error?.response?.data?.detail ||
+      error?.detail ||
+      t('redeem.failedToRedeem')
+    appStore.showError(localizedCodeMessage || t('redeem.redeemFailed'))
     return
   }
 
-  // The code is consumed now: show the server-confirmed result immediately. Follow-up reads
-  // update only the relevant stores and history; their failures must never turn success into error.
+  // The code is consumed now: show the server-confirmed result immediately. Use
+  // authoritative post-redeem totals from POST /redeem when present so the modal
+  // never shows a stale cached balance while /auth/me?fresh=1 reconciles store state.
   redeemResult.value = result
+  if (result.type === 'balance' && typeof result.new_balance === 'number' && Number.isFinite(result.new_balance)) {
+    redeemBalanceAfter.value = result.new_balance
+  }
+  if (result.type === 'concurrency' && typeof result.new_concurrency === 'number' && Number.isFinite(result.new_concurrency)) {
+    redeemConcurrencyAfter.value = result.new_concurrency
+  }
   redeemCode.value = ''
   showRedeemResult.value = true
   appStore.showSuccess(t('redeem.codeRedeemSuccess'))
@@ -527,6 +579,9 @@ const handleRedeem = async () => {
 
 onMounted(async () => {
   fetchHistory()
+  if (teamsEnabled.value && teamsStore) {
+    void teamsStore.fetchMyTeams().catch(() => {})
+  }
   try {
     const settings = await authAPI.getPublicSettings()
     contactInfo.value = settings.contact_info || ''

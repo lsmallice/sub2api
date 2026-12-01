@@ -12,12 +12,23 @@ export type SubsiteRebateMode = 'spread_only' | 'hybrid'
 export type SubsiteDomainStatus = 'pending' | 'dns_verified' | 'active' | 'disabled'
 export type SubsiteCertStatus = 'pending_dns' | 'pending_cert' | 'active' | 'error'
 export type SubsiteCommissionStatus = 'frozen' | 'thawed' | 'settled' | 'reversed'
+export type SubsiteDomainErrorCode =
+  | 'dns_not_resolved'
+  | 'disallowed_address'
+  | 'unsafe_redirect'
+  | 'timeout'
+  | 'tls_cert_not_ready'
+  | 'no_tls_cert'
+  | 'http_status_error'
+  | 'connection_failed'
+  | 'probe_failed'
 
 export interface SubsiteProfile {
   id: number
   owner_user_id: number
   status: SubsiteStatus
   site_name: string
+  site_subtitle?: string
   logo_url: string
   contact_url: string
   footer_text: string
@@ -79,6 +90,7 @@ export interface SubsiteOverview {
 
 export interface SubsiteBrandConfig {
   site_name: string
+  site_subtitle?: string
   logo_url: string
   contact_url: string
   footer_text: string
@@ -95,6 +107,8 @@ export interface SubsiteDomain {
   dns_verified_at?: string | null
   cert_status: SubsiteCertStatus
   cert_error?: string | null
+  cert_error_code?: SubsiteDomainErrorCode | string | null
+  cert_error_status?: number | null
   cert_checked_at?: string | null
   is_primary: boolean
   status: SubsiteDomainStatus
@@ -105,6 +119,7 @@ export interface SubsiteDomain {
 export interface VerifySubsiteDomainResponse {
   domain: SubsiteDomain
   verified: boolean
+  reason_code?: 'verified' | 'domain_disabled' | 'txt_not_found' | string
   message?: string
 }
 
@@ -114,6 +129,7 @@ export interface SubsiteDomainCNAMECheckResult {
   cname_target: string
   resolved_cname: string
   target_configured: boolean
+  reason_code?: 'target_not_configured' | 'cname_matched' | 'cname_not_detected' | 'cname_mismatch' | string
   message: string
 }
 
@@ -122,6 +138,7 @@ export interface SubsiteDomainHTTPSCheckResult {
   reachable: boolean
   status_code: number
   cert_status: SubsiteCertStatus
+  reason_code?: 'https_live' | SubsiteDomainErrorCode | string
   message: string
 }
 
@@ -146,6 +163,8 @@ export interface UpdateSubsiteGroupRequest {
   rate_multiplier: number
   sort_order?: number
 }
+
+export type UpdateSubsiteGroupPayload = UpdateSubsiteGroupRequest | { display_name: string }
 
 export interface BatchSubsiteGroupItem extends UpdateSubsiteGroupRequest {
   group_id: number
@@ -205,7 +224,7 @@ export interface SubsiteDownstreamUserApiKey {
   name: string
   key_prefix: string
   key_masked: string
-  status: 'active' | 'disabled' | 'expired'
+  status: 'active' | 'inactive' | 'disabled' | 'expired' | 'quota_exhausted' | string
   group_id?: number | null
   group_name?: string | null
   quota?: number
@@ -429,7 +448,7 @@ export async function listGroups(): Promise<{ items: SubsiteGroupConfig[]; max_m
 
 export async function updateGroup(
   groupId: number,
-  payload: UpdateSubsiteGroupRequest,
+  payload: UpdateSubsiteGroupPayload,
 ): Promise<SubsiteGroupConfig> {
   const { data } = await apiClient.put<SubsiteGroupConfig>(`/subsite-admin/groups/${groupId}`, payload)
   return data
@@ -677,6 +696,200 @@ export async function listAuditLogs(
   return data
 }
 
+export type SubsiteCaptchaProvider = 'disabled' | 'turnstile' | 'tencent' | 'aliyun'
+export type SubsiteOAuthMode = 'disabled' | 'inherit_platform' | 'custom'
+export type SubsiteOAuthProviderKey =
+  | 'github'
+  | 'google'
+  | 'linuxdo'
+  | 'oidc'
+  | 'wechat'
+  | 'dingtalk'
+export type SubsiteSMTPMode = 'inherit_platform' | 'custom' | 'disabled'
+
+export interface SubsiteOAuthProviderConfigDTO {
+  provider: SubsiteOAuthProviderKey | string
+  mode: SubsiteOAuthMode
+  client_id: string
+  client_secret_configured: boolean
+  scopes: string
+  callback_url?: string
+  provider_name?: string
+  issuer_url?: string
+  discovery_url?: string
+  authorize_url?: string
+  token_url?: string
+  userinfo_url?: string
+  jwks_url?: string
+  token_auth_method?: string
+  use_pkce?: boolean
+  validate_id_token?: boolean
+  allowed_signing_algs?: string
+  clock_skew_seconds?: number
+  require_email_verified?: boolean
+  userinfo_email_path?: string
+  userinfo_id_path?: string
+  userinfo_username_path?: string
+  open_enabled?: boolean
+  open_app_id?: string
+  open_app_secret_configured?: boolean
+  mp_enabled?: boolean
+  mp_app_id?: string
+  mp_app_secret_configured?: boolean
+  corp_restriction_policy?: string
+  internal_corp_id?: string
+}
+
+export interface SubsiteSecurityConfigDTO {
+  subsite_id: number
+  captcha_provider: SubsiteCaptchaProvider
+  turnstile_site_key: string
+  turnstile_secret_key_configured: boolean
+  tencent_app_id: string
+  tencent_region: string
+  tencent_app_secret_key_configured: boolean
+  tencent_cloud_secret_id_configured: boolean
+  tencent_cloud_secret_key_configured: boolean
+  aliyun_scene_id: string
+  aliyun_prefix: string
+  aliyun_region: string
+  aliyun_access_key_id_configured: boolean
+  aliyun_access_key_secret_configured: boolean
+  oauth_providers: Record<string, SubsiteOAuthProviderConfigDTO>
+  smtp_mode: SubsiteSMTPMode
+  smtp_host: string
+  smtp_port: number
+  smtp_username: string
+  smtp_from_email: string
+  smtp_from_name: string
+  smtp_use_tls: boolean
+  smtp_password_configured: boolean
+  admin_disabled_captcha: boolean
+  admin_disabled_oauth: boolean
+  admin_disabled_smtp: boolean
+  admin_reset_reason: string
+  admin_updated_by?: number | null
+  updated_at?: string | null
+}
+
+export interface UpdateSubsiteCaptchaSecurityRequest {
+  captcha_provider: SubsiteCaptchaProvider
+  turnstile_site_key?: string
+  turnstile_secret_key?: string
+  tencent_app_id?: string
+  tencent_region?: string
+  tencent_app_secret_key?: string
+  tencent_cloud_secret_id?: string
+  tencent_cloud_secret_key?: string
+  aliyun_scene_id?: string
+  aliyun_prefix?: string
+  aliyun_region?: string
+  aliyun_access_key_id?: string
+  aliyun_access_key_secret?: string
+}
+
+export interface UpdateSubsiteOAuthProviderItem {
+  mode: SubsiteOAuthMode
+  client_id?: string
+  client_secret?: string
+  scopes?: string
+  provider_name?: string
+  issuer_url?: string
+  discovery_url?: string
+  authorize_url?: string
+  token_url?: string
+  userinfo_url?: string
+  jwks_url?: string
+  token_auth_method?: string
+  use_pkce?: boolean
+  validate_id_token?: boolean
+  allowed_signing_algs?: string
+  clock_skew_seconds?: number
+  require_email_verified?: boolean
+  userinfo_email_path?: string
+  userinfo_id_path?: string
+  userinfo_username_path?: string
+  open_enabled?: boolean
+  open_app_id?: string
+  open_app_secret?: string
+  mp_enabled?: boolean
+  mp_app_id?: string
+  mp_app_secret?: string
+  corp_restriction_policy?: string
+  internal_corp_id?: string
+}
+
+export interface UpdateSubsiteOAuthSecurityRequest {
+  oauth_providers: Record<string, UpdateSubsiteOAuthProviderItem>
+}
+
+export interface UpdateSubsiteSMTPSecurityRequest {
+  smtp_mode: SubsiteSMTPMode
+  smtp_host?: string
+  smtp_port?: number
+  smtp_username?: string
+  smtp_from_email?: string
+  smtp_from_name?: string
+  smtp_use_tls?: boolean
+  smtp_password?: string
+}
+
+export interface TestSubsiteSMTPSecurityRequest {
+  smtp_host: string
+  smtp_port: number
+  smtp_username?: string
+  smtp_from_email: string
+  smtp_from_name?: string
+  smtp_use_tls: boolean
+  smtp_password?: string
+  to_email?: string
+}
+
+export async function getSecurityConfig(): Promise<SubsiteSecurityConfigDTO> {
+  const { data } = await apiClient.get<SubsiteSecurityConfigDTO>('/subsite-admin/security')
+  return data
+}
+
+export async function updateSecurityCaptcha(
+  payload: UpdateSubsiteCaptchaSecurityRequest,
+): Promise<SubsiteSecurityConfigDTO> {
+  const { data } = await apiClient.put<SubsiteSecurityConfigDTO>(
+    '/subsite-admin/security/captcha',
+    payload,
+  )
+  return data
+}
+
+export async function updateSecurityOAuth(
+  payload: UpdateSubsiteOAuthSecurityRequest,
+): Promise<SubsiteSecurityConfigDTO> {
+  const { data } = await apiClient.put<SubsiteSecurityConfigDTO>(
+    '/subsite-admin/security/oauth',
+    payload,
+  )
+  return data
+}
+
+export async function updateSecuritySMTP(
+  payload: UpdateSubsiteSMTPSecurityRequest,
+): Promise<SubsiteSecurityConfigDTO> {
+  const { data } = await apiClient.put<SubsiteSecurityConfigDTO>(
+    '/subsite-admin/security/smtp',
+    payload,
+  )
+  return data
+}
+
+export async function testSecuritySMTP(
+  payload: TestSubsiteSMTPSecurityRequest,
+): Promise<{ ok: boolean }> {
+  const { data } = await apiClient.post<{ ok: boolean }>(
+    '/subsite-admin/security/smtp/test',
+    payload,
+  )
+  return data
+}
+
 export const subsiteAdminAPI = {
   getOverview,
   getBrand,
@@ -716,6 +929,11 @@ export const subsiteAdminAPI = {
   replyTicket,
   updateTicketStatus,
   listAuditLogs,
+  getSecurityConfig,
+  updateSecurityCaptcha,
+  updateSecurityOAuth,
+  updateSecuritySMTP,
+  testSecuritySMTP,
 }
 
 export default subsiteAdminAPI

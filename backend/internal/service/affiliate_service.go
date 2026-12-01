@@ -6,10 +6,12 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/shopspring/decimal"
+	"golang.org/x/sync/errgroup"
 )
 
 var (
@@ -419,10 +421,29 @@ func (s *AffiliateService) BindInviterIfEmpty(ctx context.Context, userID, invit
 	return s.repo.BindInviter(ctx, userID, inviterID, inviterSummary.AffCode)
 }
 
+// AffiliateRebateReversalDetail reports the breakdown of a single order rebate
+// clawback across affiliate frozen quota, available quota, and inviter balance.
+type AffiliateRebateReversalDetail struct {
+	InviterID       int64
+	Accrued         float64
+	AlreadyReversed float64
+	TotalReversed   float64
+	QuotaDeducted   float64
+	FrozenDeducted  float64
+	BalanceDeducted float64
+}
+
 // affiliateRebateReverser is the optional repository capability used by
 // refunds to claw back a rebate. Repositories without it are a no-op.
 type affiliateRebateReverser interface {
 	ReverseQuotaForOrder(ctx context.Context, sourceOrderID int64, ratio float64) (float64, error)
+}
+
+// affiliateRebateDetailedReverser extends affiliateRebateReverser with inviter
+// and balance-deduction breakdown so the service can synchronize live balance
+// caches and auth caches when the clawback hits users.balance.
+type affiliateRebateDetailedReverser interface {
+	ReverseQuotaForOrderDetailed(ctx context.Context, sourceOrderID int64, ratio float64) (AffiliateRebateReversalDetail, error)
 }
 
 // affiliateQuotaCappedAccruer is implemented by the SQL repository so the
@@ -437,14 +458,50 @@ type affiliateQuotaCappedAccruer interface {
 // because previously accrued rebates from a refunded order must still be
 // clawed back.
 func (s *AffiliateService) ReverseInviteRebateForOrder(ctx context.Context, sourceOrderID int64, ratio float64) (float64, error) {
+	detail, err := s.ReverseInviteRebateForOrderDetailed(ctx, sourceOrderID, ratio)
+	if err != nil {
+		return 0, err
+	}
+	return detail.TotalReversed, nil
+}
+
+// ReverseInviteRebateForOrderDetailed reverses the rebate accrued for a refunded
+// order and synchronizes inviter live balance + auth caches whenever the
+// clawback had to deduct from users.balance (e.g. after transfer to balance).
+func (s *AffiliateService) ReverseInviteRebateForOrderDetailed(ctx context.Context, sourceOrderID int64, ratio float64) (AffiliateRebateReversalDetail, error) {
 	if s == nil || s.repo == nil || sourceOrderID <= 0 || ratio <= 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
-		return 0, nil
+		return AffiliateRebateReversalDetail{}, nil
+	}
+	if ratio > 1 {
+		ratio = 1
+	}
+	if detailed, ok := s.repo.(affiliateRebateDetailedReverser); ok {
+		detail, err := detailed.ReverseQuotaForOrderDetailed(ctx, sourceOrderID, ratio)
+		if err != nil {
+			return AffiliateRebateReversalDetail{}, err
+		}
+		if detail.InviterID > 0 && detail.BalanceDeducted > 0 {
+			syncCommittedLiveBalanceAdjustment(
+				s.billingCacheService,
+				detail.InviterID,
+				newLiveBalanceAdjustmentEventID("affiliate-refund-reversal"),
+				-detail.BalanceDeducted,
+			)
+			cacheCtx, cancel := detachPaymentMoneyContext(ctx, liveBalanceAdjustmentTimeout)
+			s.invalidateAffiliateCaches(cacheCtx, detail.InviterID)
+			cancel()
+		}
+		return detail, nil
 	}
 	reverser, ok := s.repo.(affiliateRebateReverser)
 	if !ok {
-		return 0, nil
+		return AffiliateRebateReversalDetail{}, nil
 	}
-	return reverser.ReverseQuotaForOrder(ctx, sourceOrderID, ratio)
+	reversed, err := reverser.ReverseQuotaForOrder(ctx, sourceOrderID, ratio)
+	if err != nil {
+		return AffiliateRebateReversalDetail{}, err
+	}
+	return AffiliateRebateReversalDetail{TotalReversed: reversed}, nil
 }
 
 func (s *AffiliateService) AccrueInviteRebate(ctx context.Context, inviteeUserID int64, baseRechargeAmount float64) (float64, error) {
@@ -830,23 +887,54 @@ func (s *AffiliateService) AdminGetUserOverview(ctx context.Context, userID int6
 	if s == nil || s.repo == nil {
 		return nil, infraerrors.ServiceUnavailable("SERVICE_UNAVAILABLE", "affiliate service unavailable")
 	}
-	overview, err := s.repo.GetAffiliateUserOverview(ctx, userID)
-	if err != nil {
-		return nil, err
+
+	var (
+		overview    *AffiliateUserOverview
+		overviewErr error
+		codes       []UserAffiliateCode
+		quota       UserAffiliateCodeQuota
+		listErr     error
+		codeStats   map[string]AffiliateCodeStat
+		statsErr    error
+		wg          sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		overview, overviewErr = s.repo.GetAffiliateUserOverview(ctx, userID)
+	}()
+	go func() {
+		defer wg.Done()
+		codes, quota, listErr = s.ListUserAffiliateCodes(ctx, userID)
+	}()
+	go func() {
+		defer wg.Done()
+		codeStats, statsErr = s.repo.ListAffiliateCodeStats(ctx, userID)
+	}()
+	wg.Wait()
+
+	if overviewErr != nil {
+		return nil, overviewErr
 	}
 	if overview != nil {
 		if !overview.RebateRateCustom {
 			overview.RebateRatePercent = s.globalRebateRatePercent(ctx)
 		}
 		overview.RebateRatePercent = clampAffiliateRebateRate(overview.RebateRatePercent)
-		codes, quota, listErr := s.ListUserAffiliateCodes(ctx, userID)
 		if listErr == nil {
 			overview.CustomCodes = codes
 			overview.CustomCodeQuota = quota
 		} else {
 			codes = nil
 		}
-		defCount, defRebate, withStats := s.attachAffiliateCodeStats(ctx, userID, overview.AffCode, codes)
+		var defCount int
+		var defRebate float64
+		var withStats []UserAffiliateCode
+		if statsErr == nil {
+			defCount, defRebate, withStats = applyAffiliateCodeStats(overview.AffCode, codes, codeStats)
+		} else {
+			withStats = codes
+		}
 		overview.AffCodeInviteCount = defCount
 		overview.AffCodeRebateAmount = defRebate
 		if listErr == nil {
@@ -939,12 +1027,22 @@ func (s *AffiliateService) ListUserAffiliateCodes(ctx context.Context, userID in
 	if s == nil || s.repo == nil {
 		return nil, UserAffiliateCodeQuota{}, infraerrors.ServiceUnavailable("SERVICE_UNAVAILABLE", "affiliate service unavailable")
 	}
-	items, err := s.repo.ListUserAffiliateCodes(ctx, userID)
-	if err != nil {
-		return nil, UserAffiliateCodeQuota{}, err
-	}
-	used, err := s.repo.CountUserAffiliateCodes(ctx, userID)
-	if err != nil {
+	var (
+		items []UserAffiliateCode
+		used  int
+	)
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		var err error
+		items, err = s.repo.ListUserAffiliateCodes(gctx, userID)
+		return err
+	})
+	g.Go(func() error {
+		var err error
+		used, err = s.repo.CountUserAffiliateCodes(gctx, userID)
+		return err
+	})
+	if err := g.Wait(); err != nil {
 		return nil, UserAffiliateCodeQuota{}, err
 	}
 	return items, UserAffiliateCodeQuota{Max: MaxUserAffiliateCodes, Used: used, Limit: MaxUserAffiliateCodes - used}, nil

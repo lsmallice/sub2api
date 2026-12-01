@@ -189,6 +189,7 @@ type SettingService struct {
 	settingRepo           SettingRepository
 	defaultSubGroupReader DefaultSubscriptionGroupReader
 	proxyRepo             ProxyRepository // for resolving websearch provider proxy URLs
+	subsiteSecurityReader SubsiteSecurityReader
 	cfg                   *config.Config
 	// billingPreauthRuntimeCache 缓存「预扣费系统运行时开关」的 SettingsService 视图，
 	// 短 TTL，避免计费热路径每请求打 settings 表。
@@ -262,6 +263,8 @@ type SettingService struct {
 
 	channelMonitorRuntimeListenersMu sync.Mutex
 	channelMonitorRuntimeListeners   []func()
+	settingsChangeListenersMu        sync.Mutex
+	settingsChangeListeners          []func()
 	// Package-level forwarding/version caches retain their legacy API. These
 	// gates keep snapshot-only callers non-blocking when those caches expire.
 	gatewayForwardingRefresh settingRefreshBackoff
@@ -546,6 +549,15 @@ func (s *SettingService) SetProxyRepository(repo ProxyRepository) {
 	s.proxyRepo = repo
 }
 
+// SetSubsiteSecurityReader injects the subsite security reader for per-subsite
+// captcha/OAuth isolation in public settings and verification gates.
+func (s *SettingService) SetSubsiteSecurityReader(reader SubsiteSecurityReader) {
+	if s == nil {
+		return
+	}
+	s.subsiteSecurityReader = reader
+}
+
 func (s *SettingService) LoadForwardedClientIPSettings(ctx context.Context) error {
 	if s == nil || s.cfg == nil || s.settingRepo == nil {
 		return nil
@@ -646,6 +658,23 @@ func (s *SettingService) SetRawSetting(ctx context.Context, key, value string) e
 	return nil
 }
 
+// SetRawSettings atomically persists multiple settings keys in one repository
+// call and notifies local/distributed caches once after commit.
+func (s *SettingService) SetRawSettings(ctx context.Context, updates map[string]string) error {
+	if s == nil || s.settingRepo == nil {
+		return fmt.Errorf("setting service unavailable")
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+	if err := s.settingRepo.SetMultiple(ctx, updates); err != nil {
+		return err
+	}
+	s.notifySettingsChanged()
+	s.broadcastSettingsChanged(ctx)
+	return nil
+}
+
 // SubscribeChannelMonitorRuntime registers a listener that is invoked after
 // settings are successfully persisted (and process caches refreshed).
 // Used by ChannelMonitorRunner / ChannelMonitorV2Aggregator for immediate
@@ -685,6 +714,39 @@ func (s *SettingService) notifyChannelMonitorRuntimeListeners() {
 			defer func() {
 				if recovered := recover(); recovered != nil {
 					_ = recovered // keep settings path healthy
+				}
+			}()
+			fn()
+		}(l)
+	}
+}
+
+// SubscribeSettingsChange registers a listener invoked whenever settings change
+// locally or via cross-instance Redis pub/sub invalidation (used e.g. by EmailService).
+func (s *SettingService) SubscribeSettingsChange(listener func()) {
+	if s == nil || listener == nil {
+		return
+	}
+	s.settingsChangeListenersMu.Lock()
+	s.settingsChangeListeners = append(s.settingsChangeListeners, listener)
+	s.settingsChangeListenersMu.Unlock()
+}
+
+func (s *SettingService) notifySettingsChangeListeners() {
+	if s == nil {
+		return
+	}
+	s.settingsChangeListenersMu.Lock()
+	listeners := append([]func(){}, s.settingsChangeListeners...)
+	s.settingsChangeListenersMu.Unlock()
+	for _, l := range listeners {
+		if l == nil {
+			continue
+		}
+		func(fn func()) {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					_ = recovered
 				}
 			}()
 			fn()

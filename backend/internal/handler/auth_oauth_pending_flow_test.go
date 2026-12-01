@@ -2523,6 +2523,7 @@ type oauthPendingFlowTestHandlerOptions struct {
 	affiliateFactory   func(*dbent.Client, *service.SettingService) *service.AffiliateService
 	totpCache          service.TotpCache
 	totpEncryptor      service.SecretEncryptor
+	webAuthn           *config.WebAuthnConfig
 	userRepoOptions    oauthPendingFlowUserRepoOptions
 	// refreshTokenCache optionally replaces the default empty stub; tests that
 	// need a Redis-backed capability (e.g. one-time OAuth login codes) inject
@@ -2600,6 +2601,9 @@ CREATE TABLE IF NOT EXISTS user_affiliates (
 			UserBalance:     0,
 			UserConcurrency: 1,
 		},
+	}
+	if options.webAuthn != nil {
+		cfg.WebAuthn = *options.webAuthn
 	}
 	settingValues := map[string]string{
 		service.SettingKeyRegistrationEnabled:              "true",
@@ -3131,6 +3135,7 @@ func (r *oauthPendingFlowUserRepo) Create(ctx context.Context, user *service.Use
 		SetSignupSource(user.SignupSource).
 		SetNillableLastLoginAt(user.LastLoginAt).
 		SetNillableLastActiveAt(user.LastActiveAt).
+		SetNillableSubsiteID(user.SubsiteID).
 		Save(ctx)
 	if err != nil {
 		return err
@@ -3224,6 +3229,7 @@ func (r *oauthPendingFlowUserRepo) Update(ctx context.Context, user *service.Use
 		SetSignupSource(user.SignupSource).
 		SetNillableLastLoginAt(user.LastLoginAt).
 		SetNillableLastActiveAt(user.LastActiveAt).
+		SetNillableSubsiteID(user.SubsiteID).
 		Save(ctx)
 	if err != nil {
 		return err
@@ -3508,6 +3514,7 @@ func oauthPendingFlowServiceUser(entity *dbent.User) *service.User {
 		TotpEnabled:         entity.TotpEnabled,
 		TotpEnabledAt:       entity.TotpEnabledAt,
 		TotalRecharged:      entity.TotalRecharged,
+		SubsiteID:           entity.SubsiteID,
 		CreatedAt:           entity.CreatedAt,
 		UpdatedAt:           entity.UpdatedAt,
 	}

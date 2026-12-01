@@ -265,7 +265,8 @@ func TestAPIContracts(t *testing.T) {
 							"bind_start_path": "/api/v1/auth/oauth/dingtalk/bind/start?intent=bind_current_user&redirect=%2Fsettings%2Fprofile"
 						}
 					},
-					"run_mode": "standard"
+					"run_mode": "standard",
+					"is_subsite_user": false
 				}
 			}`,
 		},
@@ -412,7 +413,7 @@ func TestAPIContracts(t *testing.T) {
 						ProfitSafetyBuffer:   0.05,
 						ModelRoutingEnabled:  true,
 						ModelRouting: map[string][]int64{
-							"claude-3-*": []int64{101, 102},
+							"claude-3-*": {101, 102},
 						},
 						AccountCount: 2,
 						CreatedAt:    deps.now,
@@ -830,6 +831,9 @@ func TestAPIContracts(t *testing.T) {
 					"smtp_from_email": "no-reply@example.com",
 					"smtp_from_name": "Sub2API",
 					"smtp_use_tls": true,
+					"smtp_dispatch_strategy": "failover",
+					"smtp_relays": [],
+					"smtp_relay_statuses": [],
 					"ticket_admin_email": "",
 					"turnstile_enabled": true,
 					"turnstile_site_key": "site-key",
@@ -1112,6 +1116,7 @@ func TestAPIContracts(t *testing.T) {
 					"wechat_connect_redirect_url": "",
 					"wechat_connect_frontend_redirect_url": "/auth/wechat/callback",
 					"wechat_connect_scopes": "snsapi_login",
+					"teams_enabled": true,
 					"allow_user_view_error_requests": false
 				}
 			}`,
@@ -1192,6 +1197,9 @@ func TestAPIContracts(t *testing.T) {
 					"smtp_from_email": "",
 					"smtp_from_name": "",
 					"smtp_use_tls": false,
+					"smtp_dispatch_strategy": "failover",
+					"smtp_relays": [],
+					"smtp_relay_statuses": [],
 					"ticket_admin_email": "",
 					"turnstile_enabled": false,
 					"turnstile_site_key": "",
@@ -1473,6 +1481,7 @@ func TestAPIContracts(t *testing.T) {
 					"auth_source_default_dingtalk_grant_on_signup": false,
 					"auth_source_default_dingtalk_grant_on_first_bind": false,
 					"force_email_on_third_party_signup": false,
+					"teams_enabled": true,
 					"allow_user_view_error_requests": false
 				}
 			}`,

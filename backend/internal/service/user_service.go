@@ -1242,14 +1242,24 @@ func (s *UserService) ChangePassword(ctx context.Context, userID int64, req Chan
 
 // GetByID 根据ID获取用户（管理员功能）
 func (s *UserService) GetByID(ctx context.Context, id int64) (*User, error) {
+	user, err := s.GetByIDForAuth(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.hydrateUserAvatar(ctx, user); err != nil {
+		return nil, fmt.Errorf("get user avatar: %w", err)
+	}
+	return user, nil
+}
+
+// GetByIDForAuth loads the core user record and resolves TokenVersion for
+// authentication and step-up middleware without querying user_avatars.
+func (s *UserService) GetByIDForAuth(ctx context.Context, id int64) (*User, error) {
 	user, err := s.userRepo.GetByID(ctx, id)
 	if err != nil {
 		return nil, fmt.Errorf("get user: %w", err)
 	}
 	normalizeLoadedUserTokenVersion(user)
-	if err := s.hydrateUserAvatar(ctx, user); err != nil {
-		return nil, fmt.Errorf("get user avatar: %w", err)
-	}
 	return user, nil
 }
 
@@ -1475,29 +1485,23 @@ func (s *UserService) sendNotifyVerifyEmail(ctx context.Context, emailService *E
 			siteName = name
 		}
 	}
-	if emailService.notificationEmailService != nil {
-		if err := emailService.notificationEmailService.Send(ctx, NotificationEmailSendInput{
-			Event:          NotificationEmailEventNotificationEmailVerifyCode,
-			Locale:         locale,
-			RecipientEmail: email,
-			RecipientName:  emailRecipientName(email),
-			UserID:         userID,
-			Variables: map[string]string{
-				"verification_code":  code,
-				"expires_in_minutes": strconv.Itoa(int(verifyCodeTTL / time.Minute)),
-			},
-		}); err == nil {
-			return nil
-		} else {
-			if !shouldFallbackNotificationEmail(err) {
-				return err
-			}
-			slog.Warn("template notification email verification failed; falling back to built-in body", "recipient_hash", notificationEmailHash(email), "err", err.Error())
-		}
-	}
-	subject := fmt.Sprintf("[%s] 通知邮箱验证码 / Notification Email Verification", siteName)
-	body := buildNotifyVerifyEmailBody(code, siteName)
-	return emailService.SendEmail(ctx, email, subject, body)
+	_, err := sendTemplatedOrFallbackEmail(ctx, emailService, emailService.notificationEmailService, NotificationEmailSendInput{
+		Event:          NotificationEmailEventNotificationEmailVerifyCode,
+		Locale:         locale,
+		RecipientEmail: email,
+		RecipientName:  emailRecipientName(email),
+		UserID:         userID,
+		Variables: map[string]string{
+			"verification_code":  code,
+			"expires_in_minutes": strconv.Itoa(int(verifyCodeTTL / time.Minute)),
+		},
+	}, templatedEmailFallback{
+		LogMsg: "template notification email verification failed; falling back to built-in body",
+		Build: func() (string, string) {
+			return fmt.Sprintf("[%s] 通知邮箱验证码 / Notification Email Verification", siteName), buildNotifyVerifyEmailBody(code, siteName)
+		},
+	})
+	return err
 }
 
 // VerifyAndAddNotifyEmail verifies the code and adds the email to user's extra emails.

@@ -26,6 +26,8 @@ export { default as announcementsAPI } from './announcements'
 export { groupWatchAPI } from './groupWatch'
 export { channelMonitorUserAPI } from './channelMonitor'
 export { subsiteAdminAPI } from './subsiteAdmin'
+export { subsiteApplicationAPI } from './subsiteApplication'
+export { teamsAPI } from './teams'
 
 // Admin APIs
 export { adminAPI } from './admin'

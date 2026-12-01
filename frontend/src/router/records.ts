@@ -349,6 +349,54 @@ export const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/subsite-apply',
+    name: 'SubsiteApply',
+    component: () => import('@/views/user/SubsiteApplyView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: false,
+      title: 'Open Subsite',
+      titleKey: 'subsiteApply.title',
+      descriptionKey: 'subsiteApply.description'
+    }
+  },
+  {
+    path: '/teams',
+    name: 'Teams',
+    component: () => import('@/views/user/TeamsView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: false,
+      title: 'Teams',
+      titleKey: 'teams.title',
+      descriptionKey: 'teams.description',
+      requiresTeams: true
+    }
+  },
+  {
+    path: '/teams/invite/:token',
+    name: 'TeamInviteAccept',
+    component: () => import('@/views/user/TeamInviteAcceptView.vue'),
+    meta: {
+      requiresAuth: false,
+      title: 'Team Invitation',
+      titleKey: 'teams.invitePage.title'
+    }
+  },
+  {
+    path: '/teams/:id',
+    name: 'TeamWorkspace',
+    component: () => import('@/views/user/TeamWorkspaceView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: false,
+      title: 'Team Workspace',
+      titleKey: 'teams.workspace.title',
+      descriptionKey: 'teams.workspace.description',
+      requiresTeams: true
+    }
+  },
+  {
     path: '/available-channels',
     name: 'UserAvailableChannels',
     component: () => import('@/views/user/AvailableChannelsView.vue'),
@@ -941,6 +989,18 @@ export const routes: RouteRecordRaw[] = [
       title: 'Subsite Management',
       titleKey: 'admin.subsites.title',
       descriptionKey: 'admin.subsites.description'
+    }
+  },
+  {
+    path: '/admin/teams',
+    name: 'AdminTeams',
+    component: () => import('@/views/admin/TeamsView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: true,
+      title: 'Team Management',
+      titleKey: 'admin.teams.title',
+      descriptionKey: 'admin.teams.description'
     }
   },
 

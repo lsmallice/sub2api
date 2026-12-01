@@ -18,6 +18,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/pquerna/otp/totp"
+	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 )
 
@@ -282,27 +283,31 @@ func TestAuthHandler_SubsiteOAuthBrokerTicketAndExchange(t *testing.T) {
 	ticketStore := &stubHandlerTicketStore{tickets: map[string]*service.SubsiteOAuthTicket{}}
 	broker := service.NewSubsiteOAuthBrokerService(ticketStore, subSvc)
 
+	sub1ID := int64(1)
+	sub2ID := int64(2)
 	userRepo := &stubHandlerUserRepo{
 		users: map[int64]*service.User{
-			88: {ID: 88, Email: "alice@example.com", Role: service.RoleUser, Status: service.StatusActive},
+			88: {ID: 88, Email: "alice@example.com", Role: service.RoleUser, Status: service.StatusActive, SubsiteID: &sub1ID},
+			89: {ID: 89, Email: "main-old@example.com", Role: service.RoleUser, Status: service.StatusActive},
+			90: {ID: 90, Email: "sub2-user@example.com", Role: service.RoleUser, Status: service.StatusActive, SubsiteID: &sub2ID},
 		},
 	}
 	authSvc := service.NewAuthService(nil, userRepo, nil, &stubHandlerRefreshTokenCache{}, cfg, nil, nil, nil, nil, nil, nil, nil, nil)
 	authHandler := NewAuthHandler(cfg, authSvc, nil, nil, nil, nil, nil, nil)
 	authHandler.SetSubsiteServices(subSvc, broker)
 
-	// 1. captureOAuthSubsiteOrigin rejects untrusted subsite_domain with 400
+	// 1. captureOAuthSubsiteOriginForProvider rejects untrusted subsite_domain with 400
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/auth/oauth/github/start?subsite_domain=evil.example.com", nil)
-	require.False(t, authHandler.captureOAuthSubsiteOrigin(c, true))
+	require.False(t, authHandler.captureOAuthSubsiteOriginForProvider(c, "github", true))
 	require.Equal(t, http.StatusBadRequest, w.Code)
 
-	// 2. captureOAuthSubsiteOrigin accepts active subsite_domain and sets signed cookie
+	// 2. captureOAuthSubsiteOriginForProvider accepts active subsite_domain and sets signed cookie
 	w = httptest.NewRecorder()
 	c, _ = gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/auth/oauth/github/start?subsite_domain=sub-a.example.com", nil)
-	require.True(t, authHandler.captureOAuthSubsiteOrigin(c, true))
+	require.True(t, authHandler.captureOAuthSubsiteOriginForProvider(c, "github", true))
 	require.NotEmpty(t, w.Result().Cookies())
 
 	// 3. POST /subsite-ticket rejects personal API key (uak_) with 403
@@ -316,7 +321,29 @@ func TestAuthHandler_SubsiteOAuthBrokerTicketAndExchange(t *testing.T) {
 	authHandler.IssueSubsiteOAuthTicket(c)
 	require.Equal(t, http.StatusForbidden, w.Code)
 
-	// 4. POST /subsite-ticket mints 30s opaque ticket for interactive JWT user
+	// 3b. POST /subsite-ticket rejects main-site user (403 SUBSITE_MAIN_ACCOUNT_LOGIN_FORBIDDEN)
+	// and cross-subsite user (403 SUBSITE_CROSS_TENANT_LOGIN_FORBIDDEN)
+	body = bytes.NewBufferString(`{"subsite_domain":"sub-a.example.com","redirect":"/keys"}`)
+	w = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/auth/subsite-ticket", body)
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 89})
+	authHandler.IssueSubsiteOAuthTicket(c)
+	require.Equal(t, http.StatusForbidden, w.Code)
+	require.Contains(t, w.Body.String(), "SUBSITE_MAIN_ACCOUNT_LOGIN_FORBIDDEN")
+
+	body = bytes.NewBufferString(`{"subsite_domain":"sub-a.example.com","redirect":"/keys"}`)
+	w = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/auth/subsite-ticket", body)
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 90})
+	authHandler.IssueSubsiteOAuthTicket(c)
+	require.Equal(t, http.StatusForbidden, w.Code)
+	require.Contains(t, w.Body.String(), "SUBSITE_CROSS_TENANT_LOGIN_FORBIDDEN")
+
+	// 4. POST /subsite-ticket mints 30s opaque ticket for interactive JWT user belonging to subsite 1
 	body = bytes.NewBufferString(`{"subsite_domain":"sub-a.example.com","redirect":"/keys"}`)
 	w = httptest.NewRecorder()
 	c, _ = gin.CreateTestContext(w)
@@ -467,6 +494,7 @@ func TestAuthHandler_Login2FA_SubsiteHandoffAndDualFactorGate(t *testing.T) {
 	ticketStore := &stubHandlerTicketStore{tickets: map[string]*service.SubsiteOAuthTicket{}}
 	broker := service.NewSubsiteOAuthBrokerService(ticketStore, subSvc)
 
+	sub1ID := int64(1)
 	userRepo := &stubHandlerUserRepo{
 		users: map[int64]*service.User{
 			88: {
@@ -474,6 +502,7 @@ func TestAuthHandler_Login2FA_SubsiteHandoffAndDualFactorGate(t *testing.T) {
 				Email:               "alice@example.com",
 				Role:                service.RoleUser,
 				Status:              service.StatusActive,
+				SubsiteID:           &sub1ID,
 				TotpEnabled:         true,
 				TotpSecretEncrypted: &totpSecret,
 			},
@@ -513,7 +542,8 @@ func TestAuthHandler_Login2FA_SubsiteHandoffAndDualFactorGate(t *testing.T) {
 		Data AuthResponse `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &env))
-	require.NotEmpty(t, env.Data.AccessToken)
+	require.Empty(t, env.Data.AccessToken, "subsite 2FA handoff MUST clear platform access_token")
+	require.Empty(t, env.Data.RefreshToken, "subsite 2FA handoff MUST clear platform refresh_token")
 	require.Equal(t, "sub-a.example.com", env.Data.SubsiteDomain)
 	require.NotEmpty(t, env.Data.SubsiteTicket)
 	require.Contains(t, env.Data.SubsiteCallbackURL, "https://sub-a.example.com/auth/subsite-callback#")
@@ -607,4 +637,298 @@ func TestAuthHandler_ForgotPassword_DoesNotOverrideMainURLFromSubsiteHost(t *tes
 	authHandler.ForgotPassword(c)
 	require.Equal(t, http.StatusInternalServerError, w.Code)
 	require.Contains(t, w.Body.String(), "Password reset is not configured")
+}
+
+func TestSubsiteHandler_TLSAskFailsClosedInReleaseModeWhenEdgeSecretEmpty(t *testing.T) {
+	// N-13: In production/release mode, empty SUBSITE_EDGE_SECRET MUST fail closed (403)
+	// even for 127.0.0.1 loopback requests.
+	prevMode := gin.Mode()
+	t.Cleanup(func() { gin.SetMode(prevMode) })
+
+	verifiedAt := time.Now().UTC()
+	repo := &stubHandlerSubsiteRepo{
+		subsites: map[int64]*service.Subsite{
+			1: {ID: 1, OwnerUserID: 10, Status: service.SubsiteStatusActive, SiteName: "SubA"},
+		},
+		domains: map[string]*service.SubsiteDomain{
+			"sub-a.example.com": {ID: 1, SubsiteID: 1, Domain: "sub-a.example.com", Status: service.SubsiteDomainStatusDNSVerified, VerifyToken: "verify-tok", DNSVerifiedAt: &verifiedAt},
+		},
+	}
+	releaseCfg := &config.Config{
+		Server: config.ServerConfig{Mode: "release"},
+		Subsite: config.SubsiteConfig{
+			EdgeSecret:                 "",
+			TLSCertRatePerDomainPerDay: 5,
+			TLSCertGlobalPerMinute:     10,
+		},
+	}
+	subSvc := service.NewSubsiteService(repo, releaseCfg, nil, nil, &stubHandlerTLSRateLimiter{allowed: true}, nil)
+	subSvc.SetDNSResolver(&stubHandlerDNS{txt: map[string][]string{"_kedaya-verify.sub-a.example.com": {"verify-tok"}}})
+
+	gin.SetMode(gin.ReleaseMode)
+	h := NewSubsiteHandler(subSvc, releaseCfg)
+	r := gin.New()
+	r.GET("/internal/subsites/tls-ask", h.TLSAsk)
+
+	req := httptest.NewRequest(http.MethodGet, "/internal/subsites/tls-ask?domain=sub-a.example.com", nil)
+	req.RemoteAddr = "127.0.0.1:44444"
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusForbidden, w.Code)
+}
+
+type stubSelfApplyUserRepo struct {
+	service.UserRepository
+	mu    sync.Mutex
+	users map[int64]*service.User
+}
+
+func (r *stubSelfApplyUserRepo) GetByID(_ context.Context, id int64) (*service.User, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	u, ok := r.users[id]
+	if !ok {
+		return nil, service.ErrUserNotFound
+	}
+	cp := *u
+	return &cp, nil
+}
+
+type stubSelfApplySubsiteRepo struct {
+	service.SubsiteRepository
+	mu       sync.Mutex
+	userRepo *stubSelfApplyUserRepo
+	subsites map[int64]*service.Subsite
+	apps     map[int64]*service.SubsiteApplication
+	nextID   int64
+}
+
+func (r *stubSelfApplySubsiteRepo) GetSubsiteByOwnerUserID(_ context.Context, ownerUserID int64) (*service.Subsite, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, s := range r.subsites {
+		if s.OwnerUserID == ownerUserID {
+			cp := *s
+			return &cp, nil
+		}
+	}
+	return nil, service.ErrSubsiteNotFound
+}
+
+func (r *stubSelfApplySubsiteRepo) GetLatestApplicationByUserID(_ context.Context, userID int64) (*service.SubsiteApplication, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var latest *service.SubsiteApplication
+	for _, a := range r.apps {
+		if a.UserID == userID && (latest == nil || a.ID > latest.ID) {
+			latest = a
+		}
+	}
+	if latest == nil {
+		return nil, service.ErrSubsiteApplicationNotFound
+	}
+	cp := *latest
+	return &cp, nil
+}
+
+func (r *stubSelfApplySubsiteRepo) CreateSubsiteApplicationAtomic(_ context.Context, input service.SubmitSubsiteApplicationAtomicInput) (*service.SubsiteApplication, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.userRepo.mu.Lock()
+	defer r.userRepo.mu.Unlock()
+	u, ok := r.userRepo.users[input.UserID]
+	if !ok {
+		return nil, service.ErrUserNotFound
+	}
+	if u.Status != service.StatusActive {
+		return nil, service.ErrUserNotActive
+	}
+	if u.SubsiteID != nil && *u.SubsiteID > 0 {
+		return nil, service.ErrSubsiteDownstreamUserForbidden
+	}
+	for _, a := range r.apps {
+		if a.UserID == input.UserID && a.Status == service.SubsiteApplicationStatusPending {
+			return nil, service.ErrSubsiteApplicationPending
+		}
+	}
+	totalRecharged := decimal.NewFromFloat(u.TotalRecharged).Truncate(8)
+	qual := service.SubsiteQualificationCumulativeRecharge
+	feeDec := decimal.Zero
+	var feePaidAt *time.Time
+	var feeRef string
+	now := time.Now().UTC()
+	if totalRecharged.LessThan(input.MinTotalRecharged) {
+		qual = service.SubsiteQualificationBalanceFee
+		feeDec = input.BalanceFee.Truncate(8)
+	}
+	if input.MaxFeeAmount != nil && feeDec.GreaterThan(input.MaxFeeAmount.Truncate(8)) {
+		return nil, service.ErrSubsiteApplyTermsChanged
+	}
+	if qual == service.SubsiteQualificationBalanceFee && feeDec.IsPositive() {
+		spendable := decimal.NewFromFloat(u.Balance).Sub(decimal.NewFromFloat(u.FrozenBalance))
+		if spendable.LessThan(feeDec) {
+			return nil, service.ErrSubsiteInsufficientBalance
+		}
+		newBal, _ := decimal.NewFromFloat(u.Balance).Sub(feeDec).Float64()
+		u.Balance = newBal
+		t := now
+		feePaidAt = &t
+		feeRef = input.FeeRefID
+	}
+	r.nextID++
+	thresh, _ := input.MinTotalRecharged.Float64()
+	recharged, _ := totalRecharged.Float64()
+	fee, _ := feeDec.Float64()
+	app := &service.SubsiteApplication{
+		ID:                     r.nextID,
+		UserID:                 input.UserID,
+		UserEmail:              u.Email,
+		SiteName:               input.SiteName,
+		ApplyReason:            input.ApplyReason,
+		Status:                 service.SubsiteApplicationStatusPending,
+		QualificationType:      qual,
+		ThresholdSnapshot:      thresh,
+		TotalRechargedSnapshot: recharged,
+		FeeAmount:              fee,
+		FeePaidAt:              feePaidAt,
+		FeeRefID:               feeRef,
+		CreatedAt:              now,
+		UpdatedAt:              now,
+	}
+	cp := *app
+	r.apps[app.ID] = &cp
+	return app, nil
+}
+
+func TestSubsiteHandler_SelfApplication_GuardsSanitizationAndPublicSettings(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	subID := int64(9)
+	userRepo := &stubSelfApplyUserRepo{
+		users: map[int64]*service.User{
+			10: {ID: 10, Email: "main@example.test", Status: service.StatusActive, Balance: 300, TotalRecharged: 200},
+			20: {ID: 20, Email: "subuser@example.test", Status: service.StatusActive, Balance: 500, TotalRecharged: 2000, SubsiteID: &subID},
+		},
+	}
+	subRepo := &stubSelfApplySubsiteRepo{
+		userRepo: userRepo,
+		subsites: map[int64]*service.Subsite{},
+		apps:     map[int64]*service.SubsiteApplication{},
+	}
+	settingRepo := &stubHandlerSettingRepo{values: map[string]string{}}
+	cfg := &config.Config{}
+	settingSvc := service.NewSettingService(settingRepo, cfg)
+	subSvc := service.NewSubsiteService(subRepo, cfg, settingSvc, nil, nil, nil)
+	consoleSvc := service.NewSubsiteConsoleService(subSvc, userRepo, nil, nil, nil, nil, nil, nil, nil, settingSvc)
+
+	h := NewSubsiteHandler(subSvc, cfg)
+	h.SetConsoleService(consoleSvc)
+	settingH := NewSettingHandler(settingSvc, "2.4.7")
+
+	// 1. PublicSettings & SSR injection report subsite_self_apply_enabled=true on main site, false on subsite.
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/settings/public", nil)
+	settingH.GetPublicSettings(c)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), `"subsite_self_apply_enabled":true`)
+
+	tenant := &service.SubsiteTenant{
+		ID: 9, OwnerUserID: 99, Status: service.SubsiteStatusActive, Domain: "sub.example.test", DomainStatus: service.SubsiteDomainStatusActive,
+	}
+	w = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(w)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/settings/public", nil)
+	c.Request = req.WithContext(service.WithSubsiteTenant(req.Context(), tenant))
+	settingH.GetPublicSettings(c)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), `"subsite_self_apply_enabled":false`)
+
+	inj, err := settingSvc.GetPublicSettingsForInjection(service.WithSubsiteTenant(context.Background(), tenant))
+	require.NoError(t, err)
+	injPayload, ok := inj.(*service.PublicSettingsInjectionPayload)
+	require.True(t, ok)
+	require.False(t, injPayload.SubsiteSelfApplyEnabled)
+
+	// 2. uak_ personal API key is rejected (403) on both GET and POST.
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		w = httptest.NewRecorder()
+		c, _ = gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(method, "/api/v1/user/subsite-application", bytes.NewBufferString(`{"site_name":"A","apply_reason":"B"}`))
+		c.Set("auth_method", service.AuditAuthMethodUserAPIKey)
+		c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 10})
+		if method == http.MethodGet {
+			h.GetMyApplication(c)
+		} else {
+			h.SubmitMyApplication(c)
+		}
+		require.Equal(t, http.StatusForbidden, w.Code)
+		require.Contains(t, w.Body.String(), "PERSONAL_API_KEY_FORBIDDEN")
+	}
+
+	// 3. Active subsite domain tenant is rejected (403 SUBSITE_MAIN_SITE_ONLY) on both GET and POST.
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		w = httptest.NewRecorder()
+		c, _ = gin.CreateTestContext(w)
+		rReq := httptest.NewRequest(method, "/api/v1/user/subsite-application", bytes.NewBufferString(`{"site_name":"A","apply_reason":"B"}`))
+		c.Request = rReq.WithContext(service.WithSubsiteTenant(rReq.Context(), tenant))
+		c.Set("auth_method", service.AuditAuthMethodJWT)
+		c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 10})
+		if method == http.MethodGet {
+			h.GetMyApplication(c)
+		} else {
+			h.SubmitMyApplication(c)
+		}
+		require.Equal(t, http.StatusForbidden, w.Code)
+		require.Contains(t, w.Body.String(), "SUBSITE_MAIN_SITE_ONLY")
+	}
+
+	// 4. Downstream subsite user (subsite_id != nil) sees blocked GET status and gets 403 on POST.
+	w = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/user/subsite-application", nil)
+	c.Set("auth_method", service.AuditAuthMethodJWT)
+	c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 20})
+	h.GetMyApplication(c)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), `"can_apply":false`)
+	require.Contains(t, w.Body.String(), `"block_reason":"subsite_downstream_user"`)
+
+	w = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/user/subsite-application", bytes.NewBufferString(`{"site_name":"Sub","apply_reason":"Want"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set("auth_method", service.AuditAuthMethodJWT)
+	c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 20})
+	h.SubmitMyApplication(c)
+	require.Equal(t, http.StatusForbidden, w.Code)
+	require.Contains(t, w.Body.String(), "SUBSITE_DOWNSTREAM_USER_FORBIDDEN")
+
+	// 5. Main-site JWT user GET & POST strips XSS, debits 188, and updates spendable_balance.
+	// First verify max_fee_amount guard rejects higher fee without debiting.
+	w = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/user/subsite-application",
+		bytes.NewBufferString(`{"site_name":"极光云","apply_reason":"团队长期推广","max_fee_amount":0}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set("auth_method", service.AuditAuthMethodJWT)
+	c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 10})
+	h.SubmitMyApplication(c)
+	require.Equal(t, http.StatusConflict, w.Code)
+	require.Contains(t, w.Body.String(), "SUBSITE_APPLY_TERMS_CHANGED")
+	require.InDelta(t, 300.0, userRepo.users[10].Balance, 1e-9)
+
+	w = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/user/subsite-application",
+		bytes.NewBufferString(`{"site_name":"<img src=x onerror=alert(1)>极光云","apply_reason":"<b>团队长期推广</b>","max_fee_amount":188}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set("auth_method", service.AuditAuthMethodJWT)
+	c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 10})
+	h.SubmitMyApplication(c)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), `"site_name":"极光云"`)
+	require.Contains(t, w.Body.String(), `"apply_reason":"团队长期推广"`)
+	require.Contains(t, w.Body.String(), `"spendable_balance":112`)
+	require.Contains(t, w.Body.String(), `"block_reason":"pending_application"`)
 }

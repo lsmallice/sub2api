@@ -15,6 +15,7 @@ const settings = {
   hide_ccs_import_button: false,
   risk_control_enabled: true,
   crypto_enabled: true,
+  teams_enabled: true,
   theme_primary: DEFAULT_SITE_THEME.theme_primary,
   theme_neutral: DEFAULT_SITE_THEME.theme_neutral,
   theme_radius: DEFAULT_SITE_THEME.theme_radius,
@@ -173,6 +174,7 @@ export function consolePreviewPlugin(): Plugin {
         if (req.method === 'POST' && /^\/api\/v1\/(?:admin\/)?tickets\/attachments$/.test(path)) {
           void (async () => {
             try {
+              api.assertCanUploadTicketAttachment(path.startsWith('/api/v1/admin/'))
               const ct = String(req.headers['content-type'] || '')
               if (!ct.toLowerCase().startsWith('multipart/form-data')) {
                 throw new PreviewError(415, '图片上传仅接受 multipart/form-data')
@@ -203,7 +205,17 @@ export function consolePreviewPlugin(): Plugin {
               send(res, 200, { code: 0, message: '本地演示数据', data: meta })
             } catch (error) {
               const status = error instanceof PreviewError ? error.status : 500
-              send(res, status, { code: status, message: error instanceof PreviewError ? error.message : '演示图片上传失败' })
+              const payload: Record<string, unknown> = {
+                code: status,
+                message: error instanceof PreviewError ? error.message : '演示图片上传失败',
+              }
+              if (error instanceof PreviewError && error.reason) {
+                payload.reason = error.reason
+              }
+              if (error instanceof PreviewError && error.metadata) {
+                payload.metadata = error.metadata
+              }
+              send(res, status, payload)
             }
           })()
           return
@@ -250,7 +262,14 @@ export function consolePreviewPlugin(): Plugin {
                 'x-goog-api-key': typeof req.headers['x-goog-api-key'] === 'string' ? req.headers['x-goog-api-key'] : '',
               })
             }
-            if (path === '/api/v1/settings/public') result = { ...settings, ...previewTheme, api_base_url: `http://${host}` }
+            if (path === '/api/v1/settings/public') {
+              result = {
+                ...settings,
+                ...(result && typeof result === 'object' ? (result as Record<string, unknown>) : {}),
+                ...previewTheme,
+                api_base_url: `http://${host}`,
+              }
+            }
             const raw = path === '/setup/status' || path.startsWith('/v1/') || path.startsWith('/v1beta/')
             send(res, 200, raw ? result : { code: 0, message: '本地演示数据', data: result })
           } catch (error) {
@@ -261,6 +280,9 @@ export function consolePreviewPlugin(): Plugin {
             }
             if (error instanceof PreviewError && error.reason) {
               payload.reason = error.reason
+            }
+            if (error instanceof PreviewError && error.metadata) {
+              payload.metadata = error.metadata
             }
             send(res, status, payload)
           }

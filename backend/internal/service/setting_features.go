@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -92,6 +94,24 @@ func (s *SettingService) IsAffiliateEnabled(ctx context.Context) bool {
 		return false // 默认关闭
 	}
 	return value == "true"
+}
+
+// IsTeamsEnabled reports whether the Teams feature is enabled (defaults to true).
+func (s *SettingService) IsTeamsEnabled(ctx context.Context) (bool, error) {
+	if s == nil || s.settingRepo == nil {
+		return TeamsEnabledDefault, nil
+	}
+	value, err := s.settingRepo.GetValue(ctx, SettingKeyTeamsEnabled)
+	if err != nil {
+		if errors.Is(err, ErrSettingNotFound) {
+			return TeamsEnabledDefault, nil
+		}
+		return false, ErrServiceUnavailable.WithCause(err)
+	}
+	if strings.TrimSpace(value) == "" {
+		return TeamsEnabledDefault, nil
+	}
+	return !isFalseSettingValue(value), nil
 }
 
 // IsAffiliateAdminRechargeEnabled reports whether admin balance
@@ -233,6 +253,9 @@ func (s *SettingService) PasskeyEnabled(ctx context.Context) (bool, error) {
 	if !s.passkeyConfigured() {
 		return false, nil
 	}
+	if s.settingRepo == nil {
+		return true, nil
+	}
 	value, err := s.settingRepo.GetValue(ctx, SettingKeyPasskeyEnabled)
 	if errors.Is(err, ErrSettingNotFound) {
 		return true, nil // configured deployments default to enabled until the admin persists the switch
@@ -241,6 +264,157 @@ func (s *SettingService) PasskeyEnabled(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("read passkey setting: %w", err)
 	}
 	return value == "true", nil
+}
+
+// PasskeyUsableForRequest reports whether Passkeys are enabled globally AND usable
+// for the current request environment (active subsite domain, request Host, and
+// Origin header against configured WebAuthn RPID / RPOrigins).
+// Storage read errors are returned so security gates can fail closed.
+func (s *SettingService) PasskeyUsableForRequest(ctx context.Context, host, origin string) (bool, error) {
+	enabled, err := s.PasskeyEnabled(ctx)
+	if err != nil {
+		return false, err
+	}
+	if !enabled {
+		return false, nil
+	}
+	_, rpID, rpOrigins := s.PasskeyConfiguration()
+	rpID = strings.ToLower(strings.TrimSpace(rpID))
+	if rpID == "" {
+		return false, nil
+	}
+	if tenant, ok := SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.IsActive() {
+		domain, domainPort := parseWebAuthnHostCandidate(tenant.Domain)
+		if domain == "" || !isWebAuthnHostAllowed(domain, domainPort, rpID, rpOrigins, domainPort != "") {
+			return false, nil
+		}
+	}
+	if trimmedOrigin := strings.TrimSpace(origin); trimmedOrigin != "" {
+		if !isWebAuthnOriginAllowed(trimmedOrigin, rpID, rpOrigins) {
+			return false, nil
+		}
+	}
+	if strings.TrimSpace(host) != "" {
+		reqHost, reqPort := parseWebAuthnHostCandidate(host)
+		if reqHost == "" || !isWebAuthnHostAllowed(reqHost, reqPort, rpID, rpOrigins, true) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func parseWebAuthnHostCandidate(raw string) (host, port string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", ""
+	}
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return "", ""
+		}
+		raw = u.Hostname()
+		port = u.Port()
+	} else if h, p, err := net.SplitHostPort(raw); err == nil {
+		raw = h
+		port = p
+	}
+	host = strings.ToLower(strings.TrimSpace(strings.TrimSuffix(strings.Trim(raw, "[]"), ".")))
+	port = strings.TrimSpace(port)
+	if port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return "", ""
+		}
+		port = strconv.Itoa(n)
+	}
+	return host, port
+}
+
+func webAuthnDefaultPortForScheme(scheme string) string {
+	switch strings.ToLower(strings.TrimSpace(scheme)) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
+func isWebAuthnPortCompatible(allowedScheme, allowedPort, reqPort string) bool {
+	defaultPort := webAuthnDefaultPortForScheme(allowedScheme)
+	effectiveAllowed := strings.TrimSpace(allowedPort)
+	if effectiveAllowed == "" {
+		effectiveAllowed = defaultPort
+	}
+	effectiveReq := strings.TrimSpace(reqPort)
+	if effectiveReq == "" {
+		effectiveReq = defaultPort
+	}
+	return effectiveAllowed != "" && effectiveAllowed == effectiveReq
+}
+
+func hostMatchesWebAuthnRPID(host, rpID string) bool {
+	if host == "" || rpID == "" {
+		return false
+	}
+	return host == rpID || strings.HasSuffix(host, "."+rpID)
+}
+
+func isWebAuthnHostAllowed(host, port, rpID string, rpOrigins []string, checkPort bool) bool {
+	if !hostMatchesWebAuthnRPID(host, rpID) {
+		return false
+	}
+	if len(rpOrigins) == 0 {
+		return true
+	}
+	for _, allowed := range rpOrigins {
+		u, err := url.Parse(strings.TrimSpace(allowed))
+		if err != nil || u.Hostname() == "" {
+			continue
+		}
+		if strings.ToLower(strings.TrimSuffix(u.Hostname(), ".")) != host {
+			continue
+		}
+		if checkPort && !isWebAuthnPortCompatible(u.Scheme, u.Port(), port) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func isWebAuthnOriginAllowed(rawOrigin, rpID string, rpOrigins []string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawOrigin))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	originHost := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if !hostMatchesWebAuthnRPID(originHost, rpID) {
+		return false
+	}
+	if scheme != "https" {
+		localDevelopment := originHost == "localhost" || originHost == "127.0.0.1" || originHost == "::1"
+		if scheme != "http" || !localDevelopment {
+			return false
+		}
+	}
+	if len(rpOrigins) == 0 {
+		return true
+	}
+	normalizedOrigin := scheme + "://" + strings.ToLower(u.Host)
+	for _, allowed := range rpOrigins {
+		au, aerr := url.Parse(strings.TrimSpace(allowed))
+		if aerr != nil || au.Scheme == "" || au.Host == "" {
+			continue
+		}
+		if normalizedOrigin == strings.ToLower(au.Scheme)+"://"+strings.ToLower(au.Host) {
+			return true
+		}
+	}
+	return false
 }
 
 // PasskeyConfiguration returns non-secret relying-party configuration for the
@@ -568,6 +742,10 @@ func (s *SettingService) UpdateAuthSourceDefaultSettings(ctx context.Context, se
 
 // IsTurnstileEnabled 检查是否启用 Turnstile 验证
 func (s *SettingService) IsTurnstileEnabled(ctx context.Context) bool {
+	if tenant, ok := SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.IsActive() {
+		cfg, err := s.GetCaptchaProviderConfig(ctx)
+		return err == nil && cfg.TurnstileEnabled
+	}
 	value, err := s.settingRepo.GetValue(ctx, SettingKeyTurnstileEnabled)
 	if err != nil {
 		return false
@@ -577,6 +755,13 @@ func (s *SettingService) IsTurnstileEnabled(ctx context.Context) bool {
 
 // GetTurnstileSecretKey 获取 Turnstile Secret Key
 func (s *SettingService) GetTurnstileSecretKey(ctx context.Context) string {
+	if tenant, ok := SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.IsActive() {
+		cfg, err := s.GetCaptchaProviderConfig(ctx)
+		if err != nil || !cfg.TurnstileEnabled {
+			return ""
+		}
+		return cfg.TurnstileSecretKey
+	}
 	value, err := s.settingRepo.GetValue(ctx, SettingKeyTurnstileSecretKey)
 	if err != nil {
 		return ""
@@ -613,6 +798,12 @@ type CaptchaProviderConfig struct {
 }
 
 func (s *SettingService) GetCaptchaProviderConfig(ctx context.Context) (CaptchaProviderConfig, error) {
+	if tenant, ok := SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.IsActive() {
+		if s == nil || s.subsiteSecurityReader == nil {
+			return CaptchaProviderConfig{}, nil
+		}
+		return s.subsiteSecurityReader.GetCaptchaConfig(ctx, tenant.ID)
+	}
 	values, err := s.settingRepo.GetMultiple(ctx, []string{
 		SettingKeyTurnstileEnabled,
 		SettingKeyTurnstileSecretKey,
@@ -653,6 +844,10 @@ func (s *SettingService) GetCaptchaProviderConfig(ctx context.Context) (CaptchaP
 }
 
 func (s *SettingService) IsTencentCaptchaEnabled(ctx context.Context) bool {
+	if tenant, ok := SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.IsActive() {
+		cfg, err := s.GetCaptchaProviderConfig(ctx)
+		return err == nil && cfg.Tencent.Enabled
+	}
 	value, err := s.settingRepo.GetValue(ctx, SettingKeyTencentCaptchaEnabled)
 	return err == nil && value == "true"
 }

@@ -101,6 +101,7 @@ export interface User {
   balance_notify_extra_emails: NotifyEmailEntry[]
   subscriptions?: UserSubscription[] // User's active subscriptions
   subsite_id?: number | null
+  is_subsite_user?: boolean
   owns_subsite?: boolean
   owned_subsite_id?: number | null
   last_active_at?: string | null
@@ -336,8 +337,11 @@ export interface PublicSettings {
   subsite_id?: number
   subsite_domain?: string
   oauth_broker_origin?: string
+  oauth_custom_providers?: string[]
   subsite_footer_text?: string
   subsite_contact_url?: string
+  subsite_self_apply_enabled?: boolean
+  teams_enabled?: boolean
 }
 
 export interface AuthResponse {
@@ -428,6 +432,7 @@ export interface Announcement {
 
 export interface UserAnnouncement {
   id: number
+  subsite_id?: number | null
   title: string
   content: string
   notify_mode: AnnouncementNotifyMode
@@ -735,6 +740,9 @@ export interface AdminGroup extends Group {
   // Claude 分组保存响应消息 ID（仅 anthropic 平台使用）
   save_response_msg_id?: boolean
 
+  // 上游错误脱敏打码开关（仅 OpenAI 分组默认开启）
+  redact_upstream_errors?: boolean
+
   // MCP XML 协议注入（仅 antigravity 平台使用）
   mcp_xml_inject: boolean
 
@@ -843,7 +851,7 @@ export interface ApiKey {
   route_mode?: 'none' | 'single' | 'smart'
   route_group_count?: number
   is_smart_routing?: boolean
-  status: 'active' | 'inactive' | 'quota_exhausted' | 'expired'
+  status: 'active' | 'inactive' | 'disabled' | 'quota_exhausted' | 'expired'
   ip_whitelist: string[]
   ip_blacklist: string[]
   last_used_at: string | null
@@ -1107,6 +1115,7 @@ export interface CreateGroupRequest {
   profit_safety_buffer?: number
   claude_code_only?: boolean
   save_response_msg_id?: boolean
+  redact_upstream_errors?: boolean
   fallback_group_id?: number | null
   fallback_group_id_on_invalid_request?: number | null
   mcp_xml_inject?: boolean
@@ -1189,6 +1198,7 @@ export interface UpdateGroupRequest {
   profit_safety_buffer?: number
   claude_code_only?: boolean
   save_response_msg_id?: boolean
+  redact_upstream_errors?: boolean
   fallback_group_id?: number | null
   fallback_group_id_on_invalid_request?: number | null
   mcp_xml_inject?: boolean
@@ -2212,6 +2222,8 @@ export interface RedeemCode {
   notes?: string
   group_id?: number | null // 订阅类型专用
   validity_days?: number // 订阅类型专用
+  new_balance?: number // 余额兑换后后端权威账户余额
+  new_concurrency?: number // 并发兑换后后端权威账户并发
   user?: User
   group?: Group // 关联的分组
 }
@@ -2549,6 +2561,7 @@ export interface UsageQueryParams {
   page_size?: number
   api_key_id?: number
   user_id?: number
+  team_id?: number | null
   account_id?: number
   group_id?: number
   model?: string
@@ -2802,6 +2815,8 @@ export interface TwoFactorPolicy {
   required_factors: string[]
   totp_enabled: boolean
   passkey_bound: boolean
+  /** 当前请求环境/域名下 Passkey 是否可用（未禁用且在 WebAuthn RP 允许范围内）。 */
+  passkey_enabled?: boolean
   step_up_enabled: boolean
   /** step-up 的满足规则：any = 已绑定因子任选其一即可（目前唯一取值；缺省表示后端较旧、没有声明）。 */
   step_up_mode?: 'any'

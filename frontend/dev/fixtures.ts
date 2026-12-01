@@ -220,6 +220,7 @@ function createAdminFixtures(now: Date, groups: Group[], sourceKeys: ApiKey[], s
     model_routing: null,
     model_routing_enabled: false,
     save_response_msg_id: group.platform === 'anthropic',
+    redact_upstream_errors: group.platform === 'openai',
     mcp_xml_inject: false,
     account_count: 3,
     active_account_count: index === 3 ? 2 : 3,
@@ -831,4 +832,6 @@ export const settings: PublicSettings = {
   available_channels_enabled: true,
   model_plaza_enabled: true, model_plaza_require_auth: false, plugin_management_enabled: false,
   service_quota_enabled: false, affiliate_enabled: true, allow_user_view_error_requests: true,
+  subsite_self_apply_enabled: true,
+  teams_enabled: true,
 }

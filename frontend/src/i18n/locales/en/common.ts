@@ -194,7 +194,11 @@ export default {
     affiliateRebateRecords: 'Rebate Records',
     affiliateTransferRecords: 'Transfer Records',
     subsiteAdmin: 'Subsite Console',
+    openSubsite: 'Open Subsite',
+    subsitePendingBadge: 'Pending',
     subsiteManagement: 'Subsites',
+    teams: 'Teams',
+    teamManagement: 'Teams',
     profile: 'Profile',
     users: 'Users',
     groups: 'Groups',
@@ -234,9 +238,17 @@ export default {
     channelStatus: 'Channel Status',
     riskControl: 'Risk Control',
     securityAudit: 'Security Audit',
+    securityRecords: 'Security records',
+    ipRisk: 'IP policies',
+    ipAudit: 'IP audit',
+    securityPenalties: 'Layered API restrictions',
     contentModeration: 'Content Moderation',
     promptAudit: 'Prompt Audit',
     auditLogs: 'Audit Logs',
+    sectionWorkspace: 'Workspace',
+    sectionTools: 'AI Tools',
+    sectionBilling: 'Billing & Quotas',
+    sectionAccount: 'Account & Support',
   },
 
   // Auth
@@ -282,6 +294,16 @@ export default {
       USER_NOT_ACTIVE: 'Account has been disabled.',
       EMAIL_FORMAT_INVALID: 'Invalid email address: check the length or special characters.',
       EMAIL_BLOCKED: 'This email address is not allowed. Please use a different one.',
+      ADMIN_SUBSITE_LOGIN_FORBIDDEN: 'Platform administrators cannot sign in on subsite domains. Please sign in on the main site.',
+      SUBSITE_MAIN_ACCOUNT_LOGIN_FORBIDDEN: 'This account belongs to the main site. Please sign in on the main site or register a new account on this subsite.',
+      SUBSITE_CROSS_TENANT_LOGIN_FORBIDDEN: 'This account belongs to another subsite. Please sign in on its original site or register a new account here.',
+      OAUTH_BROKER_REQUIRED: 'This third-party sign-in must be initiated via the main-site broker.',
+      OAUTH_DISABLED: 'This third-party sign-in method is currently disabled on this site.',
+      OAUTH_CUSTOM_DIRECT_REQUIRED: 'This subsite uses custom OAuth configuration and must start sign-in directly on its own domain.',
+      SUBSITE_SECURITY_ADMIN_DISABLED: 'This security configuration has been disabled by the platform administrator.',
+      SUBSITE_SMTP_PASSWORD_REQUIRED: 'SMTP password is required when configuring or testing custom SMTP.',
+      SMTP_HEADER_INJECTION_REJECTED: 'SMTP fields contain disallowed line breaks or control characters.',
+      SMTP_TARGET_BLOCKED: 'The SMTP server target is blocked by security policy (private or disallowed network address).',
     },
     registrationFailed: 'Registration failed. Please try again.',
     emailDomainRegistrationLimit:
@@ -482,6 +504,8 @@ export default {
     invalidResetLinkHint: 'This password reset link is invalid or has expired. Please request a new one.',
     requestNewResetLink: 'Request New Reset Link',
     invalidOrExpiredToken: 'The password reset link is invalid or has expired. Please request a new one.',
+    defaultSubtitle: 'Subscription to API Conversion Platform',
+    invalidAuthorizeUrl: 'Invalid OAuth authorization URL. Please try again.',
     subsiteCallback: {
       pageTitle: 'Subsite Sign-In',
       processingTitle: 'Signing in...',
@@ -490,7 +514,17 @@ export default {
       invalidTicketHint: 'Sign-in ticket expired. Please sign in again.',
       missingTicket: 'Missing sign-in ticket. Please sign in again.',
       missingSession: 'No valid session returned. Please try again.',
-      exchangeFailed: 'Sign-in ticket is invalid or expired.'
+      exchangeFailed: 'Sign-in ticket is invalid or expired.',
+      errors: {
+        accessDenied: 'Authorization was cancelled. Please try again.',
+        invalidTicket: 'Sign-in ticket is invalid. Please sign in again.',
+        expiredTicket: 'Sign-in ticket expired. Please sign in again.',
+        invalidState: 'Sign-in state verification failed. Please start again.',
+        oauthFailed: 'Third-party sign-in failed. Please try again.',
+        subsiteUnavailable: 'This subsite is currently unavailable. Contact the subsite owner.',
+        userDisabled: 'Your account has been disabled. Contact support.',
+        handoffFailed: 'Subsite sign-in handoff failed. Please return to login and try again.'
+      }
     }
   },
 
@@ -513,10 +547,22 @@ export default {
     passkeyVerify: 'Verify passkey',
     passkeyVerifying: 'Waiting for passkey verification...',
     passkeyUnsupported: 'This browser or device does not support passkeys, so this verification cannot be completed.',
+    passkeyDisabled: 'Passkey verification is not enabled on this site or environment, so this verification cannot be completed with a passkey.',
+    passkeyFallbackToTotp: 'Passkey is unavailable in this environment; switched to TOTP verification.',
     passkeyCancelled: 'Passkey verification was cancelled; nothing was executed.',
     anyOneFactorHint: 'This account has both TOTP and a passkey bound: verifying either one is enough.',
     usePasskey: 'Verify with passkey',
     useTotp: 'Verify with TOTP',
+  },
+
+  passkeyErrors: {
+    PASSKEY_DISABLED: 'Passkey verification is not enabled on this site or environment. Contact the administrator or use another factor.',
+    PASSKEY_CHALLENGE_EXPIRED: 'This passkey challenge has expired or was already used. Please try again.',
+    PASSKEY_SESSION_INVALID: 'This passkey verification session is invalid. Please try again.',
+    PASSKEY_CHALLENGE_MISMATCH: 'The passkey response does not match the pending challenge. Please try again.',
+    PASSKEY_ORIGIN_MISMATCH: 'This site origin is not in the allowed WebAuthn origins. Passkey cannot be used here.',
+    PASSKEY_RP_ID_MISMATCH: 'This passkey is bound to a different domain (RP ID). Open the site on the registered domain.',
+    PASSKEY_VERIFICATION_FAILED: 'Passkey verification failed. Please retry, or contact the administrator if it keeps failing.',
   },
 
   // Recommended 2FA (dismissible, never enforced here)

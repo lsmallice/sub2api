@@ -18,12 +18,14 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/sync/errgroup"
 )
 
 type userUsageFilters struct {
-	Filters   usagestats.UsageLogFilters
-	StartTime time.Time
-	EndTime   time.Time
+	Filters      usagestats.UsageLogFilters
+	StartTime    time.Time
+	EndTime      time.Time
+	ViewerUserID int64
 }
 
 type userModelStat struct {
@@ -53,6 +55,7 @@ type UsageHandler struct {
 	apiKeyService  *service.APIKeyService
 	opsService     *service.OpsService
 	settingService *service.SettingService
+	teamService    *service.TeamService
 }
 
 // NewUsageHandler creates a new UsageHandler
@@ -70,11 +73,58 @@ func NewUsageHandler(
 	}
 }
 
+// SetTeamService attaches TeamService for validated optional team_id filtering on /api/v1/usage.
+func (h *UsageHandler) SetTeamService(teamService *service.TeamService) {
+	if h == nil {
+		return
+	}
+	h.teamService = teamService
+}
+
 func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) (*userUsageFilters, bool) {
 	subject, ok := middleware2.GetAuthSubjectFromContext(c)
 	if !ok {
 		response.Unauthorized(c, "User not authenticated")
 		return nil, false
+	}
+
+	var teamIDPtr *int64
+	var teamOnlyUserID *int64
+	filterUserID := subject.UserID
+	if teamIDStr := strings.TrimSpace(c.Query("team_id")); teamIDStr != "" {
+		tid, err := strconv.ParseInt(teamIDStr, 10, 64)
+		if err != nil || tid <= 0 {
+			response.BadRequest(c, "Invalid team_id")
+			return nil, false
+		}
+		if h.teamService == nil {
+			response.InternalError(c, "Team service not available")
+			return nil, false
+		}
+		onlyUID, err := h.teamService.ResolveTeamUsageScope(c.Request.Context(), tid, subject.UserID)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return nil, false
+		}
+		teamIDPtr = &tid
+		teamOnlyUserID = onlyUID
+		if onlyUID != nil {
+			filterUserID = *onlyUID
+		} else {
+			filterUserID = 0
+			if userIDStr := strings.TrimSpace(c.Query("user_id")); userIDStr != "" {
+				uid, err := strconv.ParseInt(userIDStr, 10, 64)
+				if err != nil || uid <= 0 {
+					response.BadRequest(c, "Invalid user_id")
+					return nil, false
+				}
+				if err := h.teamService.EnsureTeamMember(c.Request.Context(), tid, uid); err != nil {
+					response.ErrorFrom(c, err)
+					return nil, false
+				}
+				filterUserID = uid
+			}
+		}
 	}
 
 	var apiKeyID int64
@@ -93,7 +143,16 @@ func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) 
 			response.ErrorFrom(c, err)
 			return nil, false
 		}
-		if apiKey.UserID != subject.UserID {
+		if teamIDPtr != nil {
+			if apiKey.TeamID == nil || *apiKey.TeamID != *teamIDPtr {
+				response.Forbidden(c, "API key does not belong to the requested team")
+				return nil, false
+			}
+			if teamOnlyUserID != nil && apiKey.UserID != subject.UserID {
+				response.Forbidden(c, "Not authorized to access this API key's usage records")
+				return nil, false
+			}
+		} else if apiKey.UserID != subject.UserID {
 			response.Forbidden(c, "Not authorized to access this API key's usage records")
 			return nil, false
 		}
@@ -212,7 +271,9 @@ func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) 
 
 	return &userUsageFilters{
 		Filters: usagestats.UsageLogFilters{
-			UserID:                         subject.UserID,
+			TeamID:                         teamIDPtr,
+			PersonalOnly:                   teamIDPtr == nil,
+			UserID:                         filterUserID,
 			APIKeyID:                       apiKeyID,
 			GroupID:                        groupID,
 			RequestID:                      requestID,
@@ -229,8 +290,9 @@ func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) 
 			// Users never see account cost; leaving it out lets the aggregates use the covering index.
 			OmitAccountCost: true,
 		},
-		StartTime: derefTime(startPtr),
-		EndTime:   derefTime(endPtr),
+		StartTime:    derefTime(startPtr),
+		EndTime:      derefTime(endPtr),
+		ViewerUserID: subject.UserID,
 	}, true
 }
 
@@ -254,15 +316,23 @@ func (h *UsageHandler) List(c *gin.Context) {
 		return
 	}
 
+	sortBy := strings.ToLower(strings.TrimSpace(c.DefaultQuery("sort_by", "created_at")))
+	switch sortBy {
+	case "created_at", "model":
+	default:
+		// User-scoped usage indexes are keyed on (user_id, created_at); reject arbitrary
+		// or id sort fallbacks that force full-history sorting for high-volume users.
+		sortBy = "created_at"
+	}
 	params := pagination.PaginationParams{
 		Page:      page,
 		PageSize:  pageSize,
-		SortBy:    c.DefaultQuery("sort_by", "created_at"),
+		SortBy:    sortBy,
 		SortOrder: c.DefaultQuery("sort_order", "desc"),
 	}
 
 	if queryInflightOnly(c) {
-		h.writeUserInflightOnly(c, parsed.Filters)
+		h.writeUserInflightOnly(c, parsed.ViewerUserID, parsed.Filters)
 		return
 	}
 
@@ -280,8 +350,8 @@ func (h *UsageHandler) List(c *gin.Context) {
 		finished := make(map[string]struct{}, len(out))
 		for i := range out {
 			if out[i].RequestID != "" {
-				// 与在途快照的裸 request id 对齐，否则同一条请求会在途/落库各出一行。
-				finished[service.NormalizeUsageRequestIDKey(out[i].RequestID)] = struct{}{}
+				// 与在途快照的 (api_key_id, 裸 request id) 对齐，避免同队不同成员同 ID 误去重。
+				finished[service.UsageInflightDedupKey(out[i].APIKeyID, out[i].RequestID)] = struct{}{}
 			}
 		}
 		now := time.Now()
@@ -294,6 +364,7 @@ func (h *UsageHandler) List(c *gin.Context) {
 			out = append(head, out...)
 		}
 	}
+	h.overlaySubsiteUsageLogs(c.Request.Context(), parsed.ViewerUserID, out)
 	response.Paginated(c, out, result.Total, page, pageSize)
 }
 
@@ -438,7 +509,11 @@ func (h *UsageHandler) GetByID(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, dto.UsageLogFromService(record))
+	out := dto.UsageLogFromService(record)
+	if out != nil {
+		h.overlaySubsiteUsageLog(c.Request.Context(), subject.UserID, out)
+	}
+	response.Success(c, out)
 }
 
 // Stats handles getting usage statistics
@@ -567,6 +642,10 @@ func (h *UsageHandler) DashboardSnapshotV2(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if h.usageService == nil {
+		response.Error(c, http.StatusServiceUnavailable, "Usage service not available")
+		return
+	}
 
 	granularity := strings.TrimSpace(c.DefaultQuery("granularity", "day"))
 	if granularity != "hour" {
@@ -592,29 +671,58 @@ func (h *UsageHandler) DashboardSnapshotV2(c *gin.Context) {
 		"granularity":  granularity,
 	}
 
+	var (
+		trend      []usagestats.TrendDataPoint
+		models     []userModelStat
+		groupStats []userGroupStat
+	)
+	g, gctx := errgroup.WithContext(c.Request.Context())
+
 	if includeTrend {
-		trend, err := h.usageService.GetUsageTrendWithFilters(c.Request.Context(), parsed.StartTime, parsed.EndTime, granularity, parsed.Filters)
-		if err != nil {
-			response.ErrorFrom(c, err)
-			return
-		}
+		g.Go(func() error {
+			res, err := h.usageService.GetUsageTrendWithFilters(gctx, parsed.StartTime, parsed.EndTime, granularity, parsed.Filters)
+			if err != nil {
+				return err
+			}
+			trend = res
+			return nil
+		})
+	}
+	if includeModels {
+		g.Go(func() error {
+			res, err := h.usageService.GetModelStatsWithFiltersBySource(gctx, parsed.StartTime, parsed.EndTime, parsed.Filters, usagestats.ModelSourceRequested)
+			if err != nil {
+				return err
+			}
+			models = userModelStatsFromUsageStats(res)
+			return nil
+		})
+	}
+	if includeGroups {
+		g.Go(func() error {
+			res, err := h.usageService.GetGroupStatsWithFilters(gctx, parsed.StartTime, parsed.EndTime, parsed.Filters)
+			if err != nil {
+				return err
+			}
+			gs := userGroupStatsFromUsageStats(res)
+			h.overlaySubsiteGroupStats(gctx, parsed.ViewerUserID, gs)
+			groupStats = gs
+			return nil
+		})
+	}
+
+	if err := g.Wait(); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if includeTrend {
 		resp["trend"] = trend
 	}
 	if includeModels {
-		models, err := h.usageService.GetModelStatsWithFiltersBySource(c.Request.Context(), parsed.StartTime, parsed.EndTime, parsed.Filters, usagestats.ModelSourceRequested)
-		if err != nil {
-			response.ErrorFrom(c, err)
-			return
-		}
-		resp["models"] = userModelStatsFromUsageStats(models)
+		resp["models"] = models
 	}
 	if includeGroups {
-		groups, err := h.usageService.GetGroupStatsWithFilters(c.Request.Context(), parsed.StartTime, parsed.EndTime, parsed.Filters)
-		if err != nil {
-			response.ErrorFrom(c, err)
-			return
-		}
-		resp["groups"] = userGroupStatsFromUsageStats(groups)
+		resp["groups"] = groupStats
 	}
 
 	response.Success(c, resp)
@@ -1017,7 +1125,7 @@ func queryInflightOnly(c *gin.Context) bool {
 	return err == nil && value
 }
 
-func (h *UsageHandler) writeUserInflightOnly(c *gin.Context, filters usagestats.UsageLogFilters) {
+func (h *UsageHandler) writeUserInflightOnly(c *gin.Context, viewerUserID int64, filters usagestats.UsageLogFilters) {
 	page, pageSize := response.ParsePagination(c)
 	now := time.Now()
 	live := visibleUserUsageInflight(c.Request.Context(), filters, nil)
@@ -1026,7 +1134,89 @@ func (h *UsageHandler) writeUserInflightOnly(c *gin.Context, filters usagestats.
 	for _, row := range pageRows {
 		out = append(out, dto.UsageLogFromInflight(row, now))
 	}
+	if viewerUserID <= 0 {
+		viewerUserID = filters.UserID
+	}
+	h.overlaySubsiteUsageLogs(c.Request.Context(), viewerUserID, out)
 	response.Paginated(c, out, int64(total), page, 10)
+}
+
+func (h *UsageHandler) overlaySubsiteUsageLogs(ctx context.Context, userID int64, logs []dto.UsageLog) {
+	if h == nil || h.apiKeyService == nil || userID <= 0 || len(logs) == 0 {
+		return
+	}
+	subsiteSvc := h.apiKeyService.SubsiteService()
+	if subsiteSvc == nil {
+		return
+	}
+	subsiteID, err := subsiteSvc.GetUserSubsiteIDCached(ctx, userID)
+	if err != nil || subsiteID == nil || *subsiteID <= 0 {
+		return
+	}
+	for i := range logs {
+		overlaySubsiteUsageLogDTO(ctx, subsiteSvc, userID, subsiteID, &logs[i])
+	}
+}
+
+func (h *UsageHandler) overlaySubsiteUsageLog(ctx context.Context, userID int64, item *dto.UsageLog) {
+	if h == nil || h.apiKeyService == nil || userID <= 0 || item == nil {
+		return
+	}
+	subsiteSvc := h.apiKeyService.SubsiteService()
+	if subsiteSvc == nil {
+		return
+	}
+	subsiteID, err := subsiteSvc.GetUserSubsiteIDCached(ctx, userID)
+	if err != nil || subsiteID == nil || *subsiteID <= 0 {
+		return
+	}
+	overlaySubsiteUsageLogDTO(ctx, subsiteSvc, userID, subsiteID, item)
+}
+
+func (h *UsageHandler) overlaySubsiteGroupStats(ctx context.Context, userID int64, stats []userGroupStat) {
+	if h == nil || h.apiKeyService == nil || userID <= 0 || len(stats) == 0 {
+		return
+	}
+	subsiteSvc := h.apiKeyService.SubsiteService()
+	if subsiteSvc == nil {
+		return
+	}
+	subsiteID, err := subsiteSvc.GetUserSubsiteIDCached(ctx, userID)
+	if err != nil || subsiteID == nil || *subsiteID <= 0 {
+		return
+	}
+	for i := range stats {
+		if stats[i].GroupID > 0 {
+			stats[i].GroupName = subsiteSvc.GroupDisplayNameForUser(ctx, userID, subsiteID, stats[i].GroupID, stats[i].GroupName)
+		}
+	}
+}
+
+func overlaySubsiteUsageLogDTO(ctx context.Context, subsiteSvc *service.SubsiteService, userID int64, subsiteID *int64, item *dto.UsageLog) {
+	if item == nil || subsiteSvc == nil {
+		return
+	}
+	overlayGroup := func(g *dto.Group) {
+		if g == nil || g.ID <= 0 {
+			return
+		}
+		proj := subsiteSvc.ProjectSubsiteGroupForUser(ctx, userID, subsiteID, g.ID, g.Name, g.Description, g.RateMultiplier)
+		if proj.Applied {
+			g.Name = proj.DisplayName
+			g.Description = proj.Description
+			g.RateMultiplier = proj.L1Rate
+		}
+	}
+	overlayGroup(item.Group)
+	if item.GroupSummary != nil && item.GroupSummary.ID > 0 {
+		item.GroupSummary.Name = subsiteSvc.GroupDisplayNameForUser(ctx, userID, subsiteID, item.GroupSummary.ID, item.GroupSummary.Name)
+	}
+	if item.APIKey != nil {
+		overlayGroup(item.APIKey.Group)
+	}
+	if item.Subscription != nil {
+		overlayGroup(item.Subscription.Group)
+	}
 }
 
 func visibleUserUsageInflight(ctx context.Context, filters usagestats.UsageLogFilters, finished map[string]struct{}) []service.UsageInflightSnapshot {

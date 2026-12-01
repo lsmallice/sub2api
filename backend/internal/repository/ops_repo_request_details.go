@@ -14,79 +14,143 @@ func (r *opsRepository) ListRequestDetails(ctx context.Context, filter *service.
 	if r == nil || r.db == nil {
 		return nil, 0, fmt.Errorf("nil ops repository")
 	}
+	return r.listRequestDetailsWithMode(ctx, filter, canParallelizeWave6SQLDB(r.db))
+}
+
+func (r *opsRepository) listRequestDetailsWithMode(ctx context.Context, filter *service.OpsRequestDetailFilter, parallel bool) ([]*service.OpsRequestDetail, int64, error) {
+	if r == nil || r.db == nil {
+		return nil, 0, fmt.Errorf("nil ops repository")
+	}
 
 	page, pageSize, startTime, endTime := filter.Normalize()
 	offset := (page - 1) * pageSize
 
-	conditions := make([]string, 0, 16)
+	sort := "ORDER BY created_at DESC"
+	if filter != nil {
+		switch strings.TrimSpace(strings.ToLower(filter.Sort)) {
+		case "", "created_at_desc":
+			// default
+		case "duration_desc":
+			sort = "ORDER BY duration_ms DESC NULLS LAST, created_at DESC"
+		case "ttft_desc":
+			sort = "ORDER BY first_token_ms DESC NULLS LAST, created_at DESC"
+		default:
+			return nil, 0, fmt.Errorf("invalid sort")
+		}
+	}
+
+	kindFilter := ""
+	platformFilter := ""
 	args := make([]any, 0, 24)
 
-	// Placeholders $1/$2 reserved for time window inside the CTE.
+	// Placeholders $1/$2 reserved for time window inside each branch.
 	args = append(args, startTime.UTC(), endTime.UTC())
 
-	addCondition := func(condition string, values ...any) {
-		conditions = append(conditions, condition)
-		args = append(args, values...)
-	}
+	ulConds := []string{"ul.created_at >= $1", "ul.created_at < $2"}
+	errConds := []string{"o.created_at >= $1", "o.created_at < $2", "COALESCE(o.status_code, 0) >= 400"}
 
 	if filter != nil {
 		if kind := strings.TrimSpace(strings.ToLower(filter.Kind)); kind != "" && kind != "all" {
 			if kind != string(service.OpsRequestKindSuccess) && kind != string(service.OpsRequestKindError) {
 				return nil, 0, fmt.Errorf("invalid kind")
 			}
-			addCondition(fmt.Sprintf("kind = $%d", len(args)+1), kind)
+			kindFilter = kind
 		}
 
 		if platform := strings.TrimSpace(strings.ToLower(filter.Platform)); platform != "" {
-			addCondition(fmt.Sprintf("platform = $%d", len(args)+1), platform)
+			platformFilter = platform
+			pos := len(args) + 1
+			args = append(args, platform)
+			ulConds = append(ulConds, fmt.Sprintf("COALESCE(NULLIF(g.platform, ''), NULLIF(a.platform, ''), '') = $%d", pos))
+			errConds = append(errConds, fmt.Sprintf("COALESCE(NULLIF(o.platform, ''), NULLIF(g.platform, ''), NULLIF(a.platform, ''), '') = $%d", pos))
 		}
 		if filter.GroupID != nil && *filter.GroupID > 0 {
-			addCondition(fmt.Sprintf("group_id = $%d", len(args)+1), *filter.GroupID)
+			pos := len(args) + 1
+			args = append(args, *filter.GroupID)
+			ulConds = append(ulConds, fmt.Sprintf("ul.group_id = $%d", pos))
+			errConds = append(errConds, fmt.Sprintf("o.group_id = $%d", pos))
 		}
 
 		if filter.UserID != nil && *filter.UserID > 0 {
-			addCondition(fmt.Sprintf("user_id = $%d", len(args)+1), *filter.UserID)
+			pos := len(args) + 1
+			args = append(args, *filter.UserID)
+			ulConds = append(ulConds, fmt.Sprintf("ul.user_id = $%d", pos))
+			errConds = append(errConds, fmt.Sprintf("o.user_id = $%d", pos))
 		}
 		if filter.APIKeyID != nil && *filter.APIKeyID > 0 {
-			addCondition(fmt.Sprintf("api_key_id = $%d", len(args)+1), *filter.APIKeyID)
+			pos := len(args) + 1
+			args = append(args, *filter.APIKeyID)
+			ulConds = append(ulConds, fmt.Sprintf("ul.api_key_id = $%d", pos))
+			errConds = append(errConds, fmt.Sprintf("o.api_key_id = $%d", pos))
 		}
 		if filter.AccountID != nil && *filter.AccountID > 0 {
-			addCondition(fmt.Sprintf("account_id = $%d", len(args)+1), *filter.AccountID)
+			pos := len(args) + 1
+			args = append(args, *filter.AccountID)
+			ulConds = append(ulConds, fmt.Sprintf("ul.account_id = $%d", pos))
+			errConds = append(errConds, fmt.Sprintf("o.account_id = $%d", pos))
 		}
 
 		if model := strings.TrimSpace(filter.Model); model != "" {
-			addCondition(fmt.Sprintf("model = $%d", len(args)+1), model)
+			pos := len(args) + 1
+			args = append(args, model)
+			ulConds = append(ulConds, fmt.Sprintf("ul.model = $%d", pos))
+			errConds = append(errConds, fmt.Sprintf("o.model = $%d", pos))
 		}
 		if requestID := strings.TrimSpace(filter.RequestID); requestID != "" {
-			addCondition(fmt.Sprintf("request_id = $%d", len(args)+1), requestID)
+			pos := len(args) + 1
+			args = append(args, requestID)
+			ulConds = append(ulConds, fmt.Sprintf("ul.request_id = $%d", pos))
+			errConds = append(errConds, fmt.Sprintf("COALESCE(NULLIF(o.request_id,''), NULLIF(o.client_request_id,''), '') = $%d", pos))
 		}
 		if q := strings.TrimSpace(filter.Query); q != "" {
 			like := "%" + strings.ToLower(q) + "%"
-			startIdx := len(args) + 1
-			addCondition(
-				fmt.Sprintf("(LOWER(COALESCE(request_id,'')) LIKE $%d OR LOWER(COALESCE(model,'')) LIKE $%d OR LOWER(COALESCE(message,'')) LIKE $%d)",
-					startIdx, startIdx+1, startIdx+2,
-				),
-				like, like, like,
-			)
+			pos := len(args) + 1
+			args = append(args, like)
+			ulConds = append(ulConds, fmt.Sprintf("(LOWER(COALESCE(ul.request_id,'')) LIKE $%d OR LOWER(COALESCE(ul.model,'')) LIKE $%d)", pos, pos))
+			errConds = append(errConds, fmt.Sprintf("(LOWER(COALESCE(NULLIF(o.request_id,''), NULLIF(o.client_request_id,''), '')) LIKE $%d OR LOWER(COALESCE(o.model,'')) LIKE $%d OR LOWER(COALESCE(o.error_message,'')) LIKE $%d)", pos, pos, pos))
 		}
 
 		if filter.MinDurationMs != nil {
-			addCondition(fmt.Sprintf("duration_ms >= $%d", len(args)+1), *filter.MinDurationMs)
+			pos := len(args) + 1
+			args = append(args, *filter.MinDurationMs)
+			ulConds = append(ulConds, fmt.Sprintf("ul.duration_ms >= $%d", pos))
+			errConds = append(errConds, fmt.Sprintf("o.duration_ms >= $%d", pos))
 		}
 		if filter.MaxDurationMs != nil {
-			addCondition(fmt.Sprintf("duration_ms <= $%d", len(args)+1), *filter.MaxDurationMs)
+			pos := len(args) + 1
+			args = append(args, *filter.MaxDurationMs)
+			ulConds = append(ulConds, fmt.Sprintf("ul.duration_ms <= $%d", pos))
+			errConds = append(errConds, fmt.Sprintf("o.duration_ms <= $%d", pos))
 		}
 	}
 
-	where := ""
-	if len(conditions) > 0 {
-		where = "WHERE " + strings.Join(conditions, " AND ")
-	}
+	includeSuccess := kindFilter == "" || kindFilter == string(service.OpsRequestKindSuccess)
+	includeError := kindFilter == "" || kindFilter == string(service.OpsRequestKindError)
+	ulWhere := "WHERE " + strings.Join(ulConds, " AND ")
+	errWhere := "WHERE " + strings.Join(errConds, " AND ")
 
-	cte := `
-WITH combined AS (
-  SELECT
+	// Omit groups/accounts JOINs during COUNT when platform is not filtered.
+	countJoinsSuccess := ""
+	countJoinsError := ""
+	if platformFilter != "" {
+		countJoinsSuccess = "\n  LEFT JOIN groups g ON g.id = ul.group_id\n  LEFT JOIN accounts a ON a.id = ul.account_id"
+		countJoinsError = "\n  LEFT JOIN groups g ON g.id = o.group_id\n  LEFT JOIN accounts a ON a.id = o.account_id"
+	}
+	countBranches := make([]string, 0, 2)
+	if includeSuccess {
+		countBranches = append(countBranches, "SELECT 1 FROM usage_logs ul"+countJoinsSuccess+"\n  "+ulWhere)
+	}
+	if includeError {
+		countBranches = append(countBranches, "SELECT 1 FROM ops_error_logs o"+countJoinsError+"\n  "+errWhere)
+	}
+	countCap := boundedListCountLimit(offset, pageSize)
+	countArgs := append(append([]any{}, args...), countCap)
+	countQuery := fmt.Sprintf("WITH combined AS (\n  %s\n) SELECT COUNT(1) FROM (SELECT 1 FROM combined LIMIT $%d) _c",
+		strings.Join(countBranches, "\n\n  UNION ALL\n\n  "), len(countArgs))
+
+	listBranches := make([]string, 0, 2)
+	if includeSuccess {
+		listBranches = append(listBranches, `  SELECT
     'success'::TEXT AS kind,
     ul.created_at AS created_at,
     ul.request_id AS request_id,
@@ -107,11 +171,10 @@ WITH combined AS (
   FROM usage_logs ul
   LEFT JOIN groups g ON g.id = ul.group_id
   LEFT JOIN accounts a ON a.id = ul.account_id
-  WHERE ul.created_at >= $1 AND ul.created_at < $2
-
-  UNION ALL
-
-  SELECT
+  `+ulWhere)
+	}
+	if includeError {
+		listBranches = append(listBranches, `  SELECT
     'error'::TEXT AS kind,
     o.created_at AS created_at,
     COALESCE(NULLIF(o.request_id,''), NULLIF(o.client_request_id,''), '') AS request_id,
@@ -132,34 +195,9 @@ WITH combined AS (
   FROM ops_error_logs o
   LEFT JOIN groups g ON g.id = o.group_id
   LEFT JOIN accounts a ON a.id = o.account_id
-  WHERE o.created_at >= $1 AND o.created_at < $2
-    AND COALESCE(o.status_code, 0) >= 400
-)
-`
-
-	countQuery := fmt.Sprintf(`%s SELECT COUNT(1) FROM combined %s`, cte, where)
-	var total int64
-	if err := r.db.QueryRowContext(ctx, countQuery, args...).Scan(&total); err != nil {
-		if err == sql.ErrNoRows {
-			total = 0
-		} else {
-			return nil, 0, err
-		}
+  `+errWhere)
 	}
-
-	sort := "ORDER BY created_at DESC"
-	if filter != nil {
-		switch strings.TrimSpace(strings.ToLower(filter.Sort)) {
-		case "", "created_at_desc":
-			// default
-		case "duration_desc":
-			sort = "ORDER BY duration_ms DESC NULLS LAST, created_at DESC"
-		case "ttft_desc":
-			sort = "ORDER BY first_token_ms DESC NULLS LAST, created_at DESC"
-		default:
-			return nil, 0, fmt.Errorf("invalid sort")
-		}
-	}
+	cte := "WITH combined AS (\n" + strings.Join(listBranches, "\n\n  UNION ALL\n\n") + "\n)\n"
 
 	listQuery := fmt.Sprintf(`
 %s
@@ -183,16 +221,10 @@ SELECT
   stream
 FROM combined
 %s
-%s
 LIMIT $%d OFFSET $%d
-`, cte, where, sort, len(args)+1, len(args)+2)
+`, cte, sort, len(args)+1, len(args)+2)
 
 	listArgs := append(append([]any{}, args...), pageSize, offset)
-	rows, err := r.db.QueryContext(ctx, listQuery, listArgs...)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer func() { _ = rows.Close() }()
 
 	toIntPtr := func(v sql.NullInt64) *int {
 		if !v.Valid {
@@ -209,84 +241,112 @@ LIMIT $%d OFFSET $%d
 		return &i
 	}
 
-	out := make([]*service.OpsRequestDetail, 0, pageSize)
-	for rows.Next() {
-		var (
-			kind      string
-			createdAt time.Time
-			requestID sql.NullString
-			platform  sql.NullString
-			model     sql.NullString
+	var (
+		total int64
+		out   []*service.OpsRequestDetail
+	)
+	if err := runWave6Tasks(ctx, parallel,
+		func(taskCtx context.Context) error {
+			if err := r.db.QueryRowContext(taskCtx, countQuery, countArgs...).Scan(&total); err != nil {
+				if err == sql.ErrNoRows {
+					total = 0
+					return nil
+				}
+				return err
+			}
+			return nil
+		},
+		func(taskCtx context.Context) error {
+			rows, err := r.db.QueryContext(taskCtx, listQuery, listArgs...)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = rows.Close() }()
 
-			durationMs   sql.NullInt64
-			firstTokenMs sql.NullInt64
-			statusCode   sql.NullInt64
-			errorID      sql.NullInt64
+			items := make([]*service.OpsRequestDetail, 0, pageSize)
+			for rows.Next() {
+				var (
+					kind      string
+					createdAt time.Time
+					requestID sql.NullString
+					platform  sql.NullString
+					model     sql.NullString
 
-			phase    sql.NullString
-			severity sql.NullString
-			message  sql.NullString
+					durationMs   sql.NullInt64
+					firstTokenMs sql.NullInt64
+					statusCode   sql.NullInt64
+					errorID      sql.NullInt64
 
-			userID    sql.NullInt64
-			apiKeyID  sql.NullInt64
-			accountID sql.NullInt64
-			groupID   sql.NullInt64
+					phase    sql.NullString
+					severity sql.NullString
+					message  sql.NullString
 
-			stream bool
-		)
+					userID    sql.NullInt64
+					apiKeyID  sql.NullInt64
+					accountID sql.NullInt64
+					groupID   sql.NullInt64
 
-		if err := rows.Scan(
-			&kind,
-			&createdAt,
-			&requestID,
-			&platform,
-			&model,
-			&durationMs,
-			&firstTokenMs,
-			&statusCode,
-			&errorID,
-			&phase,
-			&severity,
-			&message,
-			&userID,
-			&apiKeyID,
-			&accountID,
-			&groupID,
-			&stream,
-		); err != nil {
-			return nil, 0, err
-		}
+					stream bool
+				)
 
-		item := &service.OpsRequestDetail{
-			Kind:      service.OpsRequestKind(kind),
-			CreatedAt: createdAt,
-			RequestID: strings.TrimSpace(requestID.String),
-			Platform:  strings.TrimSpace(platform.String),
-			Model:     strings.TrimSpace(model.String),
+				if err := rows.Scan(
+					&kind,
+					&createdAt,
+					&requestID,
+					&platform,
+					&model,
+					&durationMs,
+					&firstTokenMs,
+					&statusCode,
+					&errorID,
+					&phase,
+					&severity,
+					&message,
+					&userID,
+					&apiKeyID,
+					&accountID,
+					&groupID,
+					&stream,
+				); err != nil {
+					return err
+				}
 
-			DurationMs:   toIntPtr(durationMs),
-			FirstTokenMs: toIntPtr(firstTokenMs),
-			StatusCode:   toIntPtr(statusCode),
-			ErrorID:      toInt64Ptr(errorID),
-			Phase:        phase.String,
-			Severity:     severity.String,
-			Message:      message.String,
+				item := &service.OpsRequestDetail{
+					Kind:      service.OpsRequestKind(kind),
+					CreatedAt: createdAt,
+					RequestID: strings.TrimSpace(requestID.String),
+					Platform:  strings.TrimSpace(platform.String),
+					Model:     strings.TrimSpace(model.String),
 
-			UserID:    toInt64Ptr(userID),
-			APIKeyID:  toInt64Ptr(apiKeyID),
-			AccountID: toInt64Ptr(accountID),
-			GroupID:   toInt64Ptr(groupID),
+					DurationMs:   toIntPtr(durationMs),
+					FirstTokenMs: toIntPtr(firstTokenMs),
+					StatusCode:   toIntPtr(statusCode),
+					ErrorID:      toInt64Ptr(errorID),
+					Phase:        phase.String,
+					Severity:     severity.String,
+					Message:      message.String,
 
-			Stream: stream,
-		}
+					UserID:    toInt64Ptr(userID),
+					APIKeyID:  toInt64Ptr(apiKeyID),
+					AccountID: toInt64Ptr(accountID),
+					GroupID:   toInt64Ptr(groupID),
 
-		if item.Platform == "" {
-			item.Platform = "unknown"
-		}
+					Stream: stream,
+				}
 
-		out = append(out, item)
-	}
-	if err := rows.Err(); err != nil {
+				if item.Platform == "" {
+					item.Platform = "unknown"
+				}
+
+				items = append(items, item)
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			out = items
+			return nil
+		},
+	); err != nil {
 		return nil, 0, err
 	}
 

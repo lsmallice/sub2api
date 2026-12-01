@@ -93,6 +93,20 @@ func (r *usageBillingRepository) CreateMediaBillingJob(ctx context.Context, inpu
 		}
 	}()
 
+	if job.Intent != nil && job.Intent.Command.TeamID != nil && *job.Intent.Command.TeamID > 0 {
+		tid := *job.Intent.Command.TeamID
+		if _, lockErr := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared($1::bigint)`, teamBalanceWithdrawLockKey(tid)); lockErr != nil {
+			return nil, lockErr
+		}
+		exists, existsErr := teamExistsForBilling(ctx, tx, tid)
+		if existsErr != nil {
+			return nil, existsErr
+		}
+		if !exists {
+			return nil, service.ErrTeamNotFound
+		}
+	}
+
 	created, err := scanMediaBillingJob(tx.QueryRowContext(ctx, `
 		INSERT INTO media_billing_jobs (
 			id, kind, user_id, api_key_id, account_id, group_id, subscription_id,
@@ -148,6 +162,7 @@ func (r *usageBillingRepository) CreateMediaBillingJob(ctx context.Context, inpu
 		} else if created.ReservedAmount > 0 {
 			_, reserveErr := reserveUsageBillingBatchImageBalance(ctx, tx, &service.BatchImageBalanceHoldCommand{
 				UserID:           created.UserID,
+				TeamID:           resolveMediaBillingJobTeamID(job, created),
 				APIKeyID:         created.APIKeyID,
 				BatchID:          created.ID,
 				HoldAmount:       created.ReservedAmount,
@@ -519,6 +534,7 @@ func (r *usageBillingRepository) ApplyMediaBillingJob(ctx context.Context, id st
 		if job.Kind == service.MediaBillingKindGrokVideo && job.SubscriptionID == nil && job.ReservedAmount > 0 {
 			holdResult, captureErr := captureUsageBillingBatchImageBalance(ctx, tx, &service.BatchImageBalanceHoldCommand{
 				UserID:       job.UserID,
+				TeamID:       resolveMediaBillingJobTeamID(job),
 				APIKeyID:     job.APIKeyID,
 				BatchID:      job.ID,
 				HoldAmount:   job.ReservedAmount,
@@ -580,6 +596,7 @@ func (r *usageBillingRepository) captureMediaBillingVideoBalance(ctx context.Con
 		topUp := service.QuantizeUsageBillingAmount(actual - hold)
 		_, err := reserveUsageBillingBatchImageBalance(ctx, tx, &service.BatchImageBalanceHoldCommand{
 			UserID:     job.UserID,
+			TeamID:     resolveMediaBillingJobTeamID(job),
 			APIKeyID:   job.APIKeyID,
 			BatchID:    job.ID,
 			HoldAmount: topUp,
@@ -594,11 +611,42 @@ func (r *usageBillingRepository) captureMediaBillingVideoBalance(ctx context.Con
 	}
 	return captureUsageBillingBatchImageBalance(ctx, tx, &service.BatchImageBalanceHoldCommand{
 		UserID:       job.UserID,
+		TeamID:       resolveMediaBillingJobTeamID(job),
 		APIKeyID:     job.APIKeyID,
 		BatchID:      job.ID,
 		HoldAmount:   hold,
 		ActualAmount: actual,
 	})
+}
+
+func resolveMediaBillingJobTeamID(jobs ...*service.MediaBillingJob) *int64 {
+	for _, job := range jobs {
+		if job == nil {
+			continue
+		}
+		if job.TeamID != nil && *job.TeamID > 0 {
+			v := *job.TeamID
+			return &v
+		}
+		if job.Intent != nil && job.Intent.Command.TeamID != nil && *job.Intent.Command.TeamID > 0 {
+			v := *job.Intent.Command.TeamID
+			return &v
+		}
+		if len(job.Snapshot) > 0 {
+			var snap struct {
+				Unit struct {
+					Command struct {
+						TeamID *int64 `json:"team_id"`
+					} `json:"command"`
+				} `json:"unit"`
+			}
+			if json.Unmarshal(job.Snapshot, &snap) == nil && snap.Unit.Command.TeamID != nil && *snap.Unit.Command.TeamID > 0 {
+				v := *snap.Unit.Command.TeamID
+				return &v
+			}
+		}
+	}
+	return nil
 }
 
 func (r *usageBillingRepository) FailMediaBillingJob(ctx context.Context, id string) (_ *service.UsageBillingApplyResult, err error) {
@@ -633,6 +681,7 @@ func (r *usageBillingRepository) FailMediaBillingJob(ctx context.Context, id str
 	if job.SubscriptionID == nil && job.ReservedAmount > 0 {
 		holdResult, captureErr := captureUsageBillingBatchImageBalance(ctx, tx, &service.BatchImageBalanceHoldCommand{
 			UserID:       job.UserID,
+			TeamID:       resolveMediaBillingJobTeamID(job),
 			APIKeyID:     job.APIKeyID,
 			BatchID:      job.ID,
 			HoldAmount:   job.ReservedAmount,
@@ -761,7 +810,28 @@ func (r *usageBillingRepository) CompleteMediaBillingJob(ctx context.Context, id
 	return r.mediaBillingMissingOrConflict(ctx, id)
 }
 
+const (
+	mediaBillingAllDueStatusSQL      = `'creating', 'submitted', 'reconciliation', 'ready', 'billed'`
+	mediaBillingActiveDueStatusSQL   = `'submitted', 'ready', 'billed'`
+	mediaBillingRecoveryDueStatusSQL = `'creating', 'reconciliation'`
+)
+
 func (r *usageBillingRepository) ListMediaBillingJobs(ctx context.Context, limit int) ([]*service.MediaBillingJob, error) {
+	return r.listMediaBillingJobsByStatusSQL(ctx, limit, mediaBillingAllDueStatusSQL)
+}
+
+// ListActiveMediaBillingJobs leases hot-path jobs whose status predicate matches
+// the partial index media_billing_jobs_available_at_idx exactly.
+func (r *usageBillingRepository) ListActiveMediaBillingJobs(ctx context.Context, limit int) ([]*service.MediaBillingJob, error) {
+	return r.listMediaBillingJobsByStatusSQL(ctx, limit, mediaBillingActiveDueStatusSQL)
+}
+
+// ListRecoveryMediaBillingJobs leases infrequent crash/reconciliation recovery jobs.
+func (r *usageBillingRepository) ListRecoveryMediaBillingJobs(ctx context.Context, limit int) ([]*service.MediaBillingJob, error) {
+	return r.listMediaBillingJobsByStatusSQL(ctx, limit, mediaBillingRecoveryDueStatusSQL)
+}
+
+func (r *usageBillingRepository) listMediaBillingJobsByStatusSQL(ctx context.Context, limit int, statusSQL string) ([]*service.MediaBillingJob, error) {
 	if err := r.validateMediaBillingRepository(); err != nil {
 		return nil, err
 	}
@@ -775,7 +845,7 @@ func (r *usageBillingRepository) ListMediaBillingJobs(ctx context.Context, limit
 		WITH picked AS (
 			SELECT id
 			FROM media_billing_jobs
-			WHERE status IN ('creating', 'submitted', 'reconciliation', 'ready', 'billed')
+			WHERE status IN (`+statusSQL+`)
 				AND available_at <= NOW()
 			ORDER BY available_at, created_at
 			FOR UPDATE SKIP LOCKED

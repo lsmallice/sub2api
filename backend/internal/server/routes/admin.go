@@ -247,6 +247,9 @@ func RegisterAdminRoutes(
 		// 分站管理（Super-Admin）
 		registerAdminSubsiteRoutes(admin, h)
 
+		// 团队管理（Super-Admin）
+		registerAdminTeamRoutes(admin, h)
+
 		// 链上直充（内置渠道：配置 / 地址 / 归集）
 		RegisterCryptoAdminRoutes(admin, h.Crypto)
 
@@ -1099,6 +1102,10 @@ func registerAdminSubsiteRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		subsites.POST("", h.Admin.Subsite.Create)
 		subsites.GET("/config", h.Admin.Subsite.GetConfig)
 		subsites.PUT("/config", h.Admin.Subsite.UpdateConfig)
+		subsites.GET("/applications", h.Admin.Subsite.ListApplications)
+		subsites.POST("/applications/:id/approve", h.Admin.Subsite.ApproveApplication)
+		subsites.POST("/applications/:id/reject", h.Admin.Subsite.RejectApplication)
+		subsites.POST("/applications/:id/close", h.Admin.Subsite.CloseApplication)
 		subsites.GET("/distributable-groups", h.Admin.Subsite.ListDistributableGroups)
 		subsites.PUT("/distributable-groups/batch", h.Admin.Subsite.BatchUpdateDistributableGroups)
 		subsites.PUT("/distributable-groups/:group_id", h.Admin.Subsite.UpdateDistributableGroup)
@@ -1113,7 +1120,33 @@ func registerAdminSubsiteRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		subsites.POST("/:id/domains/:domain_id/activate", h.Admin.Subsite.ActivateDomain)
 		subsites.POST("/:id/domains/:domain_id/disable", h.Admin.Subsite.DisableDomain)
 		subsites.DELETE("/:id/domains/:domain_id", h.Admin.Subsite.DeleteDomain)
+		subsites.GET("/:id/security", h.Admin.Subsite.GetSecurity)
+		subsites.POST("/:id/security/reset", h.Admin.Subsite.ResetSecurity)
 	}
+}
+
+// registerAdminTeamRoutes mounts Super-Admin team oversight routes under /api/v1/admin/teams
+// and /api/v1/admin/users/:id/teams.
+// Read routes are secret_free; write/balance/dissolve routes are gated via mutating:teams (Step-Up 2FA).
+func registerAdminTeamRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+	if h == nil || h.Admin == nil || h.Admin.Team == nil {
+		return
+	}
+	teams := admin.Group("/teams")
+	{
+		teams.GET("", h.Admin.Team.List)
+		teams.GET("/:id", h.Admin.Team.Get)
+		teams.PUT("/:id", h.Admin.Team.Update)
+		teams.POST("/:id/status", h.Admin.Team.SetStatus)
+		teams.POST("/:id/balance", h.Admin.Team.AdjustBalance)
+		teams.GET("/:id/members", h.Admin.Team.ListMembers)
+		teams.DELETE("/:id/members/:user_id", h.Admin.Team.RemoveMember)
+		teams.GET("/:id/usage", h.Admin.Team.ListUsage)
+		teams.GET("/:id/usage/summary", h.Admin.Team.GetUsageSummary)
+		teams.GET("/:id/ledger", h.Admin.Team.ListLedger)
+		teams.DELETE("/:id", h.Admin.Team.Dissolve)
+	}
+	admin.GET("/users/:id/teams", h.Admin.Team.ListUserTeams)
 }
 
 func registerChannelMonitorV2Routes(admin *gin.RouterGroup, h *handler.Handlers, settingService *service.SettingService) {

@@ -6,6 +6,7 @@
 import { apiClient } from './client'
 import { getAppRuntimeContext } from '@runtime/context'
 import { refreshAuthTokens, type RefreshTokenResponse } from './tokenRefresh'
+import { hasSubsiteHandoffTarget } from '@/utils/oauthCallback'
 import { sanitizeOAuthBrokerOrigin } from '@/utils/url'
 export type { RefreshTokenResponse } from './tokenRefresh'
 import type {
@@ -48,12 +49,30 @@ export interface SubsiteOAuthBrokerContext {
   subsite_id?: number
   subsite_domain?: string
   oauth_broker_origin?: string
+  oauth_custom_providers?: string[]
+}
+
+export function isSubsiteCustomOAuthProvider(
+  provider: string | undefined,
+  subsiteBroker?: SubsiteOAuthBrokerContext
+): boolean {
+  if (!provider || !subsiteBroker?.oauth_custom_providers?.length) {
+    return false
+  }
+  const norm = provider.trim().toLowerCase()
+  return subsiteBroker.oauth_custom_providers.some(
+    (item) => typeof item === 'string' && item.trim().toLowerCase() === norm
+  )
 }
 
 export function resolveSubsiteOAuthBrokerParams(
   params: Record<string, string>,
-  subsiteBroker?: SubsiteOAuthBrokerContext
+  subsiteBroker?: SubsiteOAuthBrokerContext,
+  provider?: OAuthLoginProvider | string
 ): { brokerOrigin: string; params: Record<string, string> } {
+  if (isSubsiteCustomOAuthProvider(provider, subsiteBroker)) {
+    return { brokerOrigin: '', params: { ...params } }
+  }
   const subsiteId = Number(subsiteBroker?.subsite_id || 0)
   const brokerOrigin = subsiteId > 0 ? sanitizeOAuthBrokerOrigin(subsiteBroker?.oauth_broker_origin) : ''
   if (!brokerOrigin) {
@@ -76,7 +95,11 @@ export function buildOAuthLoginStartURL(
   request: OAuthLoginStart,
   subsiteBroker?: SubsiteOAuthBrokerContext
 ): string {
-  const { brokerOrigin, params } = resolveSubsiteOAuthBrokerParams(request.params, subsiteBroker)
+  const { brokerOrigin, params } = resolveSubsiteOAuthBrokerParams(
+    request.params,
+    subsiteBroker,
+    request.provider
+  )
   const query = new URLSearchParams(params).toString()
   if (brokerOrigin) {
     const path = `${brokerOrigin}/api/v1/auth/oauth/${request.provider}/start`
@@ -93,7 +116,11 @@ export async function startOAuthLogin(
   proof: ActionCaptchaRequestProof,
   subsiteBroker?: SubsiteOAuthBrokerContext
 ): Promise<OAuthLoginStartResponse> {
-  const { brokerOrigin, params } = resolveSubsiteOAuthBrokerParams(request.params, subsiteBroker)
+  const { brokerOrigin, params } = resolveSubsiteOAuthBrokerParams(
+    request.params,
+    subsiteBroker,
+    request.provider
+  )
   const isCrossOriginBroker =
     Boolean(brokerOrigin) &&
     (typeof window === 'undefined' || brokerOrigin !== window.location.origin)
@@ -212,9 +239,12 @@ export async function login(credentials: LoginRequest): Promise<LoginResponse> {
  * @param request - Temp token and TOTP code
  * @returns Authentication response with token and user data
  */
-export async function login2FA(request: TotpLogin2FARequest): Promise<LoginResponse> {
+export async function login2FA(
+  request: TotpLogin2FARequest,
+  options?: { skipPersist?: boolean }
+): Promise<LoginResponse> {
   const { data } = await apiClient.post<LoginResponse>('/auth/login/2fa', request)
-  if (!isTotp2FARequired(data)) {
+  if (!isTotp2FARequired(data) && !options?.skipPersist && !hasSubsiteHandoffTarget(data)) {
     persistAuthData(data)
   }
   return data
@@ -227,10 +257,13 @@ export async function login2FA(request: TotpLogin2FARequest): Promise<LoginRespo
  * TOTP+Passkey，且 TOTP 已通过）。全部因子完成后服务端才签发令牌。
  */
 export async function login2FAPasskeyFinish(
-  request: TotpLogin2FAPasskeyFinishRequest
+  request: TotpLogin2FAPasskeyFinishRequest,
+  options?: { skipPersist?: boolean }
 ): Promise<AuthResponse> {
   const { data } = await apiClient.post<AuthResponse>('/auth/login/2fa/passkey/finish', request)
-  persistAuthData(data)
+  if (!options?.skipPersist && !hasSubsiteHandoffTarget(data)) {
+    persistAuthData(data)
+  }
   return data
 }
 
@@ -271,7 +304,10 @@ export async function register(userData: RegisterRequest): Promise<AuthResponse>
  * Get current authenticated user
  * @returns User profile data
  */
-export async function getCurrentUser() {
+export async function getCurrentUser(options?: { fresh?: boolean }) {
+  if (options?.fresh === true) {
+    return apiClient.get<CurrentUserResponse>('/auth/me', { params: { fresh: '1' } })
+  }
   return apiClient.get<CurrentUserResponse>('/auth/me')
 }
 
@@ -322,6 +358,7 @@ export interface OAuthTokenResponse {
 
 export interface PendingOAuthBindLoginResponse extends Partial<OAuthTokenResponse> {
   auth_result?: string
+  binding?: boolean
   redirect?: string
   error?: string
   requires_2fa?: boolean

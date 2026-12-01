@@ -30,6 +30,60 @@ type CustomEndpoint struct {
 	MinRecharge *float64 `json:"min_recharge,omitempty"`
 }
 
+// SMTPRelayConfig represents one backup SMTP relay in API responses (never returns plaintext password).
+type SMTPRelayConfig struct {
+	ID                 string `json:"id"`
+	Name               string `json:"name"`
+	Enabled            bool   `json:"enabled"`
+	Priority           int    `json:"priority"`
+	Weight             int    `json:"weight"`
+	Host               string `json:"host"`
+	Port               int    `json:"port"`
+	Username           string `json:"username"`
+	PasswordConfigured bool   `json:"password_configured"`
+	From               string `json:"from"`
+	FromName           string `json:"from_name"`
+	UseTLS             bool   `json:"use_tls"`
+	MaxPerMinute       int    `json:"max_per_minute"`
+	MaxPerHour         int    `json:"max_per_hour"`
+}
+
+// SMTPRelayInput represents one backup SMTP relay submitted in PUT /api/v1/admin/settings.
+type SMTPRelayInput struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Enabled      bool   `json:"enabled"`
+	Priority     *int   `json:"priority"`
+	Weight       int    `json:"weight"`
+	Host         string `json:"host"`
+	Port         int    `json:"port"`
+	Username     string `json:"username"`
+	Password     string `json:"password,omitempty"`
+	From         string `json:"from"`
+	FromName     string `json:"from_name"`
+	UseTLS       bool   `json:"use_tls"`
+	MaxPerMinute int    `json:"max_per_minute"`
+	MaxPerHour   int    `json:"max_per_hour"`
+}
+
+// SMTPRelayStatus represents live runtime health metrics for an SMTP relay.
+type SMTPRelayStatus struct {
+	ID                  string `json:"id"`
+	Name                string `json:"name"`
+	Host                string `json:"host"`
+	Port                int    `json:"port"`
+	Priority            int    `json:"priority"`
+	Weight              int    `json:"weight"`
+	Enabled             bool   `json:"enabled"`
+	Healthy             bool   `json:"healthy"`
+	ConsecutiveFailures int    `json:"consecutive_failures"`
+	CooldownUntil       string `json:"cooldown_until,omitempty"`
+	LastErrorClass      string `json:"last_error_class,omitempty"`
+	SentLastMinute      int    `json:"sent_last_minute"`
+	SentLastHour        int    `json:"sent_last_hour"`
+	FailedLastHour      int    `json:"failed_last_hour"`
+}
+
 // SystemSettings represents the admin settings API response payload.
 type SystemSettings struct {
 	RegistrationEnabled                 bool                     `json:"registration_enabled"`
@@ -56,13 +110,16 @@ type SystemSettings struct {
 	LoginAgreementUpdatedAt             string                   `json:"login_agreement_updated_at"`
 	LoginAgreementDocuments             []LoginAgreementDocument `json:"login_agreement_documents"`
 
-	SMTPHost               string `json:"smtp_host"`
-	SMTPPort               int    `json:"smtp_port"`
-	SMTPUsername           string `json:"smtp_username"`
-	SMTPPasswordConfigured bool   `json:"smtp_password_configured"`
-	SMTPFrom               string `json:"smtp_from_email"`
-	SMTPFromName           string `json:"smtp_from_name"`
-	SMTPUseTLS             bool   `json:"smtp_use_tls"`
+	SMTPHost               string            `json:"smtp_host"`
+	SMTPPort               int               `json:"smtp_port"`
+	SMTPUsername           string            `json:"smtp_username"`
+	SMTPPasswordConfigured bool              `json:"smtp_password_configured"`
+	SMTPFrom               string            `json:"smtp_from_email"`
+	SMTPFromName           string            `json:"smtp_from_name"`
+	SMTPUseTLS             bool              `json:"smtp_use_tls"`
+	SMTPDispatchStrategy   string            `json:"smtp_dispatch_strategy"`
+	SMTPRelays             []SMTPRelayConfig `json:"smtp_relays"`
+	SMTPRelayStatuses      []SMTPRelayStatus `json:"smtp_relay_statuses"`
 
 	TurnstileEnabled                       bool     `json:"turnstile_enabled"`
 	TurnstileSiteKey                       string   `json:"turnstile_site_key"`
@@ -362,6 +419,9 @@ type SystemSettings struct {
 
 	// 允许终端用户在用量页查看自己的失败请求
 	AllowUserViewErrorRequests bool `json:"allow_user_view_error_requests"`
+
+	// 团队协作功能开关（默认开启）
+	TeamsEnabled bool `json:"teams_enabled"`
 }
 
 type DefaultSubscriptionSetting struct {
@@ -453,6 +513,8 @@ type PublicSettings struct {
 
 	AllowUserViewErrorRequests bool `json:"allow_user_view_error_requests"`
 
+	TeamsEnabled bool `json:"teams_enabled"`
+
 	// Site theme (read-only here; the primary admin edits it via /admin/settings/theme).
 	ThemePrimary     string  `json:"theme_primary"`
 	ThemeNeutral     string  `json:"theme_neutral"`
@@ -460,11 +522,13 @@ type PublicSettings struct {
 	ThemeFont        string  `json:"theme_font"`
 	ThemeDefaultMode string  `json:"theme_default_mode"`
 
-	SubsiteID         *int64 `json:"subsite_id,omitempty"`
-	SubsiteDomain     string `json:"subsite_domain,omitempty"`
-	OAuthBrokerOrigin string `json:"oauth_broker_origin,omitempty"`
-	SubsiteFooterText string `json:"subsite_footer_text,omitempty"`
-	SubsiteContactURL string `json:"subsite_contact_url,omitempty"`
+	SubsiteID               *int64   `json:"subsite_id,omitempty"`
+	SubsiteDomain           string   `json:"subsite_domain,omitempty"`
+	OAuthBrokerOrigin       string   `json:"oauth_broker_origin,omitempty"`
+	OAuthCustomProviders    []string `json:"oauth_custom_providers,omitempty"`
+	SubsiteFooterText       string   `json:"subsite_footer_text,omitempty"`
+	SubsiteContactURL       string   `json:"subsite_contact_url,omitempty"`
+	SubsiteSelfApplyEnabled bool     `json:"subsite_self_apply_enabled"`
 }
 
 type LoginAgreementDocument struct {

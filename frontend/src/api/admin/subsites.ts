@@ -10,14 +10,39 @@ import type {
   SubsiteCommissionLedgerItem,
   SubsiteDomain,
   SubsiteRebateMode,
+  SubsiteSecurityConfigDTO,
   SubsiteStatus,
 } from '../subsiteAdmin'
+import type { SubsiteApplication } from '../subsiteApplication'
 
 export interface AdminSubsiteConfig {
   cname_target: string
   db_cname_target: string
   env_cname_target: string
   awaiting_domains_count?: number
+  edge_secret_configured?: boolean
+  self_apply_enabled?: boolean
+  min_total_recharged?: number
+  balance_fee?: number
+}
+
+export interface UpdateAdminSubsiteConfigRequest {
+  cname_target?: string
+  self_apply_enabled?: boolean
+  min_total_recharged?: number
+  balance_fee?: number
+}
+
+export interface AdminSubsiteApplicationsParams {
+  page?: number
+  page_size?: number
+  status?: string
+  search?: string
+}
+
+export interface AdminApproveSubsiteApplicationResponse {
+  application: SubsiteApplication
+  subsite: AdminSubsiteItem
 }
 
 export interface AdminSubsiteItem {
@@ -27,6 +52,7 @@ export interface AdminSubsiteItem {
   owner_username?: string
   status: SubsiteStatus
   site_name: string
+  site_subtitle?: string
   logo_url?: string
   contact_url?: string
   footer_text?: string
@@ -63,6 +89,7 @@ export interface CreateAdminSubsiteRequest {
 }
 
 export interface UpdateAdminSubsitePolicyRequest {
+  site_name?: string
   rebate_mode: SubsiteRebateMode
   max_markup_ratio: number
   commission_freeze_days: number
@@ -116,10 +143,11 @@ export async function getSubsiteConfig(): Promise<AdminSubsiteConfig> {
   return data
 }
 
-export async function updateSubsiteConfig(cnameTarget: string): Promise<AdminSubsiteConfig> {
-  const { data } = await apiClient.put<AdminSubsiteConfig>('/admin/subsites/config', {
-    cname_target: cnameTarget,
-  })
+export async function updateSubsiteConfig(
+  payload: string | UpdateAdminSubsiteConfigRequest,
+): Promise<AdminSubsiteConfig> {
+  const body = typeof payload === 'string' ? { cname_target: payload } : payload
+  const { data } = await apiClient.put<AdminSubsiteConfig>('/admin/subsites/config', body)
   return data
 }
 
@@ -252,6 +280,74 @@ export async function listSubsiteAuditLogs(
   return data
 }
 
+export async function listSubsiteApplications(
+  params?: AdminSubsiteApplicationsParams,
+): Promise<PaginatedResponse<SubsiteApplication>> {
+  const { data } = await apiClient.get<PaginatedResponse<SubsiteApplication>>(
+    '/admin/subsites/applications',
+    { params },
+  )
+  return data
+}
+
+export async function approveSubsiteApplication(
+  id: number,
+  payload?: { note?: string },
+): Promise<AdminApproveSubsiteApplicationResponse> {
+  const { data } = await apiClient.post<AdminApproveSubsiteApplicationResponse>(
+    `/admin/subsites/applications/${id}/approve`,
+    payload ?? {},
+  )
+  return data
+}
+
+export async function rejectSubsiteApplication(
+  id: number,
+  payload: { reason: string },
+): Promise<SubsiteApplication> {
+  const { data } = await apiClient.post<SubsiteApplication>(
+    `/admin/subsites/applications/${id}/reject`,
+    payload,
+  )
+  return data
+}
+
+export async function closeSubsiteApplication(
+  id: number,
+  payload: { reason: string },
+): Promise<SubsiteApplication> {
+  const { data } = await apiClient.post<SubsiteApplication>(
+    `/admin/subsites/applications/${id}/close`,
+    payload,
+  )
+  return data
+}
+
+export type AdminSubsiteSecurityScope = 'all' | 'captcha' | 'oauth' | 'smtp'
+export type AdminSubsiteSecurityActionMode = 'reset' | 'disable'
+
+export interface AdminResetSubsiteSecurityRequest {
+  scope: AdminSubsiteSecurityScope
+  mode: AdminSubsiteSecurityActionMode
+  reason: string
+}
+
+export async function getSubsiteSecurityStatus(id: number): Promise<SubsiteSecurityConfigDTO> {
+  const { data } = await apiClient.get<SubsiteSecurityConfigDTO>(`/admin/subsites/${id}/security`)
+  return data
+}
+
+export async function resetSubsiteSecurity(
+  id: number,
+  payload: AdminResetSubsiteSecurityRequest,
+): Promise<SubsiteSecurityConfigDTO> {
+  const { data } = await apiClient.post<SubsiteSecurityConfigDTO>(
+    `/admin/subsites/${id}/security/reset`,
+    payload,
+  )
+  return data
+}
+
 export const subsitesAPI = {
   getConfig: getSubsiteConfig,
   updateConfig: updateSubsiteConfig,
@@ -271,6 +367,12 @@ export const subsitesAPI = {
   batchUpdateDistributableGroups,
   listLedger: listSubsiteLedger,
   listAuditLogs: listSubsiteAuditLogs,
+  listApplications: listSubsiteApplications,
+  approveApplication: approveSubsiteApplication,
+  rejectApplication: rejectSubsiteApplication,
+  closeApplication: closeSubsiteApplication,
+  getSecurityStatus: getSubsiteSecurityStatus,
+  resetSecurity: resetSubsiteSecurity,
 }
 
 export default subsitesAPI

@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -42,6 +43,7 @@ const (
 	NotificationEmailEventGroupWatchPriceChanged      = "group.watch_price_changed"
 	NotificationEmailEventGroupWatchStatusBlack       = "group.watch_status_black"
 	NotificationEmailEventGroupWatchStatusGreen       = "group.watch_status_green"
+	NotificationEmailEventSubsiteApplicationApproved  = "subsite.application_approved"
 
 	notificationEmailTemplateKeyPrefix    = "notification_email_template:"
 	notificationEmailPreferenceKeyPrefix  = "notification_email_preference:"
@@ -103,9 +105,11 @@ var (
 )
 
 type NotificationEmailService struct {
-	settingRepo    SettingRepository
-	emailService   *EmailService
-	subsiteService *SubsiteService
+	settingRepo       SettingRepository
+	emailService      *EmailService
+	subsiteService    *SubsiteService
+	fallbackGuardOnce sync.Once
+	fallbackGuard     *emailRateGuard
 }
 
 func (s *NotificationEmailService) SetSubsiteService(subsiteService *SubsiteService) {
@@ -156,6 +160,8 @@ type NotificationEmailSendInput struct {
 	SourceType       string
 	SourceID         string
 	ReminderKey      string
+	CooldownScope    string
+	CooldownOverride time.Duration
 	Variables        map[string]string
 	RawHTMLVariables map[string]string
 }
@@ -417,23 +423,52 @@ func (s *NotificationEmailService) PreviewTemplate(ctx context.Context, input No
 	return renderNotificationEmail(normalizedEvent, subject, htmlBody, variables, rawHTML)
 }
 
+func (s *NotificationEmailService) checkRateGuard(ctx context.Context, input NotificationEmailSendInput) (bool, string) {
+	if s.emailService != nil {
+		return s.emailService.checkEmailRateGuard(ctx, input)
+	}
+	s.fallbackGuardOnce.Do(func() {
+		if s.fallbackGuard == nil {
+			s.fallbackGuard = newEmailRateGuard()
+		}
+	})
+	return s.fallbackGuard.allow(ctx, nil, input)
+}
+
 func (s *NotificationEmailService) Send(ctx context.Context, input NotificationEmailSendInput) error {
+	_, err := s.SendDetailed(ctx, input)
+	return err
+}
+
+// SendDetailed renders and delivers a notification email, returning sent=true only
+// when an email was actually handed off to SMTP. Suppression (unsubscribe,
+// deduplication receipt, synthetic domain fast-skip, cooldown/daily cap) returns
+// (false, nil) so callers never treat suppression as an error or trigger legacy
+// fallbacks.
+func (s *NotificationEmailService) SendDetailed(ctx context.Context, input NotificationEmailSendInput) (bool, error) {
 	info, normalizedEvent, err := s.eventInfo(input.Event)
 	if err != nil {
-		return notificationEmailTemplateErr(err)
+		return false, notificationEmailTemplateErr(err)
 	}
 	recipient := strings.TrimSpace(input.RecipientEmail)
 	if recipient == "" {
-		return nil
+		return false, nil
+	}
+	if !IsTransactionalEmailEvent(normalizedEvent) && isUnroutableSyntheticEmailDomain(recipient) {
+		slog.Info("notification email skipped for synthetic/unroutable domain",
+			"event", normalizedEvent,
+			"recipient_hash", notificationEmailHash(recipient),
+		)
+		return false, nil
 	}
 	if info.Optional {
 		unsubscribed, err := s.IsUnsubscribed(ctx, recipient, normalizedEvent)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if unsubscribed {
 			slog.Info("notification email suppressed by unsubscribe preference", "event", normalizedEvent, "recipient_hash", notificationEmailHash(recipient))
-			return nil
+			return false, nil
 		}
 	}
 
@@ -443,37 +478,70 @@ func (s *NotificationEmailService) Send(ctx context.Context, input NotificationE
 	}
 	tmpl, err := s.GetTemplate(ctx, normalizedEvent, locale)
 	if err != nil {
-		return notificationEmailTemplateErr(err)
+		return false, notificationEmailTemplateErr(err)
 	}
-	variables := s.runtimeVariables(ctx, normalizedEvent, locale, input)
+	sendCtx := ctx
+	if normalizedEvent == NotificationEmailEventSubsiteApplicationApproved {
+		// 分站开通审批通过属于主站平台事务通知，新分站尚未配置 SMTP，
+		// 强制剥离分站租户上下文，始终使用主站品牌与主站 SMTP。
+		sendCtx = WithoutSubsiteTenant(ctx)
+	} else if input.UserID > 0 {
+		if s.subsiteService != nil {
+			if tenant, ok := s.subsiteService.ResolveActiveTenantByUserID(ctx, input.UserID); ok && tenant != nil {
+				sendCtx = WithSubsiteTenant(ctx, tenant)
+			} else {
+				sendCtx = WithoutSubsiteTenant(ctx)
+			}
+		}
+	} else if normalizedEvent != NotificationEmailEventAuthVerifyCode && normalizedEvent != NotificationEmailEventAuthPasswordReset {
+		sendCtx = WithoutSubsiteTenant(ctx)
+	}
+
+	variables := s.runtimeVariables(sendCtx, normalizedEvent, locale, input)
 	rendered, err := renderNotificationEmail(normalizedEvent, tmpl.Subject, tmpl.HTML, variables, input.RawHTMLVariables)
 	if err != nil {
-		return notificationEmailTemplateErr(err)
+		return false, notificationEmailTemplateErr(err)
 	}
 
 	deliveryKey := notificationEmailDeliveryKey(normalizedEvent, input.SourceType, input.SourceID, recipient, input.ReminderKey)
 	if deliveryKey != "" {
 		sent, err := s.deliveryExists(ctx, deliveryKey, legacyNotificationEmailDeliveryKey(normalizedEvent, input.SourceType, input.SourceID, recipient, input.ReminderKey))
 		if err != nil {
-			return err
+			return false, err
 		}
 		if sent {
-			return nil
+			return false, nil
 		}
 	}
 
 	if s.emailService == nil {
-		return notificationEmailConfigErr(errors.New("email service is not configured"))
+		return false, notificationEmailConfigErr(errors.New("email service is not configured"))
 	}
-	if err := s.emailService.SendEmail(ctx, recipient, rendered.Subject, rendered.HTML); err != nil {
-		return notificationEmailDeliveryErr(err)
+
+	guardInput := input
+	guardInput.Event = normalizedEvent
+	guardInput.RecipientEmail = recipient
+	if allowed, reason := s.checkRateGuard(ctx, guardInput); !allowed {
+		slog.Info("notification email suppressed by frequency guard",
+			"event", normalizedEvent,
+			"reason", reason,
+			"recipient_hash", notificationEmailHash(recipient),
+		)
+		return false, nil
+	}
+
+	if IsTransactionalEmailEvent(normalizedEvent) {
+		sendCtx = WithTransactionalEmail(sendCtx)
+	}
+	if err := s.emailService.SendEmail(sendCtx, recipient, rendered.Subject, rendered.HTML); err != nil {
+		return false, notificationEmailDeliveryErr(err)
 	}
 	if deliveryKey != "" {
 		if err := s.settingRepo.Set(ctx, deliveryKey, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-			return notificationEmailReceiptError{Err: err}
+			return true, notificationEmailReceiptError{Err: err}
 		}
 	}
-	return nil
+	return true, nil
 }
 
 func (s *NotificationEmailService) RememberRecipientLocale(ctx context.Context, userID int64, email, acceptLanguage string) {
@@ -602,6 +670,17 @@ func (s *NotificationEmailService) runtimeVariables(ctx context.Context, event, 
 			variables[key] = "-"
 		}
 	}
+	if event == NotificationEmailEventSubsiteApplicationApproved {
+		for _, key := range subsiteApplicationApprovedPlaceholders() {
+			switch key {
+			case "site_name", "recipient_name", "recipient_email":
+				continue
+			}
+			variables[key] = ""
+		}
+		variables["review_note_display"] = "none"
+		variables["console_link_display"] = "none"
+	}
 
 	for key, value := range input.Variables {
 		variables[key] = value
@@ -634,7 +713,10 @@ func (s *NotificationEmailService) runtimeVariables(ctx context.Context, event, 
 			}
 		}
 	}
-	subsiteName, subsiteOrigin := s.resolveSubsiteEmailBrand(ctx, input.UserID)
+	var subsiteName, subsiteOrigin string
+	if event != NotificationEmailEventSubsiteApplicationApproved {
+		subsiteName, subsiteOrigin = s.resolveSubsiteEmailBrand(ctx, input.UserID)
+	}
 	siteName := s.siteName(ctx)
 	if subsiteName != "" {
 		siteName = subsiteName
@@ -645,10 +727,10 @@ func (s *NotificationEmailService) runtimeVariables(ctx context.Context, event, 
 		variables["recipient_name"] = input.RecipientName
 	}
 	if subsiteOrigin != "" {
-		mainBaseURL := s.baseURL(ctx)
+		mainBaseURLs := s.mainBaseURLs(ctx)
 		for _, urlKey := range []string{"recharge_url", "ticket_url", "channel_status_url", "rebind_url", "reset_url"} {
 			if rawLink := strings.TrimSpace(variables[urlKey]); rawLink != "" {
-				variables[urlKey] = rewriteURLOriginForSubsite(rawLink, mainBaseURL, subsiteOrigin)
+				variables[urlKey] = rewriteURLOriginForSubsiteCandidates(rawLink, mainBaseURLs, subsiteOrigin)
 			}
 		}
 	}
@@ -665,6 +747,7 @@ func (s *NotificationEmailService) resolveSubsiteEmailBrand(ctx context.Context,
 		if name, orig, ok := s.subsiteService.ResolveActiveBrandByUserID(ctx, userID); ok {
 			return name, orig
 		}
+		return "", ""
 	}
 	if tenant, ok := SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.IsActive() {
 		orig := ""
@@ -676,7 +759,7 @@ func (s *NotificationEmailService) resolveSubsiteEmailBrand(ctx context.Context,
 	return "", ""
 }
 
-func rewriteURLOriginForSubsite(rawLink, mainBaseURL, subsiteOrigin string) string {
+func rewriteURLOriginForSubsiteCandidates(rawLink string, mainBaseURLs []string, subsiteOrigin string) string {
 	subsiteOrigin = strings.TrimRight(strings.TrimSpace(subsiteOrigin), "/")
 	if subsiteOrigin == "" || rawLink == "" {
 		return rawLink
@@ -684,12 +767,33 @@ func rewriteURLOriginForSubsite(rawLink, mainBaseURL, subsiteOrigin string) stri
 	if strings.HasPrefix(rawLink, "/") && !strings.HasPrefix(rawLink, "//") {
 		return subsiteOrigin + rawLink
 	}
-	if mainOrigin := extractOriginFromURL(mainBaseURL); mainOrigin != "" {
-		if linkOrigin := extractOriginFromURL(rawLink); linkOrigin != "" && strings.EqualFold(linkOrigin, mainOrigin) {
+	linkOrigin := extractOriginFromURL(rawLink)
+	if linkOrigin == "" {
+		return rawLink
+	}
+	for _, baseURL := range mainBaseURLs {
+		if mainOrigin := extractOriginFromURL(baseURL); mainOrigin != "" && strings.EqualFold(linkOrigin, mainOrigin) {
 			return subsiteOrigin + rawLink[len(linkOrigin):]
 		}
 	}
 	return rawLink
+}
+
+// mainBaseURLs returns both configured main-site base URLs (SettingKeyFrontendURL
+// and SettingKeyAPIBaseURL) so subsite email link rewriting matches links generated
+// from either origin (N-8).
+func (s *NotificationEmailService) mainBaseURLs(ctx context.Context) []string {
+	if s == nil || s.settingRepo == nil {
+		return nil
+	}
+	urls := make([]string, 0, 2)
+	for _, key := range []string{SettingKeyFrontendURL, SettingKeyAPIBaseURL} {
+		value, err := s.settingRepo.GetValue(ctx, key)
+		if err == nil && strings.TrimSpace(value) != "" {
+			urls = append(urls, strings.TrimRight(strings.TrimSpace(value), "/"))
+		}
+	}
+	return urls
 }
 
 func (s *NotificationEmailService) siteName(ctx context.Context) string {
@@ -1072,6 +1176,7 @@ func notificationEmailSampleVariables(locale string) map[string]string {
 		}
 		addNotificationEmailAdminSecurityResetSampleVariables(variables, notificationEmailLocaleChinese)
 		addNotificationEmailGroupWatchSampleVariables(variables, notificationEmailLocaleChinese)
+		addNotificationEmailSubsiteApprovedSampleVariables(variables, notificationEmailLocaleChinese)
 		addNotificationEmailOpsSummarySampleVariables(variables)
 		return variables
 	}
@@ -1123,6 +1228,7 @@ func notificationEmailSampleVariables(locale string) map[string]string {
 	}
 	addNotificationEmailAdminSecurityResetSampleVariables(variables, notificationEmailDefaultLocale)
 	addNotificationEmailGroupWatchSampleVariables(variables, notificationEmailDefaultLocale)
+	addNotificationEmailSubsiteApprovedSampleVariables(variables, notificationEmailDefaultLocale)
 	addNotificationEmailOpsSummarySampleVariables(variables)
 	return variables
 }
@@ -1180,6 +1286,25 @@ func addNotificationEmailGroupWatchSampleVariables(variables map[string]string, 
 	variables["status_reason"] = "Cache rate dropped below 30% or availability dropped below 30% in the latest 5m window"
 }
 
+func subsiteApplicationApprovedPlaceholders() []string {
+	return append(append([]string{}, notificationEmailCommonPlaceholders...),
+		"subsite_name", "approved_at", "review_note", "review_note_display", "console_url", "console_link_display")
+}
+
+func addNotificationEmailSubsiteApprovedSampleVariables(variables map[string]string, locale string) {
+	variables["approved_at"] = "2026-11-30 10:30:00 UTC"
+	variables["review_note_display"] = "block"
+	variables["console_url"] = "https://example.com/subsite-admin"
+	variables["console_link_display"] = "block"
+	if normalizeNotificationLocale(locale) == notificationEmailLocaleChinese {
+		variables["subsite_name"] = "星河 AI 分站"
+		variables["review_note"] = "欢迎加入分站合作计划，请前往分站控制台绑定域名并完成 DNS TXT 验证。"
+		return
+	}
+	variables["subsite_name"] = "Partner AI Subsite"
+	variables["review_note"] = "Welcome aboard! Open your Subsite Console to bind a custom domain and complete DNS TXT verification."
+}
+
 func addNotificationEmailOpsSummarySampleVariables(variables map[string]string) {
 	variables["report_summary_display"] = "block"
 	variables["report_detail_display"] = "none"
@@ -1222,6 +1347,7 @@ var notificationEmailEventOrder = []string{
 	NotificationEmailEventGroupWatchPriceChanged,
 	NotificationEmailEventGroupWatchStatusBlack,
 	NotificationEmailEventGroupWatchStatusGreen,
+	NotificationEmailEventSubsiteApplicationApproved,
 	NotificationEmailEventAccountQuotaAlert,
 	NotificationEmailEventContentModerationViolation,
 	NotificationEmailEventContentModerationDisabled,
@@ -1334,6 +1460,14 @@ var notificationEmailEventDefinitions = map[string]NotificationEmailEventInfo{
 		Category:     "subscription",
 		Optional:     true,
 		Placeholders: append(append([]string{}, notificationEmailCommonPlaceholders...), "group_name", "platform", "cache_rate", "availability_rate", "changed_at", "channel_status_url", "unsubscribe_url"),
+	},
+	NotificationEmailEventSubsiteApplicationApproved: {
+		Event:        NotificationEmailEventSubsiteApplicationApproved,
+		Label:        "分站开通审批通过",
+		Description:  "管理员批准用户的分站开通申请后发送给申请人，指引前往分站控制台绑定域名并完成 DNS TXT 自动验证生效。",
+		Category:     "subsite",
+		Optional:     false,
+		Placeholders: subsiteApplicationApprovedPlaceholders(),
 	},
 	NotificationEmailEventAccountQuotaAlert: {
 		Event:       NotificationEmailEventAccountQuotaAlert,
@@ -1650,6 +1784,46 @@ var notificationEmailOfficialTemplates = map[string]map[string]notificationEmail
 </table>
 <p><a class="button" href="{{channel_status_url}}">查看渠道状态</a></p>
 <p class="muted"><a href="{{unsubscribe_url}}">退订分组恢复邮件通知</a></p>`),
+		},
+	},
+	NotificationEmailEventSubsiteApplicationApproved: {
+		notificationEmailDefaultLocale: {
+			Subject: `[{{site_name}}] Your subsite "{{subsite_name}}" application has been approved`,
+			HTML: notificationEmailCard("#2563eb", "Subsite application approved", `
+<p>Hello {{recipient_name}},</p>
+<p>Congratulations! Your subsite application on {{site_name}} has been approved, and your subsite is now active.</p>
+<table style="width:100%;border-collapse:collapse;margin:16px 0;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;">
+  <tr><td style="padding:10px 14px;color:#64748b;width:130px;border-bottom:1px solid #e2e8f0;">Subsite name</td><td style="padding:10px 14px;font-weight:600;color:#0f172a;border-bottom:1px solid #e2e8f0;">{{subsite_name}}</td></tr>
+  <tr><td style="padding:10px 14px;color:#64748b;">Approved at</td><td style="padding:10px 14px;color:#0f172a;">{{approved_at}}</td></tr>
+</table>
+<div style="display: {{review_note_display}}; margin: 16px 0; padding: 12px 14px; background: #eff6ff; border-left: 3px solid #2563eb; border-radius: 6px;">
+  <p style="margin: 0 0 4px; font-size: 13px; font-weight: 600; color: #1d4ed8;">Reviewer note</p>
+  <p style="margin: 0; color: #1e293b; white-space: pre-wrap;">{{review_note}}</p>
+</div>
+<p>Next, open your Subsite Console to bind a custom domain and complete <strong>DNS TXT ownership verification</strong>. Once TXT verification passes, your domain will be <strong>activated automatically with no additional manual approval required</strong>. Then configure your CNAME record to issue HTTPS automatically.</p>
+<div style="display: {{console_link_display}};">
+  <p><a class="button" href="{{console_url}}">Open Subsite Console</a></p>
+  <p class="muted">If the button does not work, copy this link into your browser:<br>{{console_url}}</p>
+</div>`),
+		},
+		notificationEmailLocaleChinese: {
+			Subject: "[{{site_name}}] 您的分站「{{subsite_name}}」开通申请已通过",
+			HTML: notificationEmailCard("#2563eb", "分站开通申请已通过", `
+<p>{{recipient_name}}，您好：</p>
+<p>恭喜！您在 {{site_name}} 提交的分站开通申请已审核通过，您的分站现已就绪。</p>
+<table style="width:100%;border-collapse:collapse;margin:16px 0;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;">
+  <tr><td style="padding:10px 14px;color:#64748b;width:110px;border-bottom:1px solid #e2e8f0;">分站名称</td><td style="padding:10px 14px;font-weight:600;color:#0f172a;border-bottom:1px solid #e2e8f0;">{{subsite_name}}</td></tr>
+  <tr><td style="padding:10px 14px;color:#64748b;">通过时间</td><td style="padding:10px 14px;color:#0f172a;">{{approved_at}}</td></tr>
+</table>
+<div style="display: {{review_note_display}}; margin: 16px 0; padding: 12px 14px; background: #eff6ff; border-left: 3px solid #2563eb; border-radius: 6px;">
+  <p style="margin: 0 0 4px; font-size: 13px; font-weight: 600; color: #1d4ed8;">管理员审核备注</p>
+  <p style="margin: 0; color: #1e293b; white-space: pre-wrap;">{{review_note}}</p>
+</div>
+<p>接下来，请前往分站控制台添加您的自定义域名并完成 <strong>DNS TXT 归属验证</strong>，验证通过后域名将<strong>自动启用生效，无需二次人工审核</strong>；随后配置 CNAME 解析即可自动签发 HTTPS 证书上线。</p>
+<div style="display: {{console_link_display}};">
+  <p><a class="button" href="{{console_url}}">前往分站控制台</a></p>
+  <p class="muted">如果按钮无法点击，请复制以下链接到浏览器中打开：<br>{{console_url}}</p>
+</div>`),
 		},
 	},
 	NotificationEmailEventAccountQuotaAlert: {

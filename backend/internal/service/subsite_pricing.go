@@ -22,10 +22,12 @@ const (
 // cachedSubsitePricingSnapshot holds the immutable in-memory pricing state for
 // one subsite so hot-path rate resolution requires zero PostgreSQL round trips.
 type cachedSubsitePricingSnapshot struct {
-	found        bool
-	subsite      *Subsite
-	groupConfigs map[int64]SubsiteGroupConfig
-	userRates    map[string]float64 // "userID:groupID" -> multiplier
+	found             bool
+	subsite           *Subsite
+	groupConfigs      map[int64]SubsiteGroupConfig
+	userRates         map[string]float64 // "userID:groupID" -> multiplier
+	ownerAllowedSet   map[int64]struct{} // owner's user_allowed_groups for exclusive-group distribution gate
+	ownerAllowedKnown bool
 }
 
 type cachedUserSubsiteEntry struct {
@@ -51,6 +53,8 @@ type SubsiteRateResolution struct {
 type SubsiteSpreadSettlementInput struct {
 	User                 *User
 	UserID               int64
+	IsTeamScope          bool
+	TeamSubsiteID        *int64
 	Group                *Group
 	GroupID              *int64
 	SourceType           string
@@ -67,15 +71,16 @@ type SubsiteSpreadSettlementInput struct {
 	SpreadEligible       bool
 }
 
-// ComputeSubsiteFloorRate returns max(groupDefault, subsiteMinRate) whenever a
-// positive floor override exists.
+// ComputeSubsiteFloorRate returns the explicit positive subsiteMinRate override
+// (supporting both discounted wholesale floors below groupDefault and marked-up
+// floors above groupDefault), falling back to groupDefault when unset or <= 0.
 func ComputeSubsiteFloorRate(groupDefault float64, subsiteMinRate *float64) float64 {
+	if subsiteMinRate != nil && !math.IsNaN(*subsiteMinRate) && !math.IsInf(*subsiteMinRate, 0) && *subsiteMinRate > 0 {
+		return *subsiteMinRate
+	}
 	floor := groupDefault
 	if math.IsNaN(floor) || math.IsInf(floor, 0) || floor < 0 {
 		floor = 0
-	}
-	if subsiteMinRate != nil && !math.IsNaN(*subsiteMinRate) && !math.IsInf(*subsiteMinRate, 0) && *subsiteMinRate > floor {
-		floor = *subsiteMinRate
 	}
 	return floor
 }
@@ -259,13 +264,14 @@ func (s *SubsiteService) loadPricingSnapshot(ctx context.Context, subsiteID int6
 	}
 	cacheKey := fmt.Sprintf("pricing:%d", subsiteID)
 	val, err, _ := s.sf.Do(cacheKey, func() (any, error) {
+		gen := s.pricingCacheGen.Load()
 		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		sub, subErr := s.repo.GetSubsiteByID(sfCtx, subsiteID)
 		if subErr != nil {
 			if errors.Is(subErr, ErrSubsiteNotFound) {
 				snap := &cachedSubsitePricingSnapshot{found: false}
-				if s.pricingCache != nil {
+				if s.pricingCache != nil && s.pricingCacheGen.Load() == gen {
 					s.pricingCache.Set(cacheKey, snap, subsitePricingCacheNegativeTTL)
 				}
 				return snap, nil
@@ -274,7 +280,7 @@ func (s *SubsiteService) loadPricingSnapshot(ctx context.Context, subsiteID int6
 		}
 		if sub == nil {
 			snap := &cachedSubsitePricingSnapshot{found: false}
-			if s.pricingCache != nil {
+			if s.pricingCache != nil && s.pricingCacheGen.Load() == gen {
 				s.pricingCache.Set(cacheKey, snap, subsitePricingCacheNegativeTTL)
 			}
 			return snap, nil
@@ -287,6 +293,21 @@ func (s *SubsiteService) loadPricingSnapshot(ctx context.Context, subsiteID int6
 		if rateErr != nil {
 			return nil, rateErr
 		}
+		var ownerAllowedSet map[int64]struct{}
+		ownerAllowedKnown := false
+		if reader, ok := s.repo.(subsiteOwnerAllowedGroupsReader); ok {
+			gids, allowErr := reader.GetUserAllowedGroupIDs(sfCtx, sub.OwnerUserID)
+			if allowErr != nil {
+				return nil, allowErr
+			}
+			ownerAllowedSet = make(map[int64]struct{}, len(gids))
+			for _, gid := range gids {
+				if gid > 0 {
+					ownerAllowedSet[gid] = struct{}{}
+				}
+			}
+			ownerAllowedKnown = true
+		}
 
 		cfgMap := make(map[int64]SubsiteGroupConfig, len(groupCfgs))
 		for _, c := range groupCfgs {
@@ -298,12 +319,14 @@ func (s *SubsiteService) loadPricingSnapshot(ctx context.Context, subsiteID int6
 		}
 		subCopy := *sub
 		snap := &cachedSubsitePricingSnapshot{
-			found:        true,
-			subsite:      &subCopy,
-			groupConfigs: cfgMap,
-			userRates:    uMap,
+			found:             true,
+			subsite:           &subCopy,
+			groupConfigs:      cfgMap,
+			userRates:         uMap,
+			ownerAllowedSet:   ownerAllowedSet,
+			ownerAllowedKnown: ownerAllowedKnown,
 		}
-		if s.pricingCache != nil {
+		if s.pricingCache != nil && s.pricingCacheGen.Load() == gen {
 			s.pricingCache.Set(cacheKey, snap, subsitePricingCachePositiveTTL)
 		}
 		return snap, nil
@@ -360,6 +383,33 @@ func (s *SubsiteService) loadDistributableGroupsMap(ctx context.Context) (map[in
 	return m, nil
 }
 
+func isGroupExclusiveForSubsite(distGroups map[int64]SubsiteDistributableGroup, group *Group, groupID int64) bool {
+	if distGroups != nil {
+		if dg, ok := distGroups[groupID]; ok {
+			return dg.IsExclusive
+		}
+	}
+	if group != nil && group.ID == groupID {
+		return group.IsExclusive
+	}
+	return false
+}
+
+// ownerAllowedForExclusiveGroup enforces fail-closed exclusive group isolation:
+// when a distributable group is marked is_exclusive=true, only subsites whose
+// owner holds an explicit user_allowed_groups grant for groupID may distribute,
+// price, display, or accrue spread on it.
+func ownerAllowedForExclusiveGroup(snap *cachedSubsitePricingSnapshot, distGroups map[int64]SubsiteDistributableGroup, group *Group, groupID int64) bool {
+	if !isGroupExclusiveForSubsite(distGroups, group, groupID) {
+		return true
+	}
+	if snap == nil || !snap.ownerAllowedKnown || snap.ownerAllowedSet == nil {
+		return false
+	}
+	_, ok := snap.ownerAllowedSet[groupID]
+	return ok
+}
+
 func evaluateSubsiteRate(
 	snap *cachedSubsitePricingSnapshot,
 	distGroups map[int64]SubsiteDistributableGroup,
@@ -393,27 +443,60 @@ func evaluateSubsiteRate(
 	var minRate *float64
 	distributable := false
 	effectiveGroupDefault := groupDefaultMultiplier
-	if group != nil && group.ID == groupID {
+	if distGroups != nil {
+		// Authoritative source of truth when distributable groups map is loaded:
+		// never keep stale SubsiteDistributable / SubsiteMinRateMultiplier from cached APIKey snapshots (N-4).
+		if dg, ok := distGroups[groupID]; ok {
+			distributable = dg.SubsiteDistributable
+			minRate = dg.SubsiteMinRateMultiplier
+			if group == nil && dg.RateMultiplier > 0 {
+				effectiveGroupDefault = dg.RateMultiplier
+			}
+		} else {
+			distributable = false
+			minRate = nil
+		}
+	} else if group != nil && group.ID == groupID {
 		distributable = group.SubsiteDistributable
 		minRate = group.SubsiteMinRateMultiplier
 	}
-	if dg, ok := distGroups[groupID]; ok {
-		distributable = dg.SubsiteDistributable
-		if dg.SubsiteMinRateMultiplier != nil {
-			minRate = dg.SubsiteMinRateMultiplier
-		}
-		if group == nil && dg.RateMultiplier > 0 {
-			effectiveGroupDefault = dg.RateMultiplier
-		}
+	if distributable && !ownerAllowedForExclusiveGroup(snap, distGroups, group, groupID) {
+		distributable = false
+		minRate = nil
 	}
 	floorRate := ComputeSubsiteFloorRate(effectiveGroupDefault, minRate)
+	fallbackStandardRate := effectiveGroupDefault
+	if math.IsNaN(fallbackStandardRate) || math.IsInf(fallbackStandardRate, 0) || fallbackStandardRate < 0 {
+		fallbackStandardRate = 0
+	}
+	if floorRate > fallbackStandardRate {
+		fallbackStandardRate = floorRate
+	}
 
-	// Suspended / pending subsites charge at platform floor with zero spread accrual.
+	// Suspended / pending subsites or non-distributable groups never receive discounted
+	// wholesale floors below the main-site standard rate and accrue zero spread.
 	if sub.Status != SubsiteStatusActive || !distributable {
 		return SubsiteRateResolution{
 			Applied:           true,
-			EffectiveRate:     floorRate,
-			FloorRate:         floorRate,
+			EffectiveRate:     fallbackStandardRate,
+			FloorRate:         fallbackStandardRate,
+			SubsiteID:         &sid,
+			SubsiteStatus:     sub.Status,
+			EligibleForSpread: false,
+			FreezeDays:        sub.CommissionFreezeDays,
+		}
+	}
+
+	// N-6: Check group enabled status BEFORE applying L2 per-user overrides so
+	// disabled or unconfigured (when configs exist) groups never accrue markup/spread
+	// or discounted wholesale floors below the main-site standard rate.
+	gCfg, hasCfg := snap.groupConfigs[groupID]
+	groupDisabled := (hasCfg && !gCfg.Enabled) || (!hasCfg && len(snap.groupConfigs) > 0)
+	if groupDisabled {
+		return SubsiteRateResolution{
+			Applied:           true,
+			EffectiveRate:     fallbackStandardRate,
+			FloorRate:         fallbackStandardRate,
 			SubsiteID:         &sid,
 			SubsiteStatus:     sub.Status,
 			EligibleForSpread: false,
@@ -423,9 +506,13 @@ func evaluateSubsiteRate(
 
 	// Precedence: L2 per-user subsite rate > L1 subsite group rate (when enabled) > floorRate.
 	subsiteRate := floorRate
-	if userRate, ok := snap.userRates[fmt.Sprintf("%d:%d", userID, groupID)]; ok && userRate > 0 {
-		subsiteRate = userRate
-	} else if gCfg, ok := snap.groupConfigs[groupID]; ok && gCfg.Enabled && gCfg.RateMultiplier > 0 {
+	if userID > 0 {
+		if userRate, ok := snap.userRates[fmt.Sprintf("%d:%d", userID, groupID)]; ok && userRate > 0 {
+			subsiteRate = userRate
+		} else if hasCfg && gCfg.Enabled && gCfg.RateMultiplier > 0 {
+			subsiteRate = gCfg.RateMultiplier
+		}
+	} else if hasCfg && gCfg.Enabled && gCfg.RateMultiplier > 0 {
 		subsiteRate = gCfg.RateMultiplier
 	}
 
@@ -464,6 +551,59 @@ func (s *SubsiteService) ResolveSubsiteRateSnapshotOnly(userID, groupID int64, g
 		return groupDefaultMultiplier, false
 	}
 	return res.EffectiveRate, true
+}
+
+// ResolveSubsiteRateForTeamSnapshotOnly resolves a subsite team's L1 clamped
+// group rate strictly from process-local caches. Personal user_group_rates (L2)
+// are never consulted for team requests.
+func (s *SubsiteService) ResolveSubsiteRateForTeamSnapshotOnly(subsiteID, groupID int64, groupDefaultMultiplier float64) (float64, bool) {
+	if s == nil || subsiteID <= 0 || groupID <= 0 {
+		return groupDefaultMultiplier, false
+	}
+	snap, snapHit := s.getPricingSnapshotCachedOnly(subsiteID)
+	if !snapHit {
+		return groupDefaultMultiplier, false
+	}
+	distGroups, distHit := s.getDistributableGroupsCachedOnly()
+	if !distHit {
+		return groupDefaultMultiplier, false
+	}
+	res := evaluateSubsiteRate(snap, distGroups, nil, 0, groupID, groupDefaultMultiplier)
+	if !res.Applied {
+		return groupDefaultMultiplier, false
+	}
+	return res.EffectiveRate, true
+}
+
+// ResolveSubsiteRateForTeam resolves the authoritative L1 rate & spread eligibility
+// for a subsite-bound team (skipping L2 per-user subsite rates).
+func (s *SubsiteService) ResolveSubsiteRateForTeam(
+	ctx context.Context,
+	subsiteID int64,
+	group *Group,
+	groupID int64,
+	groupDefaultMultiplier float64,
+) SubsiteRateResolution {
+	fallback := SubsiteRateResolution{
+		Applied:       false,
+		EffectiveRate: groupDefaultMultiplier,
+		FloorRate:     groupDefaultMultiplier,
+	}
+	if s == nil || s.repo == nil || subsiteID <= 0 {
+		return fallback
+	}
+	if groupID <= 0 && group != nil {
+		groupID = group.ID
+	}
+	if groupID <= 0 {
+		return fallback
+	}
+	snap, err := s.loadPricingSnapshot(ctx, subsiteID)
+	if err != nil || snap == nil || !snap.found {
+		return fallback
+	}
+	distGroups, _ := s.loadDistributableGroupsMap(ctx)
+	return evaluateSubsiteRate(snap, distGroups, group, 0, groupID, groupDefaultMultiplier)
 }
 
 // ResolveSubsiteRate resolves the authoritative rate & spread eligibility for a
@@ -584,7 +724,13 @@ func (s *SubsiteService) SettleConsumptionSpread(ctx context.Context, input Subs
 	defer cancel()
 
 	var subsiteID *int64
-	if input.User != nil && input.User.SubsiteID != nil && *input.User.SubsiteID > 0 {
+	isTeamAttribution := input.IsTeamScope || (input.TeamSubsiteID != nil && *input.TeamSubsiteID > 0)
+	if input.TeamSubsiteID != nil && *input.TeamSubsiteID > 0 {
+		v := *input.TeamSubsiteID
+		subsiteID = &v
+	} else if input.IsTeamScope {
+		return
+	} else if input.User != nil && input.User.SubsiteID != nil && *input.User.SubsiteID > 0 {
 		v := *input.User.SubsiteID
 		subsiteID = &v
 	} else if input.User != nil && input.User.SubsiteID == nil && (input.User.Email != "" || input.User.Role != "") {
@@ -625,7 +771,24 @@ func (s *SubsiteService) SettleConsumptionSpread(ctx context.Context, input Subs
 			FreezeDays:        snap.subsite.CommissionFreezeDays,
 		}
 	} else if groupID > 0 {
-		res = s.ResolveSubsiteRate(settleCtx, input.User, input.Group, userID, groupID, groupDefault)
+		if isTeamAttribution {
+			// A team charge without frozen subsite rates was not priced with a verified
+			// subsite markup snapshot. Never resolve live rates at settlement time to
+			// invent spread the team never paid; still load the subsite status so closed
+			// subsites drop rollups and suspended/non-distributable subsites stay zero-spread.
+			snap, err := s.loadPricingSnapshot(settleCtx, *subsiteID)
+			if err != nil || snap == nil || !snap.found || snap.subsite == nil {
+				return
+			}
+			res = SubsiteRateResolution{
+				SubsiteID:         subsiteID,
+				SubsiteStatus:     snap.subsite.Status,
+				EligibleForSpread: false,
+				FreezeDays:        snap.subsite.CommissionFreezeDays,
+			}
+		} else {
+			res = s.ResolveSubsiteRate(settleCtx, input.User, input.Group, userID, groupID, groupDefault)
+		}
 	} else if snap, err := s.loadPricingSnapshot(settleCtx, *subsiteID); err == nil && snap != nil && snap.found && snap.subsite != nil {
 		res = SubsiteRateResolution{
 			SubsiteID:     subsiteID,
@@ -659,12 +822,17 @@ func (s *SubsiteService) SettleConsumptionSpread(ctx context.Context, input Subs
 			g := groupID
 			gidPtr = &g
 		}
+		fundingScope := SubsiteCommissionFundingScopePersonal
+		if isTeamAttribution {
+			fundingScope = SubsiteCommissionFundingScopeTeam
+		}
 		inserted, err := s.repo.CreditFrozenCommissionAtomic(settleCtx, SubsiteCommissionCreditInput{
 			SubsiteID:    *subsiteID,
 			SourceType:   sourceType,
 			SourceRefID:  sourceRefID,
 			UserID:       &uid,
 			GroupID:      gidPtr,
+			FundingScope: fundingScope,
 			BilledAmount: billedDec,
 			PlatformCost: platformDec,
 			SpreadAmount: spreadDec,
@@ -828,35 +996,131 @@ func (s *SubsiteService) ReverseCommissionForRefundOrder(
 	return val, nil
 }
 
+type subsiteCumulativeReversalRepository interface {
+	ReverseCommissionForUserOrderByCumulativeRatioAtomic(
+		ctx context.Context,
+		subsiteID, userID, orderID int64,
+		cumulativeRatio decimal.Decimal,
+		refundCap decimal.Decimal,
+		since time.Time,
+		refID, note string,
+	) (decimal.Decimal, error)
+}
+
+// ReverseCommissionForRefundOrderCumulative computes and applies a subsite
+// commission reversal under the same ledger row lock when supported by the
+// repository (using cumulativeRatio so concurrent overlapping refunds match
+// sequential refunds), falling back to ReverseCommissionForRefundOrder for
+// repositories that only implement fixed-amount reversals.
+func (s *SubsiteService) ReverseCommissionForRefundOrderCumulative(
+	ctx context.Context,
+	userID int64,
+	orderSubsiteID *int64,
+	orderID int64,
+	cumulativeRatio float64,
+	remainingRatio float64,
+	refundAmount float64,
+	orderCreatedAt time.Time,
+	refID string,
+	note string,
+) (float64, error) {
+	if s == nil || s.repo == nil || userID <= 0 || orderID <= 0 || cumulativeRatio <= 0 || refundAmount <= 0 {
+		return 0, nil
+	}
+	if math.IsNaN(cumulativeRatio) || math.IsInf(cumulativeRatio, 0) || math.IsNaN(refundAmount) || math.IsInf(refundAmount, 0) {
+		return 0, nil
+	}
+	if cumulativeRatio > 1 {
+		cumulativeRatio = 1
+	}
+	if atomicRepo, ok := s.repo.(subsiteCumulativeReversalRepository); ok {
+		subsiteID := cloneInt64Pointer(orderSubsiteID)
+		if subsiteID == nil {
+			var err error
+			subsiteID, err = s.GetUserSubsiteIDCached(ctx, userID)
+			if err != nil {
+				return 0, err
+			}
+		}
+		if subsiteID == nil || *subsiteID <= 0 {
+			return 0, nil
+		}
+		reversed, err := atomicRepo.ReverseCommissionForUserOrderByCumulativeRatioAtomic(
+			ctx,
+			*subsiteID,
+			userID,
+			orderID,
+			decimal.NewFromFloat(cumulativeRatio).Truncate(8),
+			decimal.NewFromFloat(refundAmount).Truncate(8),
+			orderCreatedAt,
+			refID,
+			note,
+		)
+		if err != nil {
+			return 0, err
+		}
+		val, _ := reversed.Float64()
+		return val, nil
+	}
+	return s.ReverseCommissionForRefundOrder(ctx, userID, orderSubsiteID, orderID, remainingRatio, refundAmount, orderCreatedAt, refID, note)
+}
+
 // IsGroupAllowedForSubsiteUser enforces subsite group visibility & authorization
-// for users attributed to an active subsite while preserving explicit user.AllowedGroups overrides.
+// for users attributed to an active subsite. Owner-managed AllowedGroups cannot
+// bypass subsite_distributable=false or disabled subsite_group_configs (N-3/N-4).
 func (s *SubsiteService) IsGroupAllowedForSubsiteUser(ctx context.Context, user *User, group *Group) bool {
 	if s == nil || s.repo == nil || user == nil || group == nil || user.SubsiteID == nil || *user.SubsiteID <= 0 {
 		return true
 	}
-	// Preserve explicit per-user allowlist grants (e.g., admin-assigned exclusive groups).
-	if slices.Contains(user.AllowedGroups, group.ID) {
-		return true
-	}
 	snap, err := s.loadPricingSnapshot(ctx, *user.SubsiteID)
-	if err != nil || snap == nil || !snap.found || snap.subsite == nil {
+	if err != nil {
+		return !group.IsExclusive
+	}
+	if snap == nil || !snap.found || snap.subsite == nil {
 		return true
 	}
 	// Closed subsites fall back to standard main-site group visibility.
 	if snap.subsite.Status == SubsiteStatusClosed {
 		return true
 	}
-	// For active/suspended/pending subsites, public groups must be distributable.
-	distGroups, _ := s.loadDistributableGroupsMap(ctx)
-	distributable := group.SubsiteDistributable
-	if dg, ok := distGroups[group.ID]; ok {
-		distributable = dg.SubsiteDistributable
+	// Authoritative distributable status when distGroups is loaded (N-4).
+	distGroups, distErr := s.loadDistributableGroupsMap(ctx)
+	distributable := false
+	if distErr == nil && distGroups != nil {
+		if dg, ok := distGroups[group.ID]; ok {
+			distributable = dg.SubsiteDistributable
+		}
+	} else {
+		distributable = group.SubsiteDistributable
+	}
+	gCfg, hasCfg := snap.groupConfigs[group.ID]
+	// Exclusive-group owner permission gate: if a distributable group is exclusive,
+	// only subsites whose owner is explicitly authorized in user_allowed_groups may
+	// distribute it. Unauthorized subsites deny access unconditionally regardless of
+	// restrict_public_groups or subsite_group_configs so an owner cannot smuggle a
+	// distributable exclusive grant past revocation by toggling restrict_public_groups=false.
+	if distributable && !ownerAllowedForExclusiveGroup(snap, distGroups, group, group.ID) {
+		return false
+	}
+	// N-3: Explicitly disabled subsite group config ALWAYS denies access, even if
+	// listed in user.AllowedGroups.
+	if hasCfg && !gCfg.Enabled {
+		return false
 	}
 	if !distributable {
+		// Preserve direct platform-admin grants for non-distributable groups that were
+		// never managed as subsite groups (exclusive groups or unrestricted direct admin grants).
+		// Owner-created allowlist grants on previously distributable groups (including exclusive
+		// ones) are atomically revoked from user_allowed_groups when subsite_distributable
+		// transitions true -> false, and SetSubsiteUserAllowedGroups only inserts active
+		// distributable groups.
+		if !hasCfg && slices.Contains(user.AllowedGroups, group.ID) && (group.IsExclusive || !user.RestrictPublicGroups) {
+			return true
+		}
 		return false
 	}
 	// Respect explicit subsite_group_configs enabled flag when configured.
-	if gCfg, ok := snap.groupConfigs[group.ID]; ok {
+	if hasCfg {
 		return gCfg.Enabled
 	}
 	// If the subsite owner has configured at least one group, unconfigured groups default hidden;
@@ -879,19 +1143,202 @@ func (s *SubsiteService) OverlaySubsiteGroupForUser(ctx context.Context, user *U
 	if res.Applied {
 		group.RateMultiplier = res.EffectiveRate
 	}
-	if gCfg, ok := snap.groupConfigs[group.ID]; ok && gCfg.Enabled {
+	if ownerAllowedForExclusiveGroup(snap, distGroups, &group, group.ID) {
+		if gCfg, ok := snap.groupConfigs[group.ID]; ok && gCfg.Enabled {
+			if strings.TrimSpace(gCfg.DisplayName) != "" {
+				if group.OriginalName == "" {
+					group.OriginalName = group.Name
+				}
+				group.Name = gCfg.DisplayName
+			}
+			if strings.TrimSpace(gCfg.Description) != "" {
+				group.Description = gCfg.Description
+			}
+		}
+	}
+	return group
+}
+
+// OverlaySubsiteGroupForTenant filters and overlays a group for unauthenticated visitors
+// browsing on an active subsite domain (e.g. Model Plaza / Payment Plans).
+func (s *SubsiteService) OverlaySubsiteGroupForTenant(ctx context.Context, tenant *SubsiteTenant, group Group) (Group, bool) {
+	if s == nil || s.repo == nil || tenant == nil || !tenant.IsActive() {
+		return group, true
+	}
+	snap, err := s.loadPricingSnapshot(ctx, tenant.ID)
+	if err != nil || snap == nil || !snap.found || snap.subsite == nil {
+		// Fail closed for an active subsite tenant so transient snapshot errors
+		// never leak raw platform group names or wholesale floor rates.
+		return group, false
+	}
+	if snap.subsite.Status == SubsiteStatusClosed {
+		return group, true
+	}
+	distGroups, distErr := s.loadDistributableGroupsMap(ctx)
+	distributable := false
+	if distErr == nil && distGroups != nil {
+		if dg, ok := distGroups[group.ID]; ok {
+			distributable = dg.SubsiteDistributable
+		}
+	} else {
+		distributable = group.SubsiteDistributable
+	}
+	if !distributable || !ownerAllowedForExclusiveGroup(snap, distGroups, &group, group.ID) {
+		return group, false
+	}
+	gCfg, hasCfg := snap.groupConfigs[group.ID]
+	if hasCfg && !gCfg.Enabled {
+		return group, false
+	}
+	if !hasCfg && len(snap.groupConfigs) > 0 {
+		return group, false
+	}
+	res := evaluateSubsiteRate(snap, distGroups, &group, 0, group.ID, group.RateMultiplier)
+	if res.Applied {
+		group.RateMultiplier = res.EffectiveRate
+	}
+	if hasCfg && gCfg.Enabled {
 		if strings.TrimSpace(gCfg.DisplayName) != "" {
+			if group.OriginalName == "" {
+				group.OriginalName = group.Name
+			}
 			group.Name = gCfg.DisplayName
 		}
 		if strings.TrimSpace(gCfg.Description) != "" {
 			group.Description = gCfg.Description
 		}
 	}
-	return group
+	return group, true
 }
 
-// ResolveUserSubsiteGroupRates returns the full map of effective subsite group rates
-// for a subsite user (for user console rate display).
+// SubsiteGroupProjection contains the subsite-overlaid retail group metadata for a user.
+type SubsiteGroupProjection struct {
+	DisplayName   string
+	Description   string
+	L1Rate        float64
+	EffectiveRate float64
+	Applied       bool
+}
+
+// ProjectSubsiteGroupForUser computes a user's subsite display name, description,
+// L1 subsite retail rate (never wholesale floor), and clamped effective rate using
+// cached pricing snapshots (zero extra PG hits when warm).
+func (s *SubsiteService) ProjectSubsiteGroupForUser(
+	ctx context.Context,
+	userID int64,
+	userSubsiteID *int64,
+	groupID int64,
+	rawName, rawDescription string,
+	rawRate float64,
+) SubsiteGroupProjection {
+	proj := SubsiteGroupProjection{
+		DisplayName:   rawName,
+		Description:   rawDescription,
+		L1Rate:        rawRate,
+		EffectiveRate: rawRate,
+		Applied:       false,
+	}
+	if s == nil || s.repo == nil || groupID <= 0 {
+		return proj
+	}
+	sid := cloneInt64Pointer(userSubsiteID)
+	if sid == nil && userID > 0 {
+		var err error
+		sid, err = s.GetUserSubsiteIDCached(ctx, userID)
+		if err != nil {
+			return proj
+		}
+	}
+	if sid == nil || *sid <= 0 {
+		return proj
+	}
+	snap, err := s.loadPricingSnapshot(ctx, *sid)
+	if err != nil || snap == nil || !snap.found || snap.subsite == nil || snap.subsite.Status == SubsiteStatusClosed {
+		return proj
+	}
+	distGroups, _ := s.loadDistributableGroupsMap(ctx)
+	l1Res := evaluateSubsiteRate(snap, distGroups, nil, 0, groupID, rawRate)
+	effRes := evaluateSubsiteRate(snap, distGroups, nil, userID, groupID, rawRate)
+	if l1Res.Applied {
+		proj.L1Rate = l1Res.EffectiveRate
+		proj.Applied = true
+	}
+	if effRes.Applied {
+		proj.EffectiveRate = effRes.EffectiveRate
+		proj.Applied = true
+	}
+	if snap.subsite.Status == SubsiteStatusActive && ownerAllowedForExclusiveGroup(snap, distGroups, nil, groupID) {
+		if gCfg, ok := snap.groupConfigs[groupID]; ok && gCfg.Enabled {
+			if strings.TrimSpace(gCfg.DisplayName) != "" {
+				proj.DisplayName = gCfg.DisplayName
+			}
+			if strings.TrimSpace(gCfg.Description) != "" {
+				proj.Description = gCfg.Description
+			}
+		}
+	}
+	return proj
+}
+
+// RevokeUnauthorizedExclusiveGroupsForOwner reconciles stale subsite_group_configs and
+// downstream grants on distributable exclusive groups that the owner no longer holds in
+// persisted user_allowed_groups (passing nil/empty groupIDs reconciles all distributable
+// exclusive groups for the subsite), then broadcasts cache invalidation.
+func (s *SubsiteService) RevokeUnauthorizedExclusiveGroupsForOwner(ctx context.Context, ownerUserID int64, removedGroupIDs []int64) ([]int64, error) {
+	if s == nil || s.repo == nil || ownerUserID <= 0 {
+		return nil, nil
+	}
+	sub, err := s.repo.GetSubsiteByOwnerUserID(ctx, ownerUserID)
+	if err != nil {
+		if errors.Is(err, ErrSubsiteNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if sub == nil || sub.ID <= 0 {
+		return nil, nil
+	}
+	var revokedUsers []int64
+	if revoker, ok := s.repo.(subsiteExclusiveRevokeRepository); ok {
+		revokedUsers, err = revoker.RevokeUnauthorizedExclusiveGroupsForSubsite(ctx, sub.ID, removedGroupIDs)
+		if err != nil {
+			return nil, err
+		}
+	}
+	s.InvalidateCaches(ctx)
+	s.sf.Forget(fmt.Sprintf("pricing:%d", sub.ID))
+	return revokedUsers, nil
+}
+
+// RevokeUnauthorizedExclusiveGroup cleans up stale subsite_group_configs and
+// owner-managed downstream allowlist grants across subsites whose owners are not
+// permitted on groupID after a group becomes exclusive, then invalidates caches.
+func (s *SubsiteService) RevokeUnauthorizedExclusiveGroup(ctx context.Context, groupID int64) ([]int64, error) {
+	if s == nil || s.repo == nil || groupID <= 0 {
+		return nil, nil
+	}
+	var revokedUsers []int64
+	if revoker, ok := s.repo.(subsiteExclusiveRevokeRepository); ok {
+		var err error
+		revokedUsers, err = revoker.RevokeUnauthorizedExclusiveGroupOnSubsites(ctx, groupID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	s.InvalidateCaches(ctx)
+	return revokedUsers, nil
+}
+
+// GroupDisplayNameForUser returns the subsite DisplayName if the user belongs to an
+// active subsite with a custom display name for groupID, otherwise fallbackName.
+func (s *SubsiteService) GroupDisplayNameForUser(ctx context.Context, userID int64, userSubsiteID *int64, groupID int64, fallbackName string) string {
+	return s.ProjectSubsiteGroupForUser(ctx, userID, userSubsiteID, groupID, fallbackName, "", 0).DisplayName
+}
+
+// ResolveUserSubsiteGroupRates returns the map of effective subsite group rates
+// for authorized groups of a subsite user (for user console rate display).
+// Unauthorized, non-distributable, disabled, and subscription groups are omitted
+// so platform wholesale floor rates and internal group IDs never leak (H-4).
 func (s *SubsiteService) ResolveUserSubsiteGroupRates(ctx context.Context, user *User, groups []Group) map[int64]float64 {
 	if s == nil || s.repo == nil || user == nil || user.SubsiteID == nil || *user.SubsiteID <= 0 {
 		return nil
@@ -904,6 +1351,9 @@ func (s *SubsiteService) ResolveUserSubsiteGroupRates(ctx context.Context, user 
 	out := make(map[int64]float64)
 	for i := range groups {
 		g := groups[i]
+		if g.IsSubscriptionType() || !s.IsGroupAllowedForSubsiteUser(ctx, user, &g) {
+			continue
+		}
 		res := evaluateSubsiteRate(snap, distGroups, &g, user.ID, g.ID, g.RateMultiplier)
 		if res.Applied {
 			out[g.ID] = res.EffectiveRate

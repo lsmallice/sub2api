@@ -194,7 +194,11 @@ export default {
     affiliateRebateRecords: '返利记录',
     affiliateTransferRecords: '提取记录',
     subsiteAdmin: '分站后台',
+    openSubsite: '开通分站',
+    subsitePendingBadge: '待审核',
     subsiteManagement: '分站管理',
+    teams: '团队协作',
+    teamManagement: '团队管理',
     profile: '个人资料',
     users: '用户管理',
     groups: '分组管理',
@@ -234,9 +238,17 @@ export default {
     channelStatus: '渠道状态',
     riskControl: '风控中心',
     securityAudit: '安全审计',
+    securityRecords: '安全记录',
+    ipRisk: 'IP 风控',
+    ipAudit: 'IP 审计',
+    securityPenalties: '分层安全限制',
     contentModeration: '内容审计',
     promptAudit: '提示词审计',
     auditLogs: '操作日志',
+    sectionWorkspace: '工作台',
+    sectionTools: 'AI 工具',
+    sectionBilling: '计费与额度',
+    sectionAccount: '账户与支持',
   },
 
   // Auth
@@ -282,6 +294,16 @@ export default {
       USER_NOT_ACTIVE: '账号已被禁用',
       EMAIL_FORMAT_INVALID: '邮箱格式不正确，请检查长度或特殊字符。',
       EMAIL_BLOCKED: '该邮箱不允许注册，请更换其他邮箱。',
+      ADMIN_SUBSITE_LOGIN_FORBIDDEN: '平台管理员账号禁止在分站域名登录，请前往主站登录。',
+      SUBSITE_MAIN_ACCOUNT_LOGIN_FORBIDDEN: '该账号归属主站，请在主站登录或在此分站注册新账号。',
+      SUBSITE_CROSS_TENANT_LOGIN_FORBIDDEN: '该账号归属其他分站，请在对应站点登录或在此分站注册新账号。',
+      OAUTH_BROKER_REQUIRED: '该第三方登录需通过主站授权代理发起，请返回登录页重试。',
+      OAUTH_DISABLED: '当前站点未启用该第三方登录方式。',
+      OAUTH_CUSTOM_DIRECT_REQUIRED: '该分站已启用独立 OAuth 配置，请在分站自有域名直接发起登录。',
+      SUBSITE_SECURITY_ADMIN_DISABLED: '该安全配置已被平台管理员禁用，暂不可修改。',
+      SUBSITE_SMTP_PASSWORD_REQUIRED: '配置或测试自定义 SMTP 时必须填写 SMTP 密码。',
+      SMTP_HEADER_INJECTION_REJECTED: 'SMTP 字段包含不允许的换行符或控制字符，已被拒绝。',
+      SMTP_TARGET_BLOCKED: 'SMTP 目标地址被安全策略拦截（禁止内网、回环或受限地址）。',
     },
     registrationFailed: '注册失败，请重试。',
     emailDomainRegistrationLimit:
@@ -481,6 +503,8 @@ export default {
     invalidResetLinkHint: '此密码重置链接无效或已过期。请重新请求一个新链接。',
     requestNewResetLink: '请求新的重置链接',
     invalidOrExpiredToken: '密码重置链接无效或已过期。请重新请求一个新链接。',
+    defaultSubtitle: '订阅转 API 转换平台',
+    invalidAuthorizeUrl: '第三方登录授权链接无效，请重试。',
     subsiteCallback: {
       pageTitle: '分站登录',
       processingTitle: '正在登录...',
@@ -489,7 +513,17 @@ export default {
       invalidTicketHint: '登录凭据已失效，请重新登录。',
       missingTicket: '未检测到登录凭据，请重新登录。',
       missingSession: '未获取到有效会话，请重试。',
-      exchangeFailed: '登录凭据无效或已过期，请重试。'
+      exchangeFailed: '登录凭据无效或已过期，请重试。',
+      errors: {
+        accessDenied: '您取消了第三方授权登录，请重试。',
+        invalidTicket: '登录凭据无效，请重新登录。',
+        expiredTicket: '登录凭据已过期，请重新登录。',
+        invalidState: '登录状态校验失败，请重新发起登录。',
+        oauthFailed: '第三方登录验证失败，请稍后重试。',
+        subsiteUnavailable: '当前分站暂不可用，请联系分站管理员。',
+        userDisabled: '当前账号已被禁用，请联系管理员处理。',
+        handoffFailed: '分站登录回跳失败，请返回登录页重试。'
+      }
     }
   },
 
@@ -512,10 +546,22 @@ export default {
     passkeyVerify: '验证 Passkey',
     passkeyVerifying: '正在等待 Passkey 验证...',
     passkeyUnsupported: '当前浏览器或设备不支持 Passkey，无法完成本次二次验证。',
+    passkeyDisabled: '当前站点或环境未启用 Passkey，无法使用 Passkey 完成此次验证。',
+    passkeyFallbackToTotp: '当前环境暂不支持 Passkey，已自动切换为动态验证码验证。',
     passkeyCancelled: '已取消 Passkey 验证，操作未执行。',
     anyOneFactorHint: '该账号同时绑定了 TOTP 与 Passkey：任选其一验证即可。',
     usePasskey: '用 Passkey 验证',
     useTotp: '用 TOTP 验证',
+  },
+
+  passkeyErrors: {
+    PASSKEY_DISABLED: '当前环境或站点未启用 Passkey 验证，请联系管理员或改用其他验证方式。',
+    PASSKEY_CHALLENGE_EXPIRED: '本次 Passkey 验证已过期或已使用，请重试。',
+    PASSKEY_SESSION_INVALID: '本次 Passkey 验证会话已失效，请重试。',
+    PASSKEY_CHALLENGE_MISMATCH: 'Passkey 校验数据不匹配，请重试。',
+    PASSKEY_ORIGIN_MISMATCH: '当前站点域名不在 WebAuthn 允许列表中，暂无法使用 Passkey。',
+    PASSKEY_RP_ID_MISMATCH: '当前域名与 Passkey 绑定的域名（RP ID）不一致，请使用注册时的域名访问。',
+    PASSKEY_VERIFICATION_FAILED: 'Passkey 校验失败，请重试；若持续失败请联系管理员。',
   },
 
   // 建议开启 2FA（可关闭提示，非强制）

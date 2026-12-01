@@ -40,6 +40,10 @@ const (
 	SubsiteDefaultCommissionFreezeDay = 7
 	SubsiteDefaultDailyTransferLimit  = 1000.0
 
+	// Safe upper bounds preventing PostgreSQL NUMERIC(20,8) overflow errors (M-5).
+	SubsiteMaxMonetaryAmount = 1e9
+	SubsiteMaxRateMultiplier = 1000.0
+
 	SubsiteLedgerSourceUsage             = "usage"
 	SubsiteLedgerSourceMedia             = "media"
 	SubsiteLedgerSourceBatchImage        = "batch_image"
@@ -58,27 +62,84 @@ const (
 	SubsiteLedgerStatusThawed   = "thawed"
 	SubsiteLedgerStatusReversed = "reversed"
 	SubsiteLedgerStatusSettled  = "settled"
+
+	SubsiteApplicationStatusPending  = "pending"
+	SubsiteApplicationStatusApproved = "approved"
+	SubsiteApplicationStatusRejected = "rejected"
+	SubsiteApplicationStatusClosed   = "closed"
+
+	SubsiteQualificationCumulativeRecharge = "cumulative_recharge"
+	SubsiteQualificationBalanceFee         = "balance_fee"
 )
 
 var (
-	ErrSubsiteNotFound              = infraerrors.NotFound("SUBSITE_NOT_FOUND", "subsite not found")
-	ErrSubsiteAlreadyExists         = infraerrors.Conflict("SUBSITE_ALREADY_EXISTS", "user already owns a subsite")
-	ErrSubsiteInactive              = infraerrors.Forbidden("SUBSITE_INACTIVE", "subsite is not active")
-	ErrSubsiteDomainInvalid         = infraerrors.BadRequest("SUBSITE_DOMAIN_INVALID", "invalid subsite domain")
-	ErrSubsiteDomainReserved        = infraerrors.BadRequest("SUBSITE_DOMAIN_RESERVED", "domain is reserved")
-	ErrSubsiteDomainExists          = infraerrors.Conflict("SUBSITE_DOMAIN_EXISTS", "domain is already registered")
-	ErrSubsiteDomainNotFound        = infraerrors.NotFound("SUBSITE_DOMAIN_NOT_FOUND", "subsite domain not found")
-	ErrSubsiteDomainNotVerified     = infraerrors.Forbidden("SUBSITE_DOMAIN_NOT_VERIFIED", "subsite domain dns ownership is not verified")
-	ErrSubsiteTLSAskDenied          = infraerrors.Forbidden("SUBSITE_TLS_ASK_DENIED", "tls certificate issuance denied")
-	ErrSubsiteBrandURLInvalid       = infraerrors.BadRequest("SUBSITE_BRAND_URL_INVALID", "invalid subsite brand url")
-	ErrSubsiteOAuthTicketInvalid    = infraerrors.Unauthorized("SUBSITE_OAUTH_TICKET_INVALID", "subsite oauth exchange ticket is invalid or expired")
-	ErrSubsiteOAuthUnavailable      = infraerrors.ServiceUnavailable("SUBSITE_OAUTH_UNAVAILABLE", "subsite oauth broker is unavailable")
-	ErrSubsiteInsufficientBalance   = infraerrors.BadRequest("SUBSITE_INSUFFICIENT_BALANCE", "insufficient available balance or commission")
-	ErrSubsiteDailyTransferLimit    = infraerrors.BadRequest("SUBSITE_DAILY_TRANSFER_LIMIT", "daily subsite transfer limit exceeded")
-	ErrSubsiteUserNotMember         = infraerrors.NotFound("SUBSITE_USER_NOT_MEMBER", "user does not belong to this subsite")
-	ErrSubsiteRateOutOfBounds       = infraerrors.BadRequest("SUBSITE_RATE_OUT_OF_BOUNDS", "rate multiplier violates platform floor or markup cap")
-	ErrSubsiteGroupNotDistributable = infraerrors.Forbidden("SUBSITE_GROUP_NOT_DISTRIBUTABLE", "group is not open for subsite distribution")
+	ErrSubsiteNotFound                   = infraerrors.NotFound("SUBSITE_NOT_FOUND", "subsite not found")
+	ErrSubsiteAlreadyExists              = infraerrors.Conflict("SUBSITE_ALREADY_EXISTS", "user already owns a subsite")
+	ErrSubsiteInactive                   = infraerrors.Forbidden("SUBSITE_INACTIVE", "subsite is not active")
+	ErrSubsiteDomainInvalid              = infraerrors.BadRequest("SUBSITE_DOMAIN_INVALID", "invalid subsite domain")
+	ErrSubsiteDomainReserved             = infraerrors.BadRequest("SUBSITE_DOMAIN_RESERVED", "domain is reserved")
+	ErrSubsiteDomainExists               = infraerrors.Conflict("SUBSITE_DOMAIN_EXISTS", "domain is already registered")
+	ErrSubsiteDomainNotFound             = infraerrors.NotFound("SUBSITE_DOMAIN_NOT_FOUND", "subsite domain not found")
+	ErrSubsiteDomainNotVerified          = infraerrors.Forbidden("SUBSITE_DOMAIN_NOT_VERIFIED", "subsite domain dns ownership is not verified")
+	ErrSubsiteTLSAskDenied               = infraerrors.Forbidden("SUBSITE_TLS_ASK_DENIED", "tls certificate issuance denied")
+	ErrSubsiteBrandURLInvalid            = infraerrors.BadRequest("SUBSITE_BRAND_URL_INVALID", "invalid subsite brand url")
+	ErrSubsiteOAuthTicketInvalid         = infraerrors.Unauthorized("SUBSITE_OAUTH_TICKET_INVALID", "subsite oauth exchange ticket is invalid or expired")
+	ErrSubsiteOAuthUnavailable           = infraerrors.ServiceUnavailable("SUBSITE_OAUTH_UNAVAILABLE", "subsite oauth broker is unavailable")
+	ErrSubsiteInsufficientBalance        = infraerrors.BadRequest("SUBSITE_INSUFFICIENT_BALANCE", "insufficient available balance or commission")
+	ErrSubsiteDailyTransferLimit         = infraerrors.BadRequest("SUBSITE_DAILY_TRANSFER_LIMIT", "daily subsite transfer limit exceeded")
+	ErrSubsiteUserNotMember              = infraerrors.NotFound("SUBSITE_USER_NOT_MEMBER", "user does not belong to this subsite")
+	ErrSubsiteRateOutOfBounds            = infraerrors.BadRequest("SUBSITE_RATE_OUT_OF_BOUNDS", "rate multiplier violates platform floor or markup cap")
+	ErrSubsiteGroupNotDistributable      = infraerrors.Forbidden("SUBSITE_GROUP_NOT_DISTRIBUTABLE", "group is not open for subsite distribution")
+	ErrSubsiteDomainDisabledCannotDelete = infraerrors.Forbidden("SUBSITE_DOMAIN_DISABLED_CANNOT_DELETE", "disabled domain cannot be deleted")
+	ErrSubsiteTicketClosed               = infraerrors.BadRequest("SUBSITE_TICKET_CLOSED", "closed ticket cannot be replied to")
+	ErrSubsitePasswordResetCooldown      = infraerrors.TooManyRequests("SUBSITE_PASSWORD_RESET_COOLDOWN", "password reset email was recently sent; please wait before retrying")
+	ErrSubsiteSelfApplyDisabled          = infraerrors.Forbidden("SUBSITE_SELF_APPLY_DISABLED", "subsite self-service application is currently disabled")
+	ErrSubsiteDownstreamUserForbidden    = infraerrors.Forbidden("SUBSITE_DOWNSTREAM_USER_FORBIDDEN", "subsite users cannot apply for a subsite")
+	ErrSubsiteMainSiteOnly               = infraerrors.Forbidden("SUBSITE_MAIN_SITE_ONLY", "subsite self-service application is only available on the main site")
+	ErrSubsiteApplicationPending         = infraerrors.Conflict("SUBSITE_APPLICATION_PENDING", "user already has a pending subsite application")
+	ErrSubsiteApplicationNotFound        = infraerrors.NotFound("SUBSITE_APPLICATION_NOT_FOUND", "subsite application not found")
+	ErrSubsiteApplicationNotPending      = infraerrors.Conflict("SUBSITE_APPLICATION_NOT_PENDING", "subsite application is no longer pending")
+	ErrSubsiteApplyTermsChanged          = infraerrors.Conflict("SUBSITE_APPLY_TERMS_CHANGED", "subsite application fee terms changed; please review updated terms and submit again")
+	ErrAdminSubsiteLoginForbidden        = infraerrors.Forbidden("ADMIN_SUBSITE_LOGIN_FORBIDDEN", "Platform administrators cannot sign in on subsite domains")
+	ErrSubsiteOwnerInSubsiteTeam         = infraerrors.Conflict("SUBSITE_OWNER_IN_SUBSITE_TEAM", "user owns a subsite-scoped team and must dissolve or transfer it first")
+	ErrSubsiteMainAccountLoginForbidden  = infraerrors.Forbidden("SUBSITE_MAIN_ACCOUNT_LOGIN_FORBIDDEN", "该账号归属主站，请在主站登录或在此分站注册新账号")
+	ErrSubsiteCrossTenantLoginForbidden  = infraerrors.Forbidden("SUBSITE_CROSS_TENANT_LOGIN_FORBIDDEN", "该账号归属其他分站，请在对应站点登录或在此分站注册新账号")
 )
+
+// IsSubsiteLoginForbiddenError reports whether err is a subsite-domain login
+// tenant-isolation rejection (admin, main-site account, or cross-subsite account).
+func IsSubsiteLoginForbiddenError(err error) bool {
+	return errors.Is(err, ErrAdminSubsiteLoginForbidden) ||
+		errors.Is(err, ErrSubsiteMainAccountLoginForbidden) ||
+		errors.Is(err, ErrSubsiteCrossTenantLoginForbidden)
+}
+
+// EnsureSubsiteAllowsUser enforces strict tenant login isolation on active subsite domains:
+//   - Platform administrators (user.IsAdmin()) are forbidden (ADMIN_SUBSITE_LOGIN_FORBIDDEN).
+//   - Main-site accounts (user.SubsiteID == nil or <= 0) are forbidden (SUBSITE_MAIN_ACCOUNT_LOGIN_FORBIDDEN).
+//   - Accounts belonging to a different subsite (*user.SubsiteID != tenant.ID) are forbidden
+//     (SUBSITE_CROSS_TENANT_LOGIN_FORBIDDEN).
+//
+// Requests without an active SubsiteTenant context (main site) remain allowed.
+func EnsureSubsiteAllowsUser(ctx context.Context, user *User) error {
+	if user == nil {
+		return infraerrors.Unauthorized("INVALID_USER", "user not found")
+	}
+	tenant, ok := SubsiteTenantFromContext(ctx)
+	if !ok || tenant == nil || !tenant.IsActive() {
+		return nil
+	}
+	if user.IsAdmin() {
+		return ErrAdminSubsiteLoginForbidden
+	}
+	if user.SubsiteID == nil || *user.SubsiteID <= 0 {
+		return ErrSubsiteMainAccountLoginForbidden
+	}
+	if *user.SubsiteID != tenant.ID {
+		return ErrSubsiteCrossTenantLoginForbidden
+	}
+	return nil
+}
 
 // SubsiteTenant represents the immutable resolved tenant context attached to a request.
 type SubsiteTenant struct {
@@ -140,6 +201,15 @@ func WithSubsiteTenant(ctx context.Context, tenant *SubsiteTenant) context.Conte
 	}
 	copyTenant := *tenant
 	return context.WithValue(ctx, subsiteTenantContextKey{}, &copyTenant)
+}
+
+// WithoutSubsiteTenant clears any SubsiteTenant from ctx so main-site users
+// or platform flows do not inherit an ambient subsite tenant.
+func WithoutSubsiteTenant(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return context.WithValue(ctx, subsiteTenantContextKey{}, (*SubsiteTenant)(nil))
 }
 
 // SubsiteTenantFromContext extracts the resolved SubsiteTenant from ctx, if any.

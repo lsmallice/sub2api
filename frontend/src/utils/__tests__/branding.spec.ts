@@ -29,4 +29,17 @@ describe('updateFavicon', () => {
     expect(link?.getAttribute('href')).toBe('/site-logo')
     expect(link?.hasAttribute('type')).toBe(false)
   })
+
+  it('ignores SVG and double-encoded SVG favicon URLs', () => {
+    for (const evil of [
+      'https://cdn.example.test/evil.svg',
+      'https://cdn.example.test/evil.%2573vg',
+      'https://cdn.example.test/img?format=svg',
+      'data:image/svg+xml;base64,PHN2Zz4=',
+    ]) {
+      updateFavicon(evil)
+      const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
+      expect(link?.getAttribute('href')).toBe('/logo.svg')
+    }
+  })
 })

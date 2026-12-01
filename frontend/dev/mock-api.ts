@@ -72,12 +72,18 @@ const qualityDemoEvents = [
 }))
 import { createSmallRetentionDemo } from './small-retention'
 import { createSubsiteMock } from './subsite-mock'
+import { createTeamsMock } from './teams-mock'
 import { createFixtures, makeKey, settings } from './fixtures'
 import { createUsageDraft, supportsCustomUsage, usagePayload, usageTemplate, validateUsageDraft } from '../src/utils/customUsage'
 import type { CustomUsageConfig, CustomUsageResult, CustomUsageTemplate } from '../src/api/admin/customUsage'
 
 export class PreviewError extends Error {
-  constructor(public status: number, message: string, public reason?: string) { super(message) }
+  constructor(
+    public status: number,
+    message: string,
+    public reason?: string,
+    public metadata?: Record<string, unknown>,
+  ) { super(message) }
 }
 
 function integer(value: string | null, fallback: number, max: number) {
@@ -151,6 +157,7 @@ export function createMockApi(now = new Date()) {
   const data = createFixtures(now)
   const smallRetention = createSmallRetentionDemo(now)
   const subsiteMock = createSubsiteMock(now, data.user, data.groups)
+  const teamsMock = createTeamsMock(now, data.user, data.groups, data.adminUsers)
   const customUsageConfigs = new Map<number, CustomUsageConfig>()
   const customUsageCache = new Map<number, CustomUsageResult>()
   const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
@@ -369,7 +376,16 @@ export function createMockApi(now = new Date()) {
       }
     }
     if (start && end && start > end) throw new PreviewError(400, '开始日期不能晚于结束日期')
-    return data.usage.filter(row => {
+    const teamIdRaw = query.get('team_id')
+    let sourceUsage = data.usage
+    if (teamIdRaw !== null && teamIdRaw !== '') {
+      const teamId = Number(teamIdRaw)
+      if (!Number.isSafeInteger(teamId) || teamId <= 0) {
+        throw new PreviewError(400, 'Invalid team_id')
+      }
+      sourceUsage = teamsMock.getTeamUsageLogs(teamId)
+    }
+    return sourceUsage.filter(row => {
       for (const field of ['api_key_id', 'group_id', 'billing_type', 'billing_mode', 'request_type', 'stream', 'native_compaction_v2'] as const) {
         const filter = query.get(field)
         if (filter !== null && filter !== '' && String(row[field]) !== filter) return false
@@ -822,7 +838,8 @@ export function createMockApi(now = new Date()) {
       ],
     },
   ]
-  function ticketStatsSnapshot() {
+  const TICKET_MIN_CREATE_BALANCE = 20
+  function ticketStatsSnapshot(admin = false) {
     const counts: Record<string, number> = {
       total: demoTickets.length,
       unread: 0,
@@ -837,7 +854,18 @@ export function createMockApi(now = new Date()) {
       if (st in counts) counts[st] += 1
       if (Number(entry.ticket.unread_count || 0) > 0) counts.unread += 1
     }
-    return { ...counts, can_create: true }
+    if (admin) {
+      return { ...counts, can_create: true }
+    }
+    const currentBalance = Number(data.user.balance || 0)
+    const balanceInsufficient = data.user.role !== 'admin' && currentBalance < TICKET_MIN_CREATE_BALANCE
+    return {
+      ...counts,
+      can_create: !balanceInsufficient,
+      min_create_balance: TICKET_MIN_CREATE_BALANCE,
+      current_balance: currentBalance,
+      balance_insufficient: balanceInsufficient,
+    }
   }
   function resolveCleanupWindow(payload: Record<string, unknown>) {
     const startRaw = typeof payload.start_date === 'string' && payload.start_date.trim()
@@ -884,6 +912,24 @@ export function createMockApi(now = new Date()) {
     },
     unregisterTicketAttachment(id: number) {
       demoTicketAttachmentMeta.delete(id)
+    },
+    assertCanUploadTicketAttachment(admin = false) {
+      if (admin || data.user.role === 'admin') return
+      const currentBalance = Number(data.user.balance || 0)
+      const userTicketCount = demoTickets.filter(
+        (item) => Number(item.ticket.user_id) === Number(data.user.id),
+      ).length
+      if (userTicketCount === 0 && currentBalance < TICKET_MIN_CREATE_BALANCE) {
+        throw new PreviewError(
+          403,
+          `账户余额满 ${TICKET_MIN_CREATE_BALANCE} 元才可发起工单，请先充值后再提交`,
+          'TICKET_MIN_BALANCE_REQUIRED',
+          {
+            min_balance: String(TICKET_MIN_CREATE_BALANCE),
+            current_balance: currentBalance.toFixed(2),
+          },
+        )
+      }
     },
     handle(
       method: string,
@@ -973,15 +1019,19 @@ export function createMockApi(now = new Date()) {
       }
       const subsiteResult = subsiteMock.handle(method, path, query, body)
       if (subsiteResult !== undefined) return subsiteResult
+      const teamsResult = teamsMock.handle(method, path, query, body)
+      if (teamsResult !== undefined) return teamsResult
       if (method === 'GET') {
         const operations = operationsPreviewRead(path, query, now.toISOString())
         if (operations !== undefined) return operations
         if (path === '/setup/status') return { needs_setup: false, step: 'complete' }
-        if (path === '/api/v1/settings/public') return settings
+        if (path === '/api/v1/settings/public') {
+          return { ...settings, subsite_self_apply_enabled: subsiteMock.getSelfApplyEnabled() }
+        }
         if (path === '/api/v1/announcements/summary') return { total: 0, unread: 0 }
         if (path === '/api/v1/announcements/popups') return []
         if (path === '/api/v1/tickets/stats' || path === '/api/v1/admin/tickets/stats') {
-          return ticketStatsSnapshot()
+          return ticketStatsSnapshot(path.startsWith('/api/v1/admin/'))
         }
         if (path === '/api/v1/tickets' || path === '/api/v1/admin/tickets') {
           const status = query.get('status') || ''
@@ -1014,7 +1064,13 @@ export function createMockApi(now = new Date()) {
               : undefined,
           })
         }
-        if (['/api/v1/auth/me', '/api/v1/user/profile'].includes(path)) return { ...data.user, run_mode: 'standard' }
+        if (['/api/v1/auth/me', '/api/v1/user/profile'].includes(path)) {
+          return {
+            ...data.user,
+            run_mode: 'standard',
+            is_subsite_user: Boolean(data.user.subsite_id && data.user.subsite_id > 0),
+          }
+        }
         if (path === '/api/v1/admin/compliance') return {
           required: false, version: 'local-preview', document_path_zh: '', document_path_en: '',
           document_url_zh: '', document_url_en: '', ack_phrase_zh: '', ack_phrase_en: '',
@@ -1508,11 +1564,13 @@ export function createMockApi(now = new Date()) {
             rpc_configured: ['ethereum', 'bsc', 'polygon'],
             sweep_global_threshold: 50,
             sweep_min_per_address: { ethereum: 10, bsc: 5, polygon: 5 },
-            gas_topup: { ethereum: 0.005, bsc: 0.005, polygon: 1 },
+            gas_topup: { ethereum: 0.008, bsc: 0.002, polygon: 0.5 },
             hot_wallet_evm: demoDepositAddress,
             hot_wallet_solana: '',
             hot_index: 0,
             sweep_auto: false,
+            auto_gas_on_deposit: true,
+            sweep_concurrency: 4,
             confirmations: { ethereum: 12, bsc: 3, polygon: 30 },
             scan_range: { ethereum: 500, bsc: 1000, polygon: 1000 },
             scan_concurrency: { ethereum: 2, bsc: 2, polygon: 2 },
@@ -1739,8 +1797,9 @@ export function createMockApi(now = new Date()) {
             (!search || `${group.name} ${group.description ?? ''}`.toLowerCase().includes(search)) &&
             (!query.get('platform') || group.platform === query.get('platform')) &&
             (!query.get('status') || group.status === query.get('status')) &&
-            (!query.get('is_exclusive') || String(group.is_exclusive) === query.get('is_exclusive')))
-          return page(sort(items, query, ['id', 'name', 'platform', 'status', 'rate_multiplier', 'sort_order', 'created_at'], 'sort_order'), query, 1000)
+            (!query.get('is_exclusive') || String(group.is_exclusive) === query.get('is_exclusive')) &&
+            (!query.get('redact_upstream_errors') || String(Boolean(group.redact_upstream_errors)) === query.get('redact_upstream_errors')))
+          return page(sort(items, query, ['id', 'name', 'platform', 'status', 'rate_multiplier', 'redact_upstream_errors', 'sort_order', 'created_at'], 'sort_order'), query, 1000)
         }
         if (path === '/api/v1/admin/groups/all') return data.adminGroups.filter(group =>
           (query.get('include_inactive') === 'true' || group.status === 'active') &&
@@ -1812,9 +1871,14 @@ export function createMockApi(now = new Date()) {
           return { ...summarize(rows), total_account_cost: rows.reduce((sum, row) => sum + (row.account_stats_cost ?? row.total_cost), 0), endpoints, upstream_endpoints: [], endpoint_paths: [] }
         }
         if (path === '/api/v1/admin/usage/search-users') {
-          const keyword = query.get('q')?.toLowerCase() ?? ''
-          return data.adminUsers.filter(user => !keyword || user.email.toLowerCase().includes(keyword)).slice(0, 30)
-            .map(user => ({ id: user.id, email: user.email, deleted: Boolean(user.deleted_at) }))
+          const keyword = (query.get('q') ?? '').trim().toLowerCase()
+          return data.adminUsers.filter(user =>
+            !keyword ||
+            user.email.toLowerCase().includes(keyword) ||
+            (user.username || '').toLowerCase().includes(keyword) ||
+            String(user.id) === keyword
+          ).slice(0, 30)
+            .map(user => ({ id: user.id, email: user.email, username: user.username || '', deleted: Boolean(user.deleted_at) }))
         }
         if (path === '/api/v1/admin/usage/search-api-keys') {
           const exactId = query.get('api_key_id') ? Number(query.get('api_key_id')) : null
@@ -2548,6 +2612,20 @@ export function createMockApi(now = new Date()) {
       }
       if (method === 'POST' && (path === '/api/v1/tickets' || path === '/api/v1/admin/tickets')) {
         const isAdminRoute = path.startsWith('/api/v1/admin/')
+        if (!isAdminRoute && data.user.role !== 'admin') {
+          const currentBalance = Number(data.user.balance || 0)
+          if (currentBalance < TICKET_MIN_CREATE_BALANCE) {
+            throw new PreviewError(
+              403,
+              `账户余额满 ${TICKET_MIN_CREATE_BALANCE} 元才可发起工单，请先充值后再提交`,
+              'TICKET_MIN_BALANCE_REQUIRED',
+              {
+                min_balance: String(TICKET_MIN_CREATE_BALANCE),
+                current_balance: currentBalance.toFixed(2),
+              },
+            )
+          }
+        }
         const attachmentIds = Array.isArray(body.attachment_ids) ? body.attachment_ids.map(Number).filter(n => Number.isSafeInteger(n) && n > 0) : []
         const content = typeof body.content === 'string' && body.content.trim() ? body.content.trim() : (attachmentIds.length > 0 ? '[图片]' : '')
         const ticketId = nextTicketId++

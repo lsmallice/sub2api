@@ -67,8 +67,10 @@ func ProvideUpdateService(cache UpdateCache, githubClient GitHubReleaseClient, b
 }
 
 // ProvideEmailQueueService creates EmailQueueService with default worker count
-func ProvideEmailQueueService(emailService *EmailService) *EmailQueueService {
-	return NewEmailQueueService(emailService, 3)
+func ProvideEmailQueueService(emailService *EmailService, subsiteService *SubsiteService) *EmailQueueService {
+	svc := NewEmailQueueService(emailService, 3)
+	svc.SetSubsiteService(subsiteService)
+	return svc
 }
 
 // ProvideAuthService wires the optional captcha providers into AuthService while
@@ -169,6 +171,7 @@ func ProvideOpenAIGatewayService(
 	userPlatformQuotaRepo UserPlatformQuotaRepository,
 	balancePreauthorization *BalancePreauthorizationService,
 	subsiteService *SubsiteService,
+	teamRepo TeamRepository,
 ) *OpenAIGatewayService {
 	svc := NewOpenAIGatewayService(
 		accountRepo,
@@ -196,6 +199,9 @@ func ProvideOpenAIGatewayService(
 	)
 	svc.SetBalancePreauthorizationService(balancePreauthorization)
 	svc.SetSubsiteService(subsiteService)
+	if rec, ok := any(teamRepo).(TeamUsageDailyRecorder); ok {
+		svc.SetTeamUsageDailyRecorder(rec)
+	}
 	return svc
 }
 
@@ -231,6 +237,7 @@ func ProvideGatewayService(
 	balanceNotifyService *BalanceNotifyService,
 	userPlatformQuotaRepo UserPlatformQuotaRepository,
 	subsiteService *SubsiteService,
+	teamRepo TeamRepository,
 ) *GatewayService {
 	svc := NewGatewayService(
 		accountRepo,
@@ -263,6 +270,9 @@ func ProvideGatewayService(
 		userPlatformQuotaRepo,
 	)
 	svc.SetSubsiteService(subsiteService)
+	if rec, ok := any(teamRepo).(TeamUsageDailyRecorder); ok {
+		svc.SetTeamUsageDailyRecorder(rec)
+	}
 	return svc
 }
 
@@ -1026,9 +1036,11 @@ func ProvideBillingCacheService(
 	cfg *config.Config,
 	userPlatformQuotaRepo UserPlatformQuotaRepository,
 	settingService *SettingService,
+	teamRepo TeamRepository,
 ) *BillingCacheService {
 	svc := NewBillingCacheService(cache, userRepo, subRepo, apiKeyRepo, rpmCache, rateRepo, cfg, userPlatformQuotaRepo)
 	svc.SetSettingServiceForBilling(settingService)
+	svc.SetTeamRepository(teamRepo)
 	return svc
 }
 
@@ -1044,13 +1056,30 @@ func ProvideAPIKeyService(
 	billingCacheService *BillingCacheService,
 	concurrencyService *ConcurrencyService,
 	deferredService *DeferredService,
+	teamRepo TeamRepository,
+	settingService *SettingService,
 ) *APIKeyService {
 	svc := NewAPIKeyService(apiKeyRepo, userRepo, groupRepo, userSubRepo, userGroupRateRepo, cache, cfg)
 	svc.SetRateLimitCacheInvalidator(billingCacheService)
 	svc.SetConcurrencyService(concurrencyService)
+	svc.SetTeamDependencies(teamRepo, settingService)
 	if deferredService != nil {
 		svc.SetLastUsedScheduler(deferredService.ScheduleAPIKeyLastUsed)
 	}
+	return svc
+}
+
+// ProvideTeamService wires TeamService with M2-A platform hooks for transactional
+// team key deactivation and auth/balance cache invalidation.
+func ProvideTeamService(
+	teamRepo TeamRepository,
+	billingCache *BillingCacheService,
+	authCache APIKeyAuthCacheInvalidator,
+	settingService *SettingService,
+	apiKeyService *APIKeyService,
+) *TeamService {
+	svc := NewTeamService(teamRepo, billingCache, authCache, settingService)
+	svc.SetPlatformHooks(NewTeamPlatformHooks(apiKeyService, billingCache))
 	return svc
 }
 
@@ -1154,7 +1183,7 @@ var ProviderSet = wire.NewSet(
 	ProvideBillingCacheService,
 	ProvideAnnouncementService,
 	ProvideTicketService,
-	NewAdminService,
+	ProvideAdminService,
 	ProvideGatewayService,
 	ProvideOpenAIGatewayService,
 	ProvideImageStorageSettingService,
@@ -1214,9 +1243,11 @@ var ProviderSet = wire.NewSet(
 	NewTencentCaptchaService,
 	NewAliyunCaptchaService,
 	ProvideSubsiteService,
-	NewSubsiteConsoleService,
+	ProvideSubsiteSecurityService,
+	ProvideSubsiteConsoleService,
 	ProvideSubsiteCommissionThawWorker,
 	NewSubsiteOAuthBrokerService,
+	ProvideTeamService,
 	NewSubscriptionService,
 	wire.Bind(new(DefaultSubscriptionAssigner), new(*SubscriptionService)),
 	ProvideConcurrencyService,
@@ -1342,6 +1373,50 @@ func ProvideSubsiteService(
 	return svc
 }
 
+// ProvideSubsiteSecurityService wires SubsiteSecurityService into SettingService,
+// EmailService, and Redis cross-instance cache invalidation.
+func ProvideSubsiteSecurityService(
+	repo SubsiteSecurityRepository,
+	subsiteService *SubsiteService,
+	settingService *SettingService,
+	emailService *EmailService,
+	turnstileService *TurnstileService,
+	aliyunCaptchaService *AliyunCaptchaService,
+	versionStore SubsiteSecurityVersionStore,
+) *SubsiteSecurityService {
+	svc := NewSubsiteSecurityService(repo, subsiteService, turnstileService, aliyunCaptchaService, emailService)
+	svc.SetVersionStore(versionStore)
+	if settingService != nil {
+		settingService.SetSubsiteSecurityReader(svc)
+	}
+	if emailService != nil {
+		emailService.SetSubsiteSecurityReader(svc)
+		if settingService != nil {
+			settingService.SubscribeSettingsChange(emailService.InvalidateConfigCache)
+		}
+	}
+	return svc
+}
+
+// ProvideSubsiteConsoleService wraps NewSubsiteConsoleService and attaches SubsiteSecurityService.
+func ProvideSubsiteConsoleService(
+	subsiteService *SubsiteService,
+	userRepo UserRepository,
+	apiKeyRepo APIKeyRepository,
+	announcementSvc *AnnouncementService,
+	authService *AuthService,
+	emailService *EmailService,
+	totpService *TotpService,
+	billingCache *BillingCacheService,
+	authCache APIKeyAuthCacheInvalidator,
+	settingService *SettingService,
+	securityService *SubsiteSecurityService,
+) *SubsiteConsoleService {
+	svc := NewSubsiteConsoleService(subsiteService, userRepo, apiKeyRepo, announcementSvc, authService, emailService, totpService, billingCache, authCache, settingService)
+	svc.SetSecurityService(securityService)
+	return svc
+}
+
 // ProvideSubsiteCommissionThawWorker builds and starts the leader-locked worker
 // that periodically thaws matured frozen subsite commissions.
 func ProvideSubsiteCommissionThawWorker(
@@ -1445,6 +1520,68 @@ func ProvideChannelMonitorV2Service(repo ChannelMonitorV2Repository, settingServ
 	// Smart routing consumes this cache when several groups can serve the same
 	// model; the monitor remains the single source of truth for the signals.
 	SetDefaultGroupRouteQualityCache(NewGroupRouteQualityCache(NewChannelMonitorRouteQualitySource(svc)))
+	return svc
+}
+
+// ProvideAdminService wraps NewAdminService and wires SubsiteService so platform
+// admin updates to user allowed_groups or group exclusivity immediately sync
+// subsite exclusive-group permissions and caches.
+func ProvideAdminService(
+	cfg *config.Config,
+	userRepo UserRepository,
+	groupRepo AdminGroupRepository,
+	accountRepo AdminAccountRepository,
+	proxyRepo ProxyRepository,
+	apiKeyRepo APIKeyRepository,
+	redeemCodeRepo RedeemCodeRepository,
+	userGroupRateRepo UserGroupRateRepository,
+	userRPMCache UserRPMCache,
+	billingCacheService *BillingCacheService,
+	proxyProber ProxyExitInfoProber,
+	proxyLatencyCache ProxyLatencyCache,
+	authCacheInvalidator APIKeyAuthCacheInvalidator,
+	entClient *dbent.Client,
+	settingService *SettingService,
+	defaultSubAssigner DefaultSubscriptionAssigner,
+	userSubRepo UserSubscriptionRepository,
+	privacyClientFactory PrivacyClientFactory,
+	runtimeBlocker AccountRuntimeBlocker,
+	affiliateService *AffiliateService,
+	compositeRouteRepo CompositeModelRouteRepository,
+	compositeResolver *CompositeRouteResolver,
+	channelCacheInvalidator ChannelCacheInvalidator,
+	subsiteService *SubsiteService,
+) AdminService {
+	svc := NewAdminService(
+		cfg,
+		userRepo,
+		groupRepo,
+		accountRepo,
+		proxyRepo,
+		apiKeyRepo,
+		redeemCodeRepo,
+		userGroupRateRepo,
+		userRPMCache,
+		billingCacheService,
+		proxyProber,
+		proxyLatencyCache,
+		authCacheInvalidator,
+		entClient,
+		settingService,
+		defaultSubAssigner,
+		userSubRepo,
+		privacyClientFactory,
+		runtimeBlocker,
+		affiliateService,
+		compositeRouteRepo,
+		compositeResolver,
+		channelCacheInvalidator,
+	)
+	if setter, ok := svc.(interface {
+		SetSubsiteService(*SubsiteService)
+	}); ok {
+		setter.SetSubsiteService(subsiteService)
+	}
 	return svc
 }
 

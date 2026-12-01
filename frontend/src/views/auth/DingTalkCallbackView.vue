@@ -301,7 +301,13 @@ import {
   loadOAuthAffiliateCode,
   oauthAffiliatePayload
 } from '@/utils/oauthAffiliate'
-import { completeSubsiteHandoffIfNeeded, consumeOAuthFragment, maybePerformSubsiteHandoff } from '@/utils/oauthCallback'
+import {
+  completeSubsiteHandoffIfNeeded,
+  consumeOAuthFragment,
+  hasSubsiteHandoffTarget,
+  maybePerformSubsiteHandoff
+} from '@/utils/oauthCallback'
+import { resolveOAuthFragmentSecurityError } from '@/utils/subsiteSecurityErrors'
 
 const route = useRoute()
 const router = useRouter()
@@ -710,11 +716,14 @@ async function finalizeCompletion(completion: PendingOAuthExchangeResponse, redi
   if (completion.subsite_domain?.trim()) {
     pendingSubsiteDomain.value = completion.subsite_domain.trim().toLowerCase()
   }
+  if (maybePerformSubsiteHandoff(completion, { expectedDomain: pendingSubsiteDomain.value || undefined })) {
+    clearPendingAuthSession()
+    clearAllAffiliateReferralCodes()
+    return
+  }
   if (getOAuthCompletionKind(completion) === 'bind') {
-    if (maybePerformSubsiteHandoff(completion, { expectedDomain: pendingSubsiteDomain.value || undefined })) {
-      clearPendingAuthSession()
-      clearAllAffiliateReferralCodes()
-      return
+    if (hasSubsiteHandoffTarget(completion) && completion.binding !== true) {
+      throw new Error(t('auth.dingtalk.callbackMissingToken'))
     }
     const bindRedirect = sanitizeRedirectPath(completion.redirect || '/profile')
     clearPendingAuthSession()
@@ -926,10 +935,13 @@ async function handleSubmitTotpChallenge() {
 
   isSubmitting.value = true
   try {
-    const completionResponse = await login2FA({
+    const loginRequest = {
       temp_token: totpTempToken.value,
       totp_code: code
-    })
+    }
+    const completionResponse = pendingSubsiteDomain.value
+      ? await login2FA(loginRequest, { skipPersist: true })
+      : await login2FA(loginRequest)
     if (isTotp2FARequired(completionResponse)) {
       applyTotpChallenge(completionResponse as DingTalkPendingActionResponse)
       return
@@ -972,11 +984,14 @@ async function handlePasskeyFactorVerify() {
   passkeyVerifying.value = true
   try {
     const credential = await passkeyAPI.acceptLoginChallenge(passkeyOptions.value)
-    const completion = await login2FAPasskeyFinish({
+    const passkeyRequest = {
       temp_token: totpTempToken.value,
       session_token: passkeySessionToken.value,
       credential
-    })
+    }
+    const completion = pendingSubsiteDomain.value
+      ? await login2FAPasskeyFinish(passkeyRequest, { skipPersist: true })
+      : await login2FAPasskeyFinish(passkeyRequest)
     if (
       await completeSubsiteHandoffIfNeeded(completion, {
         fallbackSubsiteDomain: pendingSubsiteDomain.value,
@@ -1077,8 +1092,9 @@ onMounted(async () => {
     }
 
     if (error) {
+      const securityLocalized = resolveOAuthFragmentSecurityError(error, errorDesc, t)
       const i18nKey = `auth.dingtalk.error.${error}`
-      errorMessage.value = te(i18nKey) ? t(i18nKey) : (errorDesc || error)
+      errorMessage.value = securityLocalized || (te(i18nKey) ? t(i18nKey) : (errorDesc || error))
       isProcessing.value = false
       return
     }

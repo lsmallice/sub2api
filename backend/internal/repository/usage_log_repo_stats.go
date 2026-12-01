@@ -3,9 +3,11 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -69,8 +71,8 @@ func (r *usageLogRepository) getUserStatsAggregatedUncached(ctx context.Context,
 // Over several days and when the window still holds today it is read in parts (keyWindowParts), the whole days that
 // are over kept for a day and the rest for the cache TTL or quarter hour, and added up (mergeAPIKeyStats).
 func (r *usageLogRepository) GetAPIKeyStatsAggregated(ctx context.Context, apiKeyID int64, startTime, endTime time.Time) (*usagestats.UsageStats, error) {
-	return readKeyWindow(r, apiKeyID, startTime, endTime, keyAggregateTTL(apiKeyID, startTime, endTime), func(p keyWindowPart) (*usagestats.UsageStats, error) {
-		return loadUsageStatsCached(r.statsCache, ctx, usageStatsCacheKey{
+	return readKeyWindow(ctx, r, apiKeyID, startTime, endTime, keyAggregateTTL(apiKeyID, startTime, endTime), func(partCtx context.Context, p keyWindowPart) (*usagestats.UsageStats, error) {
+		return loadUsageStatsCached(r.statsCache, partCtx, usageStatsCacheKey{
 			Query: "api_key_stats_aggregated", APIKeyID: apiKeyID,
 			Start: p.start.UTC().Format(time.RFC3339Nano), End: p.end.UTC().Format(time.RFC3339Nano),
 			TTL: p.ttl,
@@ -642,30 +644,303 @@ func (r *usageLogRepository) GetBatchUserUsageStats(ctx context.Context, userIDs
 	return r.GetBatchUserUsageStatsWithOptions(ctx, userIDs, startTime, endTime, true)
 }
 
+func formatInt64IDList(ids []int64) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(ids) * 8)
+	for i, id := range ids {
+		if i > 0 {
+			_ = b.WriteByte(',')
+		}
+		_, _ = b.WriteString(strconv.FormatInt(id, 10))
+	}
+	return b.String()
+}
+
 // GetBatchUserUsageStatsWithOptions can skip the per-platform breakdown.
 //
 // The users list only needs ByPlatform when one of the platform usage columns is
 // visible. Without that column the extra two JOINs and the second GROUP BY key
 // only make a bounded 30-day slice more expensive for no visible benefit.
 func (r *usageLogRepository) GetBatchUserUsageStatsWithOptions(ctx context.Context, userIDs []int64, startTime, endTime time.Time, includePlatformBreakdown bool) (map[int64]*BatchUserUsageStats, error) {
-	result := make(map[int64]*BatchUserUsageStats)
 	normalizedUserIDs := normalizePositiveInt64IDs(userIDs)
 	if len(normalizedUserIDs) == 0 {
-		return result, nil
+		return map[int64]*BatchUserUsageStats{}, nil
 	}
+	sort.Slice(normalizedUserIDs, func(i, j int) bool { return normalizedUserIDs[i] < normalizedUserIDs[j] })
 
-	// 默认最近 30 天
+	today := timezone.StartOfDay(r.dashboardNow())
+	return loadUsageStatsCached(r.statsCache, ctx, usageStatsCacheKey{
+		Query:    "batch_user_usage",
+		Start:    startTime.UTC().Format(time.RFC3339Nano),
+		End:      endTime.UTC().Format(time.RFC3339Nano),
+		Timezone: resolveUsageStatsTimezone(),
+		Extra:    fmt.Sprintf("ids=%s|plat=%t|today=%s", formatInt64IDList(normalizedUserIDs), includePlatformBreakdown, today.UTC().Format(time.RFC3339Nano)),
+	}, func(ctx context.Context) (map[int64]*BatchUserUsageStats, error) {
+		return r.getBatchUserUsageStatsUncached(ctx, normalizedUserIDs, startTime, endTime, today, includePlatformBreakdown)
+	})
+}
+
+func (r *usageLogRepository) getBatchUserUsageStatsUncached(ctx context.Context, normalizedUserIDs []int64, startTime, endTime, today time.Time, includePlatformBreakdown bool) (map[int64]*BatchUserUsageStats, error) {
+	now := r.dashboardNow()
 	if startTime.IsZero() {
-		startTime = time.Now().AddDate(0, 0, -30)
+		startTime = now.AddDate(0, 0, -30)
 	}
 	if endTime.IsZero() {
-		endTime = time.Now()
+		endTime = now
 	}
 
+	if r.rollupReadEnabled.Load() {
+		if stats, covered, err := r.getBatchUserUsageStatsWithRollups(ctx, normalizedUserIDs, startTime, endTime, today, now, includePlatformBreakdown); err == nil && covered {
+			return stats, nil
+		}
+	}
+	return r.getBatchUserUsageStatsRaw(ctx, normalizedUserIDs, startTime, endTime, today, time.Time{}, time.Time{}, includePlatformBreakdown)
+}
+
+func (r *usageLogRepository) getBatchUserUsageStatsWithRollups(ctx context.Context, normalizedUserIDs []int64, startTime, endTime, today, now time.Time, includePlatformBreakdown bool) (map[int64]*BatchUserUsageStats, bool, error) {
+	minStart := startTime
+	if today.Before(minStart) {
+		minStart = today
+	}
+	maxEnd := endTime
+	if now.After(maxEnd) {
+		maxEnd = now
+	}
+	// Rollup buckets are whole local hours; ensure neither startTime nor endTime
+	// cuts mid-hour inside [window.from, window.cutoff).
+	var (
+		window rollupWindow
+		ok     bool
+	)
+	if includePlatformBreakdown {
+		window, ok = r.rollupBoundsForDimension(ctx, minStart, maxEnd, "user_group", 0)
+	} else {
+		window, ok = r.rollupBounds(ctx, minStart, maxEnd)
+	}
+	if !ok {
+		return nil, false, nil
+	}
+	if startTime.After(window.from) && startTime.Before(window.cutoff) && !startTime.Equal(floorLocalHour(startTime)) {
+		return nil, false, nil
+	}
+	if endTime.After(window.from) && endTime.Before(window.cutoff) && !endTime.Equal(floorLocalHour(endTime)) {
+		return nil, false, nil
+	}
+
+	result := make(map[int64]*BatchUserUsageStats, len(normalizedUserIDs))
+	platformByUser := make(map[int64]map[string]*PlatformUsage, len(normalizedUserIDs))
 	for _, id := range normalizedUserIDs {
 		result[id] = &BatchUserUsageStats{UserID: id}
 	}
-	today := timezone.Today()
+	addPlatform := func(userID int64, platform string, total, todayTotal float64) {
+		if platform == "" {
+			return
+		}
+		pm := platformByUser[userID]
+		if pm == nil {
+			pm = make(map[string]*PlatformUsage, 4)
+			platformByUser[userID] = pm
+		}
+		entry := pm[platform]
+		if entry == nil {
+			entry = &PlatformUsage{Platform: platform}
+			pm[platform] = entry
+		}
+		entry.TotalActualCost += total
+		entry.TodayActualCost += todayTotal
+	}
+
+	rawRanges := window.rawRanges()
+	rawParts := make([]map[int64]*BatchUserUsageStats, len(rawRanges))
+	buildRawTask := func(idx int, raw timeRange) func(context.Context) error {
+		rawEnd := raw.end
+		// Keep the live tail open-ended so writes during the current second are never
+		// clipped from TodayActualCost; TotalActualCost still enforces endTime in SQL.
+		if raw.start.Equal(window.cutoff) {
+			rawEnd = time.Time{}
+		}
+		return func(taskCtx context.Context) error {
+			part, err := r.getBatchUserUsageStatsRaw(taskCtx, normalizedUserIDs, startTime, endTime, today, raw.start, rawEnd, includePlatformBreakdown)
+			if err != nil {
+				return err
+			}
+			rawParts[idx] = part
+			return nil
+		}
+	}
+
+	parallel := canParallelizeWave8SQLExecutor(r.sql)
+	if !includePlatformBreakdown {
+		type rollupCostRow struct {
+			userID     int64
+			total      float64
+			todayTotal float64
+		}
+		var rollupRows []rollupCostRow
+		tasks := make([]func(context.Context) error, 0, 1+len(rawRanges))
+		tasks = append(tasks, func(taskCtx context.Context) error {
+			query := `
+				SELECT
+					user_id,
+					COALESCE(SUM(actual_cost) FILTER (WHERE bucket_start >= $4 AND bucket_start < $5), 0) AS total_cost,
+					COALESCE(SUM(actual_cost) FILTER (WHERE bucket_start >= $6), 0) AS today_cost
+				FROM usage_dashboard_hourly_users
+				WHERE user_id = ANY($1)
+				  AND bucket_start >= $2
+				  AND bucket_start < $3
+				GROUP BY user_id
+			`
+			rows, err := r.sql.QueryContext(taskCtx, query, pq.Array(normalizedUserIDs), window.from, window.cutoff, startTime, endTime, today)
+			if err != nil {
+				return err
+			}
+			localRows := make([]rollupCostRow, 0, len(normalizedUserIDs))
+			for rows.Next() {
+				var row rollupCostRow
+				if err := rows.Scan(&row.userID, &row.total, &row.todayTotal); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				localRows = append(localRows, row)
+			}
+			if err := rows.Close(); err != nil {
+				return err
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			rollupRows = localRows
+			return nil
+		})
+		for i, raw := range rawRanges {
+			tasks = append(tasks, buildRawTask(i, raw))
+		}
+		if err := runWave8Tasks(ctx, parallel, tasks...); err != nil {
+			return nil, false, err
+		}
+		for _, row := range rollupRows {
+			if stats, ok := result[row.userID]; ok {
+				stats.TotalActualCost += row.total
+				stats.TodayActualCost += row.todayTotal
+			}
+		}
+	} else {
+		query := `
+			SELECT
+				d.user_id,
+				d.group_id,
+				COALESCE(NULLIF(g.platform, ''), '') AS platform,
+				COALESCE(SUM(d.actual_cost) FILTER (WHERE d.bucket_start >= $4 AND d.bucket_start < $5), 0) AS total_cost,
+				COALESCE(SUM(d.actual_cost) FILTER (WHERE d.bucket_start >= $6), 0) AS today_cost
+			FROM usage_dashboard_hourly_dimensions d
+			LEFT JOIN groups g ON g.id = d.group_id
+			WHERE d.dimension_type = 'user_group'
+			  AND d.user_id = ANY($1)
+			  AND d.bucket_start >= $2
+			  AND d.bucket_start < $3
+			GROUP BY d.user_id, d.group_id, COALESCE(NULLIF(g.platform, ''), '')
+		`
+		rows, err := r.sql.QueryContext(ctx, query, pq.Array(normalizedUserIDs), window.from, window.cutoff, startTime, endTime, today)
+		if err != nil {
+			return nil, false, err
+		}
+		needsRawFallback := false
+		for rows.Next() {
+			var userID, groupID int64
+			var platform string
+			var total, todayTotal float64
+			if err := rows.Scan(&userID, &groupID, &platform, &total, &todayTotal); err != nil {
+				_ = rows.Close()
+				return nil, false, err
+			}
+			if (groupID == 0 || platform == "") && (total > 0 || todayTotal > 0) {
+				// Account-level platform fallback cannot be inferred from user_group rollup alone.
+				needsRawFallback = true
+				break
+			}
+			stats, ok := result[userID]
+			if !ok {
+				continue
+			}
+			stats.TotalActualCost += total
+			stats.TodayActualCost += todayTotal
+			addPlatform(userID, platform, total, todayTotal)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, false, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, false, err
+		}
+		if needsRawFallback {
+			return nil, false, nil
+		}
+		if len(rawRanges) > 0 {
+			rawTasks := make([]func(context.Context) error, 0, len(rawRanges))
+			for i, raw := range rawRanges {
+				rawTasks = append(rawTasks, buildRawTask(i, raw))
+			}
+			if err := runWave8Tasks(ctx, parallel, rawTasks...); err != nil {
+				return nil, false, err
+			}
+		}
+	}
+
+	for _, part := range rawParts {
+		for id, p := range part {
+			dst := result[id]
+			if dst == nil || p == nil {
+				continue
+			}
+			dst.TotalActualCost += p.TotalActualCost
+			dst.TodayActualCost += p.TodayActualCost
+			for _, bp := range p.ByPlatform {
+				addPlatform(id, bp.Platform, bp.TotalActualCost, bp.TodayActualCost)
+			}
+		}
+	}
+
+	if includePlatformBreakdown {
+		for id, pm := range platformByUser {
+			if len(pm) == 0 {
+				continue
+			}
+			list := make([]PlatformUsage, 0, len(pm))
+			for _, entry := range pm {
+				list = append(list, *entry)
+			}
+			sort.Slice(list, func(i, j int) bool {
+				if list[i].TotalActualCost != list[j].TotalActualCost {
+					return list[i].TotalActualCost > list[j].TotalActualCost
+				}
+				return list[i].Platform < list[j].Platform
+			})
+			result[id].ByPlatform = list
+		}
+	}
+
+	return result, true, nil
+}
+
+func (r *usageLogRepository) getBatchUserUsageStatsRaw(ctx context.Context, normalizedUserIDs []int64, startTime, endTime, today, sliceStart, sliceEnd time.Time, includePlatformBreakdown bool) (map[int64]*BatchUserUsageStats, error) {
+	result := make(map[int64]*BatchUserUsageStats, len(normalizedUserIDs))
+	for _, id := range normalizedUserIDs {
+		result[id] = &BatchUserUsageStats{UserID: id}
+	}
+
+	args := []any{pq.Array(normalizedUserIDs), startTime, endTime, today}
+	rangeCond := "ul.created_at >= LEAST($2, $4)"
+	if !sliceStart.IsZero() {
+		args = append(args, sliceStart)
+		rangeCond = fmt.Sprintf("ul.created_at >= $%d", len(args))
+	}
+	if !sliceEnd.IsZero() {
+		args = append(args, sliceEnd)
+		rangeCond += fmt.Sprintf(" AND ul.created_at < $%d", len(args))
+	}
 
 	if !includePlatformBreakdown {
 		query := `
@@ -675,11 +950,11 @@ func (r *usageLogRepository) GetBatchUserUsageStatsWithOptions(ctx context.Conte
 				COALESCE(SUM(ul.actual_cost) FILTER (WHERE ul.created_at >= $4), 0) as today_cost
 			FROM usage_logs ul
 			WHERE ul.user_id = ANY($1)
-			  AND ul.created_at >= LEAST($2, $4)
+			  AND ` + rangeCond + `
 			  AND ` + usageLogSuccessFilterUL + `
 			GROUP BY ul.user_id
 		`
-		rows, err := r.sql.QueryContext(ctx, query, pq.Array(normalizedUserIDs), startTime, endTime, today)
+		rows, err := r.sql.QueryContext(ctx, query, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -717,11 +992,11 @@ func (r *usageLogRepository) GetBatchUserUsageStatsWithOptions(ctx context.Conte
 		LEFT JOIN groups g ON g.id = ul.group_id
 		LEFT JOIN accounts a ON a.id = ul.account_id
 		WHERE ul.user_id = ANY($1)
-		  AND ul.created_at >= LEAST($2, $4)
+		  AND ` + rangeCond + `
 		  AND ` + usageLogSuccessFilterUL + `
 		GROUP BY ul.user_id, ` + usageLogEffectivePlatformExpr + `
 	`
-	rows, err := r.sql.QueryContext(ctx, query, pq.Array(normalizedUserIDs), startTime, endTime, today)
+	rows, err := r.sql.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -769,15 +1044,216 @@ func (r *usageLogRepository) GetBatchAPIKeyUsageStats(ctx context.Context, apiKe
 		return map[int64]*BatchAPIKeyUsageStats{}, nil
 	}
 	sort.Slice(normalizedAPIKeyIDs, func(i, j int) bool { return normalizedAPIKeyIDs[i] < normalizedAPIKeyIDs[j] })
+
+	now := r.dashboardNow()
+	today := timezone.StartOfDay(now)
+	if r.statsCache != nil && now.Sub(today) >= userDashboardClosedGrace {
+		var headStart, closedStart time.Time
+		canSplit := false
+		if startTime.IsZero() && endTime.IsZero() {
+			// Preserve the exact rolling 30-day start while still caching the 29
+			// complete closed local days for 26 hours.
+			rollingStart := now.AddDate(0, 0, -30)
+			closedStart = today.AddDate(0, 0, -29)
+			if rollingStart.Before(closedStart) {
+				headStart = rollingStart
+			} else {
+				closedStart = rollingStart
+			}
+			canSplit = closedStart.Before(today)
+		} else if !startTime.IsZero() && startTime.Before(today) && (endTime.IsZero() || endTime.After(today)) && today.Sub(startTime) >= 24*time.Hour {
+			closedStart = startTime
+			canSplit = true
+		}
+		if canSplit {
+			return r.getBatchAPIKeyUsageStatsSplit(ctx, normalizedAPIKeyIDs, headStart, closedStart, today, endTime)
+		}
+	}
+
 	// Preserve zero (rolling-range) defaults in the identity instead of putting
 	// time.Now() nanoseconds in every key. Explicit ranges remain exact.
 	return loadUsageStatsCached(r.statsCache, ctx, usageStatsCacheKey{
 		Query: "batch_api_key_usage", APIKeyIDs: normalizedAPIKeyIDs,
 		Start: startTime.UTC().Format(time.RFC3339Nano), End: endTime.UTC().Format(time.RFC3339Nano),
-		Timezone: resolveUsageStatsTimezone(), Extra: timezone.Today().UTC().Format(time.RFC3339Nano),
+		Timezone: resolveUsageStatsTimezone(), Extra: today.UTC().Format(time.RFC3339Nano),
 	}, func(ctx context.Context) (map[int64]*BatchAPIKeyUsageStats, error) {
 		return r.getBatchAPIKeyUsageStatsUncached(ctx, normalizedAPIKeyIDs, startTime, endTime)
 	})
+}
+
+type batchAPIKeyLiveCost struct {
+	RangeCost float64 `json:"r"`
+	TodayCost float64 `json:"t"`
+}
+
+// getBatchAPIKeyUsageStatsSplit separates complete closed days (cached for 26 h)
+// from the live boundary slices (today, plus any oldest partial rolling day,
+// cached for the default short TTL) so refreshing /keys does not re-scan 30 days
+// of usage_logs every 60 seconds for high-volume API keys.
+func (r *usageLogRepository) getBatchAPIKeyUsageStatsSplit(ctx context.Context, normalizedAPIKeyIDs []int64, headStart, closedStart, today, endTime time.Time) (map[int64]*BatchAPIKeyUsageStats, error) {
+	return r.getBatchAPIKeyUsageStatsSplitWithMode(ctx, normalizedAPIKeyIDs, headStart, closedStart, today, endTime, canParallelizeWave8CachedParts(r, 2))
+}
+
+func (r *usageLogRepository) getBatchAPIKeyUsageStatsSplitWithMode(ctx context.Context, normalizedAPIKeyIDs []int64, headStart, closedStart, today, endTime time.Time, parallel bool) (map[int64]*BatchAPIKeyUsageStats, error) {
+	tz := resolveUsageStatsTimezone()
+	liveKey := usageStatsCacheKey{
+		Query:     "batch_api_key_usage_live",
+		APIKeyIDs: normalizedAPIKeyIDs,
+		Start:     today.UTC().Format(time.RFC3339Nano),
+		End:       endTime.UTC().Format(time.RFC3339Nano),
+		Timezone:  tz,
+	}
+	if !headStart.IsZero() {
+		// Rolling default keeps canonical key per local day (avoiding time.Now()
+		// nanoseconds in Redis keys) while SQL filters from exact rollingStart.
+		liveKey.Extra = "rolling30d:" + closedStart.UTC().Format(time.RFC3339Nano)
+	}
+
+	var (
+		closedCosts map[int64]float64
+		liveCosts   map[int64]batchAPIKeyLiveCost
+	)
+	if err := runWave8Tasks(ctx, parallel,
+		func(taskCtx context.Context) error {
+			var err error
+			closedCosts, err = loadUsageStatsCached(r.statsCache, taskCtx, usageStatsCacheKey{
+				Query:     "batch_api_key_usage_closed",
+				APIKeyIDs: normalizedAPIKeyIDs,
+				Start:     closedStart.UTC().Format(time.RFC3339Nano),
+				End:       today.UTC().Format(time.RFC3339Nano),
+				Timezone:  tz,
+				TTL:       usageStatsKeyClosedDaysTTL,
+			}, func(ctx context.Context) (map[int64]float64, error) {
+				return r.queryBatchAPIKeyActualCostRange(ctx, normalizedAPIKeyIDs, closedStart, today)
+			})
+			return err
+		},
+		func(taskCtx context.Context) error {
+			var err error
+			liveCosts, err = loadUsageStatsCached(r.statsCache, taskCtx, liveKey, func(ctx context.Context) (map[int64]batchAPIKeyLiveCost, error) {
+				return r.queryBatchAPIKeyLiveActualCost(ctx, normalizedAPIKeyIDs, headStart, closedStart, today, endTime)
+			})
+			return err
+		},
+	); err != nil {
+		return nil, err
+	}
+
+	result := make(map[int64]*BatchAPIKeyUsageStats, len(normalizedAPIKeyIDs))
+	for _, id := range normalizedAPIKeyIDs {
+		live := liveCosts[id]
+		result[id] = &BatchAPIKeyUsageStats{
+			APIKeyID:        id,
+			TotalActualCost: closedCosts[id] + live.RangeCost,
+			TodayActualCost: live.TodayCost,
+		}
+	}
+	return result, nil
+}
+
+func (r *usageLogRepository) queryBatchAPIKeyLiveActualCost(ctx context.Context, normalizedAPIKeyIDs []int64, headStart, closedStart, today, endTime time.Time) (map[int64]batchAPIKeyLiveCost, error) {
+	var (
+		query string
+		args  []any
+	)
+	switch {
+	case !headStart.IsZero():
+		query = `
+			SELECT
+				api_key_id,
+				COALESCE(SUM(actual_cost) FILTER (WHERE (created_at >= $2 AND created_at < $3) OR created_at >= $4), 0) AS range_cost,
+				COALESCE(SUM(actual_cost) FILTER (WHERE created_at >= $4), 0) AS today_cost
+			FROM usage_logs
+			WHERE api_key_id = ANY($1)
+			  AND ((created_at >= $2 AND created_at < $3) OR created_at >= $4)
+			GROUP BY api_key_id
+		`
+		args = []any{pq.Array(normalizedAPIKeyIDs), headStart, closedStart, today}
+	case !endTime.IsZero():
+		query = `
+			SELECT
+				api_key_id,
+				COALESCE(SUM(actual_cost) FILTER (WHERE created_at < $3), 0) AS range_cost,
+				COALESCE(SUM(actual_cost), 0) AS today_cost
+			FROM usage_logs
+			WHERE api_key_id = ANY($1)
+			  AND created_at >= $2
+			GROUP BY api_key_id
+		`
+		args = []any{pq.Array(normalizedAPIKeyIDs), today, endTime}
+	default:
+		query = `
+			SELECT
+				api_key_id,
+				COALESCE(SUM(actual_cost), 0) AS range_cost,
+				COALESCE(SUM(actual_cost), 0) AS today_cost
+			FROM usage_logs
+			WHERE api_key_id = ANY($1)
+			  AND created_at >= $2
+			GROUP BY api_key_id
+		`
+		args = []any{pq.Array(normalizedAPIKeyIDs), today}
+	}
+
+	rows, err := r.sql.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int64]batchAPIKeyLiveCost, len(normalizedAPIKeyIDs))
+	for rows.Next() {
+		var id int64
+		var item batchAPIKeyLiveCost
+		if err := rows.Scan(&id, &item.RangeCost, &item.TodayCost); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		out[id] = item
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (r *usageLogRepository) queryBatchAPIKeyActualCostRange(ctx context.Context, normalizedAPIKeyIDs []int64, start, end time.Time) (map[int64]float64, error) {
+	query := `
+		SELECT
+			api_key_id,
+			COALESCE(SUM(actual_cost), 0) AS cost
+		FROM usage_logs
+		WHERE api_key_id = ANY($1)
+		  AND created_at >= $2`
+	args := []any{pq.Array(normalizedAPIKeyIDs), start}
+	if !end.IsZero() {
+		query += " AND created_at < $3"
+		args = append(args, end)
+	}
+	query += " GROUP BY api_key_id"
+
+	rows, err := r.sql.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int64]float64, len(normalizedAPIKeyIDs))
+	for rows.Next() {
+		var id int64
+		var cost float64
+		if err := rows.Scan(&id, &cost); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		out[id] = cost
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (r *usageLogRepository) getBatchAPIKeyUsageStatsUncached(ctx context.Context, normalizedAPIKeyIDs []int64, startTime, endTime time.Time) (map[int64]*BatchAPIKeyUsageStats, error) {
@@ -901,6 +1377,12 @@ func (r *usageLogRepository) getStatsWithFiltersRaw(ctx context.Context, filters
 	if filters.UserID > 0 {
 		conditions = append(conditions, fmt.Sprintf("user_id = $%d", len(args)+1))
 		args = append(args, filters.UserID)
+	}
+	if filters.TeamID != nil && *filters.TeamID > 0 {
+		conditions = append(conditions, fmt.Sprintf("team_id = $%d", len(args)+1))
+		args = append(args, *filters.TeamID)
+	} else if filters.PersonalOnly {
+		conditions = append(conditions, "team_id IS NULL")
 	}
 	if filters.APIKeyID > 0 {
 		conditions = append(conditions, fmt.Sprintf("api_key_id = $%d", len(args)+1))
@@ -1302,25 +1784,119 @@ func (r *usageLogRepository) GetAccountUsageStats(ctx context.Context, accountID
 // scopes the setting to this load, so the cluster default stays in force for
 // every other query.
 func (r *usageLogRepository) loadAccountUsageStats(ctx context.Context, accountID int64, startTime, endTime time.Time) (*AccountUsageStatsResponse, error) {
+	return r.loadAccountUsageStatsWithMode(ctx, accountID, startTime, endTime, canParallelizeWave8SQLExecutor(r.sql))
+}
+
+func (r *usageLogRepository) runAccountStatsReadOnlyTx(ctx context.Context, db *sql.DB, fn func(*usageLogRepository) error) error {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted, ReadOnly: true})
+	if err != nil {
+		return fmt.Errorf("begin account usage stats transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, accountUsageStatsStatementTimeoutSQL); err != nil {
+		return fmt.Errorf("set account usage stats statement timeout: %w", err)
+	}
+	return fn(&usageLogRepository{client: r.client, sql: tx})
+}
+
+func (r *usageLogRepository) loadAccountUsageStatsWithMode(ctx context.Context, accountID int64, startTime, endTime time.Time, parallel bool) (*AccountUsageStatsResponse, error) {
 	db, ok := r.sql.(*sql.DB)
 	if !ok {
 		// Transaction-scoped repositories (and tests) cannot open one here; they
 		// keep the caller's deadline and the cluster statement timeout.
 		return r.queryAccountUsageStats(ctx, accountID, startTime, endTime)
 	}
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted, ReadOnly: true})
-	if err != nil {
-		return nil, fmt.Errorf("begin account usage stats transaction: %w", err)
+	if !parallel {
+		var resp *AccountUsageStatsResponse
+		if err := r.runAccountStatsReadOnlyTx(ctx, db, func(scoped *usageLogRepository) error {
+			var qErr error
+			resp, qErr = scoped.queryAccountUsageStats(ctx, accountID, startTime, endTime)
+			return qErr
+		}); err != nil {
+			return nil, err
+		}
+		return resp, nil
 	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, accountUsageStatsStatementTimeoutSQL); err != nil {
-		return nil, fmt.Errorf("set account usage stats statement timeout: %w", err)
+
+	var (
+		history   []AccountUsageHistory
+		summary   AccountUsageSummary
+		breakdown = accountStatsBreakdown{
+			models:            make([]ModelStat, 0),
+			endpoints:         make([]EndpointStat, 0),
+			upstreamEndpoints: make([]EndpointStat, 0),
+		}
+	)
+	if err := runWave8Tasks(ctx, true,
+		func(taskCtx context.Context) error {
+			return r.runAccountStatsReadOnlyTx(taskCtx, db, func(scoped *usageLogRepository) error {
+				var qErr error
+				history, summary, qErr = scoped.queryAccountUsageHistory(taskCtx, accountID, startTime, endTime)
+				return qErr
+			})
+		},
+		func(taskCtx context.Context) error {
+			var localBreakdown accountStatsBreakdown
+			breakdownErr := r.runAccountStatsReadOnlyTx(taskCtx, db, func(scoped *usageLogRepository) error {
+				var qErr error
+				localBreakdown, qErr = scoped.getAccountStatsBreakdown(taskCtx, accountID, startTime, endTime)
+				return qErr
+			})
+			if breakdownErr != nil {
+				// A timed-out breakdown is the one error the admin can act on (narrow the
+				// window), so it must surface instead of hiding behind an empty chart.
+				if usagestats.IsStatsTimeout(breakdownErr) {
+					return breakdownErr
+				}
+				// Other breakdown failures must not hide the history and summary.
+				if taskCtx.Err() == nil || !errors.Is(breakdownErr, context.Canceled) {
+					logger.LegacyPrintf("repository.usage_log", "getAccountStatsBreakdown failed in GetAccountUsageStats: %v", breakdownErr)
+				}
+				return nil
+			}
+			breakdown = localBreakdown
+			return nil
+		},
+	); err != nil {
+		return nil, err
 	}
-	scoped := &usageLogRepository{client: r.client, sql: tx}
-	return scoped.queryAccountUsageStats(ctx, accountID, startTime, endTime)
+
+	return &AccountUsageStatsResponse{
+		History:           history,
+		Summary:           summary,
+		Models:            breakdown.models,
+		Endpoints:         breakdown.endpoints,
+		UpstreamEndpoints: breakdown.upstreamEndpoints,
+	}, nil
 }
 
-func (r *usageLogRepository) queryAccountUsageStats(ctx context.Context, accountID int64, startTime, endTime time.Time) (resp *AccountUsageStatsResponse, err error) {
+func (r *usageLogRepository) queryAccountUsageStats(ctx context.Context, accountID int64, startTime, endTime time.Time) (*AccountUsageStatsResponse, error) {
+	history, summary, err := r.queryAccountUsageHistory(ctx, accountID, startTime, endTime)
+	if err != nil {
+		return nil, err
+	}
+
+	breakdown, breakdownErr := r.getAccountStatsBreakdown(ctx, accountID, startTime, endTime)
+	if breakdownErr != nil {
+		// A timed-out breakdown is the one error the admin can act on (narrow the
+		// window), so it must surface instead of hiding behind an empty chart.
+		if usagestats.IsStatsTimeout(breakdownErr) {
+			return nil, breakdownErr
+		}
+		// Other breakdown failures must not hide the history and summary.
+		logger.LegacyPrintf("repository.usage_log", "getAccountStatsBreakdown failed in GetAccountUsageStats: %v", breakdownErr)
+	}
+
+	return &AccountUsageStatsResponse{
+		History:           history,
+		Summary:           summary,
+		Models:            breakdown.models,
+		Endpoints:         breakdown.endpoints,
+		UpstreamEndpoints: breakdown.upstreamEndpoints,
+	}, nil
+}
+
+func (r *usageLogRepository) queryAccountUsageHistory(ctx context.Context, accountID int64, startTime, endTime time.Time) (history []AccountUsageHistory, summary AccountUsageSummary, err error) {
 	daysCount := int(endTime.Sub(startTime).Hours()/24) + 1
 	if daysCount <= 0 {
 		daysCount = 30
@@ -1348,18 +1924,19 @@ func (r *usageLogRepository) queryAccountUsageStats(ctx context.Context, account
 
 	rows, err := r.sql.QueryContext(ctx, query, accountID, startTime, endTime)
 	if err != nil {
-		return nil, err
+		return nil, AccountUsageSummary{}, err
 	}
 	defer func() {
 		// 保持主错误优先；仅在无错误时回传 Close 失败。
 		// 同时清空返回值，避免误用不完整结果。
 		if closeErr := rows.Close(); closeErr != nil && err == nil {
 			err = closeErr
-			resp = nil
+			history = nil
+			summary = AccountUsageSummary{}
 		}
 	}()
 
-	history := make([]AccountUsageHistory, 0)
+	history = make([]AccountUsageHistory, 0)
 	// Duration is aggregated in the same scan as the cost columns. The daily
 	// sums are folded into one window AVG below; COUNT(duration_ms) keeps NULL
 	// durations out of the denominator exactly like AVG(duration_ms) did.
@@ -1374,7 +1951,7 @@ func (r *usageLogRepository) queryAccountUsageStats(ctx context.Context, account
 		var durationSum int64
 		var dayDurationCount int64
 		if err = rows.Scan(&date, &requests, &tokens, &cost, &actualCost, &userCost, &durationSum, &dayDurationCount); err != nil {
-			return nil, err
+			return nil, AccountUsageSummary{}, err
 		}
 		totalDurationMs += durationSum
 		durationCount += dayDurationCount
@@ -1390,7 +1967,7 @@ func (r *usageLogRepository) queryAccountUsageStats(ctx context.Context, account
 		})
 	}
 	if err = rows.Err(); err != nil {
-		return nil, err
+		return nil, AccountUsageSummary{}, err
 	}
 
 	var totalAccountCost, totalUserCost, totalStandardCost float64
@@ -1423,7 +2000,7 @@ func (r *usageLogRepository) queryAccountUsageStats(ctx context.Context, account
 		avgDuration = float64(totalDurationMs) / float64(durationCount)
 	}
 
-	summary := AccountUsageSummary{
+	summary = AccountUsageSummary{
 		Days:              daysCount,
 		ActualDaysUsed:    actualDaysUsed,
 		TotalCost:         totalAccountCost,
@@ -1490,25 +2067,7 @@ func (r *usageLogRepository) queryAccountUsageStats(ctx context.Context, account
 		}
 	}
 
-	breakdown, breakdownErr := r.getAccountStatsBreakdown(ctx, accountID, startTime, endTime)
-	if breakdownErr != nil {
-		// A timed-out breakdown is the one error the admin can act on (narrow the
-		// window), so it must surface instead of hiding behind an empty chart.
-		if usagestats.IsStatsTimeout(breakdownErr) {
-			return nil, breakdownErr
-		}
-		// Other breakdown failures must not hide the history and summary.
-		logger.LegacyPrintf("repository.usage_log", "getAccountStatsBreakdown failed in GetAccountUsageStats: %v", breakdownErr)
-	}
-
-	resp = &AccountUsageStatsResponse{
-		History:           history,
-		Summary:           summary,
-		Models:            breakdown.models,
-		Endpoints:         breakdown.endpoints,
-		UpstreamEndpoints: breakdown.upstreamEndpoints,
-	}
-	return resp, nil
+	return history, summary, nil
 }
 
 const (

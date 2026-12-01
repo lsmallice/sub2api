@@ -499,6 +499,9 @@ export interface SystemSettings {
   smtp_from_email: string;
   smtp_from_name: string;
   smtp_use_tls: boolean;
+  smtp_dispatch_strategy?: SmtpDispatchStrategy;
+  smtp_relays?: SmtpRelayConfig[];
+  smtp_relay_statuses?: SmtpRelayStatus[];
   // Cloudflare Turnstile settings
   turnstile_enabled: boolean;
   turnstile_site_key: string;
@@ -749,6 +752,9 @@ export interface SystemSettings {
   // Affiliate (邀请返利) feature switch
   affiliate_enabled: boolean;
 
+  // Teams collaboration feature switch
+  teams_enabled?: boolean;
+
   // OpenAI fast/flex policy
   openai_fast_policy_settings?: OpenAIFastPolicySettings;
 
@@ -852,6 +858,8 @@ export interface UpdateSettingsRequest {
   smtp_from_email?: string;
   smtp_from_name?: string;
   smtp_use_tls?: boolean;
+  smtp_dispatch_strategy?: SmtpDispatchStrategy;
+  smtp_relays?: SmtpRelayInput[];
   turnstile_enabled?: boolean;
   turnstile_site_key?: string;
   turnstile_secret_key?: string;
@@ -984,6 +992,7 @@ export interface UpdateSettingsRequest {
   payment_enabled?: boolean;
   payment_recharge_center_enabled?: boolean;
   risk_control_enabled?: boolean;
+  teams_enabled?: boolean;
 
   // Cyber session block
   cyber_session_block_enabled?: boolean;
@@ -1092,10 +1101,64 @@ export async function updateSettings(
   return data;
 }
 
+export type SmtpDispatchStrategy = "failover" | "weighted_round_robin";
+
+export interface SmtpRelayConfig {
+  id: string;
+  name: string;
+  enabled: boolean;
+  priority: number;
+  weight: number;
+  host: string;
+  port: number;
+  username: string;
+  password_configured: boolean;
+  from: string;
+  from_name: string;
+  use_tls: boolean;
+  max_per_minute: number;
+  max_per_hour: number;
+}
+
+export interface SmtpRelayInput {
+  id: string;
+  name: string;
+  enabled: boolean;
+  priority: number;
+  weight: number;
+  host: string;
+  port: number;
+  username: string;
+  password?: string;
+  from: string;
+  from_name: string;
+  use_tls: boolean;
+  max_per_minute: number;
+  max_per_hour: number;
+}
+
+export interface SmtpRelayStatus {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  priority: number;
+  weight: number;
+  enabled: boolean;
+  healthy: boolean;
+  consecutive_failures: number;
+  cooldown_until?: string;
+  last_error_class?: string;
+  sent_last_minute: number;
+  sent_last_hour: number;
+  failed_last_hour: number;
+}
+
 /**
  * Test SMTP connection request
  */
 export interface TestSmtpRequest {
+  relay_id?: string;
   smtp_host: string;
   smtp_port: number;
   smtp_username: string;
@@ -1122,6 +1185,7 @@ export async function testSmtpConnection(
  * Send test email request
  */
 export interface SendTestEmailRequest {
+  relay_id?: string;
   email: string;
   smtp_host: string;
   smtp_port: number;

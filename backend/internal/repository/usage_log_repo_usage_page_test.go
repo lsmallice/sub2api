@@ -302,7 +302,7 @@ func TestUserListTotalIsCountedOncePerFilterSet(t *testing.T) {
 	args := []any{int64(1), start}
 	pageOf := func(n int) pagination.PaginationParams { return pagination.PaginationParams{Page: n, PageSize: 20} }
 	expectCount := func(total int64) {
-		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM usage_logs`).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(total))
+		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM \(SELECT 1 FROM usage_logs .* LIMIT \$\d+\) _c`).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(total))
 	}
 	expectPage := func() {
 		mock.ExpectQuery(`FROM usage_logs .*LIMIT`).WillReturnRows(sqlmock.NewRows([]string{"id"}))
@@ -347,8 +347,11 @@ func TestListWithFiltersReusesTheTotalOnlyForAUsersOwnList(t *testing.T) {
 	repo, mock := newUsageStatsCacheRepo(t, client, true)
 	start, end := usagePageWindow()
 	pageOf := func(n int) pagination.PaginationParams { return pagination.PaginationParams{Page: n, PageSize: 20} }
-	expectCount := func(total int64) {
-		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM usage_logs`).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(total))
+	expectBoundedCount := func(total int64) {
+		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM \(SELECT 1 FROM usage_logs .* LIMIT \$\d+\) _c`).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(total))
+	}
+	expectExactCount := func(total int64) {
+		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM usage_logs WHERE`).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(total))
 	}
 	expectPage := func() {
 		mock.ExpectQuery(`FROM usage_logs .*LIMIT`).WillReturnRows(sqlmock.NewRows([]string{"id"}))
@@ -360,7 +363,7 @@ func TestListWithFiltersReusesTheTotalOnlyForAUsersOwnList(t *testing.T) {
 	}
 
 	own := usagestats.UsageLogFilters{UserID: 1, StartTime: &start, EndTime: &end}
-	expectCount(45)
+	expectBoundedCount(45)
 	expectPage()
 	require.EqualValues(t, 45, totalOf(own, 1))
 	expectPage() // page 2 of the same filters: no second COUNT
@@ -368,15 +371,15 @@ func TestListWithFiltersReusesTheTotalOnlyForAUsersOwnList(t *testing.T) {
 
 	exact := own
 	exact.ExactTotal = true
-	expectCount(46)
+	expectExactCount(46)
 	expectPage()
 	require.EqualValues(t, 46, totalOf(exact, 1), "ExactTotal always counts")
 
 	byKey := usagestats.UsageLogFilters{APIKeyID: 9, StartTime: &start, EndTime: &end}
-	expectCount(3)
+	expectBoundedCount(3)
 	expectPage()
 	require.EqualValues(t, 3, totalOf(byKey, 1))
-	expectCount(4)
+	expectBoundedCount(4)
 	expectPage()
 	require.EqualValues(t, 4, totalOf(byKey, 2), "no user: every page counts live")
 	require.NoError(t, mock.ExpectationsWereMet())
@@ -398,7 +401,7 @@ func TestUserListTotalGoesThroughTheUserGateButAdminScopesDoNot(t *testing.T) {
 	require.ErrorIs(t, err, ErrUsageStatsBusy)
 	require.NoError(t, mock.ExpectationsWereMet())
 
-	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM usage_logs`).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(3)))
+	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM \(SELECT 1 FROM usage_logs .* LIMIT \$\d+\) _c`).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(3)))
 	mock.ExpectQuery(`FROM usage_logs .*LIMIT`).WillReturnRows(sqlmock.NewRows([]string{"id"}))
 	_, page, err := repo.ListWithFilters(ctx, pageOf(1), usagestats.UsageLogFilters{APIKeyID: 9, StartTime: &start, EndTime: &end})
 	require.NoError(t, err)
@@ -418,7 +421,7 @@ func TestUserListTotalsAreNotSharedBetweenUsers(t *testing.T) {
 	}
 
 	for _, userID := range []int64{1, 2} {
-		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM usage_logs`).WithArgs(userID, start, end).
+		mock.ExpectQuery(`SELECT COUNT\(\*\) FROM \(SELECT 1 FROM usage_logs .* LIMIT \$\d+\) _c`).WithArgs(userID, start, end, 10001).
 			WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(userID * 10))
 		expectPage()
 		_, page, err := repo.ListWithFilters(ctx, pageOf(1), userPageFilters(userID, start, end))
@@ -533,5 +536,36 @@ func TestStatsFromRollupsHonoursTheScope(t *testing.T) {
 
 		require.NoError(t, err)
 		require.False(t, covered)
+	})
+
+	t.Run("personal_only skips rollups and splits stats cache key", func(t *testing.T) {
+		db, _, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		repo := newUsageLogRepositoryWithSQL(nil, db)
+		repo.SetDashboardRollupReadEnabled(true)
+
+		personal := filters(usagestats.StatsScopeSummary)
+		personal.PersonalOnly = true
+
+		_, coveredStats, err := repo.GetStatsWithRollups(context.Background(), personal)
+		require.NoError(t, err)
+		require.False(t, coveredStats)
+
+		_, coveredTrend, err := repo.GetUsageTrendWithRollups(context.Background(), start, end, "hour", personal)
+		require.NoError(t, err)
+		require.False(t, coveredTrend)
+
+		_, coveredModel, err := repo.GetModelStatsWithRollups(context.Background(), start, end, personal, usagestats.ModelSourceRequested)
+		require.NoError(t, err)
+		require.False(t, coveredModel)
+
+		_, coveredGroup, err := repo.GetGroupStatsWithRollups(context.Background(), start, end, personal)
+		require.NoError(t, err)
+		require.False(t, coveredGroup)
+
+		kBase := usageStatsRedisKey(usageStatsCacheKey{Query: "stats_with_filters", Filters: usageFiltersFingerprintOf(filters(usagestats.StatsScopeSummary))})
+		kPersonal := usageStatsRedisKey(usageStatsCacheKey{Query: "stats_with_filters", Filters: usageFiltersFingerprintOf(personal)})
+		require.NotEqual(t, kBase, kPersonal)
 	})
 }

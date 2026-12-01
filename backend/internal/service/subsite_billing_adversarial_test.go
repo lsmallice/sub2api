@@ -72,6 +72,22 @@ func (r *advSubsiteRepo) GetSubsiteByID(_ context.Context, id int64) (*Subsite, 
 	return nil, ErrSubsiteNotFound
 }
 
+func (r *advSubsiteRepo) GetSubsiteByOwnerUserID(_ context.Context, ownerUserID int64) (*Subsite, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, s := range r.subsites {
+		if s.OwnerUserID == ownerUserID {
+			cp := *s
+			return &cp, nil
+		}
+	}
+	return nil, ErrSubsiteNotFound
+}
+
+func (r *advSubsiteRepo) GetLatestApplicationByUserID(_ context.Context, _ int64) (*SubsiteApplication, error) {
+	return nil, ErrSubsiteApplicationNotFound
+}
+
 func (r *advSubsiteRepo) GetTenantByDomain(_ context.Context, domain string) (*SubsiteTenant, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1263,19 +1279,18 @@ func TestAdversarialBilling_P0_P1_P2_HardeningRegressions(t *testing.T) {
 		require.False(t, annSvc.announcementVisibleForUser(ctx, subUser, mainBroadcast))
 		require.True(t, annSvc.announcementVisibleForUser(ctx, subUser, subOwn))
 
-		// auto_approve_domains = false -> VerifyDomainDNS marks dns_verified, NOT active
+		// Active subsite auto-activates domain on TXT verification even if legacy auto_approve_domains = false
 		dom, method, err := subSvc.VerifyDomainDNS(ctx, subID, 931)
 		require.NoError(t, err)
 		require.Equal(t, "txt", method)
-		require.Equal(t, SubsiteDomainStatusDNSVerified, dom.Status)
+		require.Equal(t, SubsiteDomainStatusActive, dom.Status)
+		require.Equal(t, SubsiteCertStatusPendingCert, dom.CertStatus)
+		require.True(t, dom.IsPrimary)
 
-		// auto_approve_domains = true -> VerifyDomainDNS promotes to active + primary
-		subRepo.subsites[subID].AutoApproveDomains = true
-		subSvc.InvalidateCaches(ctx)
-		dom2, _, err := subSvc.VerifyDomainDNS(ctx, subID, 931)
-		require.NoError(t, err)
-		require.Equal(t, SubsiteDomainStatusActive, dom2.Status)
-		require.True(t, dom2.IsPrimary)
+		// Disabled domain cannot be revived via VerifyDomainDNS
+		subRepo.domains["manual.example.test"].Status = SubsiteDomainStatusDisabled
+		_, _, err = subSvc.VerifyDomainDNS(ctx, subID, 931)
+		require.ErrorIs(t, err, ErrSubsiteDomainNotVerified)
 	})
 
 	t.Run("P1_6_admin_activate_domain_requires_dns_verified_at", func(t *testing.T) {
@@ -1393,5 +1408,116 @@ func TestAdversarialBilling_P0_P1_P2_HardeningRegressions(t *testing.T) {
 		require.False(t, res.Applied)
 		require.InDelta(t, 1.25, res.EffectiveRate, 1e-9)
 		require.Zero(t, repo.pgQueryCount)
+	})
+}
+
+// M13 + M14: Team usage commission carries funding_scope='team' (isolated from personal
+// refunds), and billing-time subsite team rate lookup failure freezes zero spread so
+// settlement never invents spread from live settlement-time markups.
+func TestSubsiteTeamSpreadFundingScopeAndZeroSpreadFreeze(t *testing.T) {
+	ctx := context.Background()
+	subID := int64(95)
+	groupID := int64(12)
+	teamID := int64(60)
+	userID := int64(3001)
+
+	t.Run("M13_team_vs_personal_commission_sets_distinct_funding_scope", func(t *testing.T) {
+		repo := &advSubsiteRepo{
+			subsites: map[int64]*Subsite{
+				subID: {ID: subID, OwnerUserID: 950, Status: SubsiteStatusActive, MaxMarkupRatio: 3.0, CommissionFreezeDays: 7},
+			},
+			distGroups: []SubsiteDistributableGroup{
+				{ID: groupID, RateMultiplier: 1.0, SubsiteDistributable: true},
+			},
+			groupConfigs: map[int64][]SubsiteGroupConfig{
+				subID: {{SubsiteID: subID, GroupID: groupID, Enabled: true, RateMultiplier: 2.0}},
+			},
+			userSubsite: map[int64]*int64{userID: &subID},
+		}
+		subSvc := NewSubsiteService(repo, nil, nil, nil, nil, nil)
+
+		subSvc.SettleConsumptionSpread(ctx, SubsiteSpreadSettlementInput{
+			UserID:               userID,
+			IsTeamScope:          true,
+			TeamSubsiteID:        &subID,
+			GroupID:              &groupID,
+			SourceType:           SubsiteLedgerSourceUsage,
+			SourceRefID:          "team-spread-1",
+			BaseCostUSD:          1.0,
+			BilledAmountUSD:      2.0,
+			HasFrozenRates:       true,
+			AppliedEffectiveRate: 2.0,
+			AppliedFloorRate:     1.0,
+			SpreadEligible:       true,
+		})
+		subSvc.SettleConsumptionSpread(ctx, SubsiteSpreadSettlementInput{
+			UserID:               userID,
+			IsTeamScope:          false,
+			GroupID:              &groupID,
+			SourceType:           SubsiteLedgerSourceUsage,
+			SourceRefID:          "personal-spread-1",
+			BaseCostUSD:          1.0,
+			BilledAmountUSD:      2.0,
+			HasFrozenRates:       true,
+			AppliedEffectiveRate: 2.0,
+			AppliedFloorRate:     1.0,
+			SpreadEligible:       true,
+		})
+		require.Len(t, repo.creditCalls, 2)
+		require.Equal(t, SubsiteCommissionFundingScopeTeam, repo.creditCalls[0].FundingScope)
+		require.Equal(t, SubsiteCommissionFundingScopePersonal, repo.creditCalls[1].FundingScope)
+	})
+
+	t.Run("M14_team_rate_resolution_failure_freezes_zero_spread_and_settlement_never_invents_spread", func(t *testing.T) {
+		// 1. Billing-time team subsite resolution fails (subsite not found / snapshot error) ->
+		// resolver must freeze zero spread (Applied=true, EffectiveRate=FloorRate=groupDefault, EligibleForSpread=false).
+		missingRepo := &advSubsiteRepo{
+			subsites: map[int64]*Subsite{},
+		}
+		missingSubSvc := NewSubsiteService(missingRepo, nil, nil, nil, nil, nil)
+		resolver := newUserGroupRateResolver(nil, nil, time.Minute, nil, "test")
+		resolver.SetSubsiteService(missingSubSvc)
+
+		teamKey := &APIKey{
+			ID:     501,
+			UserID: userID,
+			TeamID: &teamID,
+			Team:   &APIKeyTeamContext{ID: teamID, Status: TeamStatusActive, SubsiteID: &subID},
+		}
+		group := &Group{ID: groupID, RateMultiplier: 1.4}
+		rate, res := resolver.ResolveForAPIKeyWithSubsiteMeta(ctx, teamKey, &User{ID: userID}, group, userID, groupID, 1.4)
+		require.InDelta(t, 1.4, rate, 1e-9)
+		require.True(t, res.Applied, "failed subsite team rate lookup must still freeze rate metadata")
+		require.InDelta(t, 1.4, res.EffectiveRate, 1e-9)
+		require.InDelta(t, 1.4, res.FloorRate, 1e-9)
+		require.False(t, res.EligibleForSpread, "failed subsite team rate lookup must disable spread eligibility")
+
+		// 2. Settlement-time call for team usage with HasFrozenRates=false MUST NEVER
+		// credit spread from live settlement-time subsite markup (2.5x).
+		liveRepo := &advSubsiteRepo{
+			subsites: map[int64]*Subsite{
+				subID: {ID: subID, OwnerUserID: 950, Status: SubsiteStatusActive, MaxMarkupRatio: 3.0, CommissionFreezeDays: 7},
+			},
+			distGroups: []SubsiteDistributableGroup{
+				{ID: groupID, RateMultiplier: 1.0, SubsiteDistributable: true},
+			},
+			groupConfigs: map[int64][]SubsiteGroupConfig{
+				subID: {{SubsiteID: subID, GroupID: groupID, Enabled: true, RateMultiplier: 2.5}},
+			},
+			userSubsite: map[int64]*int64{userID: &subID},
+		}
+		liveSubSvc := NewSubsiteService(liveRepo, nil, nil, nil, nil, nil)
+		liveSubSvc.SettleConsumptionSpread(ctx, SubsiteSpreadSettlementInput{
+			UserID:          userID,
+			IsTeamScope:     true,
+			TeamSubsiteID:   &subID,
+			GroupID:         &groupID,
+			SourceType:      SubsiteLedgerSourceUsage,
+			SourceRefID:     "team-unfrozen-live-markup",
+			BaseCostUSD:     1.0,
+			BilledAmountUSD: 1.0,
+			HasFrozenRates:  false,
+		})
+		require.Empty(t, liveRepo.creditCalls, "unfrozen team settlement must never accrue spread from settlement-time markup")
 	})
 }

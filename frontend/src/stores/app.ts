@@ -14,6 +14,7 @@ import {
 } from '@/api/admin/system'
 import { getPublicSettings as fetchPublicSettingsAPI } from '@/api/auth'
 import { DEFAULT_SITE_NAME } from '@/utils/branding'
+import { hasUnsafeControlOrBackslash, isForbiddenSvgUrl, sanitizeUrl } from '@/utils/url'
 
 export const useAppStore = defineStore('app', () => {
   // ==================== State ====================
@@ -78,8 +79,10 @@ export const useAppStore = defineStore('app', () => {
   const subsiteId = computed(() => cachedPublicSettings.value?.subsite_id ?? 0)
   const subsiteDomain = computed(() => cachedPublicSettings.value?.subsite_domain ?? '')
   const oauthBrokerOrigin = computed(() => cachedPublicSettings.value?.oauth_broker_origin ?? '')
+  const oauthCustomProviders = computed(() => cachedPublicSettings.value?.oauth_custom_providers ?? [])
   const subsiteFooterText = computed(() => cachedPublicSettings.value?.subsite_footer_text ?? '')
   const subsiteContactUrl = computed(() => cachedPublicSettings.value?.subsite_contact_url ?? '')
+  const teamsEnabled = computed(() => cachedPublicSettings.value?.teams_enabled !== false)
 
   const loadingCount = ref<number>(0)
 
@@ -351,7 +354,13 @@ export const useAppStore = defineStore('app', () => {
 
   function normalizeSiteLogo(value: string | undefined): string {
     const trimmed = value?.trim() || ''
-    return /^data:image\//i.test(trimmed) ? '/site-logo' : trimmed
+    if (!trimmed || hasUnsafeControlOrBackslash(trimmed) || isForbiddenSvgUrl(trimmed)) {
+      return ''
+    }
+    if (/^data:image\//i.test(trimmed)) {
+      return sanitizeUrl(trimmed, { allowDataUrl: true, forbidSvg: true }) ? '/site-logo' : ''
+    }
+    return sanitizeUrl(trimmed, { allowRelative: true, allowDataUrl: false, forbidSvg: true })
   }
 
   /**
@@ -455,6 +464,7 @@ export const useAppStore = defineStore('app', () => {
         risk_control_enabled: false,
         service_quota_enabled: false,
         affiliate_enabled: false,
+        teams_enabled: true,
         allow_user_view_error_requests: false,
         theme_primary: 'blue',
         theme_neutral: 'neutral',
@@ -660,8 +670,10 @@ export const useAppStore = defineStore('app', () => {
     subsiteId,
     subsiteDomain,
     oauthBrokerOrigin,
+    oauthCustomProviders,
     subsiteFooterText,
     subsiteContactUrl,
+    teamsEnabled,
 
     // Actions
     toggleSidebar,

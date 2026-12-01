@@ -10,6 +10,7 @@ import { authAPI, isTotp2FARequired, passkeyAPI, type LoginResponse } from '@/ap
 import { clearUserDialogDrafts, setDialogDraftUserIdResolver } from '@/composables/useDialogDraft'
 import { resetKeyRotationGate } from '@/composables/useKeyRotationGate'
 import { useEphemeralKeyStore } from '@/stores/ephemeralKeys'
+import { hasSubsiteHandoffTarget } from '@/utils/oauthCallback'
 import type {
   User,
   LoginRequest,
@@ -31,7 +32,7 @@ const AUTO_REFRESH_MAX_DELAY = 10 * 60 * 1000
 // Every localStorage key that carries auth / OAuth state. Sign-out sweeps all of
 // them (plus the auth_* / oauth_* prefixes) so a shared browser never inherits a
 // half-authenticated state from the previous session.
-const AUTH_STORAGE_KEY_PREFIXES = ['auth_', 'oauth_']
+const AUTH_STORAGE_KEY_PREFIXES = ['auth_', 'oauth_', 'subsite_']
 const AUTH_SESSION_STORAGE_KEYS = ['email_oauth_pending_provider', 'auth_expired', 'register_data']
 // /auth/me is the busiest API call in the app (about a quarter of API traffic),
 // and several views call refreshUser() on mount. One backend answer may be
@@ -144,6 +145,8 @@ export const useAuthStore = defineStore('auth', () => {
   const userRefreshFailed = ref(false)
   let lastRefreshAt = 0
   let inflightRefresh: Promise<User> | null = null
+  let inflightRefreshForced = false
+  let refreshGeneration = 0
   let tokenRefreshTimeoutId: ReturnType<typeof setTimeout> | null = null
 
   // Dialog drafts are keyed by user id so one account never reads another's half-typed
@@ -164,6 +167,10 @@ export const useAuthStore = defineStore('auth', () => {
   const isAdminObserver = computed(() => isAdmin.value && (
     user.value?.admin_access ? user.value.admin_access !== 'full' : user.value?.id !== 1
   ))
+
+  const isSubsiteUser = computed(() =>
+    Boolean(user.value?.is_subsite_user || (user.value?.subsite_id && user.value.subsite_id > 0))
+  )
 
   const ownsSubsite = computed(
     () => Boolean(user.value?.owns_subsite || (user.value?.owned_subsite_id && user.value.owned_subsite_id > 0))
@@ -397,20 +404,27 @@ export const useAuthStore = defineStore('auth', () => {
     tempToken: string,
     totpCode: string,
     email?: string,
-    password?: string
+    password?: string,
+    options?: { skipPersist?: boolean }
   ): Promise<LoginResponse> {
     try {
-      const response = await authAPI.login2FA({
+      const payload = {
         temp_token: tempToken,
         totp_code: totpCode,
         ...(email ? { email } : {}),
         ...(password ? { password } : {})
-      })
+      }
+      const response =
+        options !== undefined
+          ? await authAPI.login2FA(payload, options)
+          : await authAPI.login2FA(payload)
       // 双因子：TOTP 通过后若还要求 Passkey，服务端继续返回挑战、不签发令牌。
       if (isTotp2FARequired(response)) {
         return response
       }
-      setAuthFromResponse(response)
+      if (!options?.skipPersist && !hasSubsiteHandoffTarget(response)) {
+        setAuthFromResponse(response)
+      }
       return response
     } catch (error) {
       clearAuth({ preservePendingAuthSession: pendingAuthSession.value !== null })
@@ -425,16 +439,23 @@ export const useAuthStore = defineStore('auth', () => {
   async function login2FAPasskeyFinish(
     tempToken: string,
     passkeySessionToken: string,
-    credential: Record<string, unknown>
+    credential: Record<string, unknown>,
+    options?: { skipPersist?: boolean }
   ): Promise<User> {
     try {
-      const response = await authAPI.login2FAPasskeyFinish({
+      const payload = {
         temp_token: tempToken,
         session_token: passkeySessionToken,
         credential
-      })
-      setAuthFromResponse(response)
-      return user.value!
+      }
+      const response =
+        options !== undefined
+          ? await authAPI.login2FAPasskeyFinish(payload, options)
+          : await authAPI.login2FAPasskeyFinish(payload)
+      if (!options?.skipPersist && !hasSubsiteHandoffTarget(response)) {
+        setAuthFromResponse(response)
+      }
+      return user.value ?? response.user
     } catch (error) {
       clearAuth({ preservePendingAuthSession: pendingAuthSession.value !== null })
       throw error
@@ -461,6 +482,9 @@ export const useAuthStore = defineStore('auth', () => {
     // belonged to the previous session.
     lastRefreshAt = 0
     inflightRefresh = null
+    inflightRefreshForced = false
+    userRefreshing.value = false
+    refreshGeneration += 1
     if (getAppRuntimeContext()?.cookieSession) {
       cookieSession.value = true
       token.value = null
@@ -656,23 +680,31 @@ export const useAuthStore = defineStore('auth', () => {
    * @returns Promise resolving to the updated user
    * @throws Error if not authenticated or request fails
    */
-  async function refreshUser(options?: { force?: boolean }): Promise<User> {
+  async function refreshUser(options?: { force?: boolean; bypassInflight?: boolean }): Promise<User> {
     if (!token.value && !cookieSession.value) {
       throw new Error('Not authenticated')
     }
 
-    const force = options?.force === true
+    const bypassInflight = options?.bypassInflight === true
+    const force = options?.force === true || bypassInflight
     if (!force && lastRefreshAt > 0 && Date.now() - lastRefreshAt < AUTH_REFRESH_MIN_INTERVAL && user.value) {
       return user.value
     }
-    if (inflightRefresh) {
+    if (inflightRefresh && !bypassInflight && (!force || inflightRefreshForced)) {
       return inflightRefresh
     }
 
-    inflightRefresh = (async () => {
+    const gen = ++refreshGeneration
+    inflightRefreshForced = force
+    const request = (async () => {
       userRefreshing.value = true
       try {
-        const response = await authAPI.getCurrentUser()
+        const response = force
+          ? await authAPI.getCurrentUser({ fresh: true })
+          : await authAPI.getCurrentUser()
+        if (gen !== refreshGeneration || (!token.value && !cookieSession.value)) {
+          return user.value ?? response.data
+        }
         if (response.data.run_mode) {
           runMode.value = response.data.run_mode
         }
@@ -688,20 +720,26 @@ export const useAuthStore = defineStore('auth', () => {
 
         return userData
       } catch (error) {
-        // If refresh fails with 401, clear auth state
-        if ((error as { status?: number }).status === 401) {
-          clearAuth({ preservePendingAuthSession: pendingAuthSession.value !== null })
-        } else {
-          userRefreshFailed.value = true
+        if (gen === refreshGeneration) {
+          // If refresh fails with 401, clear auth state
+          if ((error as { status?: number }).status === 401) {
+            clearAuth({ preservePendingAuthSession: pendingAuthSession.value !== null })
+          } else {
+            userRefreshFailed.value = true
+          }
         }
         throw error
       } finally {
-        userRefreshing.value = false
-        inflightRefresh = null
+        if (gen === refreshGeneration) {
+          userRefreshing.value = false
+          inflightRefresh = null
+          inflightRefreshForced = false
+        }
       }
     })()
 
-    return inflightRefresh
+    inflightRefresh = request
+    return request
   }
 
   /**
@@ -711,6 +749,8 @@ export const useAuthStore = defineStore('auth', () => {
   function clearAuth(options?: { preservePendingAuthSession?: boolean }): void {
     lastRefreshAt = 0
     inflightRefresh = null
+    inflightRefreshForced = false
+    refreshGeneration += 1
     userRefreshing.value = false
     userRefreshFailed.value = false
     // A key-rotation block belongs to one account; never carry it to the next user.
@@ -751,6 +791,7 @@ export const useAuthStore = defineStore('auth', () => {
     isAuthenticated,
     isAdmin,
     isAdminObserver,
+    isSubsiteUser,
     ownsSubsite,
     isSimpleMode,
     hasPendingAuthSession,

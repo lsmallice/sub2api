@@ -4,6 +4,7 @@ package repository
 
 import (
 	"context"
+	"database/sql"
 	"regexp"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	sqlmock "github.com/DATA-DOG/go-sqlmock"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 )
@@ -63,14 +65,14 @@ func TestSubsiteRepo_ReverseCommission_OnlyDeductsUserFrozenAndAvoidsMoneyCreati
 		WithArgs(int64(1)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT frozen_commission::text, debt_balance::text FROM subsite_wallets WHERE subsite_id = $1 FOR UPDATE`)).
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT frozen_commission::text, available_commission::text, debt_balance::text FROM subsite_wallets WHERE subsite_id = $1 FOR UPDATE`)).
 		WithArgs(int64(1)).
-		WillReturnRows(sqlmock.NewRows([]string{"frozen_commission", "debt_balance"}).
-			AddRow("60.00000000", "0.00000000"))
+		WillReturnRows(sqlmock.NewRows([]string{"frozen_commission", "available_commission", "debt_balance"}).
+			AddRow("60.00000000", "0.00000000", "0.00000000"))
 
 	// Critical assertion: frozen becomes 50.00000000 (NOT 35.00000000!) and debt becomes 15.00000000 (strictly reversedFromThawed)
-	mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_wallets SET frozen_commission = $1, debt_balance = $2, updated_at = NOW() WHERE subsite_id = $3`)).
-		WithArgs("50.00000000", "15.00000000", int64(1)).
+	mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_wallets SET frozen_commission = $1, available_commission = $2, debt_balance = $3, updated_at = NOW() WHERE subsite_id = $4`)).
+		WithArgs("50.00000000", "0.00000000", "15.00000000", int64(1)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
@@ -161,8 +163,12 @@ func TestSubsiteRepo_RevokeUnusedRedeemCode_CommissionDecrementsTotalWithdrawn(t
 	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
 		WithArgs(int64(7)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec(regexp.QuoteMeta(`total_withdrawn = GREATEST(0, total_withdrawn - $1)`)).
-		WithArgs("10.00000000", int64(7)).
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT available_commission::text, total_withdrawn::text, debt_balance::text`)).
+		WithArgs(int64(7)).
+		WillReturnRows(sqlmock.NewRows([]string{"available_commission", "total_withdrawn", "debt_balance"}).
+			AddRow("20.00000000", "25.00000000", "0.00000000"))
+	mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_wallets`)).
+		WithArgs("30.00000000", "15.00000000", "0.00000000", int64(7)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_commission_ledger`)).
 		WithArgs(int64(7), service.SubsiteLedgerSourceRedeemCodeRevoke, "rev:9001", int64(50), "10.00000000", service.SubsiteLedgerStatusSettled, "revoke unused code #9001").
@@ -186,7 +192,7 @@ func TestSubsiteRepo_ListSubsitePaymentOrders_EnforcesUserSubsiteJoin(t *testing
 	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM payment_orders po JOIN users u ON u\.id = po\.user_id WHERE po\.subsite_id = \$1 AND u\.subsite_id = \$1`).
 		WithArgs(int64(9)).
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(0)))
-	mock.ExpectQuery(`FROM payment_orders po\s+JOIN users u ON u\.id = po\.user_id\s+WHERE po\.subsite_id = \$1 AND u\.subsite_id = \$1`).
+	mock.ExpectQuery(`FROM payment_orders po\s+JOIN users u ON u\.id = po\.user_id\s+WHERE po\.subsite_id = \$1 AND u\.subsite_id = \$1\s+ORDER BY po\.created_at DESC, po\.id DESC`).
 		WithArgs(int64(9), 20, 0).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "user_email", "out_trade_no", "order_type", "payment_type", "currency", "amount", "pay_amount", "status", "paid_at", "created_at"}))
 
@@ -262,13 +268,13 @@ func TestSubsiteRepo_P0_5_ReverseCommissionUpdatesThawedRowsPreventingDoubleDebt
 		WithArgs(int64(1), service.SubsiteLedgerSourceRefundReversal, "refund:ord-55:ev:1", int64(101), int64(55), "-15.00000000", "15.00000000", service.SubsiteLedgerStatusReversed, "partial refund").
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(600)))
 
-	// Frozen rows -> empty (must filter created_at >= $3)
-	mock.ExpectQuery(regexp.QuoteMeta(`WHERE subsite_id = $1 AND user_id = $2 AND status = 'frozen' AND spread_amount > reversed_amount AND created_at >= $3`)).
+	// Frozen rows -> empty (must filter created_at >= $3 and funding_scope = 'personal')
+	mock.ExpectQuery(regexp.QuoteMeta(`WHERE subsite_id = $1 AND user_id = $2 AND funding_scope = 'personal' AND status = 'frozen' AND spread_amount > reversed_amount AND created_at >= $3`)).
 		WithArgs(int64(1), int64(101), since).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "spread_amount", "reversed_amount"}))
 
-	// Thawed rows -> row #20 has $15 unreversed (must filter created_at >= $3)
-	mock.ExpectQuery(regexp.QuoteMeta(`WHERE subsite_id = $1 AND user_id = $2 AND status = 'thawed' AND spread_amount > reversed_amount AND created_at >= $3`)).
+	// Thawed rows -> row #20 has $15 unreversed (must filter created_at >= $3 and funding_scope = 'personal')
+	mock.ExpectQuery(regexp.QuoteMeta(`WHERE subsite_id = $1 AND user_id = $2 AND funding_scope = 'personal' AND status = 'thawed' AND spread_amount > reversed_amount AND created_at >= $3`)).
 		WithArgs(int64(1), int64(101), since).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "spread_amount", "reversed_amount"}).
 			AddRow(int64(20), "15.00000000", "0.00000000"))
@@ -280,11 +286,11 @@ func TestSubsiteRepo_P0_5_ReverseCommissionUpdatesThawedRowsPreventingDoubleDebt
 	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
 		WithArgs(int64(1)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT frozen_commission::text, debt_balance::text FROM subsite_wallets WHERE subsite_id = $1 FOR UPDATE`)).
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT frozen_commission::text, available_commission::text, debt_balance::text FROM subsite_wallets WHERE subsite_id = $1 FOR UPDATE`)).
 		WithArgs(int64(1)).
-		WillReturnRows(sqlmock.NewRows([]string{"frozen_commission", "debt_balance"}).AddRow("0.00000000", "0.00000000"))
-	mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_wallets SET frozen_commission = $1, debt_balance = $2, updated_at = NOW() WHERE subsite_id = $3`)).
-		WithArgs("0.00000000", "15.00000000", int64(1)).
+		WillReturnRows(sqlmock.NewRows([]string{"frozen_commission", "available_commission", "debt_balance"}).AddRow("0.00000000", "0.00000000", "0.00000000"))
+	mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_wallets SET frozen_commission = $1, available_commission = $2, debt_balance = $3, updated_at = NOW() WHERE subsite_id = $4`)).
+		WithArgs("0.00000000", "0.00000000", "15.00000000", int64(1)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
@@ -307,10 +313,10 @@ func TestSubsiteRepo_ReverseCommission_ConcurrentRefundCapsUnderLockAndSinceCuto
 	mock.ExpectQuery(regexp.QuoteMeta(`INSERT INTO subsite_commission_ledger`)).
 		WithArgs(int64(1), service.SubsiteLedgerSourceRefundReversal, "refund:ord-56:ev:1", int64(101), int64(56), "-25.00000000", "25.00000000", service.SubsiteLedgerStatusReversed, "concurrent").
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(601)))
-	mock.ExpectQuery(regexp.QuoteMeta(`WHERE subsite_id = $1 AND user_id = $2 AND status = 'frozen' AND spread_amount > reversed_amount AND created_at >= $3`)).
+	mock.ExpectQuery(regexp.QuoteMeta(`WHERE subsite_id = $1 AND user_id = $2 AND funding_scope = 'personal' AND status = 'frozen' AND spread_amount > reversed_amount AND created_at >= $3`)).
 		WithArgs(int64(1), int64(101), since).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "spread_amount", "reversed_amount"}))
-	mock.ExpectQuery(regexp.QuoteMeta(`WHERE subsite_id = $1 AND user_id = $2 AND status = 'thawed' AND spread_amount > reversed_amount AND created_at >= $3`)).
+	mock.ExpectQuery(regexp.QuoteMeta(`WHERE subsite_id = $1 AND user_id = $2 AND funding_scope = 'personal' AND status = 'thawed' AND spread_amount > reversed_amount AND created_at >= $3`)).
 		WithArgs(int64(1), int64(101), since).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "spread_amount", "reversed_amount"}))
 	mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_commission_ledger SET spread_amount = $1, reversed_amount = $2 WHERE id = $3`)).
@@ -328,10 +334,10 @@ func TestSubsiteRepo_ReverseCommission_ConcurrentRefundCapsUnderLockAndSinceCuto
 	mock.ExpectQuery(regexp.QuoteMeta(`INSERT INTO subsite_commission_ledger`)).
 		WithArgs(int64(1), service.SubsiteLedgerSourceRefundReversal, "refund:ord-57:ev:1", int64(101), int64(57), "-25.00000000", "25.00000000", service.SubsiteLedgerStatusReversed, "partial-remaining").
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(602)))
-	mock.ExpectQuery(regexp.QuoteMeta(`WHERE subsite_id = $1 AND user_id = $2 AND status = 'frozen' AND spread_amount > reversed_amount AND created_at >= $3`)).
+	mock.ExpectQuery(regexp.QuoteMeta(`WHERE subsite_id = $1 AND user_id = $2 AND funding_scope = 'personal' AND status = 'frozen' AND spread_amount > reversed_amount AND created_at >= $3`)).
 		WithArgs(int64(1), int64(101), since).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "spread_amount", "reversed_amount"}))
-	mock.ExpectQuery(regexp.QuoteMeta(`WHERE subsite_id = $1 AND user_id = $2 AND status = 'thawed' AND spread_amount > reversed_amount AND created_at >= $3`)).
+	mock.ExpectQuery(regexp.QuoteMeta(`WHERE subsite_id = $1 AND user_id = $2 AND funding_scope = 'personal' AND status = 'thawed' AND spread_amount > reversed_amount AND created_at >= $3`)).
 		WithArgs(int64(1), int64(101), since).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "spread_amount", "reversed_amount"}).
 			AddRow(int64(25), "15.00000000", "10.00000000"))
@@ -344,11 +350,11 @@ func TestSubsiteRepo_ReverseCommission_ConcurrentRefundCapsUnderLockAndSinceCuto
 	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
 		WithArgs(int64(1)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT frozen_commission::text, debt_balance::text FROM subsite_wallets WHERE subsite_id = $1 FOR UPDATE`)).
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT frozen_commission::text, available_commission::text, debt_balance::text FROM subsite_wallets WHERE subsite_id = $1 FOR UPDATE`)).
 		WithArgs(int64(1)).
-		WillReturnRows(sqlmock.NewRows([]string{"frozen_commission", "debt_balance"}).AddRow("0.00000000", "10.00000000"))
-	mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_wallets SET frozen_commission = $1, debt_balance = $2, updated_at = NOW() WHERE subsite_id = $3`)).
-		WithArgs("0.00000000", "15.00000000", int64(1)).
+		WillReturnRows(sqlmock.NewRows([]string{"frozen_commission", "available_commission", "debt_balance"}).AddRow("0.00000000", "0.00000000", "10.00000000"))
+	mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_wallets SET frozen_commission = $1, available_commission = $2, debt_balance = $3, updated_at = NOW() WHERE subsite_id = $4`)).
+		WithArgs("0.00000000", "0.00000000", "15.00000000", int64(1)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
@@ -499,5 +505,985 @@ func TestSubsiteRepo_P2_3_TransferFromOwnerToSubUserLocksUsersInAscendingIDOrder
 		RefID:              "xfer:1",
 	})
 	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestSubsiteRepo_M1_ReverseAndRevokeAutoOffsetAvailableAndDebt(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	repo := NewSubsiteRepository(db)
+	ctx := context.Background()
+
+	// Part A: Reverse $15 from thawed ledger when wallet has available_commission=$10, debt_balance=$2.
+	// Expect available_commission drops $10 -> $0 and remaining $5 adds to debt_balance ($2 -> $7).
+	mock.ExpectBegin()
+	mock.ExpectQuery(regexp.QuoteMeta(`INSERT INTO subsite_commission_ledger`)).
+		WithArgs(int64(1), service.SubsiteLedgerSourceRefundReversal, "refund:ord-m1", int64(101), int64(88), "-15.00000000", "15.00000000", service.SubsiteLedgerStatusReversed, "m1 reversal").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(701)))
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT id, spread_amount::text, reversed_amount::text`)).
+		WithArgs(int64(1), int64(101)).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "spread_amount", "reversed_amount"}))
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT id, spread_amount::text, reversed_amount::text`)).
+		WithArgs(int64(1), int64(101)).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "spread_amount", "reversed_amount"}).
+			AddRow(int64(31), "15.00000000", "0.00000000"))
+	mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_commission_ledger SET reversed_amount = $1 WHERE id = $2`)).
+		WithArgs("15.00000000", int64(31)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
+		WithArgs(int64(1)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT frozen_commission::text, available_commission::text, debt_balance::text FROM subsite_wallets WHERE subsite_id = $1 FOR UPDATE`)).
+		WithArgs(int64(1)).
+		WillReturnRows(sqlmock.NewRows([]string{"frozen_commission", "available_commission", "debt_balance"}).
+			AddRow("0.00000000", "10.00000000", "2.00000000"))
+	mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_wallets SET frozen_commission = $1, available_commission = $2, debt_balance = $3, updated_at = NOW() WHERE subsite_id = $4`)).
+		WithArgs("0.00000000", "0.00000000", "7.00000000", int64(1)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	reversed, err := repo.ReverseCommissionForUserOrderAtomic(ctx, 1, 101, 88, decimal.NewFromInt(15), time.Time{}, "refund:ord-m1", "m1 reversal")
+	require.NoError(t, err)
+	require.True(t, reversed.Equal(decimal.NewFromInt(15)))
+
+	// Part B: Revoke unused $10 redeem code back to commission when wallet has available=$0, total_withdrawn=$12, debt=$7.
+	// Expect debt drops $7 -> $0, remaining $3 credits available ($0 -> $3), total_withdrawn drops $12 -> $2.
+	mock.ExpectBegin()
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT value::text FROM redeem_codes`)).
+		WithArgs(int64(9002), int64(1)).
+		WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow("10.00000000"))
+	mock.ExpectExec(regexp.QuoteMeta(`DELETE FROM redeem_codes WHERE id = $1 AND subsite_id = $2 AND status = 'unused'`)).
+		WithArgs(int64(9002), int64(1)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
+		WithArgs(int64(1)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT available_commission::text, total_withdrawn::text, debt_balance::text`)).
+		WithArgs(int64(1)).
+		WillReturnRows(sqlmock.NewRows([]string{"available_commission", "total_withdrawn", "debt_balance"}).
+			AddRow("0.00000000", "12.00000000", "7.00000000"))
+	mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_wallets`)).
+		WithArgs("3.00000000", "2.00000000", "0.00000000", int64(1)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_commission_ledger`)).
+		WithArgs(int64(1), service.SubsiteLedgerSourceRedeemCodeRevoke, "rev:9002", int64(50), "10.00000000", service.SubsiteLedgerStatusSettled, "revoke unused code #9002").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	refunded, err := repo.RevokeUnusedSubsiteRedeemCodeAtomic(ctx, 1, 50, 9002, "commission", "rev:9002")
+	require.NoError(t, err)
+	require.True(t, refunded.Equal(decimal.NewFromInt(10)))
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestSubsiteRepo_B5_ReplyClosedTicketRejected(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	repo := NewSubsiteRepository(db)
+
+	mock.ExpectBegin()
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT t.user_id, t.status`)).
+		WithArgs(int64(55), int64(2), int64(20)).
+		WillReturnRows(sqlmock.NewRows([]string{"user_id", "status"}).AddRow(int64(201), "closed"))
+	mock.ExpectRollback()
+
+	msg, err := repo.ReplySubsiteTicket(context.Background(), 2, 20, 55, "reply on closed ticket")
+	require.Nil(t, msg)
+	require.ErrorIs(t, err, service.ErrSubsiteTicketClosed)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestSubsiteRepo_N3_SetSubsiteUserAllowedGroupsPreservesNonDistributableExclusiveGroups(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	repo := NewSubsiteRepository(db)
+
+	mock.ExpectBegin()
+	mock.ExpectExec(regexp.QuoteMeta(`UPDATE users SET restrict_public_groups = $1, updated_at = NOW()`)).
+		WithArgs(true, int64(101), int64(3)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(regexp.QuoteMeta(`AND g.subsite_distributable = FALSE`)).
+		WithArgs(int64(101)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(regexp.QuoteMeta(`FOR SHARE OF g`)).
+		WithArgs(int64(101), int64(10), int64(3)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	require.NoError(t, repo.SetSubsiteUserAllowedGroups(context.Background(), 3, 101, []int64{10, 10, 0}, true))
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestSubsiteRepo_ExclusiveGroupIsolationAndRevocation(t *testing.T) {
+	t.Run("GetUserAllowedGroupIDs returns sorted group IDs", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		repo, ok := NewSubsiteRepository(db).(*subsiteRepository)
+		require.True(t, ok)
+
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT group_id FROM user_allowed_groups WHERE user_id = $1 ORDER BY group_id ASC`)).
+			WithArgs(int64(42)).
+			WillReturnRows(sqlmock.NewRows([]string{"group_id"}).AddRow(int64(10)).AddRow(int64(25)))
+
+		got, err := repo.GetUserAllowedGroupIDs(context.Background(), 42)
+		require.NoError(t, err)
+		require.Equal(t, []int64{10, 25}, got)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("ListDistributableGroups and ListAllGroupsForSubsiteAdmin scan is_exclusive", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		repo := NewSubsiteRepository(db)
+
+		mock.ExpectQuery(regexp.QuoteMeta(`subsite_distributable, is_exclusive,`)).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"id", "name", "description", "platform", "status", "subscription_type",
+				"rate_multiplier", "subsite_distributable", "is_exclusive", "subsite_min_rate_multiplier",
+			}).AddRow(int64(99), "VIP", "desc", "anthropic", "active", "standard", 1.0, true, true, 1.2))
+
+		dist, err := repo.ListDistributableGroups(context.Background())
+		require.NoError(t, err)
+		require.Len(t, dist, 1)
+		require.True(t, dist[0].IsExclusive)
+		require.InDelta(t, 1.2, dist[0].FloorRateMultiplier, 1e-9)
+
+		mock.ExpectQuery(regexp.QuoteMeta(`owner_uag.user_id = s.owner_user_id`)).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"id", "name", "description", "platform", "status", "subscription_type",
+				"rate_multiplier", "subsite_distributable", "is_exclusive", "subsite_min_rate_multiplier", "active_subsites_count",
+			}).AddRow(int64(99), "VIP", "desc", "anthropic", "active", "standard", 1.0, true, true, nil, int64(1)))
+
+		all, err := repo.ListAllGroupsForSubsiteAdmin(context.Background())
+		require.NoError(t, err)
+		require.Len(t, all, 1)
+		require.True(t, all[0].IsExclusive)
+		require.Equal(t, int64(1), all[0].ActiveSubsitesCount)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("RevokeUnauthorizedExclusiveGroupsForSubsite disables configs and removes grants regardless of restrict_public_groups", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		repo, ok := NewSubsiteRepository(db).(*subsiteRepository)
+		require.True(t, ok)
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`AND g.subsite_distributable = TRUE`)).
+			WithArgs(sqlmock.AnyArg(), int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(88)))
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_group_configs`)).
+			WithArgs(int64(7), sqlmock.AnyArg()).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(regexp.QuoteMeta(`AND u.role <> 'admin'`)).
+			WithArgs(int64(7), sqlmock.AnyArg()).
+			WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(int64(501)).AddRow(int64(501)).AddRow(int64(502)))
+		mock.ExpectCommit()
+
+		revoked, err := repo.RevokeUnauthorizedExclusiveGroupsForSubsite(context.Background(), 7, []int64{88, 88, 0})
+		require.NoError(t, err)
+		require.Equal(t, []int64{501, 502}, revoked)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("RevokeUnauthorizedExclusiveGroupsForSubsite with nil groupIDs reconciles all unauthorized distributable exclusive groups", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		repo, ok := NewSubsiteRepository(db).(*subsiteRepository)
+		require.True(t, ok)
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`AND g.subsite_distributable = TRUE`)).
+			WithArgs(int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(99)))
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_group_configs`)).
+			WithArgs(int64(7), sqlmock.AnyArg()).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(regexp.QuoteMeta(`AND u.role <> 'admin'`)).
+			WithArgs(int64(7), sqlmock.AnyArg()).
+			WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(int64(503)))
+		mock.ExpectCommit()
+
+		revoked, err := repo.RevokeUnauthorizedExclusiveGroupsForSubsite(context.Background(), 7, nil)
+		require.NoError(t, err)
+		require.Equal(t, []int64{503}, revoked)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("RevokeUnauthorizedExclusiveGroupOnSubsites preserves non-distributable exclusive groups and cleans up distributable ones", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		repo, ok := NewSubsiteRepository(db).(*subsiteRepository)
+		require.True(t, ok)
+
+		// Non-distributable exclusive group -> early return without touching platform-assigned grants
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT is_exclusive, subsite_distributable FROM groups WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
+			WithArgs(int64(77)).
+			WillReturnRows(sqlmock.NewRows([]string{"is_exclusive", "subsite_distributable"}).AddRow(true, false))
+		mock.ExpectCommit()
+
+		revokedNonDist, err := repo.RevokeUnauthorizedExclusiveGroupOnSubsites(context.Background(), 77)
+		require.NoError(t, err)
+		require.Nil(t, revokedNonDist)
+
+		// Distributable exclusive group -> revokes configs and all non-admin subsite members regardless of restrict_public_groups
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT is_exclusive, subsite_distributable FROM groups WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
+			WithArgs(int64(88)).
+			WillReturnRows(sqlmock.NewRows([]string{"is_exclusive", "subsite_distributable"}).AddRow(true, true))
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_group_configs sgc`)).
+			WithArgs(int64(88)).
+			WillReturnResult(sqlmock.NewResult(0, 2))
+		mock.ExpectQuery(regexp.QuoteMeta(`AND u.role <> 'admin'`)).
+			WithArgs(int64(88)).
+			WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(int64(601)).AddRow(int64(602)))
+		mock.ExpectCommit()
+
+		revoked, err := repo.RevokeUnauthorizedExclusiveGroupOnSubsites(context.Background(), 88)
+		require.NoError(t, err)
+		require.Equal(t, []int64{601, 602}, revoked)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestSubsiteRepo_CumulativeRatioAtomicReversal(t *testing.T) {
+	// Two 25% refunds on a 100 order with 8 spread:
+	// First at cumulativeRatio=0.25 -> 2.00; second at cumulativeRatio=0.50 seeing live 6.00 unreversed + 2.00 prior -> 2.00 (total 4.00, not 4.67).
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	repo, ok := NewSubsiteRepository(db).(*subsiteRepository)
+	require.True(t, ok)
+
+	// Refund #2 runs after Refund #1 already reversed 2.00 out of 8.00 spread on order 99.
+	mock.ExpectBegin()
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT 1 FROM subsite_commission_ledger WHERE source_type = $1 AND source_ref_id = $2`)).
+		WithArgs(service.SubsiteLedgerSourceRefundReversal, "ref-cum-2").
+		WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT id, status, spread_amount::text, reversed_amount::text`)).
+		WithArgs(int64(7), int64(88)).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "status", "spread_amount", "reversed_amount"}).
+			AddRow(int64(501), service.SubsiteLedgerStatusFrozen, "8.00000000", "2.00000000"))
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT COALESCE(SUM(reversed_amount), 0)::text`)).
+		WithArgs(int64(7), int64(88), int64(99), service.SubsiteLedgerSourceRefundReversal).
+		WillReturnRows(sqlmock.NewRows([]string{"sum"}).AddRow("2.00000000"))
+	mock.ExpectQuery(regexp.QuoteMeta(`INSERT INTO subsite_commission_ledger`)).
+		WithArgs(int64(7), service.SubsiteLedgerSourceRefundReversal, "ref-cum-2", int64(88), int64(99), "-2.00000000", "2.00000000", service.SubsiteLedgerStatusReversed, "order #99").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(602)))
+	mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_commission_ledger SET reversed_amount = $1, status = $2 WHERE id = $3`)).
+		WithArgs("4.00000000", service.SubsiteLedgerStatusFrozen, int64(501)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
+		WithArgs(int64(7)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT frozen_commission::text, available_commission::text, debt_balance::text FROM subsite_wallets WHERE subsite_id = $1 FOR UPDATE`)).
+		WithArgs(int64(7)).
+		WillReturnRows(sqlmock.NewRows([]string{"frozen", "avail", "debt"}).AddRow("6.00000000", "0.00000000", "0.00000000"))
+	mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_wallets SET frozen_commission = $1, available_commission = $2, debt_balance = $3, updated_at = NOW() WHERE subsite_id = $4`)).
+		WithArgs("4.00000000", "0.00000000", "0.00000000", int64(7)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	reversed, err := repo.ReverseCommissionForUserOrderByCumulativeRatioAtomic(
+		context.Background(), 7, 88, 99, decimal.RequireFromString("0.5"), decimal.NewFromInt(25), time.Time{}, "ref-cum-2", "order #99",
+	)
+	require.NoError(t, err)
+	require.True(t, reversed.Equal(decimal.NewFromInt(2)), "cumulative 50% after prior 2.00 must reverse 2.00, not 2.67")
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestSubsiteRepo_DebtOffsetOnReversalAndCodeRevocation(t *testing.T) {
+	t.Run("reverse commission clears existing debt against remaining available", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		repo := NewSubsiteRepository(db)
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`INSERT INTO subsite_commission_ledger`)).
+			WithArgs(int64(7), service.SubsiteLedgerSourceRefundReversal, "rev-debt-1", int64(88), int64(99), "-1.00000000", "1.00000000", service.SubsiteLedgerStatusReversed, "test").
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(500)))
+		// Frozen rows: none
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id, spread_amount::text, reversed_amount::text`)).
+			WithArgs(int64(7), int64(88)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "spread_amount", "reversed_amount"}))
+		// Thawed rows: 1.00000000
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id, spread_amount::text, reversed_amount::text`)).
+			WithArgs(int64(7), int64(88)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "spread_amount", "reversed_amount"}).AddRow(int64(501), "1.00000000", "0.00000000"))
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_commission_ledger SET reversed_amount = $1 WHERE id = $2`)).
+			WithArgs("1.00000000", int64(501)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
+			WithArgs(int64(7)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT frozen_commission::text, available_commission::text, debt_balance::text FROM subsite_wallets WHERE subsite_id = $1 FOR UPDATE`)).
+			WithArgs(int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"frozen", "avail", "debt"}).AddRow("0.00000000", "10.00000000", "2.00000000"))
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_wallets SET frozen_commission = $1, available_commission = $2, debt_balance = $3, updated_at = NOW() WHERE subsite_id = $4`)).
+			WithArgs("0.00000000", "7.00000000", "0.00000000", int64(7)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
+
+		reversed, err := repo.ReverseCommissionForUserOrderAtomic(context.Background(), 7, 88, 99, decimal.NewFromInt(1), time.Time{}, "rev-debt-1", "test")
+		require.NoError(t, err)
+		require.True(t, reversed.Equal(decimal.NewFromInt(1)))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("revoke unused code clears remaining debt against available", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		repo := NewSubsiteRepository(db)
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT value::text FROM redeem_codes`)).
+			WithArgs(int64(66), int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow("2.00000000"))
+		mock.ExpectExec(regexp.QuoteMeta(`DELETE FROM redeem_codes WHERE id = $1 AND subsite_id = $2 AND status = 'unused'`)).
+			WithArgs(int64(66), int64(7)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
+			WithArgs(int64(7)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT available_commission::text, total_withdrawn::text, debt_balance::text`)).
+			WithArgs(int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"avail", "withdrawn", "debt"}).AddRow("10.00000000", "5.00000000", "7.00000000"))
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_wallets`)).
+			WithArgs("5.00000000", "3.00000000", "0.00000000", int64(7)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_commission_ledger`)).
+			WillReturnResult(sqlmock.NewResult(1, 1))
+		mock.ExpectCommit()
+
+		refunded, err := repo.RevokeUnusedSubsiteRedeemCodeAtomic(context.Background(), 7, 100, 66, "commission", "revoke-66")
+		require.NoError(t, err)
+		require.True(t, refunded.Equal(decimal.NewFromInt(2)))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestSubsiteRepo_DeleteOwnerDomainAtomicAndDistributionRevoke(t *testing.T) {
+	t.Run("DeleteOwnerDomainAtomic blocks concurrently disabled domain", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		repo, ok := NewSubsiteRepository(db).(*subsiteRepository)
+		require.True(t, ok)
+
+		mock.ExpectExec(regexp.QuoteMeta(`DELETE FROM subsite_domains`)).
+			WithArgs(int64(12), int64(3), service.SubsiteDomainStatusDisabled, service.SubsiteDomainStatusRevoked).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT status FROM subsite_domains WHERE id = $1 AND subsite_id = $2`)).
+			WithArgs(int64(12), int64(3)).
+			WillReturnRows(sqlmock.NewRows([]string{"status"}).AddRow(service.SubsiteDomainStatusDisabled))
+
+		err = repo.DeleteOwnerDomainAtomic(context.Background(), 3, 12)
+		require.ErrorIs(t, err, service.ErrSubsiteDomainDisabledCannotDelete)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("UpdateGroupSubsiteDistributionWithRevoke disables subscription group and revokes owner grants", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		repo, ok := NewSubsiteRepository(db).(*subsiteRepository)
+		require.True(t, ok)
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT subsite_distributable, COALESCE(subscription_type, '')`)).
+			WithArgs(int64(51)).
+			WillReturnRows(sqlmock.NewRows([]string{"subsite_distributable", "subscription_type"}).AddRow(true, service.SubscriptionTypeSubscription))
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE groups`)).
+			WithArgs(false, (*float64)(nil), int64(51)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(regexp.QuoteMeta(`DELETE FROM user_allowed_groups uag`)).
+			WithArgs(int64(51)).
+			WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(int64(701)).AddRow(int64(702)))
+		mock.ExpectCommit()
+
+		revoked, err := repo.UpdateGroupSubsiteDistributionWithRevoke(context.Background(), 51, false, nil)
+		require.NoError(t, err)
+		require.Equal(t, []int64{701, 702}, revoked)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestSubsiteRepo_UpdateSubsiteAdminConfig_UpdatesSiteName(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	repo := NewSubsiteRepository(db)
+
+	now := time.Now().UTC()
+	newName := "Updated Subsite"
+	mode := service.SubsiteRebateModeHybrid
+	autoApprove := true
+
+	mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsites SET updated_at = NOW(), site_name = $1, rebate_mode = $2, auto_approve_domains = $3 WHERE id = $4`)).
+		WithArgs(newName, mode, autoApprove, int64(9)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(regexp.QuoteMeta(`FROM subsites s`)).
+		WithArgs(int64(9)).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"id", "owner_user_id", "email", "username", "status",
+			"site_name", "site_subtitle", "logo_url", "contact_url", "footer_text",
+			"show_main_announcements", "auto_approve_domains",
+			"rebate_mode", "max_markup_ratio", "commission_freeze_days",
+			"daily_transfer_limit", "admin_note",
+			"approved_at", "approved_by", "suspended_at", "closed_at",
+			"created_at", "updated_at",
+		}).AddRow(
+			int64(9), int64(42), "owner@example.test", "owner42", service.SubsiteStatusActive,
+			newName, "", "", "", "",
+			true, autoApprove,
+			mode, 3.0, 7,
+			1000.0, "",
+			nil, nil, nil, nil,
+			now, now,
+		))
+
+	updated, err := repo.UpdateSubsiteAdminConfig(context.Background(), 9, service.SubsiteAdminConfigUpdateInput{
+		SiteName:           &newName,
+		RebateMode:         &mode,
+		AutoApproveDomains: &autoApprove,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, updated)
+	require.Equal(t, newName, updated.SiteName)
+	require.Equal(t, mode, updated.RebateMode)
+	require.True(t, updated.AutoApproveDomains)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestSubsiteRepo_SelfApply_DualThresholdDebitAndRefundIdempotency(t *testing.T) {
+	now := time.Now().UTC()
+	appCols := []string{
+		"id", "user_id", "email", "username", "site_name", "apply_reason", "status", "qualification_type",
+		"threshold_snapshot", "total_recharged_snapshot", "fee_amount", "fee_paid_at", "fee_ref_id",
+		"fee_refunded_at", "refund_ref_id", "subsite_id", "reviewed_by", "reviewed_at", "review_note",
+		"created_at", "updated_at",
+	}
+
+	t.Run("cumulative_recharge >= threshold waives fee without debiting balance", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		repo := NewSubsiteRepository(db)
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id, status, subsite_id, balance::text, frozen_balance::text, total_recharged::text`)).
+			WithArgs(int64(10)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "status", "subsite_id", "balance", "frozen_balance", "total_recharged"}).
+				AddRow(int64(10), service.StatusActive, nil, "5.00000000", "0.00000000", "1000.00000000"))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM subsites WHERE owner_user_id = $1 FOR UPDATE`)).
+			WithArgs(int64(10)).
+			WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM subsite_applications WHERE user_id = $1 AND status = 'pending' FOR UPDATE`)).
+			WithArgs(int64(10)).
+			WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(regexp.QuoteMeta(`INSERT INTO subsite_applications`)).
+			WithArgs(int64(10), "VIP站", "高并发接入", service.SubsiteApplicationStatusPending, service.SubsiteQualificationCumulativeRecharge,
+				"1000.00000000", "1000.00000000", "0.00000000", nil, nil).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(71)))
+		mock.ExpectQuery(regexp.QuoteMeta(`FROM subsite_applications a`)).
+			WithArgs(int64(71)).
+			WillReturnRows(sqlmock.NewRows(appCols).AddRow(
+				int64(71), int64(10), "vip@example.test", "vip", "VIP站", "高并发接入",
+				service.SubsiteApplicationStatusPending, service.SubsiteQualificationCumulativeRecharge,
+				1000.0, 1000.0, 0.0, nil, "", nil, "", nil, nil, nil, "", now, now,
+			))
+		mock.ExpectCommit()
+
+		app, err := repo.CreateSubsiteApplicationAtomic(context.Background(), service.SubmitSubsiteApplicationAtomicInput{
+			UserID:            10,
+			SiteName:          "VIP站",
+			ApplyReason:       "高并发接入",
+			MinTotalRecharged: decimal.NewFromInt(1000),
+			BalanceFee:        decimal.NewFromInt(188),
+			FeeRefID:          "subsite-app-fee:10:abc",
+		})
+		require.NoError(t, err)
+		require.Equal(t, service.SubsiteQualificationCumulativeRecharge, app.QualificationType)
+		require.Equal(t, 0.0, app.FeeAmount)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("total_recharged < threshold atomically debits spendable balance", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		repo := NewSubsiteRepository(db)
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id, status, subsite_id, balance::text, frozen_balance::text, total_recharged::text`)).
+			WithArgs(int64(11)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "status", "subsite_id", "balance", "frozen_balance", "total_recharged"}).
+				AddRow(int64(11), service.StatusActive, nil, "300.00000000", "50.00000000", "250.00000000"))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM subsites WHERE owner_user_id = $1 FOR UPDATE`)).
+			WithArgs(int64(11)).
+			WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM subsite_applications WHERE user_id = $1 AND status = 'pending' FOR UPDATE`)).
+			WithArgs(int64(11)).
+			WillReturnError(sql.ErrNoRows)
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE users SET balance = balance - $1, updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL`)).
+			WithArgs("188.00000000", int64(11)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(regexp.QuoteMeta(`INSERT INTO subsite_applications`)).
+			WithArgs(int64(11), "Fee站", "推广分站", service.SubsiteApplicationStatusPending, service.SubsiteQualificationBalanceFee,
+				"1000.00000000", "250.00000000", "188.00000000", sqlmock.AnyArg(), "subsite-app-fee:11:xyz").
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(72)))
+		mock.ExpectQuery(regexp.QuoteMeta(`FROM subsite_applications a`)).
+			WithArgs(int64(72)).
+			WillReturnRows(sqlmock.NewRows(appCols).AddRow(
+				int64(72), int64(11), "fee@example.test", "fee", "Fee站", "推广分站",
+				service.SubsiteApplicationStatusPending, service.SubsiteQualificationBalanceFee,
+				1000.0, 250.0, 188.0, &now, "subsite-app-fee:11:xyz", nil, "", nil, nil, nil, "", now, now,
+			))
+		mock.ExpectCommit()
+
+		app, err := repo.CreateSubsiteApplicationAtomic(context.Background(), service.SubmitSubsiteApplicationAtomicInput{
+			UserID:            11,
+			SiteName:          "Fee站",
+			ApplyReason:       "推广分站",
+			MinTotalRecharged: decimal.NewFromInt(1000),
+			BalanceFee:        decimal.NewFromInt(188),
+			FeeRefID:          "subsite-app-fee:11:xyz",
+		})
+		require.NoError(t, err)
+		require.Equal(t, service.SubsiteQualificationBalanceFee, app.QualificationType)
+		require.InDelta(t, 188.0, app.FeeAmount, 1e-9)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("insufficient spendable balance fails closed without overdraft", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		repo := NewSubsiteRepository(db)
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id, status, subsite_id, balance::text, frozen_balance::text, total_recharged::text`)).
+			WithArgs(int64(12)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "status", "subsite_id", "balance", "frozen_balance", "total_recharged"}).
+				AddRow(int64(12), service.StatusActive, nil, "200.00000000", "50.00000000", "0.00000000"))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM subsites WHERE owner_user_id = $1 FOR UPDATE`)).
+			WithArgs(int64(12)).
+			WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM subsite_applications WHERE user_id = $1 AND status = 'pending' FOR UPDATE`)).
+			WithArgs(int64(12)).
+			WillReturnError(sql.ErrNoRows)
+		mock.ExpectRollback()
+
+		_, err = repo.CreateSubsiteApplicationAtomic(context.Background(), service.SubmitSubsiteApplicationAtomicInput{
+			UserID:            12,
+			SiteName:          "Poor",
+			ApplyReason:       "Need",
+			MinTotalRecharged: decimal.NewFromInt(1000),
+			BalanceFee:        decimal.NewFromInt(188),
+			FeeRefID:          "subsite-app-fee:12:xyz",
+		})
+		require.ErrorIs(t, err, service.ErrSubsiteInsufficientBalance)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("max fee exceeded rejects with ErrSubsiteApplyTermsChanged before debiting", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		repo := NewSubsiteRepository(db)
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id, status, subsite_id, balance::text, frozen_balance::text, total_recharged::text`)).
+			WithArgs(int64(14)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "status", "subsite_id", "balance", "frozen_balance", "total_recharged"}).
+				AddRow(int64(14), service.StatusActive, nil, "500.00000000", "0.00000000", "900.00000000"))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM subsites WHERE owner_user_id = $1 FOR UPDATE`)).
+			WithArgs(int64(14)).
+			WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM subsite_applications WHERE user_id = $1 AND status = 'pending' FOR UPDATE`)).
+			WithArgs(int64(14)).
+			WillReturnError(sql.ErrNoRows)
+		mock.ExpectRollback()
+
+		zeroMax := decimal.Zero
+		_, err = repo.CreateSubsiteApplicationAtomic(context.Background(), service.SubmitSubsiteApplicationAtomicInput{
+			UserID:            14,
+			SiteName:          "FeeRaised",
+			ApplyReason:       "Expected free",
+			MinTotalRecharged: decimal.NewFromInt(1000),
+			BalanceFee:        decimal.NewFromInt(188),
+			MaxFeeAmount:      &zeroMax,
+			FeeRefID:          "subsite-app-fee:14:xyz",
+		})
+		require.ErrorIs(t, err, service.ErrSubsiteApplyTermsChanged)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("unique index conflict maps to ErrSubsiteApplicationPending and rolls back fee debit", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		repo := NewSubsiteRepository(db)
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id, status, subsite_id, balance::text, frozen_balance::text, total_recharged::text`)).
+			WithArgs(int64(13)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "status", "subsite_id", "balance", "frozen_balance", "total_recharged"}).
+				AddRow(int64(13), service.StatusActive, nil, "500.00000000", "0.00000000", "100.00000000"))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM subsites WHERE owner_user_id = $1 FOR UPDATE`)).
+			WithArgs(int64(13)).
+			WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM subsite_applications WHERE user_id = $1 AND status = 'pending' FOR UPDATE`)).
+			WithArgs(int64(13)).
+			WillReturnError(sql.ErrNoRows)
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE users SET balance = balance - $1, updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL`)).
+			WithArgs("188.00000000", int64(13)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(regexp.QuoteMeta(`INSERT INTO subsite_applications`)).
+			WillReturnError(&pq.Error{Code: "23505"})
+		mock.ExpectRollback()
+
+		_, err = repo.CreateSubsiteApplicationAtomic(context.Background(), service.SubmitSubsiteApplicationAtomicInput{
+			UserID:            13,
+			SiteName:          "Dup",
+			ApplyReason:       "Dup",
+			MinTotalRecharged: decimal.NewFromInt(1000),
+			BalanceFee:        decimal.NewFromInt(188),
+			FeeRefID:          "subsite-app-fee:13:dup",
+		})
+		require.ErrorIs(t, err, service.ErrSubsiteApplicationPending)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("RejectOrCloseApplicationAtomic aligns users->subsite_applications lock order, refunds fee once, and rejects repeat", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		mock.MatchExpectationsInOrder(true)
+		repo := NewSubsiteRepository(db)
+
+		mock.ExpectBegin()
+		// 1. Unlocked user_id lookup (must NOT contain FOR UPDATE).
+		mock.ExpectQuery(`^SELECT user_id FROM subsite_applications WHERE id = \$1$`).
+			WithArgs(int64(72)).
+			WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(int64(11)))
+		// 2. Lock users BEFORE locking subsite_applications FOR UPDATE.
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
+			WithArgs(int64(11)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(11)))
+		// 3. Lock subsite_applications FOR UPDATE.
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT user_id, status, fee_amount::text, fee_refunded_at FROM subsite_applications WHERE id = $1 FOR UPDATE`)).
+			WithArgs(int64(72)).
+			WillReturnRows(sqlmock.NewRows([]string{"user_id", "status", "fee_amount", "fee_refunded_at"}).
+				AddRow(int64(11), service.SubsiteApplicationStatusPending, "188.00000000", nil))
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_applications`)).
+			WithArgs(int64(72), service.SubsiteApplicationStatusRejected, "subsite-app-refund:72", int64(1), "资料不符合").
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE users`)).
+			WithArgs("188.00000000", int64(11)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(regexp.QuoteMeta(`FROM subsite_applications a`)).
+			WithArgs(int64(72)).
+			WillReturnRows(sqlmock.NewRows(appCols).AddRow(
+				int64(72), int64(11), "fee@example.test", "fee", "Fee站", "推广分站",
+				service.SubsiteApplicationStatusRejected, service.SubsiteQualificationBalanceFee,
+				1000.0, 250.0, 188.0, &now, "subsite-app-fee:11:xyz", &now, "subsite-app-refund:72",
+				nil, int64(1), &now, "资料不符合", now, now,
+			))
+		mock.ExpectCommit()
+
+		app, refunded, err := repo.RejectOrCloseApplicationAtomic(context.Background(), 72, 1, service.SubsiteApplicationStatusRejected, "资料不符合", "subsite-app-refund:72")
+		require.NoError(t, err)
+		require.True(t, refunded.Equal(decimal.NewFromInt(188)))
+		require.Equal(t, service.SubsiteApplicationStatusRejected, app.Status)
+		require.NotNil(t, app.FeeRefundedAt)
+
+		// Second attempt sees status != pending and returns ErrSubsiteApplicationNotPending without mutating users.
+		mock.ExpectBegin()
+		mock.ExpectQuery(`^SELECT user_id FROM subsite_applications WHERE id = \$1$`).
+			WithArgs(int64(72)).
+			WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(int64(11)))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
+			WithArgs(int64(11)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(11)))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT user_id, status, fee_amount::text, fee_refunded_at FROM subsite_applications WHERE id = $1 FOR UPDATE`)).
+			WithArgs(int64(72)).
+			WillReturnRows(sqlmock.NewRows([]string{"user_id", "status", "fee_amount", "fee_refunded_at"}).
+				AddRow(int64(11), service.SubsiteApplicationStatusRejected, "188.00000000", &now))
+		mock.ExpectRollback()
+
+		_, refunded2, err := repo.RejectOrCloseApplicationAtomic(context.Background(), 72, 1, service.SubsiteApplicationStatusClosed, "重复关闭", "subsite-app-refund:72")
+		require.ErrorIs(t, err, service.ErrSubsiteApplicationNotPending)
+		require.True(t, refunded2.IsZero())
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("ApproveApplicationAtomic aligns users->subsite_applications->subsites lock order and rejects disabled user", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		mock.MatchExpectationsInOrder(true)
+		repo := NewSubsiteRepository(db)
+
+		// 1. Disabled user locks subsite teams->team_members before users (matching DepositToTeamAtomic)
+		// and is rejected with ErrUserNotActive before locking subsite_applications/subsites.
+		mock.ExpectBegin()
+		mock.ExpectQuery(`^SELECT user_id FROM subsite_applications WHERE id = \$1$`).
+			WithArgs(int64(73)).
+			WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(int64(15)))
+		mock.ExpectQuery(`(?s)SELECT t\.id\s+FROM teams t.*ORDER BY t\.id ASC\s+FOR UPDATE`).
+			WithArgs(int64(15)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}))
+		mock.ExpectQuery(`(?s)SELECT tm\.id\s+FROM team_members tm.*FOR UPDATE`).
+			WithArgs(int64(15)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id, status FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
+			WithArgs(int64(15)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "status"}).AddRow(int64(15), service.StatusDisabled))
+		mock.ExpectRollback()
+
+		_, _, err = repo.ApproveApplicationAtomic(context.Background(), 73, 1, "disabled check", nil)
+		require.ErrorIs(t, err, service.ErrUserNotActive)
+		require.NoError(t, mock.ExpectationsWereMet())
+
+		// 2. Active user follows strict lock order: unlocked lookup -> teams FOR UPDATE -> team_members FOR UPDATE -> users FOR UPDATE -> subsite_applications FOR UPDATE -> subsites FOR UPDATE.
+		mock.ExpectBegin()
+		mock.ExpectQuery(`^SELECT user_id FROM subsite_applications WHERE id = \$1$`).
+			WithArgs(int64(74)).
+			WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(int64(16)))
+		mock.ExpectQuery(`(?s)SELECT t\.id\s+FROM teams t.*ORDER BY t\.id ASC\s+FOR UPDATE`).
+			WithArgs(int64(16)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}))
+		mock.ExpectQuery(`(?s)SELECT tm\.id\s+FROM team_members tm.*FOR UPDATE`).
+			WithArgs(int64(16)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id, status FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
+			WithArgs(int64(16)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "status"}).AddRow(int64(16), service.StatusActive))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT user_id, site_name, status FROM subsite_applications WHERE id = $1 FOR UPDATE`)).
+			WithArgs(int64(74)).
+			WillReturnRows(sqlmock.NewRows([]string{"user_id", "site_name", "status"}).
+				AddRow(int64(16), "Active Partner", service.SubsiteApplicationStatusPending))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM subsites WHERE owner_user_id = $1 FOR UPDATE`)).
+			WithArgs(int64(16)).
+			WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(regexp.QuoteMeta(`INSERT INTO subsites`)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "created_at", "updated_at"}).AddRow(int64(201), now, now))
+		mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
+			WithArgs(int64(201)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM teams WHERE owner_user_id = $1 AND subsite_id IS NOT NULL AND deleted_at IS NULL LIMIT 1 FOR UPDATE`)).
+			WithArgs(int64(16)).
+			WillReturnError(sql.ErrNoRows)
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE team_members tm`)).
+			WithArgs(int64(16)).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE api_keys k`)).
+			WithArgs(int64(16)).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE users SET subsite_id = NULL, updated_at = NOW() WHERE id = $1 AND subsite_id IS NOT NULL`)).
+			WithArgs(int64(16)).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_applications`)).
+			WithArgs(int64(74), service.SubsiteApplicationStatusApproved, int64(201), int64(1), "welcome").
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(regexp.QuoteMeta(`FROM subsite_applications a`)).
+			WithArgs(int64(74)).
+			WillReturnRows(sqlmock.NewRows(appCols).AddRow(
+				int64(74), int64(16), "active@example.test", "active16", "Active Partner", "Growth plan",
+				service.SubsiteApplicationStatusApproved, service.SubsiteQualificationCumulativeRecharge,
+				1000.0, 1500.0, 0.0, nil, "", nil, "", int64(201), int64(1), &now, "welcome", now, now,
+			))
+		mock.ExpectCommit()
+
+		approvedApp, createdSub, err := repo.ApproveApplicationAtomic(context.Background(), 74, 1, "welcome", nil)
+		require.NoError(t, err)
+		require.Equal(t, service.SubsiteApplicationStatusApproved, approvedApp.Status)
+		require.Equal(t, int64(201), createdSub.ID)
+		require.Equal(t, service.SubsiteStatusActive, createdSub.Status)
+		require.True(t, createdSub.AutoApproveDomains)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("CreateSubsite rejects user with pending application", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		repo := NewSubsiteRepository(db)
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(`(?s)SELECT t\.id\s+FROM teams t.*ORDER BY t\.id ASC\s+FOR UPDATE`).
+			WithArgs(int64(11)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}))
+		mock.ExpectQuery(`(?s)SELECT tm\.id\s+FROM team_members tm.*FOR UPDATE`).
+			WithArgs(int64(11)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
+			WithArgs(int64(11)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(11)))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM subsite_applications WHERE user_id = $1 AND status = 'pending' FOR UPDATE`)).
+			WithArgs(int64(11)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(72)))
+		mock.ExpectRollback()
+
+		err = repo.CreateSubsite(context.Background(), &service.Subsite{OwnerUserID: 11, SiteName: "Direct"})
+		require.ErrorIs(t, err, service.ErrSubsiteApplicationPending)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("ListDistributableGroups and ListAllGroupsForSubsiteAdmin preserve discounted wholesale floor rates", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		repo := NewSubsiteRepository(db)
+
+		mock.ExpectQuery(`FROM groups`).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"id", "name", "description", "platform", "status", "subscription_type",
+				"rate_multiplier", "subsite_distributable", "is_exclusive", "subsite_min_rate_multiplier",
+			}).AddRow(int64(10), "Discount Pool", "", "anthropic", "active", "standard", 0.30, true, false, 0.24).
+				AddRow(int64(11), "Low Rate Pool", "", "openai", "active", "standard", 0.02, true, false, 0.016))
+
+		distGroups, err := repo.ListDistributableGroups(context.Background())
+		require.NoError(t, err)
+		require.Len(t, distGroups, 2)
+		require.InDelta(t, 0.24, distGroups[0].FloorRateMultiplier, 1e-9)
+		require.InDelta(t, 0.016, distGroups[1].FloorRateMultiplier, 1e-9)
+
+		mock.ExpectQuery(`FROM groups g`).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"id", "name", "description", "platform", "status", "subscription_type",
+				"rate_multiplier", "subsite_distributable", "is_exclusive", "subsite_min_rate_multiplier", "active_subsites_count",
+			}).AddRow(int64(10), "Discount Pool", "", "anthropic", "active", "standard", 0.30, true, false, 0.24, int64(2)))
+
+		adminGroups, err := repo.ListAllGroupsForSubsiteAdmin(context.Background())
+		require.NoError(t, err)
+		require.Len(t, adminGroups, 1)
+		require.InDelta(t, 0.24, adminGroups[0].FloorRateMultiplier, 1e-9)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("ActivateDomainIfNotDisabled rejects disabled/revoked and distinguishes missing rows", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		repo, ok := NewSubsiteRepository(db).(*subsiteRepository)
+		require.True(t, ok)
+
+		checkedAt := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+
+		// 1. Active/dns_verified domain activates atomically
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_domains`)).
+			WithArgs(service.SubsiteCertStatusPendingCert, "", checkedAt, int64(301)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		require.NoError(t, repo.ActivateDomainIfNotDisabled(context.Background(), 301, service.SubsiteCertStatusPendingCert, "", checkedAt))
+
+		// 2. Concurrently disabled domain returns ErrSubsiteDomainNotVerified without reactivating
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_domains`)).
+			WithArgs(service.SubsiteCertStatusPendingCert, "", checkedAt, int64(302)).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT status FROM subsite_domains WHERE id = $1`)).
+			WithArgs(int64(302)).
+			WillReturnRows(sqlmock.NewRows([]string{"status"}).AddRow(service.SubsiteDomainStatusDisabled))
+		err = repo.ActivateDomainIfNotDisabled(context.Background(), 302, service.SubsiteCertStatusPendingCert, "", checkedAt)
+		require.ErrorIs(t, err, service.ErrSubsiteDomainNotVerified)
+
+		// 3. Missing domain row returns ErrSubsiteDomainNotFound
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_domains`)).
+			WithArgs(service.SubsiteCertStatusPendingCert, "", checkedAt, int64(303)).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT status FROM subsite_domains WHERE id = $1`)).
+			WithArgs(int64(303)).
+			WillReturnError(sql.ErrNoRows)
+		err = repo.ActivateDomainIfNotDisabled(context.Background(), 303, service.SubsiteCertStatusPendingCert, "", checkedAt)
+		require.ErrorIs(t, err, service.ErrSubsiteDomainNotFound)
+
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+// M13: CreditFrozenCommissionAtomic persists funding_scope ('team' vs 'personal'),
+// and personal refund spread queries (SumUserEarnedSpreadSince & cumulative-ratio
+// reversal) strictly filter funding_scope = 'personal'.
+func TestSubsiteRepo_FundingScopeIsolatesTeamCreditsFromPersonalRefunds(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	repo, ok := NewSubsiteRepository(db).(*subsiteRepository)
+	require.True(t, ok)
+	ctx := context.Background()
+
+	// 1. Team-funded commission writes funding_scope = 'team'.
+	uid := int64(50)
+	gid := int64(10)
+	mock.ExpectBegin()
+	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
+		WithArgs(int64(7)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(regexp.QuoteMeta(`INSERT INTO subsite_commission_ledger`)).
+		WithArgs(
+			int64(7), service.SubsiteLedgerSourceUsage, "req-team-1", &uid, &gid, (*int64)(nil),
+			service.SubsiteCommissionFundingScopeTeam,
+			"2.00000000", "1.00000000", "1.00000000",
+			service.SubsiteLedgerStatusFrozen, sqlmock.AnyArg(), (*time.Time)(nil), "",
+		).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(901)))
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT frozen_commission::text, available_commission::text, total_earned::text, debt_balance::text`)).
+		WithArgs(int64(7)).
+		WillReturnRows(sqlmock.NewRows([]string{"frozen", "avail", "earned", "debt"}).AddRow("0", "0", "0", "0"))
+	mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_wallets`)).
+		WithArgs("1.00000000", "0.00000000", "1.00000000", "0.00000000", int64(7)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	inserted, err := repo.CreditFrozenCommissionAtomic(ctx, service.SubsiteCommissionCreditInput{
+		SubsiteID:    7,
+		SourceType:   service.SubsiteLedgerSourceUsage,
+		SourceRefID:  "req-team-1",
+		UserID:       &uid,
+		GroupID:      &gid,
+		FundingScope: service.SubsiteCommissionFundingScopeTeam,
+		BilledAmount: decimal.NewFromInt(2),
+		PlatformCost: decimal.NewFromInt(1),
+		SpreadAmount: decimal.NewFromInt(1),
+		FreezeDays:   7,
+	})
+	require.NoError(t, err)
+	require.True(t, inserted)
+
+	// 2. SumUserEarnedSpreadSince must filter funding_scope = 'personal'.
+	since := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
+	mock.ExpectQuery(`(?s)FROM subsite_commission_ledger.*AND funding_scope = 'personal'`).
+		WithArgs(int64(7), int64(50), since).
+		WillReturnRows(sqlmock.NewRows([]string{"sum"}).AddRow("3.50000000"))
+
+	earned, err := repo.SumUserEarnedSpreadSince(ctx, 7, 50, since)
+	require.NoError(t, err)
+	require.Equal(t, "3.50000000", earned.StringFixed(8))
+
+	// 3. Cumulative-ratio refund reversal also filters funding_scope = 'personal'.
+	mock.ExpectBegin()
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT 1 FROM subsite_commission_ledger WHERE source_type = $1 AND source_ref_id = $2`)).
+		WithArgs(service.SubsiteLedgerSourceRefundReversal, "refund:ord-88:ratio").
+		WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery(regexp.QuoteMeta(`WHERE subsite_id = $1 AND user_id = $2 AND funding_scope = 'personal' AND spread_amount > 0 AND status IN ('frozen', 'thawed') AND spread_amount > reversed_amount AND created_at >= $3`)).
+		WithArgs(int64(7), int64(50), since).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "status", "spread_amount", "reversed_amount"}))
+	mock.ExpectRollback()
+
+	rev, err := repo.ReverseCommissionForUserOrderByCumulativeRatioAtomic(ctx, 7, 50, 88, decimal.NewFromFloat(0.5), decimal.NewFromInt(20), since, "refund:ord-88:ratio", "ratio refund")
+	require.NoError(t, err)
+	require.True(t, rev.IsZero())
 	require.NoError(t, mock.ExpectationsWereMet())
 }

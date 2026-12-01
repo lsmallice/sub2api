@@ -56,7 +56,7 @@ describe('DashboardToolbar', () => {
     wrapper.unmount()
   })
 
-  it('puts the filters on the left of the frame toolbar row and refresh on the right', async () => {
+  it('keeps the filters and refresh in one group inside the frame toolbar', async () => {
     // A minimal frame: the provider plus the two toolbar targets AppHeader renders.
     const Frame = defineComponent({
       setup() {
@@ -73,8 +73,10 @@ describe('DashboardToolbar', () => {
     const start = wrapper.get(`#${FRAME_TARGETS.toolbarStart}`)
     const end = wrapper.get(`#${FRAME_TARGETS.toolbarEnd}`)
     expect(start.find('.range-stub').exists()).toBe(true)
-    expect(start.find('button[aria-label="refresh"]').exists()).toBe(false)
-    expect(end.find('button[aria-label="refresh"]').exists()).toBe(true)
+    const controls = start.get('.dashboard-toolbar-controls')
+    expect(controls.find('.range-stub').exists()).toBe(true)
+    expect(controls.find('button[aria-label="refresh"]').exists()).toBe(true)
+    expect(end.element.childElementCount).toBe(0)
     wrapper.unmount()
   })
 

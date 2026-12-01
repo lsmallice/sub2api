@@ -146,6 +146,7 @@ func createGroupRecord(ctx context.Context, client *dbent.Client, groupIn *servi
 		SetCrossProtocolConversionEnabled(groupIn.CrossProtocolConversionEnabled).
 		SetReturnRequestedModel(groupIn.ReturnRequestedModel).
 		SetSaveResponseMsgID(groupIn.SaveResponseMsgID).
+		SetRedactUpstreamErrors(groupIn.RedactUpstreamErrors).
 		SetAllowLive(groupIn.AllowLive).
 		SetForceOpenaiFast(groupIn.ForceOpenAIFast).
 		SetFreeOpenaiFast(groupIn.FreeOpenAIFast).
@@ -335,6 +336,7 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 		SetCrossProtocolConversionEnabled(groupIn.CrossProtocolConversionEnabled).
 		SetReturnRequestedModel(groupIn.ReturnRequestedModel).
 		SetSaveResponseMsgID(groupIn.SaveResponseMsgID).
+		SetRedactUpstreamErrors(groupIn.RedactUpstreamErrors).
 		SetAllowLive(groupIn.AllowLive).
 		SetForceOpenaiFast(groupIn.ForceOpenAIFast).
 		SetFreeOpenaiFast(groupIn.FreeOpenAIFast).
@@ -519,31 +521,51 @@ func (r *groupRepository) List(ctx context.Context, params pagination.Pagination
 }
 
 func (r *groupRepository) ListWithFilters(ctx context.Context, params pagination.PaginationParams, platform, status, search string, isExclusive *bool) ([]service.Group, *pagination.PaginationResult, error) {
-	q := r.client.Group.Query()
-	return r.listWithFiltersQuery(ctx, q, params, platform, status, search, isExclusive)
+	return r.ListWithGroupFilters(ctx, params, service.GroupListFilters{
+		Platform:    platform,
+		Status:      status,
+		Search:      search,
+		IsExclusive: isExclusive,
+	})
 }
 
 func (r *groupRepository) ListBindableWithFilters(ctx context.Context, params pagination.PaginationParams, platform, status, search string, isExclusive *bool) ([]service.Group, *pagination.PaginationResult, error) {
-	q := r.client.Group.Query().Where(group.PlatformNEQ(service.PlatformComposite))
-	return r.listWithFiltersQuery(ctx, q, params, platform, status, search, isExclusive)
+	return r.ListWithGroupFilters(ctx, params, service.GroupListFilters{
+		Platform:     platform,
+		Status:       status,
+		Search:       search,
+		IsExclusive:  isExclusive,
+		BindableOnly: true,
+	})
 }
 
-func (r *groupRepository) listWithFiltersQuery(ctx context.Context, q *dbent.GroupQuery, params pagination.PaginationParams, platform, status, search string, isExclusive *bool) ([]service.Group, *pagination.PaginationResult, error) {
+func (r *groupRepository) ListWithGroupFilters(ctx context.Context, params pagination.PaginationParams, filters service.GroupListFilters) ([]service.Group, *pagination.PaginationResult, error) {
+	q := r.client.Group.Query()
+	if filters.BindableOnly {
+		q = q.Where(group.PlatformNEQ(service.PlatformComposite))
+	}
+	return r.listWithFiltersQuery(ctx, q, params, filters)
+}
 
-	if platform != "" {
-		q = q.Where(group.PlatformEQ(platform))
+func (r *groupRepository) listWithFiltersQuery(ctx context.Context, q *dbent.GroupQuery, params pagination.PaginationParams, filters service.GroupListFilters) ([]service.Group, *pagination.PaginationResult, error) {
+
+	if filters.Platform != "" {
+		q = q.Where(group.PlatformEQ(filters.Platform))
 	}
-	if status != "" {
-		q = q.Where(group.StatusEQ(status))
+	if filters.Status != "" {
+		q = q.Where(group.StatusEQ(filters.Status))
 	}
-	if search != "" {
+	if filters.Search != "" {
 		q = q.Where(group.Or(
-			group.NameContainsFold(search),
-			group.DescriptionContainsFold(search),
+			group.NameContainsFold(filters.Search),
+			group.DescriptionContainsFold(filters.Search),
 		))
 	}
-	if isExclusive != nil {
-		q = q.Where(group.IsExclusiveEQ(*isExclusive))
+	if filters.IsExclusive != nil {
+		q = q.Where(group.IsExclusiveEQ(*filters.IsExclusive))
+	}
+	if filters.RedactUpstreamErrors != nil {
+		q = q.Where(group.RedactUpstreamErrorsEQ(*filters.RedactUpstreamErrors))
 	}
 
 	total, err := q.Clone().Count(ctx)
@@ -700,6 +722,9 @@ func groupListOrder(params pagination.PaginationParams) []func(*entsql.Selector)
 	case "is_exclusive":
 		field = group.FieldIsExclusive
 		defaultOrder = false
+	case "redact_upstream_errors":
+		field = group.FieldRedactUpstreamErrors
+		defaultOrder = false
 	case "status":
 		field = group.FieldStatus
 		defaultOrder = false
@@ -730,20 +755,14 @@ func groupListOrder(params pagination.PaginationParams) []func(*entsql.Selector)
 }
 
 func (r *groupRepository) ListActive(ctx context.Context) ([]service.Group, error) {
-	groups, err := r.client.Group.Query().
-		Where(group.StatusEQ(service.StatusActive)).
-		Order(dbent.Asc(group.FieldSortOrder), dbent.Asc(group.FieldID)).
-		All(ctx)
+	outGroups, err := r.ListActiveLite(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	groupIDs := make([]int64, 0, len(groups))
-	outGroups := make([]service.Group, 0, len(groups))
-	for i := range groups {
-		g := groupEntityToService(groups[i])
-		outGroups = append(outGroups, *g)
-		groupIDs = append(groupIDs, g.ID)
+	groupIDs := make([]int64, len(outGroups))
+	for i := range outGroups {
+		groupIDs[i] = outGroups[i].ID
 	}
 
 	counts, err := r.loadAccountCounts(ctx, groupIDs)
@@ -756,6 +775,25 @@ func (r *groupRepository) ListActive(ctx context.Context) ([]service.Group, erro
 		}
 	}
 
+	return outGroups, nil
+}
+
+// ListActiveLite returns active groups without running the account_groups JOIN
+// aggregation. Callers that do not expose AccountCount / ActiveAccountCount
+// avoid scanning account_groups and accounts on every request.
+func (r *groupRepository) ListActiveLite(ctx context.Context) ([]service.Group, error) {
+	groups, err := r.client.Group.Query().
+		Where(group.StatusEQ(service.StatusActive)).
+		Order(dbent.Asc(group.FieldSortOrder), dbent.Asc(group.FieldID)).
+		All(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	outGroups := make([]service.Group, 0, len(groups))
+	for i := range groups {
+		outGroups = append(outGroups, *groupEntityToService(groups[i]))
+	}
 	return outGroups, nil
 }
 

@@ -322,6 +322,11 @@ export default {
     reveal: {
       title: 'Enter your login password to view the key',
       description: 'Decryption happens in this browser. If you verify with your login password, it is sent to the server once for verification and is not stored; with a one-time code or a passkey, the password is used only for local decryption and is never sent.',
+      revealedTitle: 'API Key Unlocked',
+      revealedDescription: 'Decrypted locally in this browser and kept only in page memory.',
+      unlockedBadge: 'Unlocked',
+      autoCopiedHint: 'Copied to clipboard',
+      secretLabel: 'API Key',
       passwordLabel: 'Login password',
       passwordHint: 'Valid for this view only: the decrypted key stays in memory and must be entered again next time.',
       submit: 'Decrypt locally',
@@ -617,8 +622,13 @@ export default {
     status: {
       active: 'Active',
       inactive: 'Inactive',
+      disabled: 'Disabled by Admin',
       quota_exhausted: 'Quota Exhausted',
       expired: 'Expired',
+    },
+    disabledByAdminHint: 'Disabled by an administrator and cannot be re-enabled here',
+    errors: {
+      API_KEY_DISABLED_BY_ADMIN: 'This API key was disabled by an administrator and cannot be re-enabled.',
     },
   },
 
@@ -1227,7 +1237,10 @@ export default {
     historyLoadFailed: 'Failed to load activity. Please try again.',
     userRefreshFailed: 'Redeemed successfully, but failed to refresh account information.',
     subscriptionRefreshFailed: 'Redeemed successfully, but failed to refresh subscription status.',
-    pleaseEnterCode: 'Please enter a redeem code'
+    pleaseEnterCode: 'Please enter a redeem code',
+    errors: {
+      REDEEM_CODE_SUBSITE_MISMATCH: 'This redeem code cannot be used on this site or account. Please redeem it on its issuing site.'
+    }
   },
 
   // Profile
@@ -1514,6 +1527,8 @@ export default {
       description: 'View current bindings and connect another provider to this account.',
       bindAction: 'Bind {providerName}',
       bindSuccess: 'Account linked successfully',
+      bindFailed: 'Failed to start third-party account binding. Please try again.',
+      subsiteBindUnsupported: 'Third-party account binding is unavailable on custom subsite domains. Please link your account on the main site.',
       emailPlaceholder: 'Enter email address',
       codePlaceholder: 'Enter verification code',
       passwordPlaceholder: 'Set a login password',

@@ -37,9 +37,12 @@ type SystemSettings struct {
 	SMTPUsername           string
 	SMTPPassword           string
 	SMTPPasswordConfigured bool
+	ClearSMTPPassword      bool
 	SMTPFrom               string
 	SMTPFromName           string
 	SMTPUseTLS             bool
+	SMTPDispatchStrategy   string
+	SMTPRelays             []SMTPRelayConfig
 
 	TurnstileEnabled                       bool
 	TurnstileSiteKey                       string
@@ -322,6 +325,9 @@ type SystemSettings struct {
 
 	// 允许终端用户在用量页查看自己的失败请求
 	AllowUserViewErrorRequests bool
+
+	// 团队协作功能开关（默认开启）
+	TeamsEnabled bool
 }
 
 type DefaultSubscriptionSetting struct {
@@ -426,15 +432,20 @@ type PublicSettings struct {
 	// 允许终端用户在用量页查看自己的失败请求
 	AllowUserViewErrorRequests bool `json:"allow_user_view_error_requests"`
 
+	// 团队协作功能开关（默认开启）
+	TeamsEnabled bool `json:"teams_enabled"`
+
 	// 站点主题（只读公开；写入见 UpdateSiteTheme）
 	SiteTheme SiteThemeSettings
 
 	// 分站上下文覆盖字段（主站为空）
-	SubsiteID         *int64 `json:"subsite_id,omitempty"`
-	SubsiteDomain     string `json:"subsite_domain,omitempty"`
-	OAuthBrokerOrigin string `json:"oauth_broker_origin,omitempty"`
-	SubsiteFooterText string `json:"subsite_footer_text,omitempty"`
-	SubsiteContactURL string `json:"subsite_contact_url,omitempty"`
+	SubsiteID               *int64   `json:"subsite_id,omitempty"`
+	SubsiteDomain           string   `json:"subsite_domain,omitempty"`
+	OAuthBrokerOrigin       string   `json:"oauth_broker_origin,omitempty"`
+	OAuthCustomProviders    []string `json:"oauth_custom_providers,omitempty"`
+	SubsiteFooterText       string   `json:"subsite_footer_text,omitempty"`
+	SubsiteContactURL       string   `json:"subsite_contact_url,omitempty"`
+	SubsiteSelfApplyEnabled bool     `json:"subsite_self_apply_enabled"`
 }
 
 type LoginAgreementDocument struct {
