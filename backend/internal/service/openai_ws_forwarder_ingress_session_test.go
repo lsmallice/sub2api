@@ -4481,11 +4481,9 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ClientDisconnect
 	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
 	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
 
-	// 多个上游事件：前几个为非 terminal 事件，最后一个为 terminal。
-	// 第一个事件延迟 250ms 让客户端 RST 有时间传播，使 writeClientMessage 可靠失败；
-	// 失败发生在 terminal 之前，网关随即关闭上游，不再读取 terminal。
+	// Fail the first downstream write deterministically. Closing a real TCP peer
+	// does not guarantee that the next write fails, even after a fixed delay.
 	captureConn := &openAIWSCaptureConn{
-		readDelays: []time.Duration{250 * time.Millisecond, 0, 0},
 		events: [][]byte{
 			[]byte(`{"type":"response.created","response":{"id":"resp_ingress_disconnect","model":"gpt-5.1"}}`),
 			[]byte(`{"type":"response.output_item.added","response":{"id":"resp_ingress_disconnect"}}`),
@@ -4494,6 +4492,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ClientDisconnect
 	}
 	captureDialer := &openAIWSCaptureDialer{conn: captureConn}
 	pool := newOpenAIWSConnPool(cfg)
+	t.Cleanup(pool.Close)
 	pool.setClientDialerForTest(captureDialer)
 
 	svc := &OpenAIGatewayService{
@@ -4524,90 +4523,44 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ClientDisconnect
 		},
 	}
 
-	serverErrCh := make(chan error, 1)
-	resultCh := make(chan *OpenAIForwardResult, 1)
+	var results []*OpenAIForwardResult
+	var turnErrors []error
 	hooks := &OpenAIWSIngressHooks{
 		AfterTurn: func(_ int, result *OpenAIForwardResult, turnErr error) {
-			if turnErr == nil && result != nil {
-				resultCh <- result
-			}
+			results = append(results, result)
+			turnErrors = append(turnErrors, turnErr)
 		},
 	}
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := coderws.Accept(w, r, &coderws.AcceptOptions{
-			CompressionMode: coderws.CompressionContextTakeover,
-		})
-		if err != nil {
-			serverErrCh <- err
-			return
-		}
-		defer func() {
-			_ = conn.CloseNow()
-		}()
-
-		rec := httptest.NewRecorder()
-		ginCtx, _ := gin.CreateTestContext(rec)
-		req := r.Clone(r.Context())
-		req.Header = req.Header.Clone()
-		req.Header.Set("User-Agent", "unit-test-agent/1.0")
-		ginCtx.Request = req
-
-		readCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-		msgType, firstMessage, readErr := conn.Read(readCtx)
-		cancel()
-		if readErr != nil {
-			serverErrCh <- readErr
-			return
-		}
-		if msgType != coderws.MessageText && msgType != coderws.MessageBinary {
-			serverErrCh <- errors.New("unsupported websocket client message type")
-			return
-		}
-
-		serverErrCh <- svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "sk-test", firstMessage, hooks)
-	}))
-	defer wsServer.Close()
-
-	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
-	clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http"), nil)
-	cancelDial()
-	require.NoError(t, err)
-
-	writeCtx, cancelWrite := context.WithTimeout(context.Background(), 3*time.Second)
-	err = clientConn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.create","model":"custom-original-model","stream":false,"service_tier":"flex","input":"Please write a long story about a fox who learns to code."}`))
-	cancelWrite()
-	require.NoError(t, err)
-	// 立即关闭客户端，模拟客户端在 relay 期间断连。
-	require.NoError(t, clientConn.CloseNow(), "模拟 ingress 客户端提前断连")
-
-	select {
-	case serverErr := <-serverErrCh:
-		require.NoError(t, serverErr, "客户端断连是正常结束，不是代理失败")
-	case <-time.After(5 * time.Second):
-		t.Fatal("等待 ingress websocket 结束超时")
-	}
-
-	select {
-	case result := <-resultCh:
-		require.Equal(t, "resp_ingress_disconnect", result.RequestID)
-		require.True(t, result.ClientDisconnect)
-		require.Empty(t, result.UpstreamTerminalEvent)
-		require.NotEqual(t, 2, result.Usage.InputTokens, "the usage of the unread terminal event is not used")
-		require.Positive(t, result.Usage.InputTokens, "input is estimated from the request body")
-		require.Equal(t, openAIIncompleteCacheReadTokens(result.Usage.InputTokens), result.Usage.CacheReadInputTokens)
-		require.True(t, result.Usage.CacheReadEstimated)
-		require.Zero(t, result.Usage.OutputTokens, "nothing had been produced yet")
-		require.NotNil(t, result.ServiceTier)
-		require.Equal(t, "flex", *result.ServiceTier)
-	case <-time.After(2 * time.Second):
-		t.Fatal("未收到断连后的 turn 结果回调")
-	}
+	ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ginCtx.Request = httptest.NewRequest(http.MethodGet, "/openai/v1/responses", nil)
+	ginCtx.Request.Header.Set("User-Agent", "unit-test-agent/1.0")
+	clientConn := &goneClientWS{failFrom: 1}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := svc.ProxyResponsesWebSocketFromClient(ctx, ginCtx, clientConn, account, "sk-test",
+		[]byte(`{"type":"response.create","model":"custom-original-model","stream":false,"service_tier":"flex","input":"Please write a long story about a fox who learns to code."}`), hooks)
+	require.NoError(t, err, "client disconnect is a normal end, not a proxy failure")
+	require.Len(t, results, 1, "the disconnected turn is settled exactly once")
+	require.NoError(t, turnErrors[0])
+	result := results[0]
+	require.NotNil(t, result)
+	require.Equal(t, "resp_ingress_disconnect", result.RequestID)
+	require.True(t, result.ClientDisconnect)
+	require.Empty(t, result.UpstreamTerminalEvent)
+	require.NotEqual(t, 2, result.Usage.InputTokens, "the usage of the unread terminal event is not used")
+	require.Positive(t, result.Usage.InputTokens, "input is estimated from the request body")
+	require.Equal(t, openAIIncompleteCacheReadTokens(result.Usage.InputTokens), result.Usage.CacheReadInputTokens)
+	require.True(t, result.Usage.CacheReadEstimated)
+	require.Zero(t, result.Usage.OutputTokens, "nothing had been produced yet")
+	require.NotNil(t, result.ServiceTier)
+	require.Equal(t, "flex", *result.ServiceTier)
 
 	captureConn.mu.Lock()
 	closed, unread := captureConn.closed, len(captureConn.events)
 	captureConn.mu.Unlock()
 	require.True(t, closed, "the upstream connection is closed, not returned to the pool")
-	require.NotZero(t, unread, "the rest of the upstream stream was left unread: nothing is drained")
+	require.Equal(t, 2, unread, "the rest of the upstream stream was left unread: nothing is drained")
+	require.Equal(t, 1, captureDialer.DialCount(), "a disconnected turn is not retried")
 }
 
 func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_InvalidEncryptedContentLineageStripsNextTurn(t *testing.T) {

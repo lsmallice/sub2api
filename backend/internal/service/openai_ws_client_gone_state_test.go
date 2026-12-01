@@ -1,5 +1,3 @@
-//go:build unit
-
 package service
 
 import (
@@ -90,6 +88,7 @@ func runGoneState(t *testing.T, events []string, clientFailFrom int) *goneStateR
 	}
 	dialer := &openAIWSCaptureDialer{conn: conn}
 	pool := newOpenAIWSConnPool(cfg)
+	t.Cleanup(pool.Close)
 	pool.setClientDialerForTest(dialer)
 	svc := &OpenAIGatewayService{
 		cfg:              cfg,
