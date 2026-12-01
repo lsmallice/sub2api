@@ -13,6 +13,35 @@ import (
 
 type OpsAutomationHandler struct{ svc *service.OpsAutomationService }
 
+// localReasoningPlanRequest is deliberately narrower than the response model.
+// next_run_at and last_outcome are server-owned fields; binding a create request
+// into service.LocalReasoningPlan made an older UI's next_run_at:"" fail JSON
+// decoding before validation could return a useful error.
+type localReasoningPlanRequest struct {
+	ID              int64  `json:"id"`
+	AccountID       int64  `json:"account_id"`
+	Model           string `json:"model"`
+	Enabled         bool   `json:"enabled"`
+	IntervalMinutes int    `json:"interval_minutes"`
+	Action          string `json:"action"`
+	AutoRestore     bool   `json:"auto_restore"`
+	Revision        int64  `json:"revision"`
+	JudgeKind       string `json:"judge_kind"`
+	JudgeGroupID    int64  `json:"judge_group_id"`
+	JudgeModel      string `json:"judge_model"`
+	PauseScope      string `json:"pause_scope"`
+	TargetGroupID   int64  `json:"target_group_id"`
+}
+
+func (v localReasoningPlanRequest) plan() service.LocalReasoningPlan {
+	return service.LocalReasoningPlan{
+		ID: v.ID, AccountID: v.AccountID, Model: v.Model, Enabled: v.Enabled,
+		IntervalMinutes: v.IntervalMinutes, Action: v.Action, AutoRestore: v.AutoRestore,
+		Revision: v.Revision, JudgeKind: v.JudgeKind, JudgeGroupID: v.JudgeGroupID,
+		JudgeModel: v.JudgeModel, PauseScope: v.PauseScope, TargetGroupID: v.TargetGroupID,
+	}
+}
+
 func NewOpsAutomationHandler(svc *service.OpsAutomationService) *OpsAutomationHandler {
 	return &OpsAutomationHandler{svc: svc}
 }
@@ -82,12 +111,12 @@ func (h *OpsAutomationHandler) SavePlan(c *gin.Context) {
 	if !h.allow(c) {
 		return
 	}
-	var v service.LocalReasoningPlan
+	var v localReasoningPlanRequest
 	if c.ShouldBindJSON(&v) != nil {
 		response.BadRequest(c, "Invalid local reasoning plan")
 		return
 	}
-	out, err := h.svc.SaveLocalPlan(c.Request.Context(), v)
+	out, err := h.svc.SaveLocalPlan(c.Request.Context(), v.plan())
 	if err != nil {
 		if errors.Is(err, service.ErrChannelOperationsConflict) {
 			response.ErrorFrom(c, err)

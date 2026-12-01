@@ -186,7 +186,14 @@ async function load() { const current = ++sequence; const [config, list] = await
 async function action(fn: () => Promise<unknown>) { if (busy.value) return; busy.value = true; error.value = notice.value = ''; try { await fn(); if (alive) { notice.value = t('opsAutomation.saved'); await load() } } catch (e) { if (alive) error.value = message(e) } finally { if (alive) busy.value = false } }
 async function save() { if (draft.value) await action(() => api.saveAutomation(draft.value!)) }
 function newPlan() { editPlan.value = { id: 0, account_id: 0, model: '', enabled: false, interval_minutes: 60, action: 'observe', auto_restore: false, revision: 0, last_outcome: '', next_run_at: '', judge_kind: 'local', judge_group_id: 0, judge_model: '', pause_scope: 'model', target_group_id: 0 } }
-async function savePlan() { if (editPlan.value) await action(async () => { await api.saveReasoningPlan(editPlan.value!); editPlan.value = null }) }
+async function savePlan() {
+  if (!editPlan.value) return
+  await action(async () => {
+    const { last_outcome: _lastOutcome, next_run_at: _nextRunAt, ...input } = editPlan.value!
+    await api.saveReasoningPlan(input)
+    editPlan.value = null
+  })
+}
 async function run(plan: api.LocalReasoningPlan) { await action(() => api.runReasoningPlan(plan.id)) }
 async function review(plan: api.LocalReasoningPlan) { await action(async () => { ownership.value = await api.getReasoningOwnership(plan.id) }) }
 async function reconcile(remove: boolean) { if (ownership.value) await action(async () => { const v = ownership.value!; await api.updateReasoningOwnership(v.plan_id, v.fence, v.owned && v.can_restore, remove); ownership.value = null }) }
