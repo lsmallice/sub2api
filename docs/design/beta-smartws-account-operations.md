@@ -1,6 +1,7 @@
 # Native SmartWS, Account Operations And Refill Beta
 
-Status: implementation in progress, not approved for production.
+Status: implemented development beta; isolated acceptance passed on 2026-12-03.
+Production activation and production capacity acceptance are not part of this delivery.
 Branch: `codex/beta-smartws-operations`.
 Main baseline: Kedaya 2.4.24, `49c2b603b345ab6a3da7195981a32de95b7c8ca9`.
 Transport reference: King `1303d0315292e928e2b42eee67b576cf49f555af`.
@@ -188,6 +189,17 @@ not run `ApplyOAuthDefaults` a second time. Supplier payloads provide validated
 credentials and real lease only, never controlled groups, proxy/Ipv6, WS policy,
 priority or concurrency.
 
+Preparation freezes configuration intent and does not allocate an address or
+persist an unreferenced admission resource. The durable order owns the prepared
+intent. After reservation succeeds, procurement invokes an operations binding
+interface; a worker must complete that idempotent binding before submission.
+Operations resolves automatic Ipv6 at delivery against the frozen selection,
+using the stable order identity. Allocation failure keeps admission pending and
+must not silently select direct egress. Retries and a crash between allocation
+and admission must recover the same allocation. Procurement never deletes an
+operations snapshot or proxy, and a competing preparation loser never releases
+resources belonging to the winning order.
+
 Delivery admission is idempotent by order and supplier identity. Credential
 versions update the same account only after order/identity verification. Updates
 must preserve manual group/proxy/settings changes and existing ownership; a
@@ -211,14 +223,14 @@ unrelated production usage pipeline or claim that shared-DB overlap is risk-free
 
 - [x] Verify main/King baselines and create isolated beta worktree.
 - [x] Record module contracts and acceptance boundaries before implementation.
-- [ ] Add default-off configuration and migrations.
-- [ ] Integrate native SmartWS, Ipv6, safe HTTP fallback, observations and drain.
-- [ ] Implement operations health counters, ownership, pause/recovery and group fallback.
-- [ ] Implement controlled supplier templates and mock contracts for both vendors.
-- [ ] Implement durable procurement, reservations, polling, unblock and delivery admission.
-- [ ] Add upstream supplier UI, operations controls, refill rules/orders/budgets.
-- [ ] Verify backend contracts, concurrent workers, crash recovery and mobile UI.
-- [ ] Publish reviewable beta commits and a precise completion/evidence report.
+- [x] Add default-off configuration and migrations.
+- [x] Integrate native SmartWS, Ipv6, safe HTTP fallback, observations and drain.
+- [x] Implement operations health counters, ownership, pause/recovery and group fallback.
+- [x] Implement controlled supplier templates and mock contracts for both vendors.
+- [x] Implement durable procurement, reservations, polling, unblock and delivery admission.
+- [x] Add upstream supplier UI, operations controls, refill rules/orders/budgets.
+- [x] Verify backend contracts, concurrent workers, crash recovery and mobile UI.
+- [x] Prepare reviewable beta commits and a precise completion/evidence report.
 
 Required tests include 40-45 MiB passthrough, service tier/tool compatibility,
 partial usage, uncertain dispatch without replay, cancellation and drain,
@@ -226,4 +238,87 @@ native Ipv6 readiness, consecutive/window thresholds and cross-transport dedup,
 concurrent last-account pauses, multi-group/manual fallback ownership, lost
 supplier replies, quote changes, delayed/versioned deliveries, unknown lease,
 shared budgets, worker crashes, disabled-policy compatibility, admin access
-boundaries and mobile forms with reachable save/confirm controls.
+boundaries and mobile forms with reachable save/confirm controls. Admission
+resource lifecycle tests also cover rejected budgets, changed health forecasts,
+competing callers, identical-order retries and a crash after address allocation.
+
+## Automatic Admission And Evidence Fences
+
+Account operations owns the automatic admission worker. It claims only
+`awaiting_verification` accounts through a durable 120-second lease with a
+monotonic fence. It uses the model frozen in the order and the currently bound
+exit. `awaiting_egress` accounts cannot be claimed or manually recovered.
+Each process runs at most one 90-second probe at a time, checking every five
+seconds; deferred results retry after 30 seconds and crashed jobs after lease
+expiry. The shared background-jobs gate controls where this worker runs.
+
+The real account tester must provide a strict successful protocol terminal and
+the generated quality question must have the expected complete answer. Generic
+tester success evidence is suppressed throughout this managed probe. Partial
+answers, wrong answers, cancellation and uncertain execution retain quarantine.
+
+Claim captures the database evidence epoch and monotonic failure version.
+Completion checks those values together with lease fence, pause token, model,
+credentials, bound proxy, account state, group identity and admission phase.
+Old-epoch results cannot be relabeled as current success. Current-epoch failures
+advance the failure fence even while health still lacks a new successful
+baseline, independent of application clock skew. A valid successful commit
+establishes the current health/verified epochs and clears obsolete counters.
+It consumes only the admission marker, never a manual or other-owner pause.
+
+Account and fallback locks precede the bound proxy check. Proxy checks use
+`FOR SHARE NOWAIT`: edits and proxy expiry can lock in the reverse order, so
+contention rolls back the entire short transaction and retains pending state.
+The proxy identity is read under the shared lock until commit. No network work
+or retry sleeps occur while database locks are held.
+
+## Integrated Verification
+
+The final schema includes migrations 400-403. Earlier intermediate verification
+databases are not the acceptance result below.
+
+| Verification | Observed result |
+| --- | --- |
+| Fresh PostgreSQL full migration and cross-domain integration | 462 migrations; 6 groups / 12 scenarios passed on `beta_integration_20261203_verify8` |
+| Concurrent pause/recovery with shared API fallback | 16 pauses + 16 recoveries; 1,108 committed-state samples without an availability gap or ownership leak |
+| Admission worker and actual account-test/SSE chain | Correct answer, wrong complete answer, partial answer and cancellation passed with only fake upstream responses |
+| Admission repository concurrency | Epoch and failure fences, two claimers, expired lease, manual changes, proxy edit/expiry contention and protected commit window passed against PostgreSQL, including race checks |
+| Operations and delivery lifecycle | Default off, custom rules, ownership, encrypted fallback model selection, resource-free preparation and stable delivery allocation passed |
+| Supplier/procurement | Both presets, budgets, lost replies, binding/crash recovery, quote changes, disabled purchasing, delayed/versioned delivery and unblock passed with mocks and PostgreSQL |
+| SmartWS | Pool and service race tests passed; large-body HTTP, safe rejection, uncertain dispatch, partial usage, tenant identity, tier/tool compatibility and Ipv6 readiness covered |
+| Linux transport | SmartWS suite executed in Linux Docker, including socket settings for direct and supported proxy paths |
+| Hijacked WS drain | Socket and final bookkeeping drain, deadline cancellation and new-upgrade rejection passed under race detection |
+| Admin security and notifications | JWT/admin/step-up route checks, secret-free audit, and concurrent deduplicated notification projection passed |
+| Built server API smoke | 18 authenticated requests passed on a fresh local database; no supplier calls, no orders; switches stayed off |
+| Frontend | 101 related tests and 2 preview contracts passed; full typecheck/build, embedded UI generation and lint passed; mobile actual-save smoke recorded in `beta-operations-acceptance.md` |
+
+Representative reproducible backend checks (use disposable local databases):
+
+```sh
+ACCOUNT_OPERATIONS_TEST_DSN="$LOCAL_TEST_DSN" GOMAXPROCS=4 \
+  go test -race -p 2 ./internal/repository ./internal/service \
+  -run '^TestAccountAdmission(ProbePostgres|Worker)' -count=1
+SUB2API_TEST_POSTGRES_DSN="$FRESH_INTEGRATION_DSN" GOMAXPROCS=4 \
+  go test -p 2 -tags integration ./internal/repository \
+  -run '^TestBetaOperationsIntegration' -count=1 -v
+GOMAXPROCS=4 go test -race -p 2 ./internal/pkg/smartws -count=1
+GOMAXPROCS=4 go generate ./cmd/server
+GOMAXPROCS=4 go build -p 2 ./cmd/server
+```
+
+## Remaining Beta Limits
+
+- Request fallback supports OpenAI HTTP Responses/Chat. Anthropic Messages and
+  Gemini generation are observed for health, but their API fallback is not added.
+- Existing downstream native WS remains compatible and drains on shutdown, but
+  per-turn operations observation and cross-request continuation are not added.
+- Custom rules require explicit group IDs and bounded exact codes/statuses;
+  there is no empty-group wildcard, message regex or script execution.
+- The nonstream observer's 64 KiB budget cannot prove success for larger replies.
+- Wallet budgeting is conservative per scheme/host/port. Distinct supplier
+  customers on the same origin share the budget in this beta; it is not verified
+  independent-customer wallet accounting.
+- Failure coordination uses a shared database coordinator and each reconciliation
+  is bounded to 2,000 accounts. Production 6,000 RPM, blue/green aggregate capacity,
+  real supplier contracts and real external Ipv6 routing have not been load- or
+  live-tested. No production deployment, real purchase or stable tag was made.
