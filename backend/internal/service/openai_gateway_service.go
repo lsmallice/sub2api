@@ -500,6 +500,7 @@ type OpenAIGatewayService struct {
 	userGroupRateResolver   *userGroupRateResolver
 	httpUpstream            HTTPUpstream
 	pluginManager           *PluginManager
+	nativeSmartWS           nativeSmartWSRuntime
 	deferredService         *DeferredService
 	openAITokenProvider     *OpenAITokenProvider
 	grokTokenProvider       *GrokTokenProvider
@@ -793,6 +794,11 @@ func (s *OpenAIGatewayService) billingDeps() *billingDeps {
 // CloseOpenAIWSPool 关闭 OpenAI WebSocket 连接池的后台 worker 和空闲连接。
 // 应在应用优雅关闭时调用。
 func (s *OpenAIGatewayService) CloseOpenAIWSPool() {
+	if s != nil {
+		// Application cleanup runs after HTTP request draining. This pool is
+		// separate from hijacked native downstream WS sessions.
+		s.closeNativeSmartWSPool()
+	}
 	if s != nil {
 		drainCtx, cancel := context.WithTimeout(context.Background(), openAIWSStateStoreRedisTimeout+time.Second)
 		s.DrainAsyncResponseBindings(drainCtx)

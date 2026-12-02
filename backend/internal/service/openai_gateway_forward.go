@@ -19,7 +19,13 @@ import (
 )
 
 // Forward forwards request to OpenAI API
-func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
+func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (forwardResult *OpenAIForwardResult, forwardErr error) {
+	if model, eligible := s.prepareNativeSmartWSForward(ctx, c, account, body); eligible {
+		defer func() {
+			forwardResult, forwardErr = finishNativeSmartWSForward(ctx, c, forwardResult, forwardErr, model)
+			c.Set(nativeSmartWSGuardKey, false)
+		}()
+	}
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
 	if shouldPreemptivelyConvertInboundResponsesToChat(account) {
@@ -480,6 +486,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	isCompactRequest := compactPath
 	requestedModel := reqModel
 	billingModel, upstreamModel := resolveOpenAIForwardMappedModels(account, requestedModel, isCompactRequest)
+	if c.GetBool(nativeSmartWSGuardKey) {
+		c.Set(nativeSmartWSBillingModelKey, billingModel)
+	}
 	if isCompactRequest {
 		if compactModel := s.resolveOpenAICompactFallbackModel(account, requestedModel); compactModel != "" {
 			upstreamModel = compactModel

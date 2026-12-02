@@ -23,6 +23,9 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 }
 
 func (s *OpenAIGatewayService) doOpenAIUpstreamOnce(request *http.Request, proxyURL string, account *Account) (*http.Response, error) {
+	if err := nativeSmartWSReplayError(request); err != nil {
+		return nil, err
+	}
 	request = applySelfOperatedAccountOutboundGuard(request, account)
 	logGrokUpstreamHTTPDump(request, proxyURL, account)
 	if s.pluginManager != nil {
@@ -32,6 +35,14 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamOnce(request *http.Request, proxy
 			releaseUpstreamRequestPayload(request, response)
 			return response, err
 		}
+	}
+	if response, handled, err := s.tryNativeSmartWS(request, proxyURL, account); handled {
+		captureOpsHeadersFromRequest(request, response)
+		releaseUpstreamRequestPayload(request, response)
+		return response, err
+	}
+	if c := OpsGinContextFrom(request.Context()); c != nil && c.GetBool(nativeSmartWSHTTPFallbackKey) {
+		request = request.WithContext(WithHTTPUpstreamRedirectsDisabled(request.Context()))
 	}
 	response, err := s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)
 	captureOpsHeadersFromRequest(request, response)
