@@ -160,10 +160,18 @@
                   <span class="font-medium text-highlighted">{{ row.output_tokens?.toLocaleString() || 0 }}</span>
                 </div>
               </div>
-              <div v-if="row.cache_read_tokens > 0 || row.cache_creation_tokens > 0" class="usage-token-values flex flex-wrap items-center gap-2">
-                <div v-if="row.cache_read_tokens > 0" class="inline-flex items-center gap-1">
-                  <svg class="h-3.5 w-3.5 text-sky-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 8h14M5 8a2 2 0 110-4h14a2 2 0 110 4M5 8v10a2 2 0 002 2h10a2 2 0 002-2V8m-9 4h4" /></svg>
-                  <span class="font-medium text-sky-600 dark:text-sky-400">{{ formatCacheTokens(row.cache_read_tokens) }}</span>
+              <div v-if="row.cache_read_tokens > 0 || row.cache_creation_tokens > 0" class="usage-token-values flex flex-wrap items-center gap-x-2 gap-y-1">
+                <div v-if="row.cache_read_tokens > 0" class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap">
+                  <svg class="h-3.5 w-3.5 shrink-0 text-sky-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 8h14M5 8a2 2 0 110-4h14a2 2 0 110 4M5 8v10a2 2 0 002 2h10a2 2 0 002-2V8m-9 4h4" /></svg>
+                  <span class="font-medium text-sky-600 dark:text-sky-400">{{ formatCacheTokens(row.cache_read_tokens ?? 0) }}</span>
+                  <span
+                    v-if="(cacheHitRatePercent(row) ?? 0) > 0"
+                    data-testid="usage-cache-hit-rate"
+                    class="ml-0.5 border-l border-default pl-1.5 text-xs font-medium"
+                    :class="cacheHitRateClass(row)"
+                    :title="`${t('usage.cacheHitRate')}: ${formatCacheHitRate(row)}\n${t('usage.cacheHitRateHint')}`"
+                    :aria-label="`${t('usage.cacheHitRate')}: ${formatCacheHitRate(row)}`"
+                  >{{ formatCacheHitRate(row) }}</span>
                 </div>
                 <div v-if="row.cache_creation_tokens > 0" class="inline-flex items-center gap-1">
                   <svg class="h-3.5 w-3.5 text-amber-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>
@@ -433,6 +441,10 @@
             <div v-if="tokenTooltipData && tokenTooltipData.cache_read_tokens > 0" class="flex items-center justify-between gap-4">
               <span class="text-muted">{{ t('admin.usage.cacheReadTokens') }}</span>
               <span class="font-medium text-highlighted">{{ tokenTooltipData.cache_read_tokens.toLocaleString() }}</span>
+            </div>
+            <div v-if="tokenTooltipData && (cacheHitRatePercent(tokenTooltipData) ?? 0) > 0" class="flex items-center justify-between gap-4" :title="t('usage.cacheHitRateHint')">
+              <span class="text-muted">{{ t('usage.cacheHitRate') }}</span>
+              <span class="font-medium" :class="cacheHitRateClass(tokenTooltipData)">{{ formatCacheHitRate(tokenTooltipData) }}</span>
             </div>
           </div>
           <div class="flex items-center justify-between gap-6 border-t border-default pt-1.5">
@@ -912,6 +924,30 @@ const formatOutputRate = (
     || !Number.isFinite(duration) || duration < MIN_DURATION_MS_FOR_RATE
   ) return '-'
   return `${(tokens * 1000 / duration).toFixed(1)} t/s`
+}
+
+const cacheHitRatePercent = (row: AdminUsageLog): number | null => {
+  if (row.inflight) return null
+  const input = row.input_tokens ?? 0
+  const read = row.cache_read_tokens ?? 0
+  const write = row.cache_creation_tokens ?? 0
+  if ([input, read, write].some(value => !Number.isFinite(value) || value < 0)) return null
+  // Usage records store uncached input, cache reads and cache writes separately.
+  const totalInput = input + read + write
+  return totalInput > 0 ? read / totalInput * 100 : null
+}
+
+const formatCacheHitRate = (row: AdminUsageLog): string => {
+  const rate = cacheHitRatePercent(row)
+  if (rate == null) return '-'
+  return rate > 0 && rate < 0.1 ? '<0.1%' : `${rate.toFixed(1)}%`
+}
+
+const cacheHitRateClass = (row: AdminUsageLog): string => {
+  const rate = cacheHitRatePercent(row) ?? 0
+  if (rate >= 85) return 'text-emerald-600 dark:text-emerald-400'
+  if (rate >= 65) return 'text-amber-600 dark:text-amber-400'
+  return 'text-red-600 dark:text-red-400'
 }
 
 const clampTooltipX = (rect: DOMRect, width: number): number => {

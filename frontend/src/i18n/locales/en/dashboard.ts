@@ -743,6 +743,7 @@ export default {
     cacheHit: 'Cache hit',
     cacheCreate: 'Cache create',
     cacheHitRate: 'Cache hit rate',
+    cacheHitRateHint: 'Cache reads / (uncached input + cache writes + cache reads). Excludes output tokens. Green at 85% or above, yellow at 65% or above, otherwise red. Hidden at 0% or when usage is unavailable.',
     inputTokenPrice: 'Input price',
     outputTokenPrice: 'Output price',
     perMillionTokens: '/ 1M tokens',

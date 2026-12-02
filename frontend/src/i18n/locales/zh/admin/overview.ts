@@ -9,6 +9,8 @@ export default {
       users: '用户',
       totalUsers: '用户总数',
       activeUsers: '活跃用户',
+      activeUsersToday: '今日活跃',
+      activeUsersThisHour: '本小时活跃',
       accounts: '账号',
       totalAccounts: '账号总数',
       activeAccounts: '活跃账号',

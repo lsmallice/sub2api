@@ -747,6 +747,7 @@ export default {
     cacheHit: '缓存命中',
     cacheCreate: '缓存创建',
     cacheHitRate: '缓存命中率',
+    cacheHitRateHint: '缓存读取 /（普通输入 + 缓存创建 + 缓存读取）。不包含输出 Token。85% 及以上为绿色，65% 及以上为黄色，其余为红色；0% 或无有效统计时不显示。',
     inputTokenPrice: '输入单价',
     outputTokenPrice: '输出单价',
     perMillionTokens: '/ 1M Token',

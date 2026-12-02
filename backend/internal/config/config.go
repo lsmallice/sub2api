@@ -1072,6 +1072,8 @@ type URLAllowlistConfig struct {
 	AllowPrivateHosts bool     `mapstructure:"allow_private_hosts"`
 	// 关闭 URL 白名单校验时，是否允许 http URL（默认只允许 https）
 	AllowInsecureHTTP bool `mapstructure:"allow_insecure_http"`
+	// Exact private IP origins trusted for OpenAI account tests, including quality samples.
+	AccountTestPrivateOrigins []string `mapstructure:"account_test_private_origins"`
 	// UpstreamChannelAllowPrivateHosts 显式允许管理员把「上游渠道站点地址」
 	// 与验证码节点填成私网/环回地址（默认 false）。
 	// 上游渠道会被服务端主动请求，允许内网地址等于开了一个内网探测/请求原语；
@@ -2652,6 +2654,7 @@ func setDefaults() {
 	// security.url_allowlist.upstream_channel_allow_private_hosts。
 	viper.SetDefault("security.url_allowlist.upstream_channel_allow_private_hosts", false)
 	viper.SetDefault("security.url_allowlist.allow_insecure_http", true)
+	viper.SetDefault("security.url_allowlist.account_test_private_origins", []string{})
 	viper.SetDefault("security.response_headers.enabled", true)
 	viper.SetDefault("security.response_headers.additional_allowed", []string{})
 	viper.SetDefault("security.response_headers.force_remove", []string{})

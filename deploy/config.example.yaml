@@ -262,6 +262,12 @@ security:
     # Allow http:// URLs when allowlist is disabled (default: true; set to false to require https)
     # 白名单禁用时是否允许 http:// URL（默认: true，设为 false 则仅允许 https）
     allow_insecure_http: true
+    # Exact private IP origins for OpenAI account tests and local quality checks.
+    # Empty by default. No hostnames, wildcards, paths, queries or credentials.
+    # Redirects remain disabled; other probes and business routing are unchanged.
+    # Example: ["http://127.0.0.1:8080"]. HTTP also requires allow_insecure_http.
+    # Environment: SECURITY_URL_ALLOWLIST_ACCOUNT_TEST_PRIVATE_ORIGINS
+    account_test_private_origins: []
     # Allow administrators to save private/loopback addresses as managed upstream
     # channel site URLs (default: false). The server actively calls these
     # addresses, so enabling this opens an internal request primitive; only set

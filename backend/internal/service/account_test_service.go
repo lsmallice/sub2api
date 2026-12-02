@@ -836,7 +836,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		if baseURL == "" {
 			return s.sendErrorAndEnd(c, "Invalid Cloudflare account ID")
 		}
-		normalizedBaseURL, err := s.validateUpstreamBaseURL(baseURL)
+		normalizedBaseURL, err := s.validateOpenAIAccountTestBaseURL(baseURL)
 		if err != nil {
 			return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid base URL: %s", err.Error()))
 		}
@@ -852,7 +852,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		if baseURL == "" {
 			baseURL = "https://api.openai.com"
 		}
-		normalizedBaseURL, err := s.validateUpstreamBaseURL(baseURL)
+		normalizedBaseURL, err := s.validateOpenAIAccountTestBaseURL(baseURL)
 		if err != nil {
 			return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid base URL: %s", err.Error()))
 		}

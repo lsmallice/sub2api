@@ -30,6 +30,8 @@ export default {
       ok: 'ok',
       err: 'err',
       activeUsers: 'active users',
+      activeUsersToday: 'Active today',
+      activeUsersThisHour: 'Active this hour',
       create: 'Create',
       timeRange: 'Time Range',
       granularity: 'Granularity',

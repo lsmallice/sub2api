@@ -61,6 +61,12 @@
             <template #badge>
               <UBadge :color="stats.today_new_users > 0 ? 'success' : 'neutral'" variant="subtle" :title="t('admin.dashboard.newUsersToday')">+{{ stats.today_new_users }}</UBadge>
             </template>
+            <template #sub>
+              <div class="flex flex-wrap gap-x-3 gap-y-1">
+                <span>{{ t('admin.dashboard.activeUsersToday') }} <span class="text-highlighted">{{ formatNumber(stats.active_users) }}</span></span>
+                <span>{{ t('admin.dashboard.activeUsersThisHour') }} <span class="text-highlighted">{{ formatNumber(stats.hourly_active_users) }}</span></span>
+              </div>
+            </template>
           </DashboardStat>
 
           <DashboardStat icon="i-lucide-box" :title="t('admin.dashboard.todayTokens')" :value="formatTokens(stats.today_tokens)" :class="corner(4)">

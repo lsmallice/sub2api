@@ -85,6 +85,7 @@ const messages: Record<string, string> = {
   'usage.latencyDuration': 'Total',
   'usage.outputRate': 'Output rate',
   'usage.outputRateHint': 'Average output tokens per second',
+  'usage.cacheHitRate': 'Cache hit rate',
 }
 
 vi.mock('vue-i18n', async () => {
@@ -145,6 +146,48 @@ const baseImageRow = {
 }
 
 describe('admin UsageTable tooltip', () => {
+  it.each([
+    { name: 'mixed input including cache writes', input: 200, read: 500, write: 300, expected: '50.0%', color: 'red' },
+    { name: 'just below yellow', input: 351, read: 649, write: 0, expected: '64.9%', color: 'red' },
+    { name: 'yellow threshold', input: 350, read: 650, write: 0, expected: '65.0%', color: 'amber' },
+    { name: 'just below green', input: 151, read: 849, write: 0, expected: '84.9%', color: 'amber' },
+    { name: 'green threshold', input: 150, read: 850, write: 0, expected: '85.0%', color: 'emerald' },
+    { name: 'fully cached input', input: 0, read: 1000, write: 0, expected: '100.0%', color: 'emerald' },
+    { name: 'tiny nonzero hit', input: 99999, read: 1, write: 0, expected: '<0.1%', color: 'red' },
+    { name: 'uncached input', input: 1000, read: 0, write: 0, expected: null },
+    { name: 'cache writes only', input: 0, read: 0, write: 1000, expected: null },
+    { name: 'no input usage', input: 0, read: 0, write: 0, expected: null },
+    { name: 'missing input usage', input: undefined, read: undefined, write: undefined, expected: null },
+    { name: 'invalid input usage', input: -1, read: 500, write: 0, expected: null },
+    { name: 'in-flight usage', input: 200, read: 500, write: 300, inflight: true, expected: null },
+  ])('shows the cache hit rate for $name', ({ input, read, write, inflight, expected, color }) => {
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [{
+          ...baseImageRow,
+          billing_mode: 'token',
+          image_count: 0,
+          input_tokens: input,
+          output_tokens: 9000,
+          cache_read_tokens: read,
+          cache_creation_tokens: write,
+          cache_creation_5m_tokens: write,
+          inflight,
+        }],
+        columns: [],
+      },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+    const rate = wrapper.find('[data-testid="usage-cache-hit-rate"]')
+    if (expected == null) {
+      expect(rate.exists()).toBe(false)
+      return
+    }
+    expect(rate.text()).toBe(expected)
+    expect(rate.attributes('aria-label')).toBe(`Cache hit rate: ${expected}`)
+    expect(rate.classes()).toContain(`text-${color}-600`)
+  })
+
   it('marks metered failures while leaving unknown outcomes unlabeled and charges intact', () => {
     const wrapper = mount(UsageTable, {
       props: {
