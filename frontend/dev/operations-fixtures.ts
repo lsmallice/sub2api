@@ -2,9 +2,12 @@ import type { AccountOpsSettings, AccountOpsThresholdAccount, AccountOpsEvent } 
 import type { OpsAutomationConfig } from '../src/api/admin/opsAutomation'
 import { channelOperationsPreviewRead } from './channel-operations-fixtures'
 import type { RegionalStatus } from '../src/api/admin/serverless'
+import { accountOperationsBetaPreviewRead } from './account-operations-beta-fixtures'
 
 // Read-only, synthetic fixtures for the existing localhost-only preview. No upstream calls or writes.
 export function operationsPreviewRead(path: string, query: URLSearchParams, timestamp: string): unknown {
+  const beta = accountOperationsBetaPreviewRead(path, query, new Date().toISOString())
+  if (beta !== undefined) return beta
   if (path === '/api/v1/admin/system/deployments') return {
     configured: true, revision: 1, observed_at: timestamp, green_percent: 25, candidate: 'green', can_rollback: true, can_finalize: false, drift: false,
     slots: {

@@ -126,6 +126,8 @@ export default defineConfig(({ mode }) => {
   const devPort = Number(env.VITE_DEV_PORT || 3000)
 
   return {
+    // Nuxt UI resolves VueUse 14 while the app uses 10; do not merge them by bare name.
+    optimizeDeps: { exclude: ['@vueuse/core', '@vueuse/shared'] },
     plugins: [
       vue(),
       // Nuxt UI in Vue mode; also registers @tailwindcss/vite. Light/dark stays with the app

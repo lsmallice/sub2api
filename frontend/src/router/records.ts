@@ -22,6 +22,8 @@ export const routes: RouteRecordRaw[] = [
   {path:'/admin/serverless',name:'AdminServerless',component:()=>import('@/views/admin/ServerlessView.vue'),meta:{requiresAuth:true,requiresAdmin:true,title:'地区路由'}},
   {path:'/admin/excel-grants',name:'AdminExcelGrants',component:()=>import('@/views/admin/ExcelGrantsView.vue'),meta:{requiresAuth:true,requiresAdmin:true,title:'Excel 协议授权'}},
   {path:'/admin/ops-automation',name:'AdminOpsAutomation',component:()=>import('@/views/admin/OpsAutomationView.vue'),meta:{requiresAuth:true,requiresAdmin:true,title:'账号自动化'}},
+  {path:'/admin/ops-automation/health',name:'AdminAccountOperationsHealth',component:()=>import('@/views/admin/AccountOperationsHealthView.vue'),meta:{requiresAuth:true,requiresAdmin:true,title:'账号健康与请求兜底',titleKey:'opsCenter.pages.accountHealth'}},
+  {path:'/admin/account-procurement',name:'AdminAccountProcurement',component:()=>import('@/views/admin/AccountProcurementView.vue'),meta:{requiresAuth:true,requiresAdmin:true,title:'自动化补号',titleKey:'opsCenter.pages.accountProcurement'}},
   {path:'/admin/deployments',name:'AdminDeployments',component:()=>import('@/views/admin/DeploymentsView.vue'),meta:{requiresAuth:true,requiresAdmin:true,title:'发布管理'}},
   {path:'/admin/credential-guard',name:'AdminCredentialGuard',component:()=>import('@/views/admin/CredentialGuardView.vue'),meta:{requiresAuth:true,requiresAdmin:true,title:'凭证巡检'}},
   // Account notifications: overview plus sub-pages. The four routes share one view, so switching keeps the loaded data.

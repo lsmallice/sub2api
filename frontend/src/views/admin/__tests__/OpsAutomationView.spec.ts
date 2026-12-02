@@ -1,11 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount as mountComponent } from '@vue/test-utils'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import OpsAutomationView from '../OpsAutomationView.vue'
 import * as api from '@/api/admin/opsAutomation'
 import * as groupsApi from '@/api/admin/groups'
 import * as accountsApi from '@/api/admin/accounts'
 import * as proxiesApi from '@/api/admin/proxies'
 import { getIpv6Status } from '@/api/admin/nativeIpv6'
+const mount = (component: typeof OpsAutomationView) => mountComponent(component, { global: { plugins: [createRouter({ history: createMemoryHistory(), routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div />' } }] })] } })
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
 vi.mock('@/components/layout/AppLayout.vue', () => ({ default: { template: '<main><slot /></main>' } }))
 vi.mock('@/components/common/BaseDialog.vue', () => ({ default: { props: ['show'], template: '<div v-if="show"><slot /></div>' } }))

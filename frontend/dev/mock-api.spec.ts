@@ -30,6 +30,24 @@ const date = new Date('2026-09-17T13:00:00Z')
 const query = (value = '') => new URLSearchParams(value)
 
 describe('local demo API contracts', () => {
+  it('keeps the account operations beta read-only and all strategies off', () => {
+    const api = createMockApi(date)
+    expect(api.handle('GET', '/api/v1/admin/account-operations/config', query())).toMatchObject({ observation_enabled: false, health_enabled: false, request_fallback: { enabled: false } })
+    expect(api.handle('GET', '/api/v1/admin/account-procurement/config', query())).toMatchObject({ purchasing_enabled: false, automation_enabled: false })
+    expect(api.handle('GET', '/api/v1/admin/account-procurement/orders', query())).toMatchObject({ items: [expect.objectContaining({ lease_expires_at: null, admission_status: 'manual_review', budget_state: 'reserved' })] })
+    for (const [method, path] of [['PUT', '/api/v1/admin/account-operations/config'], ['POST', '/api/v1/admin/account-suppliers'], ['POST', '/api/v1/admin/account-procurement/orders'], ['POST', '/api/v1/admin/account-procurement/orders/demo/unblock']]) expect(() => api.handle(method, path, query(), { confirm: true })).toThrow()
+  })
+  it('refreshes account operations beta evidence on each read instead of using the server startup time', () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date('2026-12-03T00:00:00Z'))
+      const api = createMockApi(date)
+      const snapshot = () => api.handle('GET', '/api/v1/admin/account-operations/snapshot', query()) as { observed_at: string; fresh_until: string }
+      expect(snapshot()).toMatchObject({ observed_at: '2026-12-03T00:00:00.000Z', fresh_until: '2026-12-03T00:00:05.000Z' })
+      vi.advanceTimersByTime(60000)
+      expect(snapshot()).toMatchObject({ observed_at: '2026-12-03T00:01:00.000Z', fresh_until: '2026-12-03T00:01:05.000Z' })
+    } finally { vi.useRealTimers() }
+  })
   it('previews operations reads with separate currencies and no business writes', () => {
     const api = createMockApi(date)
     const accounts = api.handle('GET', '/api/v1/admin/account-ops/threshold-accounts', query()) as { items: Array<{ unit: string }> }

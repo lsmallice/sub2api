@@ -23,7 +23,7 @@
           color="neutral"
           :variant="activeTab === option.value ? 'soft' : 'ghost'"
           :label="option.label"
-          @click="activeTab = option.value"
+          @click="setActiveTab(option.value)"
         />
       </div>
 
@@ -390,6 +390,7 @@
       <AnnouncementsPanel v-else-if="activeTab === 'announcements'" />
       <ApiKeysPanel v-else-if="activeTab === 'keys'" />
       <BillingPanel v-else-if="activeTab === 'billing'" />
+      <AccountSuppliersPanel v-else-if="activeTab === 'suppliers'" />
     </div>
 
     <BaseDialog :show="detailOpen" :title="selected ? `${selected.name} · #${selected.account_id}` : ''" @close="closeDetail">
@@ -552,6 +553,7 @@
 </template><script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useRoute, useRouter } from 'vue-router'
 import type { TableColumn } from '@nuxt/ui'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import AdminPageHeader from '@/components/admin/page/AdminPageHeader.vue'
@@ -559,6 +561,7 @@ import ChannelsPanel from './upstream/ChannelsPanel.vue'
 import AnnouncementsPanel from './upstream/AnnouncementsPanel.vue'
 import ApiKeysPanel from './upstream/ApiKeysPanel.vue'
 import BillingPanel from './upstream/BillingPanel.vue'
+import AccountSuppliersPanel from './upstream/AccountSuppliersPanel.vue'
 import PageToolbar from '@/components/layout/PageToolbar.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import { probeUpstreamBilling } from '@/api/admin/accounts'
@@ -595,13 +598,19 @@ const tr = (key: string, zh: string, en: string) => {
 
 // Tabs keep the overview light: new panels are mounted only when opened, so the
 // first paint still issues the same five bounded requests as before.
-const activeTab = ref<'overview' | 'channels' | 'announcements' | 'keys' | 'billing'>('overview')
+type UpstreamTab = 'overview' | 'channels' | 'announcements' | 'keys' | 'billing' | 'suppliers'
+const route = useRoute(), router = useRouter()
+const parseTab = (value: unknown): UpstreamTab => ['overview', 'channels', 'announcements', 'keys', 'billing', 'suppliers'].includes(String(value)) ? value as UpstreamTab : 'overview'
+const activeTab = ref<UpstreamTab>(parseTab(route?.query?.tab))
+watch(() => route?.query?.tab, value => { activeTab.value = parseTab(value) })
+function setActiveTab(tab: UpstreamTab) { activeTab.value = tab; void router?.replace({ query: { ...route?.query, tab } }) }
 const tabOptions = computed(() => [
   { label: text('概览', 'Overview'), value: 'overview' as const },
   { label: text('渠道与凭据', 'Channels'), value: 'channels' as const },
   { label: text('公告', 'Announcements'), value: 'announcements' as const },
   { label: text('API Key', 'API keys'), value: 'keys' as const },
   { label: text('充值 / 兑换 / 订阅', 'Billing'), value: 'billing' as const },
+  { label: text('账号供应商', 'Account suppliers'), value: 'suppliers' as const },
 ])
 
 const overview = ref<UpstreamMonitorOverview | null>(null)

@@ -39,7 +39,10 @@ export const operationsAreas: OperationsArea[] = [
         { path: '/admin/account-ops/rules', name: 'AdminAccountOpsRules', labelKey: 'accountOps.accountRules' },
         { path: '/admin/account-ops/records', name: 'AdminAccountOpsRecords', labelKey: 'accountOps.recordsTab' },
       ] },
-      { path: '/admin/ops-automation', name: 'AdminOpsAutomation', labelKey: 'opsAutomation.title' },
+      { path: '/admin/ops-automation', name: 'AdminOpsAutomation', labelKey: 'opsAutomation.title', children: [
+        { path: '/admin/ops-automation/health', name: 'AdminAccountOperationsHealth', labelKey: 'opsCenter.pages.accountHealth' },
+      ] },
+      { path: '/admin/account-procurement', name: 'AdminAccountProcurement', labelKey: 'opsCenter.pages.accountProcurement' },
       { path: '/admin/credential-guard', name: 'AdminCredentialGuard', labelKey: 'opsCenter.pages.credentials' },
       { path: '/admin/excel-grants', name: 'AdminExcelGrants', labelKey: 'opsCenter.pages.excel' },
     ],

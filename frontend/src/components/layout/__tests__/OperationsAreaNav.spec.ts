@@ -28,7 +28,7 @@ describe('shared operations navigation', () => {
       expect(record?.path, page.name).toBe(page.path)
       expect(record?.meta?.titleKey).toBe(page.labelKey)
     }
-    expect(getOperationsPages(operationsAreas)).toHaveLength(24)
+    expect(getOperationsPages(operationsAreas)).toHaveLength(26)
   })
 
   it('keeps old bookmarked routes reachable with their query and hash intact', async () => {

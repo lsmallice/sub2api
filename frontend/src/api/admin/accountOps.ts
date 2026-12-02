@@ -81,6 +81,8 @@ export interface AccountOpsConfig {
   use_admin_bark?: boolean
   balance_low: boolean
   weekly_quota: boolean
+  health_changes?: boolean
+  request_fallback?: boolean
   cooldown_minutes: number
   webhooks?: AccountOpsWebhook[]
   groups?: Array<{ id: string; name: string; provider?: string; site?: string; account_ids?: number[] }>
@@ -97,7 +99,7 @@ export interface AccountOpsEvent {
   account_name: string
   group_id?: string
   group_name?: string
-  kind: 'balance_low' | 'weekly_quota' | 'balance_threshold' | 'quota_threshold'
+  kind: 'balance_low' | 'weekly_quota' | 'balance_threshold' | 'quota_threshold' | 'health_paused' | 'health_recovered' | 'request_fallback_enabled' | 'request_fallback_disabled' | 'request_fallback_unavailable'
   signal: string
   http_status: number
   first_seen: string
@@ -110,7 +112,7 @@ export interface AccountOpsEvent {
   details?: { balance?: number; threshold?: number; unit?: string; used_percent?: number; threshold_percent?: number; window?: string; observed_at?: string; resets_at?: string }
   deliveries?: Record<string, { provider: string; name?: string; status: 'sent' | 'failed'; attempts: number; last_sent_at?: string }>
 }
-export type AccountOpsNotificationSettings = Partial<Pick<AccountOpsConfig, 'enabled' | 'recipient' | 'email_name' | 'use_admin_email' | 'use_admin_bark' | 'balance_low' | 'weekly_quota' | 'cooldown_minutes'>>
+export type AccountOpsNotificationSettings = Partial<Pick<AccountOpsConfig, 'enabled' | 'recipient' | 'email_name' | 'use_admin_email' | 'use_admin_bark' | 'balance_low' | 'weekly_quota' | 'health_changes' | 'request_fallback' | 'cooldown_minutes'>>
 export interface AccountOpsRuleInput {
   metric: 'balance' | 'quota'
   enabled: boolean

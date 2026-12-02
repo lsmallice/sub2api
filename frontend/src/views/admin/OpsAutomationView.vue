@@ -4,6 +4,10 @@
       <AdminPageHeader :title="t('opsAutomation.title')" :description="t('opsAutomation.description')">
         <template #actions><UButton icon="i-lucide-refresh-cw" color="neutral" variant="outline" :disabled="busy" :label="t('opsAutomation.refresh')" @click="load" /></template>
       </AdminPageHeader>
+      <nav class="flex flex-wrap gap-2 border-b border-default pb-3" :aria-label="t('opsAutomation.title')">
+        <UButton to="/admin/ops-automation" color="neutral" variant="soft" aria-current="page" :label="t('opsAutomation.title')" />
+        <UButton to="/admin/ops-automation/health" color="neutral" variant="ghost" :label="t('opsCenter.pages.accountHealth')" />
+      </nav>
       <UAlert v-if="error" role="alert" color="warning" variant="subtle" icon="i-lucide-triangle-alert" :title="error" />
       <UAlert v-if="notice" role="status" color="success" variant="subtle" :title="notice" />
       <UAlert v-if="draft?.ramp_suspended" role="alert" color="warning" variant="subtle" :title="t('opsAutomation.rampSuspended')" />

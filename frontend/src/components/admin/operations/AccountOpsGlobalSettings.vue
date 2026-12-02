@@ -6,6 +6,8 @@
         <div class="mt-3 flex flex-wrap items-center gap-x-6 gap-y-3">
           <UCheckbox v-model="draft.balance_low" :label="t('accountOps.balance_low')" data-testid="global-balance-low" @update:model-value="dirty = true" />
           <UCheckbox v-model="draft.weekly_quota" :label="t('accountOps.weekly_quota')" data-testid="global-weekly-quota" @update:model-value="dirty = true" />
+          <UCheckbox v-model="draft.health_changes" :label="t('accountOps.health_changes')" data-testid="global-health-changes" @update:model-value="dirty = true" />
+          <UCheckbox v-model="draft.request_fallback" :label="t('accountOps.request_fallback')" data-testid="global-request-fallback" @update:model-value="dirty = true" />
           <div class="flex flex-wrap items-center gap-2 text-sm">
             <span>{{ t('accountOps.cooldown') }}</span>
             <UInput v-model.number="draft.cooldown_minutes" type="number" min="5" max="1440" step="1" required size="sm" class="w-24" data-testid="global-cooldown" :aria-label="t('accountOps.cooldown')" @update:model-value="dirty = true" />
@@ -16,6 +18,7 @@
       <UButton type="submit" color="neutral" variant="outline" :disabled="!dirty" :label="t(busy ? 'common.loading' : 'accountOps.saveGlobalSettings')" />
     </fieldset>
     <p class="mt-3 text-xs leading-5 text-muted">{{ t('accountOps.globalFailuresHint') }}</p>
+    <p class="mt-2 text-xs leading-5 text-muted">{{ t('accountOps.healthNotificationsHint') }}</p>
   </form>
 </template>
 
@@ -30,14 +33,14 @@ import { extractApiErrorMessage } from '@/utils/apiError'
 const props = defineProps<{ config: AccountOpsConfig; disabled?: boolean }>()
 const emit = defineEmits<{ (event: 'saved', config: AccountOpsConfig): void; (event: 'error', message: string): void; (event: 'saving', value: boolean): void }>()
 const { t } = useI18n({ useScope: 'local', messages: accountOpsMessages })
-const draft = reactive({ balance_low: true, weekly_quota: true, cooldown_minutes: 60 })
+const draft = reactive({ balance_low: true, weekly_quota: true, health_changes: false, request_fallback: false, cooldown_minutes: 60 })
 const dirty = ref(false), busy = ref(false)
 let alive = true
-watch([() => props.config.balance_low, () => props.config.weekly_quota, () => props.config.cooldown_minutes], () => {
+watch([() => props.config.balance_low, () => props.config.weekly_quota, () => props.config.health_changes, () => props.config.request_fallback, () => props.config.cooldown_minutes], () => {
   if (!dirty.value && !busy.value) reset(props.config)
 }, { immediate: true })
 function reset(config: AccountOpsConfig) {
-  Object.assign(draft, { balance_low: config.balance_low, weekly_quota: config.weekly_quota, cooldown_minutes: config.cooldown_minutes })
+  Object.assign(draft, { balance_low: config.balance_low, weekly_quota: config.weekly_quota, health_changes: config.health_changes ?? false, request_fallback: config.request_fallback ?? false, cooldown_minutes: config.cooldown_minutes })
   dirty.value = false
 }
 onBeforeUnmount(() => { alive = false; emit('saving', false) })

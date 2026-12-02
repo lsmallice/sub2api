@@ -10,6 +10,7 @@ export default {
     network: 'Manage proxy egress, nodes and regional routing.',
   },
   pages: {
+    accountHealth: 'Health & request fallback', accountProcurement: 'Automated refill',
     credentials: 'Credential inspection', excel: 'Excel authorization', comparison: 'Model comparison',
     connections: 'Connection diagnostics', traffic: 'User traffic', captureSettings: 'Capture settings',
     proxies: 'Proxy egress', proxyNodes: 'Proxy nodes', dynamicProxies: 'Dynamic proxies', proxyKernel: 'Advanced proxy settings',
