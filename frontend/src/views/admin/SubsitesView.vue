@@ -145,13 +145,34 @@
               >
                 {{ selfApplyForm.self_apply_enabled ? t('common.enabled') : t('common.disabled') }}
               </UBadge>
+              <UBadge
+                :color="selfApplyForm.auto_approve ? 'primary' : 'neutral'"
+                variant="subtle"
+                size="xs"
+                data-testid="admin-self-apply-auto-approve-badge"
+              >
+                {{
+                  selfApplyForm.auto_approve
+                    ? t('admin.subsites.selfApplyConfig.autoApproveOnBadge')
+                    : t('admin.subsites.selfApplyConfig.autoApproveOffBadge')
+                }}
+              </UBadge>
             </div>
-            <div class="flex items-center gap-2">
-              <span class="text-xs text-muted">{{ t('admin.subsites.selfApplyConfig.enabledLabel') }}</span>
-              <USwitch
-                v-model="selfApplyForm.self_apply_enabled"
-                data-testid="admin-self-apply-enabled-switch"
-              />
+            <div class="flex flex-wrap items-center gap-4">
+              <div class="flex items-center gap-2">
+                <span class="text-xs text-muted">{{ t('admin.subsites.selfApplyConfig.enabledLabel') }}</span>
+                <USwitch
+                  v-model="selfApplyForm.self_apply_enabled"
+                  data-testid="admin-self-apply-enabled-switch"
+                />
+              </div>
+              <div class="flex items-center gap-2">
+                <span class="text-xs text-muted">{{ t('admin.subsites.selfApplyConfig.autoApproveLabel') }}</span>
+                <USwitch
+                  v-model="selfApplyForm.auto_approve"
+                  data-testid="admin-self-apply-auto-approve-switch"
+                />
+              </div>
             </div>
           </div>
 
@@ -196,6 +217,7 @@
               color="primary"
               class="shrink-0 justify-center"
               :loading="savingSelfApplyConfig"
+              :disabled="!cnameConfigLoaded || savingSelfApplyConfig"
               :label="t('admin.subsites.selfApplyConfig.save')"
               data-testid="admin-self-apply-config-save"
             />
@@ -621,9 +643,118 @@
         <div class="surface-card overflow-hidden">
           <div
             v-if="distributableGroups.length > 0"
-            class="flex flex-col gap-3 border-b border-default bg-elevated/40 px-4 py-3 lg:flex-row lg:items-center lg:justify-between"
+            class="flex flex-col gap-3 border-b border-default px-4 py-3.5"
+            data-testid="admin-groups-filter-bar"
+          >
+            <div class="flex flex-wrap items-center gap-2" role="group" :aria-label="t('admin.subsites.groups.columns.distributable')">
+              <button
+                type="button"
+                :class="[
+                  'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap',
+                  adminGroupsStatusFilter === 'all'
+                    ? 'border-primary/40 bg-primary/10 text-primary dark:bg-primary/15'
+                    : 'border-default bg-default text-muted hover:border-accented hover:bg-elevated/60 hover:text-highlighted',
+                ]"
+                :aria-pressed="adminGroupsStatusFilter === 'all'"
+                data-testid="admin-groups-filter-all"
+                @click="adminGroupsStatusFilter = 'all'"
+              >
+                <span>{{ t('admin.subsites.groups.filters.all') }}</span>
+                <span class="rounded-full bg-elevated px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-default">
+                  {{ adminGroupsCounts.all }}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                :class="[
+                  'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap',
+                  adminGroupsStatusFilter === 'distributable'
+                    ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                    : 'border-default bg-default text-muted hover:border-accented hover:bg-elevated/60 hover:text-highlighted',
+                ]"
+                :aria-pressed="adminGroupsStatusFilter === 'distributable'"
+                data-testid="admin-groups-filter-distributable"
+                @click="adminGroupsStatusFilter = 'distributable'"
+              >
+                <span class="h-1.5 w-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
+                <span>{{ t('admin.subsites.groups.filters.distributable') }}</span>
+                <span class="rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-emerald-700 dark:text-emerald-300">
+                  {{ adminGroupsCounts.distributable }}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                :class="[
+                  'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap',
+                  adminGroupsStatusFilter === 'closed'
+                    ? 'border-primary/40 bg-primary/10 text-primary dark:bg-primary/15'
+                    : 'border-default bg-default text-muted hover:border-accented hover:bg-elevated/60 hover:text-highlighted',
+                ]"
+                :aria-pressed="adminGroupsStatusFilter === 'closed'"
+                data-testid="admin-groups-filter-closed"
+                @click="adminGroupsStatusFilter = 'closed'"
+              >
+                <span class="h-1.5 w-1.5 rounded-full bg-slate-400 dark:bg-slate-500" aria-hidden="true" />
+                <span>{{ t('admin.subsites.groups.filters.closed') }}</span>
+                <span class="rounded-full bg-elevated px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-default">
+                  {{ adminGroupsCounts.closed }}
+                </span>
+              </button>
+            </div>
+
+            <div class="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center">
+              <UInput
+                v-model="adminGroupsSearch"
+                size="sm"
+                icon="i-lucide-search"
+                class="min-w-0 flex-1 sm:min-w-56"
+                :placeholder="t('admin.subsites.groups.filters.searchPlaceholder')"
+                data-testid="admin-groups-search"
+              >
+                <template v-if="adminGroupsSearch" #trailing>
+                  <button
+                    type="button"
+                    class="inline-flex items-center text-muted hover:text-highlighted cursor-pointer"
+                    :aria-label="t('admin.subsites.groups.filters.reset')"
+                    @click="adminGroupsSearch = ''"
+                  >
+                    <UIcon name="i-lucide-x" class="h-3.5 w-3.5" />
+                  </button>
+                </template>
+              </UInput>
+
+              <Select
+                v-model="adminGroupsPlatformFilter"
+                :options="adminGroupsPlatformOptions"
+                size="sm"
+                class="w-full sm:w-40"
+                :aria-label="t('admin.subsites.groups.filters.platformAll')"
+                data-testid="admin-groups-platform-filter"
+              />
+
+              <UButton
+                v-if="hasActiveAdminGroupsFilter"
+                type="button"
+                size="sm"
+                color="neutral"
+                variant="subtle"
+                icon="i-lucide-rotate-ccw"
+                class="w-full sm:w-auto"
+                :label="t('admin.subsites.groups.filters.reset')"
+                data-testid="admin-groups-filter-reset"
+                @click="resetAdminGroupsFilters"
+              />
+            </div>
+          </div>
+
+          <div
+            v-if="distributableGroups.length > 0"
+            class="flex flex-col gap-3 border-b border-default bg-elevated/40 px-4 py-3"
             data-testid="admin-groups-quick-setup"
           >
+            <div class="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
             <div class="flex flex-wrap items-center gap-2.5">
               <span class="inline-flex items-center gap-1.5 text-xs font-semibold text-highlighted">
                 <UIcon name="i-lucide-sparkles" class="h-3.5 w-3.5 text-primary" />
@@ -634,7 +765,7 @@
                 v-model="adminQuickSetup.distribution"
                 :options="adminQuickDistributionOptions"
                 size="sm"
-                class="w-40"
+                class="w-full sm:w-40"
                 :aria-label="t('admin.subsites.groups.quickSetup.distributionLabel')"
                 data-testid="admin-quick-distribution"
               />
@@ -643,7 +774,7 @@
                 v-model="adminQuickSetup.floorMode"
                 :options="adminQuickFloorOptions"
                 size="sm"
-                class="w-56"
+                class="w-full sm:w-56"
                 :aria-label="t('admin.subsites.groups.quickSetup.floorStrategyLabel')"
                 data-testid="admin-quick-floor-mode"
               />
@@ -656,7 +787,7 @@
                 max="0.9999"
                 step="any"
                 size="sm"
-                class="w-28"
+                class="w-full sm:w-28"
                 :placeholder="t('admin.subsites.groups.quickSetup.discountRatioPlaceholder')"
                 data-testid="admin-quick-floor-value"
               >
@@ -673,7 +804,7 @@
                 max="99.99"
                 step="any"
                 size="sm"
-                class="w-28"
+                class="w-full sm:w-28"
                 :placeholder="t('admin.subsites.groups.quickSetup.discountPercentPlaceholder')"
                 data-testid="admin-quick-floor-value"
               >
@@ -689,7 +820,7 @@
                 min="0"
                 step="any"
                 size="sm"
-                class="w-28"
+                class="w-full sm:w-28"
                 :placeholder="t('admin.subsites.groups.quickSetup.percentPlaceholder')"
                 data-testid="admin-quick-floor-value"
               >
@@ -705,7 +836,7 @@
                 min="0"
                 step="any"
                 size="sm"
-                class="w-28"
+                class="w-full sm:w-28"
                 :placeholder="t('admin.subsites.groups.quickSetup.deltaPlaceholder')"
                 data-testid="admin-quick-floor-value"
               >
@@ -721,7 +852,7 @@
                 min="0.0001"
                 step="any"
                 size="sm"
-                class="w-28"
+                class="w-full sm:w-28"
                 :placeholder="t('admin.subsites.groups.quickSetup.uniformPlaceholder')"
                 data-testid="admin-quick-floor-value"
               >
@@ -751,18 +882,31 @@
                 icon="i-lucide-wand-sparkles"
                 class="w-full sm:w-auto"
                 :loading="batchSavingGroups"
-                :disabled="savingGroupId !== null || batchSavingGroups"
-                :label="t('admin.subsites.groups.quickSetup.applyButton', { count: distributableGroups.length })"
+                :disabled="savingGroupId !== null || batchSavingGroups || adminQuickTargetGroups.length === 0"
+                :label="
+                  hasActiveAdminGroupsFilter
+                    ? t('admin.subsites.groups.quickSetup.applyFilteredButton', { count: adminQuickTargetGroups.length })
+                    : t('admin.subsites.groups.quickSetup.applyButton', { count: distributableGroups.length })
+                "
                 data-testid="admin-quick-apply-groups-btn"
                 @click="handleQuickApplyDistributableGroups"
               />
             </div>
+            </div>
+
+            <p
+              v-if="hasActiveAdminGroupsFilter"
+              class="text-xs font-medium text-primary"
+              data-testid="admin-groups-filtered-scope-hint"
+            >
+              {{ t('admin.subsites.groups.filters.filteredScopeHint', { filtered: filteredDistributableGroups.length, total: distributableGroups.length }) }}
+            </p>
           </div>
 
           <div class="max-md:p-3">
             <DataTable
               :columns="distributableGroupColumns"
-              :data="distributableGroups"
+              :data="filteredDistributableGroups"
               :loading="groupsLoading"
               row-key="group_id"
             >
@@ -846,11 +990,33 @@
               </template>
 
               <template #empty>
-                <EmptyState icon="i-lucide-layers" :title="t('admin.subsites.groups.empty')" />
+                <EmptyState
+                  v-if="hasActiveAdminGroupsFilter && distributableGroups.length > 0"
+                  icon="i-lucide-filter-x"
+                  :title="t('admin.subsites.groups.filters.emptyFiltered')"
+                >
+                  <template #action>
+                    <UButton
+                      size="sm"
+                      color="primary"
+                      variant="soft"
+                      icon="i-lucide-rotate-ccw"
+                      :label="t('admin.subsites.groups.filters.reset')"
+                      data-testid="admin-groups-empty-reset"
+                      @click="resetAdminGroupsFilters"
+                    />
+                  </template>
+                </EmptyState>
+                <EmptyState v-else icon="i-lucide-layers" :title="t('admin.subsites.groups.empty')" />
               </template>
             </DataTable>
           </div>
         </div>
+      </section>
+
+      <!-- ==================== TAB 2B: SELF-OPERATED SUPERVISION ==================== -->
+      <section v-show="activeTab === 'selfOperated'">
+        <AdminSelfOperatedPanel ref="adminSelfOperatedPanelRef" />
       </section>
 
       <!-- ==================== TAB 3: GLOBAL COMMISSION LEDGER ==================== -->
@@ -1774,14 +1940,14 @@
                   :color="
                     securityStatus.oauth_providers?.[pKey]?.mode === 'custom'
                       ? 'primary'
-                      : securityStatus.oauth_providers?.[pKey]?.mode === 'disabled'
-                        ? 'neutral'
-                        : 'success'
+                      : securityStatus.oauth_providers?.[pKey]?.mode === 'inherit_platform'
+                        ? 'success'
+                        : 'neutral'
                   "
                   variant="subtle"
                   size="xs"
                 >
-                  {{ t(`subsiteAdmin.security.oauth.modes.${securityStatus.oauth_providers?.[pKey]?.mode || 'inherit_platform'}`) }}
+                  {{ t(`subsiteAdmin.security.oauth.modes.${securityStatus.oauth_providers?.[pKey]?.mode || 'disabled'}`) }}
                 </UBadge>
                 <UBadge
                   v-if="securityStatus.oauth_providers?.[pKey]?.mode === 'custom'"
@@ -1902,6 +2068,7 @@ import AppLayout from '@/components/layout/AppLayout.vue'
 import PageToolbar from '@/components/layout/PageToolbar.vue'
 import AdminPageHeader from '@/components/admin/page/AdminPageHeader.vue'
 import AdminRowAction from '@/components/admin/page/AdminRowAction.vue'
+import AdminSelfOperatedPanel from '@/components/admin/subsites/AdminSelfOperatedPanel.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import DataTable from '@/components/common/DataTable.vue'
@@ -1950,7 +2117,7 @@ import {
   toGroupPlatform,
 } from '@/utils/subsiteFormat'
 
-type AdminTab = 'subsites' | 'applications' | 'groups' | 'ledger' | 'audit'
+type AdminTab = 'subsites' | 'applications' | 'groups' | 'selfOperated' | 'ledger' | 'audit'
 
 const { t, te } = useI18n()
 const appStore = useAppStore()
@@ -1978,11 +2145,13 @@ function auditTargetLabel(targetType: string | null | undefined): string {
 
 const activeTab = ref<AdminTab>('subsites')
 const refreshing = ref(false)
+const adminSelfOperatedPanelRef = ref<InstanceType<typeof AdminSelfOperatedPanel> | null>(null)
 
 const tabItems = computed(() => [
   { label: t('admin.subsites.tabs.subsites'), value: 'subsites', icon: 'i-lucide-network' },
   { label: t('admin.subsites.tabs.applications'), value: 'applications', icon: 'i-lucide-file-check-2' },
   { label: t('admin.subsites.tabs.groups'), value: 'groups', icon: 'i-lucide-layers' },
+  { label: t('admin.subsites.tabs.selfOperated'), value: 'selfOperated', icon: 'i-lucide-server-cog' },
   { label: t('admin.subsites.tabs.ledger'), value: 'ledger', icon: 'i-lucide-book-open-text' },
   { label: t('admin.subsites.tabs.audit'), value: 'audit', icon: 'i-lucide-scroll-text' },
 ])
@@ -2004,8 +2173,8 @@ const subsiteStatusFilterOptions = computed(() => [
 ])
 
 const rebateModeOptions = computed(() => [
-  { value: 'spread_only', label: t('subsiteAdmin.rebateMode.spread_only') },
   { value: 'hybrid', label: t('subsiteAdmin.rebateMode.hybrid') },
+  { value: 'spread_only', label: t('subsiteAdmin.rebateMode.spread_only') },
 ])
 
 function rebateModeLabel(mode: string): string {
@@ -2100,18 +2269,21 @@ const cnameConfig = reactive<AdminSubsiteConfig>({
   awaiting_domains_count: undefined,
   edge_secret_configured: undefined,
   self_apply_enabled: true,
+  auto_approve: true,
   min_total_recharged: 1000,
   balance_fee: 188,
 })
 
 const selfApplyForm = reactive({
   self_apply_enabled: true,
+  auto_approve: true,
   min_total_recharged: '1000',
   balance_fee: '188',
 })
 
 function syncSelfApplyState(cfg: AdminSubsiteConfig) {
   const enabled = typeof cfg.self_apply_enabled === 'boolean' ? cfg.self_apply_enabled : true
+  const autoApprove = typeof cfg.auto_approve === 'boolean' ? cfg.auto_approve : true
   const minRecharged = typeof cfg.min_total_recharged === 'number' && Number.isFinite(cfg.min_total_recharged)
     ? cfg.min_total_recharged
     : 1000
@@ -2119,9 +2291,11 @@ function syncSelfApplyState(cfg: AdminSubsiteConfig) {
     ? cfg.balance_fee
     : 188
   cnameConfig.self_apply_enabled = enabled
+  cnameConfig.auto_approve = autoApprove
   cnameConfig.min_total_recharged = minRecharged
   cnameConfig.balance_fee = fee
   selfApplyForm.self_apply_enabled = enabled
+  selfApplyForm.auto_approve = autoApprove
   selfApplyForm.min_total_recharged = String(minRecharged)
   selfApplyForm.balance_fee = String(fee)
 }
@@ -2146,6 +2320,10 @@ async function loadSubsiteConfig() {
 }
 
 async function handleSaveSelfApplyConfig() {
+  if (!cnameConfigLoaded.value) {
+    appStore.showError(t('admin.subsites.cnameConfig.loadError'))
+    return
+  }
   const rawMin = String(selfApplyForm.min_total_recharged ?? '').trim()
   const rawFee = String(selfApplyForm.balance_fee ?? '').trim()
   if (rawMin === '' || rawFee === '') {
@@ -2169,6 +2347,7 @@ async function handleSaveSelfApplyConfig() {
   try {
     const cfg = await subsitesAPI.updateConfig({
       self_apply_enabled: selfApplyForm.self_apply_enabled,
+      auto_approve: selfApplyForm.auto_approve,
       min_total_recharged: minRecharged,
       balance_fee: fee,
     })
@@ -2329,7 +2508,7 @@ const createForm = reactive({
   owner_user_id: undefined as number | undefined,
   site_name: '',
   initial_domain: '',
-  rebate_mode: 'spread_only' as SubsiteRebateMode,
+  rebate_mode: 'hybrid' as SubsiteRebateMode,
   max_markup_ratio: 3,
   commission_freeze_days: 7,
 })
@@ -2434,7 +2613,7 @@ function openCreateDialog() {
   clearSelectedOwner()
   createForm.site_name = ''
   createForm.initial_domain = ''
-  createForm.rebate_mode = 'spread_only'
+  createForm.rebate_mode = 'hybrid'
   createForm.max_markup_ratio = 3
   createForm.commission_freeze_days = 7
   createDialogOpen.value = true
@@ -2508,7 +2687,7 @@ const policyTarget = ref<AdminSubsiteItem | null>(null)
 const savingPolicy = ref(false)
 const policyForm = reactive({
   site_name: '',
-  rebate_mode: 'spread_only' as SubsiteRebateMode,
+  rebate_mode: 'hybrid' as SubsiteRebateMode,
   max_markup_ratio: 3,
   commission_freeze_days: 7,
 })
@@ -2516,7 +2695,7 @@ const policyForm = reactive({
 function openPolicyDialog(item: AdminSubsiteItem) {
   policyTarget.value = item
   policyForm.site_name = item.site_name || ''
-  policyForm.rebate_mode = item.rebate_mode || 'spread_only'
+  policyForm.rebate_mode = item.rebate_mode || 'hybrid'
   policyForm.max_markup_ratio = item.max_markup_ratio || 3
   policyForm.commission_freeze_days = item.commission_freeze_days ?? 7
 }
@@ -2712,12 +2891,16 @@ async function handleCloseSubsite() {
 // ==================== Tab 2: Distributable Groups & Floor Rates ====================
 type AdminQuickDistributionMode = 'enable_all' | 'disable_all' | 'keep'
 type AdminQuickFloorMode = 'inherit' | 'discount_ratio' | 'discount_percent' | 'percent' | 'fixed_delta' | 'uniform' | 'keep'
+type AdminGroupsStatusFilter = 'all' | 'distributable' | 'closed'
 
 const distributableGroups = ref<AdminDistributableGroup[]>([])
 const groupsLoading = ref(false)
 const groupsLoaded = ref(false)
 const savingGroupId = ref<number | null>(null)
 const batchSavingGroups = ref(false)
+const adminGroupsStatusFilter = ref<AdminGroupsStatusFilter>('all')
+const adminGroupsSearch = ref('')
+const adminGroupsPlatformFilter = ref('')
 const pendingBatchGroupsConfirm = ref<{
   title: string
   message: string
@@ -2733,6 +2916,64 @@ const adminQuickSetup = reactive({
   deltaInput: '0.05',
   uniformInput: '1',
 })
+
+const adminGroupsCounts = computed(() => {
+  let distributable = 0
+  let closed = 0
+  for (const row of distributableGroups.value) {
+    if (row.subsite_distributable) distributable += 1
+    else closed += 1
+  }
+  return {
+    all: distributableGroups.value.length,
+    distributable,
+    closed,
+  }
+})
+
+const adminGroupsPlatformOptions = computed(() => {
+  const platforms = Array.from(
+    new Set(distributableGroups.value.map((g) => (g.platform || '').trim()).filter(Boolean)),
+  ).sort((a, b) => a.localeCompare(b))
+  return [
+    { value: '', label: t('admin.subsites.groups.filters.platformAll') },
+    ...platforms.map((p) => ({ value: p, label: p })),
+  ]
+})
+
+const hasActiveAdminGroupsFilter = computed(
+  () =>
+    adminGroupsStatusFilter.value !== 'all' ||
+    adminGroupsSearch.value.trim() !== '' ||
+    adminGroupsPlatformFilter.value !== '',
+)
+
+const filteredDistributableGroups = computed(() => {
+  const q = adminGroupsSearch.value.trim().toLowerCase()
+  const platform = adminGroupsPlatformFilter.value
+  const status = adminGroupsStatusFilter.value
+
+  return distributableGroups.value.filter((row) => {
+    if (status === 'distributable' && !row.subsite_distributable) return false
+    if (status === 'closed' && row.subsite_distributable) return false
+    if (platform && (row.platform || '') !== platform) return false
+    if (q) {
+      const hay = `${row.group_name} ${row.group_id} ${row.platform || ''}`.toLowerCase()
+      if (!hay.includes(q)) return false
+    }
+    return true
+  })
+})
+
+const adminQuickTargetGroups = computed(() =>
+  hasActiveAdminGroupsFilter.value ? filteredDistributableGroups.value : distributableGroups.value,
+)
+
+function resetAdminGroupsFilters() {
+  adminGroupsStatusFilter.value = 'all'
+  adminGroupsSearch.value = ''
+  adminGroupsPlatformFilter.value = ''
+}
 
 const adminQuickDistributionOptions = computed(() => [
   { value: 'enable_all', label: t('admin.subsites.groups.quickSetup.distributionEnableAll') },
@@ -2916,7 +3157,8 @@ function handleSaveDirtyDistributableGroups() {
 }
 
 function handleQuickApplyDistributableGroups() {
-  if (!distributableGroups.value.length) return
+  const targetGroups = adminQuickTargetGroups.value
+  if (!targetGroups.length) return
   if (adminQuickSetup.distribution === 'keep' && adminQuickSetup.floorMode === 'keep') {
     appStore.showError(t('admin.subsites.groups.quickSetup.nothingToApply'))
     return
@@ -2971,7 +3213,7 @@ function handleQuickApplyDistributableGroups() {
   }
 
   const payload: BatchDistributableGroupItem[] = []
-  for (const row of distributableGroups.value) {
+  for (const row of targetGroups) {
     const draft = groupDrafts[row.group_id]
     const distributable =
       adminQuickSetup.distribution === 'enable_all'
@@ -3416,6 +3658,7 @@ async function refreshActiveTab() {
     if (activeTab.value === 'subsites') await Promise.all([loadSubsiteConfig(), loadSubsites()])
     else if (activeTab.value === 'applications') await loadApplications()
     else if (activeTab.value === 'groups') await loadDistributableGroups()
+    else if (activeTab.value === 'selfOperated') await adminSelfOperatedPanelRef.value?.refresh()
     else if (activeTab.value === 'ledger') await loadLedger()
     else if (activeTab.value === 'audit') await loadAuditLogs()
   } finally {
@@ -3426,6 +3669,7 @@ async function refreshActiveTab() {
 watch(activeTab, (tab) => {
   if (tab === 'applications' && !applicationsLoaded.value) void loadApplications()
   else if (tab === 'groups' && !groupsLoaded.value) void loadDistributableGroups()
+  else if (tab === 'selfOperated') void adminSelfOperatedPanelRef.value?.ensureLoaded()
   else if (tab === 'ledger' && !ledgerLoaded.value) void loadLedger()
   else if (tab === 'audit' && !auditLoaded.value) void loadAuditLogs()
 })

@@ -29,6 +29,10 @@ const { apiMock, searchUsersMock, showSuccessMock, showErrorMock } = vi.hoisted(
     closeApplication: vi.fn(),
     getSecurityStatus: vi.fn(),
     resetSecurity: vi.fn(),
+    listSelfOperatedGroups: vi.fn(),
+    updateSelfOperatedGroupStatus: vi.fn(),
+    listSelfOperatedAccounts: vi.fn(),
+    updateSelfOperatedAccountStatus: vi.fn(),
   },
   searchUsersMock: vi.fn(),
   showSuccessMock: vi.fn(),
@@ -710,6 +714,7 @@ describe('Admin SubsitesView', () => {
         expect.objectContaining({
           owner_user_id: 900123,
           site_name: 'Partner Gamma',
+          rebate_mode: 'hybrid',
         }),
       )
       wrapper.unmount()
@@ -890,12 +895,13 @@ describe('Admin SubsitesView', () => {
     wrapper.unmount()
   })
 
-  it('saves self-apply threshold config and validates negative inputs', async () => {
+  it('saves self-apply threshold config including auto_approve and validates negative inputs', async () => {
     apiMock.getConfig.mockResolvedValueOnce({
       cname_target: 'cname.example.test',
       db_cname_target: 'cname.example.test',
       env_cname_target: '',
       self_apply_enabled: true,
+      auto_approve: true,
       min_total_recharged: 1000,
       balance_fee: 188,
     })
@@ -904,6 +910,7 @@ describe('Admin SubsitesView', () => {
       db_cname_target: 'cname.example.test',
       env_cname_target: '',
       self_apply_enabled: false,
+      auto_approve: false,
       min_total_recharged: 2000,
       balance_fee: 288,
     })
@@ -912,6 +919,7 @@ describe('Admin SubsitesView', () => {
     await flushPromises()
 
     expect(wrapper.find('[data-testid="admin-subsite-apply-config-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="admin-self-apply-auto-approve-badge"]').exists()).toBe(true)
     await wrapper.get('[data-testid="admin-self-apply-min-recharged-input"]').setValue('-5')
     await wrapper.get('[data-testid="admin-subsite-apply-config-card"] form').trigger('submit')
     expect(apiMock.updateConfig).not.toHaveBeenCalled()
@@ -932,6 +940,7 @@ describe('Admin SubsitesView', () => {
     expect(showErrorMock).toHaveBeenCalledWith('admin.subsites.selfApplyConfig.validationError')
 
     await wrapper.get('[data-testid="admin-self-apply-enabled-switch"]').trigger('click')
+    await wrapper.get('[data-testid="admin-self-apply-auto-approve-switch"]').trigger('click')
     await wrapper.get('[data-testid="admin-self-apply-min-recharged-input"]').setValue('2000')
     await wrapper.get('[data-testid="admin-self-apply-balance-fee-input"]').setValue('288')
     await wrapper.get('[data-testid="admin-subsite-apply-config-card"] form').trigger('submit')
@@ -939,6 +948,7 @@ describe('Admin SubsitesView', () => {
 
     expect(apiMock.updateConfig).toHaveBeenCalledWith({
       self_apply_enabled: false,
+      auto_approve: false,
       min_total_recharged: 2000,
       balance_fee: 288,
     })
@@ -1149,6 +1159,152 @@ describe('Admin SubsitesView', () => {
     const dialogText = wrapper.get('[data-testid="admin-subsite-security-dialog"]').text()
     expect(dialogText).toContain('0xSecondKey102')
     expect(dialogText).not.toContain('0xStaleKey101')
+    wrapper.unmount()
+  })
+
+  it('filters distributable groups by status/search and scopes quick setup to filtered rows', async () => {
+    apiMock.listDistributableGroups.mockResolvedValue([
+      {
+        group_id: 1,
+        group_name: 'Claude Core',
+        platform: 'anthropic',
+        status: 'active',
+        rate_multiplier: 1.0,
+        subsite_distributable: true,
+        subsite_min_rate_multiplier: 1.1,
+        effective_floor_rate: 1.1,
+      },
+      {
+        group_id: 2,
+        group_name: 'OpenAI Internal',
+        platform: 'openai',
+        status: 'active',
+        rate_multiplier: 1.2,
+        subsite_distributable: false,
+        subsite_min_rate_multiplier: null,
+        effective_floor_rate: 1.2,
+      },
+      {
+        group_id: 3,
+        group_name: 'Gemini Pro',
+        platform: 'gemini',
+        status: 'active',
+        rate_multiplier: 0.8,
+        subsite_distributable: true,
+        subsite_min_rate_multiplier: null,
+        effective_floor_rate: 0.8,
+      },
+    ])
+    apiMock.batchUpdateDistributableGroups.mockResolvedValue({
+      items: [],
+      updated_count: 1,
+    })
+
+    const wrapper = mountAdminView()
+    await flushPromises()
+    await clickAdminTab(wrapper, 'admin.subsites.tabs.groups')
+
+    expect(wrapper.get('[data-testid="admin-groups-filter-all"]').text()).toContain('3')
+    expect(wrapper.get('[data-testid="admin-groups-filter-distributable"]').text()).toContain('2')
+    expect(wrapper.get('[data-testid="admin-groups-filter-closed"]').text()).toContain('1')
+
+    // Filter to closed -> only group 2 shown, quick setup targets only group 2
+    await wrapper.get('[data-testid="admin-groups-filter-closed"]').trigger('click')
+    expect(wrapper.find('[data-testid="save-distributable-group-2"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="save-distributable-group-1"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="save-distributable-group-3"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="admin-groups-filtered-scope-hint"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="admin-quick-apply-groups-btn"]').trigger('click')
+    await wrapper.get('[data-testid="confirm-yes"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.batchUpdateDistributableGroups).toHaveBeenCalledWith([
+      {
+        group_id: 2,
+        subsite_distributable: true,
+        subsite_min_rate_multiplier: null,
+      },
+    ])
+
+    // Search non-matching query shows filtered empty state with reset button
+    await wrapper.get('[data-testid="admin-groups-search"]').setValue('nonexistent-xyz')
+    expect(wrapper.find('[data-testid="admin-groups-empty-reset"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="admin-groups-empty-reset"]').trigger('click')
+    expect(wrapper.find('[data-testid="save-distributable-group-1"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="save-distributable-group-2"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="save-distributable-group-3"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('supervises subsite self-operated groups and accounts with force status toggles', async () => {
+    apiMock.listSelfOperatedGroups.mockResolvedValue({
+      items: [
+        {
+          id: 8101,
+          subsite_id: 101,
+          subsite_name: 'Partner Alpha',
+          name: 'Self Claude Bonus',
+          platform: 'anthropic',
+          rate_multiplier: 1.0,
+          is_exclusive: false,
+          status: 'active',
+          is_self_operated: true,
+          self_operated_funding_mode: 'bonus_only',
+          account_count: 1,
+          active_account_count: 1,
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-02T00:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+    apiMock.listSelfOperatedAccounts.mockResolvedValue({
+      items: [
+        {
+          id: 9101,
+          subsite_id: 101,
+          subsite_name: 'Partner Alpha',
+          name: 'Upstream Node #1',
+          platform: 'anthropic',
+          type: 'apikey',
+          status: 'active',
+          schedulable: true,
+          concurrency: 20,
+          priority: 50,
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-02T00:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+    apiMock.updateSelfOperatedGroupStatus.mockResolvedValue({ id: 8101, status: 'disabled' })
+
+    const wrapper = mountAdminView()
+    await flushPromises()
+
+    await clickAdminTab(wrapper, 'admin.subsites.tabs.selfOperated')
+    expect(apiMock.listSelfOperatedGroups).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('Self Claude Bonus')
+
+    await wrapper.get('[data-testid="admin-toggle-self-operated-group-8101"]').trigger('click')
+    await wrapper.get('[data-testid="admin-self-operated-status-reason"]').setValue('Policy audit')
+    await wrapper.get('#admin-self-operated-status-form').trigger('submit')
+    await flushPromises()
+    expect(apiMock.updateSelfOperatedGroupStatus).toHaveBeenCalledWith(8101, {
+      status: 'disabled',
+      reason: 'Policy audit',
+    })
+
+    await wrapper.get('[data-testid="admin-self-operated-subtab-accounts"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.listSelfOperatedAccounts).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('Upstream Node #1')
     wrapper.unmount()
   })
 })

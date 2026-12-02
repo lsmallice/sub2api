@@ -66,9 +66,10 @@ func RegisterUserRoutes(
 			user.POST("/security/passkey/verify/begin", panelRateLimiter.KeyVerification(), h.APIKey.BeginKeyPasskeyVerification)
 			user.POST("/security/passkey/verify/finish", panelRateLimiter.KeyVerification(), h.APIKey.FinishKeyPasskeyVerification)
 			// 用户个人接口密钥（Personal API Key）：仅限交互式 JWT 会话管理，
-			// 创建/重置强制走三选一身份校验并与 KeyVerification 共用 10 次/分钟限流桶。
+			// 创建/重置及提权强制走三选一身份校验并与 KeyVerification 共用 10 次/分钟限流桶。
 			user.GET("/personal-api-key", h.APIKey.GetPersonalAPIKey)
 			user.POST("/personal-api-key", panelRateLimiter.KeyVerification(), h.APIKey.CreateOrRegeneratePersonalAPIKey)
+			user.PUT("/personal-api-key", panelRateLimiter.KeyVerification(), h.APIKey.UpdatePersonalAPIKeyPermissions)
 			user.DELETE("/personal-api-key", h.APIKey.DeletePersonalAPIKey)
 			user.POST("/api-keys/:id/reveal-authorize", panelRateLimiter.KeyVerification(), h.APIKey.AuthorizeReveal)
 			// 浏览器端封存 API Key 密文：服务端只存取、不解密；封存请求会带登录密码，只用于 bcrypt 校验
@@ -141,6 +142,7 @@ func RegisterUserRoutes(
 			if h.Subsite != nil {
 				user.GET("/subsite-application", h.Subsite.GetMyApplication)
 				user.POST("/subsite-application", panelRateLimiter.KeyVerification(), h.Subsite.SubmitMyApplication)
+				user.GET("/subsite-bonus", h.Subsite.GetMySubsiteBonus)
 			}
 		}
 
@@ -245,6 +247,11 @@ func RegisterUserRoutes(
 		{
 			monitors.GET("", h.ChannelMonitor.List)
 			monitors.GET("/:id/status", h.ChannelMonitor.GetStatus)
+		}
+
+		// 模型厂商官方状态聚合（用户只读，含受限流保护的 ?refresh=1 强制刷新）
+		if h.VendorStatus != nil {
+			authenticated.GET("/vendor-status", h.VendorStatus.Get)
 		}
 
 		// V2 passive views require feature on + mode=v2.

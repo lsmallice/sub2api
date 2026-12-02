@@ -478,8 +478,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 				apiKey = routedKey
 			}
+			if err == nil && (selection == nil || selection.Account == nil) {
+				err = service.ErrNoAvailableAccounts
+			}
 			if err != nil {
-				if len(fs.FailedAccountIDs) == 0 {
+				if len(fs.FailedAccountIDs) == 0 && fs.LastFailoverErr == nil {
 					cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, reqModel, reqModel, service.PlatformGemini)
 					cls = classifySelectionFailureErrorFromGin(c, err, cls)
 					if !cls.ModelNotFound {
@@ -543,6 +546,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			accountReleaseFunc := selection.ReleaseFunc
 			if !selection.Acquired {
 				if selection.WaitPlan == nil {
+					if fs.LastFailoverErr != nil {
+						h.handleFailoverExhausted(c, fs.LastFailoverErr, service.PlatformGemini, streamStarted)
+						return
+					}
 					markOpsRoutingCapacityLimited(c)
 					reqLog.Warn("gateway.select_account_no_slot_no_wait_plan",
 						zap.Int64("account_id", account.ID),
@@ -557,6 +564,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				if err != nil {
 					reqLog.Warn("gateway.account_wait_counter_increment_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 				} else if !canWait {
+					if fs.LastFailoverErr != nil {
+						h.handleFailoverExhausted(c, fs.LastFailoverErr, service.PlatformGemini, streamStarted)
+						return
+					}
 					reqLog.Info("gateway.account_wait_queue_full",
 						zap.Int64("account_id", account.ID),
 						zap.Int("max_waiting", selection.WaitPlan.MaxWaiting),
@@ -585,6 +596,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				if err != nil {
 					reqLog.Warn("gateway.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 					releaseWait()
+					if !failoverClientGone(c) && !errors.Is(err, context.Canceled) && fs.LastFailoverErr != nil {
+						h.handleFailoverExhausted(c, fs.LastFailoverErr, service.PlatformGemini, streamStarted)
+						return
+					}
 					h.handleConcurrencyError(c, err, "account", streamStarted)
 					return
 				}
@@ -601,6 +616,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				reqLog.Debug("gateway.account_slot_profit_vetoed", zap.Int64("account_id", account.ID), zap.String("reason", reason))
 				if fs.RecordProfitVeto(account.ID) == FailoverExhausted {
 					reqLog.Warn("gateway.profit_veto_attempts_exhausted", zap.Int("profit_veto_count", fs.ProfitVetoCount()))
+					if fs.LastFailoverErr != nil {
+						h.handleFailoverExhausted(c, fs.LastFailoverErr, service.PlatformGemini, streamStarted)
+						return
+					}
 					markOpsRoutingCapacityLimited(c)
 					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", profitVetoExhaustedMessage, streamStarted)
 					return
@@ -742,6 +761,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						h.handleFailoverExhausted(c, failoverErr, service.PlatformGemini, true)
 						return
 					}
+					stampFailoverErrRedaction(c, failoverErr)
 					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
 					switch action {
 					case FailoverContinue:
@@ -818,6 +838,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	// 受限的账号被失败请求的 session hash 卡满整个空闲窗口，后续新会话全部被拒。
 	// 成功请求保持既有空闲超时语义（会话按最后活动时间过期）。
 	sessionSlotAccounts := make(map[int64]*service.Account)
+	// 本请求在利润门下实际尝试转发的账号。终值写回只覆盖其中除最终服务账号以外的 ID；
+	// fs.FailedAccountIDs 会被退避重试重置，不能用作这个集合。
+	var attemptedAccountIDs []int64
 	upstreamServedSession := false
 	defer func() {
 		if upstreamServedSession {
@@ -861,8 +884,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 				currentAPIKey = routedKey
 			}
+			if err == nil && (selection == nil || selection.Account == nil) {
+				err = service.ErrNoAvailableAccounts
+			}
 			if err != nil {
-				if len(fs.FailedAccountIDs) == 0 {
+				if len(fs.FailedAccountIDs) == 0 && fs.LastFailoverErr == nil {
 					cls := classifyNoAccountErrorFromGin(c, h.gatewayService, currentAPIKey, reqModel, reqModel, platform)
 					cls = classifySelectionFailureErrorFromGin(c, err, cls)
 					if !cls.ModelNotFound {
@@ -936,6 +962,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			accountReleaseFunc := selection.ReleaseFunc
 			if !selection.Acquired {
 				if selection.WaitPlan == nil {
+					if fs.LastFailoverErr != nil {
+						h.handleFailoverExhausted(c, fs.LastFailoverErr, platform, streamStarted)
+						return
+					}
 					markOpsRoutingCapacityLimited(c)
 					reqLog.Warn("gateway.select_account_no_slot_no_wait_plan",
 						zap.Int64("account_id", account.ID),
@@ -950,6 +980,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				if err != nil {
 					reqLog.Warn("gateway.account_wait_counter_increment_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 				} else if !canWait {
+					if fs.LastFailoverErr != nil {
+						h.handleFailoverExhausted(c, fs.LastFailoverErr, platform, streamStarted)
+						return
+					}
 					reqLog.Info("gateway.account_wait_queue_full",
 						zap.Int64("account_id", account.ID),
 						zap.Int("max_waiting", selection.WaitPlan.MaxWaiting),
@@ -978,6 +1012,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				if err != nil {
 					reqLog.Warn("gateway.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 					releaseWait()
+					if !failoverClientGone(c) && !errors.Is(err, context.Canceled) && fs.LastFailoverErr != nil {
+						h.handleFailoverExhausted(c, fs.LastFailoverErr, platform, streamStarted)
+						return
+					}
 					h.handleConcurrencyError(c, err, "account", streamStarted)
 					return
 				}
@@ -994,6 +1032,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				reqLog.Debug("gateway.account_slot_profit_vetoed", zap.Int64("account_id", account.ID), zap.String("reason", reason))
 				if fs.RecordProfitVeto(account.ID) == FailoverExhausted {
 					reqLog.Warn("gateway.profit_veto_attempts_exhausted", zap.Int("profit_veto_count", fs.ProfitVetoCount()))
+					h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionKey)
+					delete(sessionSlotAccounts, account.ID)
+					if fs.LastFailoverErr != nil {
+						h.handleFailoverExhausted(c, fs.LastFailoverErr, platform, streamStarted)
+						return
+					}
 					markOpsRoutingCapacityLimited(c)
 					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", profitVetoExhaustedMessage, streamStarted)
 					return
@@ -1007,6 +1051,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			selection.Account = latest
 			// 记录本请求注册过会话槽的账号（profit 准入后账号已定）
 			sessionSlotAccounts[account.ID] = account
+			// 只记利润门准入的账号：准入时本请求自己写过绑定，failover 后可能留在键里；
+			// 不开门时每次转发前选号都已把键写成当前账号，键里的失败账号只能是别的请求写的
+			if selection.ProfitGateActive() {
+				attemptedAccountIDs = append(attemptedAccountIDs, account.ID)
+			}
 			// 等待路径保持既有 eager 绑定（无门时 helper 直接绑定）；调度器已
 			// 抢槽的直达路径无门时由选号内部绑定，这里只在门下补准入后绑定。
 			if selection.ProfitGateActive() || !selection.Acquired {
@@ -1291,6 +1340,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						h.handleFailoverExhausted(c, failoverErr, account.Platform, true)
 						return
 					}
+					stampFailoverErrRedaction(c, failoverErr)
 					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
 					switch action {
 					case FailoverContinue:
@@ -1356,9 +1406,21 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			// - 选中账号与粘性账号一致：刷新 TTL
 			// - 粘性账号因负载/RPM 被跳过、选中了其他账号：不覆盖原绑定，
 			//   下次请求粘性账号恢复后仍可命中
+			// 写入只覆盖缺失的键与本请求在利润门下 failover 掉的账号（准入时本请求自己写过它），
+			// 转发期间别的请求改绑的值不动。
+			failedOverAccountIDs := make([]int64, 0, len(attemptedAccountIDs))
+			for _, attemptedAccountID := range attemptedAccountIDs {
+				if attemptedAccountID != account.ID {
+					failedOverAccountIDs = append(failedOverAccountIDs, attemptedAccountID)
+				}
+			}
 			if sessionKey != "" && (sessionBoundAccountID == 0 || sessionBoundAccountID == account.ID) {
-				if err := h.gatewayService.BindStickySession(c.Request.Context(), currentAPIKey.GroupID, sessionKey, account.ID); err != nil {
-					reqLog.Warn("gateway.bind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+				// Forward has completed; finish the bounded write even if the client disconnects.
+				bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+				bindErr := h.gatewayService.BindStickySessionUnlessRebound(bindCtx, currentAPIKey.GroupID, sessionKey, account.ID, failedOverAccountIDs)
+				cancelBind()
+				if bindErr != nil {
+					reqLog.Warn("gateway.bind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Int("failed_over_account_count", len(failedOverAccountIDs)), zap.Error(bindErr))
 				}
 			}
 
@@ -1923,7 +1985,7 @@ const apiKeyUsageStatsBudget = 2 * time.Second
 //   - unrestricted:  No key-level limits. Returns subscription or wallet balance info.
 func (h *GatewayHandler) Usage(c *gin.Context) {
 	apiKey, ok := middleware2.GetAPIKeyFromContext(c)
-	if !ok {
+	if !ok || apiKey == nil {
 		h.errorResponse(c, http.StatusUnauthorized, "authentication_error", "Invalid API key")
 		return
 	}
@@ -1946,19 +2008,46 @@ func (h *GatewayHandler) Usage(c *gin.Context) {
 
 	// 判断模式: key 有总额度或速率限制 → quota_limited，否则 → unrestricted
 	isQuotaLimited := apiKey.Quota > 0 || apiKey.HasRateLimits()
+	isTeamKey := isTeamAPIKey(apiKey)
 
 	// Load wallet data before best-effort statistics. Keep the detached lookup
 	// bounded so a disconnected client cannot leave an unlimited database wait.
+	// Team keys MUST read the team wallet and fail closed on error; they must
+	// never fall back to the creator's personal wallet balance.
 	var latestUser *service.User
-	if !isQuotaLimited && (apiKey.Group == nil || !apiKey.Group.IsSubscriptionType()) {
-		userCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		user, loadErr := h.userService.GetByID(userCtx, subject.UserID)
-		cancel()
-		if loadErr != nil {
-			h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to get user info")
-			return
+	var teamWallet *service.AccountWallet
+	if !isQuotaLimited {
+		if isTeamKey {
+			if h.apiKeyService == nil {
+				h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to get team wallet")
+				return
+			}
+			walletCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			wallet, loadErr := h.apiKeyService.GetTeamWallet(walletCtx, *apiKey.TeamID)
+			cancel()
+			if loadErr != nil || wallet == nil {
+				if errors.Is(loadErr, service.ErrTeamNotFound) {
+					h.errorResponse(c, http.StatusNotFound, "not_found_error", "Team not found")
+					return
+				}
+				h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to get team wallet")
+				return
+			}
+			teamWallet = wallet
+		} else if apiKey.Group == nil || !apiKey.Group.IsSubscriptionType() {
+			if h.userService == nil {
+				h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to get user info")
+				return
+			}
+			userCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			user, loadErr := h.userService.GetByID(userCtx, subject.UserID)
+			cancel()
+			if loadErr != nil {
+				h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to get user info")
+				return
+			}
+			latestUser = user
 		}
-		latestUser = user
 	}
 
 	// Give all optional reports one wait budget. Keep the core response available
@@ -1996,7 +2085,7 @@ func (h *GatewayHandler) Usage(c *gin.Context) {
 		return
 	}
 
-	h.usageUnrestricted(c, ctx, apiKey, subject, latestUser, usageData, dailyUsage, modelStats)
+	h.usageUnrestrictedWithWallet(c, ctx, apiKey, subject, latestUser, teamWallet, usageData, dailyUsage, modelStats)
 }
 
 // usageDefaultRangeBucket is the step the default (no start_date / end_date) 30-day window of GET /v1/usage
@@ -2098,7 +2187,7 @@ func (h *GatewayHandler) buildAPIKeyDailyUsage(ctx context.Context, userID, apiK
 
 // usageQuotaLimited 处理 quota_limited 模式的响应
 func (h *GatewayHandler) usageQuotaLimited(c *gin.Context, ctx context.Context, apiKey *service.APIKey, usageData gin.H, dailyUsage any, modelStats any) {
-	isValid := apiKey.Status == service.StatusAPIKeyActive && !apiKey.IsQuotaExhausted() && !apiKey.IsExpired()
+	isValid := apiKey.Status == service.StatusAPIKeyActive && !apiKey.IsQuotaExhausted() && !apiKey.IsExpired() && isTeamKeyUsable(apiKey)
 	resp := gin.H{
 		"mode":    "quota_limited",
 		"isValid": isValid,
@@ -2192,10 +2281,44 @@ func (h *GatewayHandler) usageQuotaLimited(c *gin.Context, ctx context.Context, 
 
 // usageUnrestricted 处理 unrestricted 模式的响应（向后兼容）
 func (h *GatewayHandler) usageUnrestricted(c *gin.Context, ctx context.Context, apiKey *service.APIKey, subject middleware2.AuthSubject, latestUser *service.User, usageData gin.H, dailyUsage any, modelStats any) {
+	h.usageUnrestrictedWithWallet(c, ctx, apiKey, subject, latestUser, nil, usageData, dailyUsage, modelStats)
+}
+
+func (h *GatewayHandler) usageUnrestrictedWithWallet(c *gin.Context, ctx context.Context, apiKey *service.APIKey, subject middleware2.AuthSubject, latestUser *service.User, teamWallet *service.AccountWallet, usageData gin.H, dailyUsage any, modelStats any) {
+	isTeamKey := isTeamAPIKey(apiKey)
 	isValid := !apiKey.IsExpired() && !apiKey.IsQuotaExhausted() &&
 		apiKey.Status != service.StatusAPIKeyExpired &&
 		apiKey.Status != service.StatusAPIKeyQuotaExhausted &&
-		(apiKey.Status == "" || apiKey.Status == service.StatusAPIKeyActive)
+		(apiKey.Status == "" || apiKey.Status == service.StatusAPIKeyActive) &&
+		isTeamKeyUsable(apiKey)
+
+	// 团队钱包模式：团队 Key 严禁回落或返回创建者个人钱包余额，也不支持订阅分组
+	if isTeamKey {
+		if teamWallet == nil {
+			h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to get team wallet")
+			return
+		}
+		resp := gin.H{
+			"mode":      "unrestricted",
+			"isValid":   isValid,
+			"planName":  "团队钱包",
+			"remaining": teamWallet.Balance,
+			"unit":      "USD",
+			"balance":   teamWallet.Balance,
+		}
+		if usageData != nil {
+			resp["usage"] = usageData
+		}
+		if dailyUsage != nil {
+			resp["daily_usage"] = dailyUsage
+		}
+		if modelStats != nil {
+			resp["model_stats"] = modelStats
+		}
+		c.JSON(http.StatusOK, resp)
+		return
+	}
+
 	// 订阅模式
 	if apiKey.Group != nil && apiKey.Group.IsSubscriptionType() {
 		resp := gin.H{
@@ -2207,18 +2330,22 @@ func (h *GatewayHandler) usageUnrestricted(c *gin.Context, ctx context.Context, 
 
 		// 订阅信息可能不在 context 中（/v1/usage 路径跳过了中间件的计费检查）
 		subscription, ok := middleware2.GetSubscriptionFromContext(c)
-		if ok {
-			remaining := h.calculateSubscriptionRemaining(apiKey.Group, subscription)
+		if ok && subscription != nil {
+			now := timezone.Now()
+			effectiveSub := lazyResetSubscriptionUsageAt(apiKey.Group, subscription, now)
+			remaining := h.calculateSubscriptionRemainingFromEffective(apiKey.Group, &effectiveSub)
 			resp["remaining"] = remaining
 			resp["subscription"] = gin.H{
-				"daily_usage_usd":     subscription.DailyUsageUSD,
-				"weekly_usage_usd":    subscription.WeeklyUsageUSD,
-				"monthly_usage_usd":   subscription.MonthlyUsageUSD,
+				"daily_usage_usd":     effectiveSub.DailyUsageUSD,
+				"weekly_usage_usd":    effectiveSub.WeeklyUsageUSD,
+				"monthly_usage_usd":   effectiveSub.MonthlyUsageUSD,
 				"daily_limit_usd":     apiKey.Group.DailyLimitUSD,
 				"weekly_limit_usd":    apiKey.Group.WeeklyLimitUSD,
 				"monthly_limit_usd":   apiKey.Group.MonthlyLimitUSD,
-				"weekly_window_start": subscription.WeeklyWindowStart,
-				"expires_at":          subscription.ExpiresAt,
+				"daily_window_start":  effectiveSub.DailyWindowStart,
+				"daily_reset_mode":    apiKey.Group.EffectiveDailyResetMode(),
+				"weekly_window_start": effectiveSub.WeeklyWindowStart,
+				"expires_at":          effectiveSub.ExpiresAt,
 			}
 		}
 
@@ -2262,16 +2389,60 @@ func (h *GatewayHandler) usageUnrestricted(c *gin.Context, ctx context.Context, 
 	c.JSON(http.StatusOK, resp)
 }
 
+// lazyResetSubscriptionUsageAt returns a shallow copy of sub whose rolled-over
+// daily (calendar or anchored_24h), weekly, and monthly counters are zeroed in
+// memory without mutating the caller's struct or writing to the database.
+func lazyResetSubscriptionUsageAt(group *service.Group, sub *service.UserSubscription, now time.Time) service.UserSubscription {
+	if sub == nil {
+		return service.UserSubscription{}
+	}
+	copySub := *sub
+	if (!copySub.ExpiresAt.IsZero() && !now.Before(copySub.ExpiresAt)) ||
+		copySub.Status == service.SubscriptionStatusExpired ||
+		copySub.Status == service.SubscriptionStatusRevoked ||
+		copySub.DeletedAt != nil {
+		return copySub
+	}
+	if copySub.NeedsDailyResetAtForGroup(group, now) {
+		copySub.DailyUsageUSD = 0
+	}
+	if reset := copySub.WeeklyResetTime(); reset != nil && !now.Before(*reset) &&
+		(copySub.ExpiresAt.IsZero() || reset.Before(copySub.ExpiresAt)) {
+		copySub.WeeklyUsageUSD = 0
+	}
+	if reset := copySub.MonthlyResetTime(); reset != nil && !now.Before(*reset) &&
+		(copySub.ExpiresAt.IsZero() || reset.Before(copySub.ExpiresAt)) {
+		copySub.MonthlyUsageUSD = 0
+	}
+	return copySub
+}
+
 // calculateSubscriptionRemaining 计算订阅剩余可用额度
 // 逻辑：
-// 1. 如果日/周/月任一限额达到100%，返回0
-// 2. 否则返回所有已配置周期中剩余额度的最小值
+// 1. 先在内存副本上对已滚过日（含 calendar 与 anchored_24h）/周/月周期的计数器做懒归零（不写库）
+// 2. 如果日/周/月任一限额达到100%，返回0
+// 3. 否则返回所有已配置周期中剩余额度的最小值
 func (h *GatewayHandler) calculateSubscriptionRemaining(group *service.Group, sub *service.UserSubscription) float64 {
+	return h.calculateSubscriptionRemainingAt(group, sub, timezone.Now())
+}
+
+func (h *GatewayHandler) calculateSubscriptionRemainingAt(group *service.Group, sub *service.UserSubscription, now time.Time) float64 {
+	if group == nil || sub == nil {
+		return -1
+	}
+	effective := lazyResetSubscriptionUsageAt(group, sub, now)
+	return h.calculateSubscriptionRemainingFromEffective(group, &effective)
+}
+
+func (h *GatewayHandler) calculateSubscriptionRemainingFromEffective(group *service.Group, effective *service.UserSubscription) float64 {
+	if group == nil || effective == nil {
+		return -1
+	}
 	var remainingValues []float64
 
 	// 检查日限额
 	if group.HasDailyLimit() {
-		remaining := *group.DailyLimitUSD - sub.DailyUsageUSD
+		remaining := *group.DailyLimitUSD - effective.DailyUsageUSD
 		if remaining <= 0 {
 			return 0
 		}
@@ -2280,7 +2451,7 @@ func (h *GatewayHandler) calculateSubscriptionRemaining(group *service.Group, su
 
 	// 检查周限额
 	if group.HasWeeklyLimit() {
-		remaining := *group.WeeklyLimitUSD - sub.WeeklyUsageUSD
+		remaining := *group.WeeklyLimitUSD - effective.WeeklyUsageUSD
 		if remaining <= 0 {
 			return 0
 		}
@@ -2289,7 +2460,7 @@ func (h *GatewayHandler) calculateSubscriptionRemaining(group *service.Group, su
 
 	// 检查月限额
 	if group.HasMonthlyLimit() {
-		remaining := *group.MonthlyLimitUSD - sub.MonthlyUsageUSD
+		remaining := *group.MonthlyLimitUSD - effective.MonthlyUsageUSD
 		if remaining <= 0 {
 			return 0
 		}
@@ -2318,14 +2489,17 @@ func (h *GatewayHandler) handleConcurrencyError(c *gin.Context, err error, slotT
 }
 
 func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, platform string, streamStarted bool) {
+	defer applyFailoverErrorRedaction(c, failoverErr)()
 	markUpstreamPassthroughError(c, failoverErr) // 上游错误的透传，不属于网关自己的 503/429（见 retry_after.go）
 
-	if failoverErr != nil {
-		defer service.GuardUpstreamFinancialError(c, failoverErr.StatusCode, failoverErr.ResponseBody)()
-		// Preserve the supplier's explicit retry boundary (the request-body
-		// budget rejection carries Retry-After: 1) on the final response.
-		copyFailoverRetryAfter(c, failoverErr.ResponseHeaders)
+	if failoverErr == nil {
+		h.handleFailoverExhaustedSimple(c, http.StatusBadGateway, streamStarted)
+		return
 	}
+	defer service.GuardUpstreamFinancialError(c, failoverErr.StatusCode, failoverErr.ResponseBody)()
+	// Preserve the supplier's explicit retry boundary (the request-body
+	// budget rejection carries Retry-After: 1) on the final response.
+	copyFailoverRetryAfter(c, failoverErr.ResponseHeaders)
 	statusCode := failoverErr.StatusCode
 	responseBody := failoverErr.ResponseBody
 	if service.IsOpenAISilentRefusalErrorBody(responseBody) {
@@ -2335,11 +2509,31 @@ func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *se
 	}
 	// Some OpenAI-compatible providers encode a temporarily exhausted group as
 	// HTTP 403/FORBIDDEN. Do not mislabel that request-scoped capacity signal as
-	// a credential error after failover has exhausted the group.
+	// a credential error after failover has exhausted the group; preserve the
+	// upstream status (masking 401/403 to 502 rather than synthesizing 503).
 	if service.IsUpstreamCapacityCoolingBody(responseBody) {
 		service.SetOpsUpstreamError(c, statusCode, service.ExtractUpstreamErrorMessage(responseBody), "")
 		c.Header("Retry-After", "30")
-		status, errType, message := wrapUpstreamClientError(statusCode, responseBody)
+		if failoverErr.IsOpenAICapacityShed() && strings.TrimSpace(failoverErr.ClientMessage) != "" {
+			status, errType, message := capacityShedClientResponse(c, failoverErr, "overloaded_error")
+			h.handleStreamingAwareError(c, status, errType, message, streamStarted)
+			return
+		}
+		status, errType, message := wrapUpstreamClientError(c, statusCode, responseBody)
+		status, errType, message = exhaustedFailoverResponse(status, errType, message)
+		h.handleStreamingAwareError(c, status, errType, message, streamStarted)
+		return
+	}
+	if failoverErr.IsCredentialFailure() {
+		if statusCode > 0 {
+			service.SetOpsUpstreamError(c, statusCode, service.ExtractUpstreamErrorMessage(responseBody), "")
+		}
+		status, message := credentialFailoverClientResponse(failoverErr)
+		h.handleStreamingAwareError(c, status, "upstream_error", message, streamStarted)
+		return
+	}
+	if failoverErr.IsOpenAICapacityShed() && strings.TrimSpace(failoverErr.ClientMessage) != "" {
+		status, errType, message := capacityShedClientResponse(c, failoverErr, "api_error")
 		h.handleStreamingAwareError(c, status, errType, message, streamStarted)
 		return
 	}
@@ -2374,7 +2568,7 @@ func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *se
 	service.SetOpsUpstreamError(c, statusCode, upstreamMsg, "")
 
 	// 使用默认错误映射，保留上游状态码与消息。
-	status, errType, errMsg := wrapUpstreamClientError(statusCode, responseBody)
+	status, errType, errMsg := wrapUpstreamClientError(c, statusCode, responseBody)
 	if failoverErr.ClientStatusCode >= 400 && failoverErr.ClientStatusCode <= 599 &&
 		!service.IsUpstreamFinancialError(statusCode, responseBody) {
 		// 服务层已经确认的流内错误状态不能再次按账号凭据错误折成 502。
@@ -2388,15 +2582,41 @@ func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *se
 // handleFailoverExhaustedSimple 简化版本，用于没有响应体的情况
 func (h *GatewayHandler) handleFailoverExhaustedSimple(c *gin.Context, statusCode int, streamStarted bool) {
 	markUpstreamPassthroughError(c, nil) // 上游错误的透传，不属于网关自己的 503/429（见 retry_after.go）
-	status, errType, errMsg := wrapUpstreamClientError(statusCode, nil)
+	status, errType, errMsg := wrapUpstreamClientError(c, statusCode, nil)
 	status, errType, errMsg = exhaustedFailoverResponse(status, errType, errMsg)
 	service.SetOpsUpstreamError(c, statusCode, errMsg, "")
 	h.handleStreamingAwareError(c, status, errType, errMsg, streamStarted)
 }
 
-func wrapUpstreamClientError(statusCode int, body []byte) (int, string, string) {
-	status, errType, _, message := service.WrapUpstreamErrorForClient(statusCode, body)
+func wrapUpstreamClientError(c *gin.Context, statusCode int, body []byte) (int, string, string) {
+	status, errType, _, message := service.WrapUpstreamErrorForClientWithContext(c, statusCode, body)
 	return status, errType, message
+}
+
+// capacityShedClientResponse formats an exhausted OpenAI capacity-shed error
+// while preserving the last upstream HTTP status (e.g. 400, 429, 500, 503, 529)
+// instead of rewriting non-503 responses into synthetic 503. Financial errors
+// and upstream 401/403 responses still mask to 502.
+func capacityShedClientResponse(c *gin.Context, failoverErr *service.UpstreamFailoverError, defaultErrType string) (int, string, string) {
+	if failoverErr == nil {
+		return http.StatusBadGateway, defaultErrType, "Upstream request failed"
+	}
+	if service.IsUpstreamFinancialError(failoverErr.StatusCode, failoverErr.ResponseBody) {
+		service.SetOpsUpstreamError(c, failoverErr.StatusCode, service.ExtractUpstreamErrorMessage(failoverErr.ResponseBody), "")
+		return http.StatusBadGateway, "upstream_error", service.UpstreamUnavailableMessage
+	}
+	service.SetOpsUpstreamError(c, failoverErr.StatusCode, service.ExtractUpstreamErrorMessage(failoverErr.ResponseBody), "")
+	status := http.StatusBadGateway
+	if failoverErr.StatusCode >= http.StatusBadRequest && failoverErr.StatusCode <= 599 {
+		status = failoverErr.StatusCode
+	} else if failoverErr.ClientStatusCode >= http.StatusBadRequest && failoverErr.ClientStatusCode <= 599 {
+		status = failoverErr.ClientStatusCode
+	}
+	message := strings.TrimSpace(failoverErr.ClientMessage)
+	if message == "" {
+		_, _, message = wrapUpstreamClientError(c, status, failoverErr.ResponseBody)
+	}
+	return exhaustedFailoverResponse(status, defaultErrType, message)
 }
 
 // exhaustedFailoverResponse preserves upstream status and message after all
@@ -2450,7 +2670,7 @@ func (h *GatewayHandler) handleStreamingAwareErrorWithCode(c *gin.Context, statu
 			if code != "" {
 				errorCode = `,"code":` + strconv.Quote(code)
 			}
-			errorEvent := `data: {"type":"error","error":{"type":` + strconv.Quote(errType) + errorCode + `,"message":` + strconv.Quote(service.ClientUpstreamErrorMessage(message)) + `}}` + "\n\n"
+			errorEvent := `data: {"type":"error","error":{"type":` + strconv.Quote(errType) + errorCode + `,"message":` + strconv.Quote(service.ClientUpstreamErrorMessageForContext(c, message)) + `}}` + "\n\n"
 			if _, err := fmt.Fprint(c.Writer, errorEvent); err != nil {
 				_ = c.Error(err)
 			}
@@ -2570,7 +2790,7 @@ func (h *GatewayHandler) errorResponseWithCode(c *gin.Context, status int, errTy
 		return
 	}
 
-	errorObject := gin.H{"type": errType, "message": service.ClientUpstreamErrorMessage(message)}
+	errorObject := gin.H{"type": errType, "message": service.ClientUpstreamErrorMessageForContext(c, message)}
 	if code != "" {
 		errorObject["code"] = code
 	}

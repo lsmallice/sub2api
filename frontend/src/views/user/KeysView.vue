@@ -10,7 +10,7 @@
             data-test="keys-team-scope-strip"
           >
             <div class="flex flex-wrap items-center gap-2">
-              <UIcon name="i-lucide-users-round" class="size-4 shrink-0 text-primary" aria-hidden="true" />
+              <UIcon name="i-lucide-layers" class="size-4 shrink-0 text-muted" aria-hidden="true" />
               <span class="text-xs font-medium text-muted">{{ t('teams.adapters.scopeLabel') }}</span>
               <div class="min-w-44 w-auto sm:w-56">
                 <Select
@@ -78,9 +78,9 @@
           </div>
           <EndpointPopover
             class="signal-key-endpoints"
-            v-if="publicSettings?.api_base_url || customEndpoints.length > 0"
-            :api-base-url="publicSettings?.api_base_url || ''"
-            :custom-endpoints="customEndpoints"
+            v-if="effectiveApiBaseUrl || visibleCustomEndpoints.length > 0"
+            :api-base-url="effectiveApiBaseUrl"
+            :custom-endpoints="visibleCustomEndpoints"
           />
         </div>
       </template>
@@ -349,6 +349,15 @@
               />
               <UBadge v-else-if="primaryGroupId(row) != null" color="neutral" variant="subtle" size="sm" data-test="key-bound-group" :data-group-id="primaryGroupId(row)">#{{ primaryGroupId(row) }}</UBadge>
               <span v-else class="text-sm text-dimmed">{{ t('keys.noGroup') }}</span>
+              <UBadge
+                v-if="groupForKey(row, primaryGroupId(row))?.self_operated_funding_mode === 'bonus_only'"
+                color="success"
+                variant="subtle"
+                size="xs"
+                data-test="key-funding-mode-badge"
+              >
+                {{ t('keys.fundingModeBonusOnly') }}
+              </UBadge>
               <UBadge v-if="isSmartRoutingKey(row)" color="primary" variant="subtle" size="sm" data-test="key-smart-routing-count">
                 {{ t('keys.smartRouting') }}
                 {{ t('keys.smartRoutingMore', { count: keyGroupIds(row).length - 1 }) }}
@@ -387,6 +396,15 @@
                 :signals="availableGroupsById.get(primaryGroupId(row) ?? -1)"
                 :show-rate-change="showRateChangeFor(groupForKey(row, primaryGroupId(row)))"
               />
+              <UBadge
+                v-if="groupForKey(row, primaryGroupId(row))?.self_operated_funding_mode === 'bonus_only'"
+                color="success"
+                variant="subtle"
+                size="xs"
+                data-test="key-funding-mode-badge"
+              >
+                {{ t('keys.fundingModeBonusOnly') }}
+              </UBadge>
               <UBadge v-if="isSmartRoutingKey(row)" color="primary" variant="subtle" size="sm" data-test="key-smart-routing-count">
                 {{ t('keys.smartRouting') }}
                 {{ t('keys.smartRoutingMore', { count: keyGroupIds(row).length - 1 }) }}
@@ -912,18 +930,27 @@
             data-tour="key-form-group"
           >
             <template #selected="{ option }">
-              <GroupBadge
-                v-if="option"
-                :name="(option as unknown as GroupOption).label"
-                :platform="(option as unknown as GroupOption).platform"
-                :subscription-type="(option as unknown as GroupOption).subscriptionType"
-                :rate-multiplier="(option as unknown as GroupOption).rate"
-                :user-rate-multiplier="(option as unknown as GroupOption).userRate"
-                :peak-rate-enabled="(option as unknown as GroupOption).peakRateEnabled"
-                :peak-start="(option as unknown as GroupOption).peakStart"
-                :peak-end="(option as unknown as GroupOption).peakEnd"
-                :peak-rate-multiplier="(option as unknown as GroupOption).peakRateMultiplier"
-              />
+              <div v-if="option" class="flex min-w-0 flex-wrap items-center gap-1.5">
+                <GroupBadge
+                  :name="(option as unknown as GroupOption).label"
+                  :platform="(option as unknown as GroupOption).platform"
+                  :subscription-type="(option as unknown as GroupOption).subscriptionType"
+                  :rate-multiplier="(option as unknown as GroupOption).rate"
+                  :user-rate-multiplier="(option as unknown as GroupOption).userRate"
+                  :peak-rate-enabled="(option as unknown as GroupOption).peakRateEnabled"
+                  :peak-start="(option as unknown as GroupOption).peakStart"
+                  :peak-end="(option as unknown as GroupOption).peakEnd"
+                  :peak-rate-multiplier="(option as unknown as GroupOption).peakRateMultiplier"
+                />
+                <UBadge
+                  v-if="(option as unknown as GroupOption).selfOperatedFundingMode === 'bonus_only'"
+                  color="success"
+                  variant="subtle"
+                  size="xs"
+                >
+                  {{ t('keys.fundingModeBonusOnly') }}
+                </UBadge>
+              </div>
               <span v-else class="text-dimmed">{{ t('keys.selectGroup') }}</span>
             </template>
             <template #option="{ option, selected }">
@@ -1246,10 +1273,10 @@
           <Select
             v-model="formData.anthropic_cache_ttl_mode"
             :options="[
-              { value: 'inherit', label: t('keys.anthropicCacheTtlInherit') },
-              { value: 'off', label: t('keys.anthropicCacheTtlOff') },
-              { value: '1h', label: t('keys.anthropicCacheTtl1h') },
-              { value: '5m', label: t('keys.anthropicCacheTtl5m') },
+              { value: 'inherit', label: t('keys.anthropicCacheTtlInherit'), icon: 'i-lucide-sparkles' },
+              { value: 'off', label: t('keys.anthropicCacheTtlOff'), icon: 'i-lucide-circle-slash' },
+              { value: '1h', label: t('keys.anthropicCacheTtl1h'), icon: 'i-lucide-clock', iconClass: 'text-primary' },
+              { value: '5m', label: t('keys.anthropicCacheTtl5m'), icon: 'i-lucide-timer' },
             ]"
           />
         </UFormField>
@@ -1673,7 +1700,9 @@
     <UseKeyModal
       :show="showUseKeyModal"
       :api-key="useKeyPlaintext"
-      :base-url="publicSettings?.api_base_url || ''"
+      :base-url="effectiveApiBaseUrl"
+      :site-name="effectiveSiteName"
+      :is-subsite="isSubsiteContext"
       :platform="selectedKey?.group?.platform || null"
       :allow-messages-dispatch="selectedKey?.group?.allow_messages_dispatch || false"
       show-guide-link
@@ -1725,8 +1754,8 @@
       :show="showCcsImportModal"
       :api-key="pendingCcsRow?.key || ''"
       :platform="pendingCcsRow?.group?.platform || 'anthropic'"
-      :base-url="publicSettings?.api_base_url || ''"
-      :site-name="publicSettings?.site_name || 'sub2api'"
+      :base-url="effectiveApiBaseUrl"
+      :site-name="effectiveSiteName"
       @close="closeCcsImportModal"
     />
 
@@ -1883,6 +1912,7 @@ import { accountLacksLoginPassword } from '@/utils/accountPassword'
 import { rateLimitWindows, RATE_LIMIT_BAR_CLASS, RATE_LIMIT_TEXT_CLASS } from '@/utils/keyRateLimits'
 import { platformBadgeLightClass } from '@/utils/platformColors'
 import { extractApiErrorCode } from '@/utils/apiError'
+import { resolveEffectiveApiBaseUrl, resolveSiteDisplayName } from '@/utils/siteBrand'
 
 // Helper to format date for datetime-local input
 const formatDateTimeLocal = (isoDate: string): string => {
@@ -1905,6 +1935,8 @@ interface GroupOption {
   platform: GroupPlatform
   signals: GroupSignalSource
   showRateChange: boolean
+  isSelfOperated?: boolean
+  selfOperatedFundingMode?: 'bonus_only' | 'balance_only' | null
 }
 
 const appStore = useAppStore()
@@ -1914,10 +1946,12 @@ const keyScopeTeamId = ref<number | null>(null)
 let keyScopeGeneration = 0
 const isTeamScope = computed(() => keyScopeTeamId.value !== null)
 const keyScopeOptions = computed(() => [
-  { value: null, label: t('teams.adapters.scopePersonal') },
+  { value: null, label: t('teams.adapters.scopePersonal'), icon: 'i-lucide-user' },
   ...(teamsStore?.myTeams ?? []).map((team) => ({
     value: team.id,
     label: t('teams.adapters.scopeTeamOption', { name: team.name }),
+    icon: 'i-lucide-users-round',
+    iconClass: 'text-primary',
   })),
 ])
 const onKeyScopeChange = () => {
@@ -2365,6 +2399,28 @@ const useKeyPlaintext = ref('')
 const groupStatusClasses = ref<Record<number, string>>({})
 const publicSettings = ref<PublicSettings | null>(null)
 const customEndpoints = ref<CustomEndpoint[]>([])
+const isSubsiteContext = computed(
+  () => appStore.subsiteId > 0 || (publicSettings.value?.subsite_id ?? 0) > 0 || authStore.isSubsiteUser
+)
+const effectiveSubsiteDomain = computed(
+  () => publicSettings.value?.subsite_domain || appStore.subsiteDomain || ''
+)
+const effectiveApiBaseUrl = computed(() =>
+  resolveEffectiveApiBaseUrl(publicSettings.value?.api_base_url || appStore.apiBaseUrl, {
+    isSubsite: isSubsiteContext.value,
+    subsiteDomain: effectiveSubsiteDomain.value,
+  })
+)
+const effectiveSiteName = computed(() =>
+  resolveSiteDisplayName(publicSettings.value?.site_name || appStore.siteName, {
+    isSubsite: isSubsiteContext.value,
+    subsiteDomain: effectiveSubsiteDomain.value,
+    fallbackOrigin: effectiveApiBaseUrl.value,
+  })
+)
+const visibleCustomEndpoints = computed<CustomEndpoint[]>(() =>
+  isSubsiteContext.value ? [] : customEndpoints.value
+)
 const dropdownRef = ref<HTMLElement | null>(null)
 const columnDropdownRef = ref<HTMLElement | null>(null)
 const columnDropdownMenuRef = ref<HTMLElement | null>(null)
@@ -2493,18 +2549,18 @@ const shouldSubmitEditStatus = (key: ApiKey, status: 'active' | 'inactive') => {
 
 // Filter dropdown options
 const groupFilterOptions = computed(() => [
-  { value: '', label: t('keys.allGroups') },
-  { value: 0, label: t('keys.noGroup') },
-  ...groups.value.map((g) => ({ value: g.id, label: g.name }))
+  { value: '', label: t('keys.allGroups'), icon: 'i-lucide-layers' },
+  { value: 0, label: t('keys.noGroup'), icon: 'i-lucide-folder-x' },
+  ...groups.value.map((g) => ({ value: g.id, label: g.name, platformIcon: g.platform }))
 ])
 
 const statusFilterOptions = computed(() => [
-  { value: '', label: t('keys.allStatus') },
-  { value: 'active', label: t('keys.status.active') },
-  { value: 'inactive', label: t('keys.status.inactive') },
-  { value: 'disabled', label: t('keys.status.disabled') },
-  { value: 'quota_exhausted', label: t('keys.status.quota_exhausted') },
-  { value: 'expired', label: t('keys.status.expired') }
+  { value: '', label: t('keys.allStatus'), icon: 'i-lucide-layers' },
+  { value: 'active', label: t('keys.status.active'), icon: 'i-lucide-circle-check', iconClass: 'text-emerald-500' },
+  { value: 'inactive', label: t('keys.status.inactive'), icon: 'i-lucide-circle-slash' },
+  { value: 'disabled', label: t('keys.status.disabled'), icon: 'i-lucide-ban', iconClass: 'text-error' },
+  { value: 'quota_exhausted', label: t('keys.status.quota_exhausted'), icon: 'i-lucide-gauge', iconClass: 'text-amber-500' },
+  { value: 'expired', label: t('keys.status.expired'), icon: 'i-lucide-calendar-off' }
 ])
 
 const onFilterChange = () => {
@@ -2541,7 +2597,9 @@ const groupOptions = computed(() =>
     subscriptionType: group.subscription_type,
     platform: group.platform,
     signals: group,
-    showRateChange: showRateChangeFor(group)
+    showRateChange: showRateChangeFor(group),
+    isSelfOperated: Boolean(group.is_self_operated),
+    selfOperatedFundingMode: group.self_operated_funding_mode ?? null
   }))
 )
 
@@ -2566,7 +2624,9 @@ const groupOptionRowProps = (option: GroupOption, selected: boolean) => ({
   signals: option.signals,
   showRateChange: option.showRateChange,
   statusClass: groupStatusClasses.value[option.value] ?? null,
-  selected
+  selected,
+  isSelfOperated: option.isSelfOperated,
+  selfOperatedFundingMode: option.selfOperatedFundingMode
 })
 
 // DeepSeek 工具注入只对 DeepSeek 平台的分组有意义：非该平台隐藏开关，
@@ -2840,8 +2900,13 @@ const loadPublicSettings = async () => {
 }
 
 const loadCustomEndpoints = async () => {
+  if (isSubsiteContext.value) {
+    customEndpoints.value = []
+    return
+  }
   try {
-    customEndpoints.value = await endpointsAPI.getCustomEndpoints()
+    const endpoints = await endpointsAPI.getCustomEndpoints()
+    customEndpoints.value = isSubsiteContext.value ? [] : endpoints
   } catch (error) {
     // Ineligible users and transient auth failures should not expose or retain stale URLs.
     customEndpoints.value = []

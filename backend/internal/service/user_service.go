@@ -601,36 +601,36 @@ func (s *UserService) UnbindUserAuthProviderWithResult(ctx context.Context, user
 func (s *UserService) UpdateProfile(ctx context.Context, userID int64, req UpdateProfileRequest) (*User, error) {
 	if txRunner, ok := s.userRepo.(userProfileIdentityTxRunner); ok {
 		var (
-			updated        *User
-			oldConcurrency int
+			updated             *User
+			invalidateAuthCache bool
 		)
 		if err := txRunner.WithUserProfileIdentityTx(ctx, func(txCtx context.Context) error {
 			var err error
-			updated, oldConcurrency, err = s.updateProfile(txCtx, userID, req)
+			updated, invalidateAuthCache, err = s.updateProfile(txCtx, userID, req)
 			return err
 		}); err != nil {
 			return nil, err
 		}
-		if s.authCacheInvalidator != nil && updated != nil && updated.Concurrency != oldConcurrency {
+		if s.authCacheInvalidator != nil && updated != nil && invalidateAuthCache {
 			s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, userID)
 		}
 		return updated, nil
 	}
 
-	updated, oldConcurrency, err := s.updateProfile(ctx, userID, req)
+	updated, invalidateAuthCache, err := s.updateProfile(ctx, userID, req)
 	if err != nil {
 		return nil, err
 	}
-	if s.authCacheInvalidator != nil && updated.Concurrency != oldConcurrency {
+	if s.authCacheInvalidator != nil && invalidateAuthCache {
 		s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, userID)
 	}
 	return updated, nil
 }
 
-func (s *UserService) updateProfile(ctx context.Context, userID int64, req UpdateProfileRequest) (*User, int, error) {
+func (s *UserService) updateProfile(ctx context.Context, userID int64, req UpdateProfileRequest) (*User, bool, error) {
 	user, err := s.userRepo.GetByID(ctx, userID)
 	if err != nil {
-		return nil, 0, fmt.Errorf("get user: %w", err)
+		return nil, false, fmt.Errorf("get user: %w", err)
 	}
 	oldConcurrency := user.Concurrency
 
@@ -643,15 +643,15 @@ func (s *UserService) updateProfile(ctx context.Context, userID int64, req Updat
 		email := strings.TrimSpace(*req.Email)
 		// 邮箱变更同样受注册邮箱结构约束，防止绕开注册校验写入超长/特殊字符地址。
 		if err := ValidateRegistrationEmailFormat(email); err != nil {
-			return nil, oldConcurrency, err
+			return nil, false, err
 		}
 		// 检查新邮箱是否已被使用
 		exists, err := s.userRepo.ExistsByEmail(ctx, email)
 		if err != nil {
-			return nil, oldConcurrency, fmt.Errorf("check email exists: %w", err)
+			return nil, false, fmt.Errorf("check email exists: %w", err)
 		}
 		if exists && email != user.Email {
-			return nil, oldConcurrency, ErrEmailExists
+			return nil, false, ErrEmailExists
 		}
 		user.Email = email
 		fields.Email = true
@@ -663,11 +663,11 @@ func (s *UserService) updateProfile(ctx context.Context, userID int64, req Updat
 		// 或清空时不校验，避免历史用户被卡住，但清洗后的值仍会覆盖脏数据。
 		username, err := sanitizeUsernameInput(*req.Username, user.Username)
 		if err != nil {
-			return nil, oldConcurrency, err
+			return nil, false, err
 		}
 		if username != "" && username != user.Username {
 			if err := ValidateUsername(username); err != nil {
-				return nil, oldConcurrency, err
+				return nil, false, err
 			}
 		}
 		user.Username = username
@@ -677,7 +677,7 @@ func (s *UserService) updateProfile(ctx context.Context, userID int64, req Updat
 	if req.AvatarURL != nil {
 		avatar, err := s.SetAvatar(ctx, userID, *req.AvatarURL)
 		if err != nil {
-			return nil, oldConcurrency, err
+			return nil, false, err
 		}
 		applyUserAvatar(user, avatar)
 	}
@@ -701,10 +701,11 @@ func (s *UserService) updateProfile(ctx context.Context, userID int64, req Updat
 	}
 
 	if err := s.userRepo.Update(ctx, user, fields); err != nil {
-		return nil, oldConcurrency, fmt.Errorf("update user: %w", err)
+		return nil, false, fmt.Errorf("update user: %w", err)
 	}
 
-	return user, oldConcurrency, nil
+	invalidateAuthCache := user.Concurrency != oldConcurrency || fields.BalanceNotifySettings
+	return user, invalidateAuthCache, nil
 }
 
 func (s *UserService) SetAvatar(ctx context.Context, userID int64, raw string) (*UserAvatar, error) {
@@ -1479,13 +1480,12 @@ func saveNotifyVerifyCode(ctx context.Context, cache EmailCache, email, code str
 
 // sendNotifyVerifyEmail builds and sends the verification email.
 func (s *UserService) sendNotifyVerifyEmail(ctx context.Context, emailService *EmailService, userID int64, email, code, locale string) error {
-	siteName := "Sub2API"
-	if s.settingRepo != nil {
-		if name, err := s.settingRepo.GetValue(ctx, SettingKeySiteName); err == nil && name != "" {
-			siteName = name
-		}
+	siteName := emailService.resolveSiteNameForUser(ctx, userID, s.settingRepo)
+	var notifSvc *NotificationEmailService
+	if emailService != nil {
+		notifSvc = emailService.notificationEmailService
 	}
-	_, err := sendTemplatedOrFallbackEmail(ctx, emailService, emailService.notificationEmailService, NotificationEmailSendInput{
+	_, err := sendTemplatedOrFallbackEmail(ctx, emailService, notifSvc, NotificationEmailSendInput{
 		Event:          NotificationEmailEventNotificationEmailVerifyCode,
 		Locale:         locale,
 		RecipientEmail: email,
@@ -1498,7 +1498,7 @@ func (s *UserService) sendNotifyVerifyEmail(ctx context.Context, emailService *E
 	}, templatedEmailFallback{
 		LogMsg: "template notification email verification failed; falling back to built-in body",
 		Build: func() (string, string) {
-			return fmt.Sprintf("[%s] 通知邮箱验证码 / Notification Email Verification", siteName), buildNotifyVerifyEmailBody(code, siteName)
+			return fmt.Sprintf("[%s] 通知邮箱验证码 / Notification Email Verification", sanitizeEmailHeader(siteName)), buildNotifyVerifyEmailBody(code, siteName)
 		},
 	})
 	return err

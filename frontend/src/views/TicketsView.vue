@@ -160,6 +160,59 @@
         @drop="onNewTicketDrop"
       >
         <div v-if="newTicketDragging" class="ticket-composer-drop-hint">{{ t('tickets.imageDropHint') }}</div>
+        <div
+          v-if="!admin"
+          class="relative flex flex-col gap-2 overflow-hidden rounded-xl border px-3.5 py-2.5 text-xs sm:flex-row sm:items-center sm:justify-between"
+          :class="
+            vendorActiveIncidents.length > 0
+              ? vendorWorstSeverity === 'outage'
+                ? 'border-rose-500/30 bg-default text-highlighted dark:border-rose-400/25'
+                : 'border-amber-500/30 bg-default text-highlighted dark:border-amber-400/25'
+              : 'border-default bg-muted/45 text-muted'
+          "
+          data-testid="tickets-vendor-status-hint"
+          role="status"
+        >
+          <span
+            v-if="vendorActiveIncidents.length > 0"
+            class="pointer-events-none absolute inset-y-0 left-0 w-[3px]"
+            :class="vendorWorstSeverity === 'outage' ? 'bg-rose-500' : 'bg-amber-500'"
+            aria-hidden="true"
+          />
+          <div class="flex min-w-0 flex-1 items-start gap-2 sm:items-center">
+            <span
+              v-if="vendorActiveIncidents.length > 0"
+              class="relative mt-1 flex size-2 shrink-0 sm:mt-0"
+              aria-hidden="true"
+            >
+              <span
+                class="absolute inline-flex size-full animate-ping rounded-full opacity-60 motion-reduce:animate-none"
+                :class="vendorWorstSeverity === 'outage' ? 'bg-rose-500' : 'bg-amber-500'"
+              />
+              <span
+                class="relative inline-flex size-2 rounded-full"
+                :class="vendorWorstSeverity === 'outage' ? 'bg-rose-500' : 'bg-amber-500'"
+              />
+            </span>
+            <Icon v-else name="infoCircle" size="sm" class="mt-0.5 shrink-0 sm:mt-0" />
+            <span class="min-w-0 leading-relaxed break-words">
+              {{
+                vendorActiveIncidents.length > 0
+                  ? t('tickets.vendorStatusIncidentHint', { vendors: vendorIncidentNamesText })
+                  : t('tickets.vendorStatusHint')
+              }}
+            </span>
+          </div>
+          <button
+            type="button"
+            class="inline-flex min-h-8 w-full shrink-0 items-center justify-center gap-1 rounded-lg border border-default bg-muted/50 px-2.5 py-1 text-xs font-medium text-primary transition-colors hover:border-primary/40 hover:bg-primary/10 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary sm:min-h-7 sm:w-auto"
+            data-testid="tickets-open-vendor-status"
+            @click="openVendorStatusDrawer"
+          >
+            <span>{{ t('tickets.vendorStatusAction') }}</span>
+            <Icon name="arrowRight" size="xs" />
+          </button>
+        </div>
         <div v-if="isBalanceInsufficient" class="ticket-create-note ticket-create-note-warning" data-testid="tickets-modal-balance-notice" role="status">
           <div class="tickets-quota-balance-body">
             <Icon name="wallet" size="sm" />
@@ -220,6 +273,7 @@
       <template #footer><button class="btn btn-secondary" type="button" :disabled="proactiveSending" @click="closeProactive">{{ t('tickets.cancel') }}</button><button class="btn btn-primary" type="submit" form="proactive-ticket-form" :disabled="proactiveSending || !canSubmitProactive"><Icon :name="proactiveSending ? 'refresh' : 'arrowUp'" size="sm" :class="{ 'animate-spin motion-reduce:animate-none': proactiveSending }" />{{ t('tickets.proactiveSend') }}</button></template>
     </BaseDialog>
     <ConfirmDialog :show="closeDialogOpen" :title="t('tickets.closeTitle')" :message="t('tickets.closeMessage')" :confirm-text="t('tickets.close')" @cancel="closeDialogOpen = false" @confirm="closeTicket" />
+    <VendorStatusDrawer v-if="!admin && vendorStatusDrawerMounted" :open="vendorStatusDrawerOpen" @close="vendorStatusDrawerOpen = false" />
   </AppLayout>
 </template>
 
@@ -236,6 +290,8 @@ import Select from '@/components/common/Select.vue'
 import TicketImagePicker from '@/components/tickets/TicketImagePicker.vue'
 import TicketStatusBadge from '@/components/tickets/TicketStatusBadge.vue'
 import TicketTimeline from '@/components/tickets/TicketTimeline.vue'
+import VendorStatusDrawer from '@/components/user/monitor/VendorStatusDrawer.vue'
+import { useVendorStatus } from '@/composables/useVendorStatus'
 import {
   TICKET_IMAGE_MAX_COUNT,
   clearPendingImages,
@@ -359,6 +415,23 @@ const newTicketCategoryOptions = computed(() =>
   ticketCategories.map((category) => ({ value: category, label: t(`tickets.categories.${category}`) }))
 )
 const newTicketOpen = ref(false)
+const vendorStatusDrawerMounted = ref(false)
+const vendorStatusDrawerOpen = ref(false)
+function openVendorStatusDrawer() {
+  vendorStatusDrawerMounted.value = true
+  vendorStatusDrawerOpen.value = true
+}
+const {
+  activeIncidents: vendorActiveIncidents,
+  worstIncidentSeverity: vendorWorstSeverity,
+  load: loadVendorStatus,
+} = useVendorStatus()
+const vendorIncidentNamesText = computed(() => {
+  const isZh = (locale.value || 'zh').toLowerCase().startsWith('zh')
+  return vendorActiveIncidents.value
+    .map((item) => (isZh ? item.name_zh : item.name_en))
+    .join(isZh ? '、' : ', ')
+})
 const ticketAPI = computed(() => ticketsAPI(props.admin))
 const proactiveOpen = ref(false)
 const proactiveUserSearch = ref('')
@@ -480,6 +553,7 @@ function onComposerDrop(event: DragEvent) {
 function openNewTicket() {
   if (!canCreateTicket.value || loading.value) return
   newTicketOpen.value = true
+  void loadVendorStatus()
 }
 function closeNewTicket() {
   if (mutating.value) return

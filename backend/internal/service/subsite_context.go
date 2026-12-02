@@ -36,27 +36,37 @@ const (
 	SubsiteRebateModeSpreadOnly = "spread_only"
 	SubsiteRebateModeHybrid     = "hybrid"
 
+	SubsiteDefaultRebateMode          = SubsiteRebateModeHybrid
 	SubsiteDefaultMaxMarkupRatio      = 3.0
 	SubsiteDefaultCommissionFreezeDay = 7
 	SubsiteDefaultDailyTransferLimit  = 1000.0
 
-	// Safe upper bounds preventing PostgreSQL NUMERIC(20,8) overflow errors (M-5).
-	SubsiteMaxMonetaryAmount = 1e9
-	SubsiteMaxRateMultiplier = 1000.0
+	// Safe upper bounds preventing PostgreSQL NUMERIC(20,8) / NUMERIC(12,6) / DECIMAL(10,4) overflow errors (M-5).
+	SubsiteMaxMonetaryAmount   = 1e9
+	SubsiteMaxRateMultiplier   = 1000.0
+	subsiteMaxDBRateMultiplier = 999999.0
 
-	SubsiteLedgerSourceUsage             = "usage"
-	SubsiteLedgerSourceMedia             = "media"
-	SubsiteLedgerSourceBatchImage        = "batch_image"
-	SubsiteLedgerSourceVideo             = "video"
-	SubsiteLedgerSourceWS                = "ws"
-	SubsiteLedgerSourceTool              = "tool"
-	SubsiteLedgerSourceRefundReversal    = "refund_reversal"
-	SubsiteLedgerSourceThaw              = "thaw"
-	SubsiteLedgerSourceTransferToBalance = "transfer_to_balance"
-	SubsiteLedgerSourceRedeemCodeIssue   = "redeem_code_issue"
-	SubsiteLedgerSourceRedeemCodeRevoke  = "redeem_code_revoke"
-	SubsiteLedgerSourceSubUserTransfer   = "sub_user_transfer"
-	SubsiteLedgerSourceAdminAdjust       = "admin_adjust"
+	SubsiteLedgerSourceUsage                = "usage"
+	SubsiteLedgerSourceMedia                = "media"
+	SubsiteLedgerSourceBatchImage           = "batch_image"
+	SubsiteLedgerSourceVideo                = "video"
+	SubsiteLedgerSourceWS                   = "ws"
+	SubsiteLedgerSourceTool                 = "tool"
+	SubsiteLedgerSourceRefundReversal       = "refund_reversal"
+	SubsiteLedgerSourceThaw                 = "thaw"
+	SubsiteLedgerSourceTransferToBalance    = "transfer_to_balance"
+	SubsiteLedgerSourceRedeemCodeIssue      = "redeem_code_issue"
+	SubsiteLedgerSourceRedeemCodeRevoke     = "redeem_code_revoke"
+	SubsiteLedgerSourceSubUserTransfer      = "sub_user_transfer"
+	SubsiteLedgerSourceAdminAdjust          = "admin_adjust"
+	SubsiteLedgerSourceInviteRebateExcess   = "invite_rebate_excess"
+	SubsiteLedgerSourceInviteRebateReversal = "invite_rebate_reversal"
+
+	SubsiteBonusActionRedeem       = "redeem"
+	SubsiteBonusActionConsume      = "consume"
+	SubsiteBonusActionClampConsume = "clamp_consume"
+	SubsiteBonusActionRefund       = "refund"
+	SubsiteBonusActionAdjust       = "adjust"
 
 	SubsiteLedgerStatusFrozen   = "frozen"
 	SubsiteLedgerStatusThawed   = "thawed"
@@ -88,7 +98,7 @@ var (
 	ErrSubsiteInsufficientBalance        = infraerrors.BadRequest("SUBSITE_INSUFFICIENT_BALANCE", "insufficient available balance or commission")
 	ErrSubsiteDailyTransferLimit         = infraerrors.BadRequest("SUBSITE_DAILY_TRANSFER_LIMIT", "daily subsite transfer limit exceeded")
 	ErrSubsiteUserNotMember              = infraerrors.NotFound("SUBSITE_USER_NOT_MEMBER", "user does not belong to this subsite")
-	ErrSubsiteRateOutOfBounds            = infraerrors.BadRequest("SUBSITE_RATE_OUT_OF_BOUNDS", "rate multiplier violates platform floor or markup cap")
+	ErrSubsiteRateOutOfBounds            = infraerrors.BadRequest("SUBSITE_RATE_OUT_OF_BOUNDS", "rate multiplier must not be below platform floor")
 	ErrSubsiteGroupNotDistributable      = infraerrors.Forbidden("SUBSITE_GROUP_NOT_DISTRIBUTABLE", "group is not open for subsite distribution")
 	ErrSubsiteDomainDisabledCannotDelete = infraerrors.Forbidden("SUBSITE_DOMAIN_DISABLED_CANNOT_DELETE", "disabled domain cannot be deleted")
 	ErrSubsiteTicketClosed               = infraerrors.BadRequest("SUBSITE_TICKET_CLOSED", "closed ticket cannot be replied to")
@@ -100,10 +110,15 @@ var (
 	ErrSubsiteApplicationNotFound        = infraerrors.NotFound("SUBSITE_APPLICATION_NOT_FOUND", "subsite application not found")
 	ErrSubsiteApplicationNotPending      = infraerrors.Conflict("SUBSITE_APPLICATION_NOT_PENDING", "subsite application is no longer pending")
 	ErrSubsiteApplyTermsChanged          = infraerrors.Conflict("SUBSITE_APPLY_TERMS_CHANGED", "subsite application fee terms changed; please review updated terms and submit again")
-	ErrAdminSubsiteLoginForbidden        = infraerrors.Forbidden("ADMIN_SUBSITE_LOGIN_FORBIDDEN", "Platform administrators cannot sign in on subsite domains")
+	ErrAdminSubsiteLoginForbidden        = infraerrors.Forbidden("ADMIN_SUBSITE_LOGIN_FORBIDDEN", "This administrator account cannot sign in on this domain")
 	ErrSubsiteOwnerInSubsiteTeam         = infraerrors.Conflict("SUBSITE_OWNER_IN_SUBSITE_TEAM", "user owns a subsite-scoped team and must dissolve or transfer it first")
-	ErrSubsiteMainAccountLoginForbidden  = infraerrors.Forbidden("SUBSITE_MAIN_ACCOUNT_LOGIN_FORBIDDEN", "该账号归属主站，请在主站登录或在此分站注册新账号")
-	ErrSubsiteCrossTenantLoginForbidden  = infraerrors.Forbidden("SUBSITE_CROSS_TENANT_LOGIN_FORBIDDEN", "该账号归属其他分站，请在对应站点登录或在此分站注册新账号")
+	ErrSubsiteMainAccountLoginForbidden  = infraerrors.Forbidden("SUBSITE_MAIN_ACCOUNT_LOGIN_FORBIDDEN", "该账号无法在当前站点登录，请使用本站账号登录或注册新账号")
+	ErrSubsiteCrossTenantLoginForbidden  = infraerrors.Forbidden("SUBSITE_CROSS_TENANT_LOGIN_FORBIDDEN", "该账号归属其他站点，请在原注册站点登录或在此注册新账号")
+	ErrSubsiteBonusInsufficient          = infraerrors.BadRequest("SUBSITE_BONUS_INSUFFICIENT", "insufficient bonus balance")
+	ErrSubsiteSelfOperatedIsolation      = infraerrors.Forbidden("SUBSITE_SELF_OPERATED_ISOLATION", "self-operated group and account cannot be mixed across sites")
+	ErrSubsiteFundingModeInvalid         = infraerrors.BadRequest("SUBSITE_FUNDING_MODE_INVALID", "invalid self-operated funding mode")
+	ErrSubsiteInviteRateInvalid          = infraerrors.BadRequest("SUBSITE_INVITE_RATE_INVALID", "invalid subsite invite rebate rate")
+	ErrSubsiteAffiliateCycle             = infraerrors.BadRequest("SUBSITE_AFFILIATE_CYCLE", "subsite owner cannot invite themselves or form a circular invite chain")
 )
 
 // IsSubsiteLoginForbiddenError reports whether err is a subsite-domain login
@@ -143,21 +158,24 @@ func EnsureSubsiteAllowsUser(ctx context.Context, user *User) error {
 
 // SubsiteTenant represents the immutable resolved tenant context attached to a request.
 type SubsiteTenant struct {
-	ID                    int64   `json:"id"`
-	OwnerUserID           int64   `json:"owner_user_id"`
-	Status                string  `json:"status"`
-	Domain                string  `json:"domain"`
-	DomainStatus          string  `json:"domain_status"`
-	SiteName              string  `json:"site_name"`
-	SiteSubtitle          string  `json:"site_subtitle"`
-	LogoURL               string  `json:"logo_url"`
-	ContactURL            string  `json:"contact_url"`
-	FooterText            string  `json:"footer_text"`
-	ShowMainAnnouncements *bool   `json:"show_main_announcements,omitempty"`
-	RebateMode            string  `json:"rebate_mode"`
-	MaxMarkupRatio        float64 `json:"max_markup_ratio"`
-	CommissionFreezeDays  int     `json:"commission_freeze_days"`
-	DailyTransferLimit    float64 `json:"daily_transfer_limit"`
+	ID                      int64    `json:"id"`
+	OwnerUserID             int64    `json:"owner_user_id"`
+	Status                  string   `json:"status"`
+	Domain                  string   `json:"domain"`
+	DomainStatus            string   `json:"domain_status"`
+	SiteName                string   `json:"site_name"`
+	SiteSubtitle            string   `json:"site_subtitle"`
+	LogoURL                 string   `json:"logo_url"`
+	ContactURL              string   `json:"contact_url"`
+	FooterText              string   `json:"footer_text"`
+	ModelPlazaDescription   string   `json:"model_plaza_description"`
+	ShowMainAnnouncements   *bool    `json:"show_main_announcements,omitempty"`
+	RebateMode              string   `json:"rebate_mode"`
+	InviteRebateEnabled     bool     `json:"invite_rebate_enabled"`
+	InviteRebateRatePercent *float64 `json:"invite_rebate_rate_percent,omitempty"`
+	MaxMarkupRatio          float64  `json:"max_markup_ratio"`
+	CommissionFreezeDays    int      `json:"commission_freeze_days"`
+	DailyTransferLimit      float64  `json:"daily_transfer_limit"`
 }
 
 // ShouldShowMainAnnouncements reports whether main-site announcements marked
@@ -187,6 +205,34 @@ func (t *SubsiteTenant) IsBlocked() bool {
 		return false
 	}
 	return t.Status == SubsiteStatusSuspended || t.Status == SubsiteStatusClosed
+}
+
+// DisplayName returns the subsite's non-empty brand name, falling back to its
+// active custom domain, or empty string if neither is configured.
+// Callers on an active subsite MUST NEVER fall back to the main site's brand name.
+func (t *SubsiteTenant) DisplayName() string {
+	if t == nil {
+		return ""
+	}
+	if name := strings.TrimSpace(t.SiteName); name != "" {
+		return name
+	}
+	if domain := strings.TrimSpace(t.Domain); domain != "" {
+		return domain
+	}
+	return ""
+}
+
+// Origin returns the canonical HTTPS origin ("https://<domain>") when the
+// tenant has a non-empty domain, or empty string otherwise.
+func (t *SubsiteTenant) Origin() string {
+	if t == nil {
+		return ""
+	}
+	if domain := strings.TrimSpace(t.Domain); domain != "" {
+		return "https://" + domain
+	}
+	return ""
 }
 
 type subsiteTenantContextKey struct{}

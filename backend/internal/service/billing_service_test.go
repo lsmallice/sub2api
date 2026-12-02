@@ -1329,6 +1329,9 @@ func TestCacheCreationSplitPricingSafety(t *testing.T) {
 	pricing := &ModelPricing{SupportsCacheBreakdown: true, CacheCreation5mPrice: 2.5e-6, CacheCreation1hPrice: 4e-6}
 	statsPricing := &ChannelModelPricing{CacheWritePrice: testPtrFloat64(2.5e-6), CacheWrite1hPrice: testPtrFloat64(4e-6)}
 	for _, total := range []int{1, 100, 200, 10000, int(^uint(0) >> 1), int(^uint(0)>>1) - 1025} {
+		floor, ceiling := float64(total)*2.5e-6, float64(total)*4e-6
+		// At MaxInt-sized token counts one float64 ULP exceeds the normal absolute tolerance.
+		tolerance := math.Max(1e-12, 2*(math.Nextafter(ceiling, math.Inf(1))-ceiling))
 		for _, five := range []int{-1, 0, 80, 200, 10000, int(^uint(0) >> 1)} {
 			for _, hour := range []int{-1, 0, 120, 200, 10000, int(^uint(0) >> 1)} {
 				// The OpenAI gateway fills an unclassified remainder (as 5m) before
@@ -1336,14 +1339,14 @@ func TestCacheCreationSplitPricingSafety(t *testing.T) {
 				tokens := UsageTokens{CacheCreationTokens: total}
 				tokens.CacheCreation5mTokens, tokens.CacheCreation1hTokens = apicompat.NormalizeCacheCreationBreakdown(total, five, hour)
 				cost := (&BillingService{}).computeCacheCreationCostWithCacheTTL(pricing, tokens, 0, 1, "")
-				require.GreaterOrEqual(t, cost+1e-12, float64(total)*2.5e-6, "no cache writes may be dropped: %+v", tokens)
-				require.LessOrEqual(t, cost, float64(total)*4e-6+1e-12, "no charge above the 1h ceiling: %+v", tokens)
+				require.GreaterOrEqual(t, cost+tolerance, floor, "no cache writes may be dropped: %+v", tokens)
+				require.LessOrEqual(t, cost, ceiling+tolerance, "no charge above the 1h ceiling: %+v", tokens)
 				if hour <= 0 {
-					require.InDelta(t, float64(total)*2.5e-6, cost, 1e-12, "without explicit 1h, all writes stay 5m: %+v", tokens)
+					require.InDelta(t, floor, cost, tolerance, "without explicit 1h, all writes stay 5m: %+v", tokens)
 				}
 				stats := calculateTokenStatsCost(statsPricing, tokens)
 				require.NotNil(t, stats)
-				require.InDelta(t, cost, *stats, 1e-12)
+				require.InDelta(t, cost, *stats, tolerance)
 			}
 		}
 	}

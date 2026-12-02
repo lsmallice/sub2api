@@ -24,9 +24,30 @@
       @update:open="onOpenChange"
       @clear="clearSelection"
     >
-      <span v-if="!props.multiple" :class="hasDisplayValue ? 'select-value truncate' : 'select-value truncate text-dimmed'">
+      <span
+        v-if="!props.multiple"
+        :class="[
+          'select-value',
+          hasSelectedLeadingIcon && !$slots.selected ? 'flex min-w-0 items-center gap-2' : 'truncate',
+          !hasDisplayValue && 'text-dimmed'
+        ]"
+      >
         <slot name="selected" :option="selectedOption">
-          {{ selectedLabel }}
+          <PlatformIcon
+            v-if="selectedPlatformIcon"
+            :platform="selectedPlatformIcon"
+            size="sm"
+            class="select-value-icon"
+            aria-hidden="true"
+          />
+          <UIcon
+            v-else-if="selectedIcon"
+            :name="selectedIcon"
+            :class="['select-value-icon size-4 shrink-0', selectedIconClass || 'text-muted']"
+            aria-hidden="true"
+          />
+          <span v-if="hasSelectedLeadingIcon" class="truncate">{{ selectedLabel }}</span>
+          <template v-else>{{ selectedLabel }}</template>
         </slot>
       </span>
       <span v-else class="select-value flex min-w-0 flex-wrap items-center gap-1">
@@ -37,6 +58,7 @@
             color="neutral"
             variant="subtle"
             size="sm"
+            :icon="getOptionIcon(opt) || undefined"
             :label="getOptionLabel(opt)"
             class="max-w-full truncate"
           />
@@ -62,8 +84,24 @@
         <slot name="option" :option="optionOf(item)" :selected="isSelected(optionOf(item))"></slot>
       </template>
 
-      <template v-if="familyKey || hasCreatableItem" #item-leading="{ item }">
+      <template v-if="familyKey || hasCreatableItem || hasOptionIcon" #item-leading="{ item }">
         <UIcon v-if="isCreatable(item)" name="i-lucide-search" class="size-4 shrink-0 text-dimmed" />
+        <PlatformIcon
+          v-else-if="getOptionPlatformIcon(optionOf(item))"
+          :platform="getOptionPlatformIcon(optionOf(item))"
+          size="sm"
+          class="select-option-icon"
+          aria-hidden="true"
+        />
+        <UIcon
+          v-else-if="getOptionIcon(optionOf(item))"
+          :name="getOptionIcon(optionOf(item))"
+          :class="[
+            'select-option-icon size-4 shrink-0',
+            getOptionIconClass(optionOf(item)) || (isSelected(optionOf(item)) ? 'text-primary' : 'text-muted')
+          ]"
+          aria-hidden="true"
+        />
         <UBadge
           v-else-if="familyKey && getOptionFamily(optionOf(item))"
           :label="getOptionFamily(optionOf(item))"
@@ -88,11 +126,16 @@
 </template>
 
 <script lang="ts">
+import type { GroupPlatform } from '@/types'
+
 export type SelectValue = string | number | boolean | null
 
 export interface SelectOption {
   value: SelectValue
   label: string
+  icon?: string
+  iconClass?: string
+  platformIcon?: GroupPlatform
   disabled?: boolean
   [key: string]: unknown
 }
@@ -101,6 +144,7 @@ export interface SelectOption {
 <script setup lang="ts" generic="M extends boolean = false">
 import { ref, computed, watch, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
+import PlatformIcon from './PlatformIcon.vue'
 
 const { t } = useI18n()
 
@@ -219,6 +263,27 @@ const getOptionFamily = (option: any): string => {
   return String(option[props.familyKey] ?? '')
 }
 
+const getOptionIcon = (option: any): string => {
+  if (typeof option === 'object' && option !== null && typeof option.icon === 'string') {
+    return option.icon
+  }
+  return ''
+}
+
+const getOptionIconClass = (option: any): string => {
+  if (typeof option === 'object' && option !== null && typeof option.iconClass === 'string') {
+    return option.iconClass
+  }
+  return ''
+}
+
+const getOptionPlatformIcon = (option: any): GroupPlatform | undefined => {
+  if (typeof option === 'object' && option !== null && typeof option.platformIcon === 'string' && option.platformIcon) {
+    return option.platformIcon as GroupPlatform
+  }
+  return undefined
+}
+
 const isOptionDisabled = (option: any): boolean => {
   if (typeof option === 'object' && option !== null) {
     return !!option.disabled
@@ -309,6 +374,26 @@ const hasDisplayValue = computed(() => {
   if (props.multiple) return selectedOptions.value.length > 0
   return !!selectedOption.value || (props.creatable && !!props.modelValue)
 })
+
+const selectedIcon = computed(() =>
+  !props.multiple && hasDisplayValue.value ? getOptionIcon(selectedOption.value) : ''
+)
+
+const selectedIconClass = computed(() =>
+  !props.multiple && hasDisplayValue.value ? getOptionIconClass(selectedOption.value) : ''
+)
+
+const selectedPlatformIcon = computed<GroupPlatform | undefined>(() =>
+  !props.multiple && hasDisplayValue.value ? getOptionPlatformIcon(selectedOption.value) : undefined
+)
+
+const hasSelectedLeadingIcon = computed(() => Boolean(selectedPlatformIcon.value || selectedIcon.value))
+
+const hasOptionIcon = computed(() =>
+  (props.options as any[]).some(
+    (option) => !isGroupHeaderOption(option) && Boolean(getOptionPlatformIcon(option) || getOptionIcon(option))
+  )
+)
 
 const hasValue = computed(() => {
   if (props.multiple) return selectedValues.value.length > 0

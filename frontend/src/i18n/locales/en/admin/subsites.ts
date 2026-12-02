@@ -6,13 +6,17 @@ export default {
       subsites: 'Subsites & Domains',
       applications: 'Applications',
       groups: 'Groups',
+      selfOperated: 'Self-Operated',
       ledger: 'Ledger',
       audit: 'Audit Logs'
     },
     selfApplyConfig: {
       title: 'Self-Service Application Rules',
-      description: 'Configure main-site subsite self-application toggle and the either-or threshold (cumulative recharge waiver vs balance fee).',
+      description: 'Configure main-site subsite self-application toggle, instant auto-approval, and the either-or threshold (cumulative recharge waiver vs balance fee).',
       enabledLabel: 'Allow Self-Application',
+      autoApproveLabel: 'Auto-Approve on Submit',
+      autoApproveOnBadge: 'Auto-Approve · Instant',
+      autoApproveOffBadge: 'Manual Review',
       minTotalRechargedLabel: 'Free Threshold (Cumulative Recharge $)',
       balanceFeeLabel: 'Fallback Balance Fee ($)',
       save: 'Save Rules',
@@ -114,10 +118,10 @@ export default {
     domainsDialog: {
       title: 'Domains: {name}',
       empty: 'No custom domains submitted.',
-      verifyToken: 'TXT Token',
+      verifyToken: 'Legacy TXT Token',
       certErrorLabel: 'HTTPS / Certificate Error',
-      awaitingHighlight: 'TXT verified · ready to activate',
-      txtRequiredHint: 'TXT verification required first',
+      awaitingHighlight: 'DNS verified · ready to activate',
+      txtRequiredHint: 'DNS verification required first',
       activateSuccess: 'Domain activated',
       disableSuccess: 'Domain disabled',
       deleteConfirm: 'Delete {domain}?',
@@ -154,8 +158,18 @@ export default {
     policyDaysFormat: '{days}d',
     empty: 'No subsites yet.',
     groups: {
-      description: 'Manage distributable groups and wholesale floor multipliers (supports discounted or marked-up floors).',
+      description: 'Manage distributable groups and wholesale floor multipliers (supports discounted or marked-up floors). Newly opened groups stay hidden on subsites by default until each owner configures pricing and publishes them.',
       empty: 'No groups available.',
+      filters: {
+        all: 'All',
+        distributable: 'Distributable',
+        closed: 'Not Distributable',
+        searchPlaceholder: 'Search group name or ID...',
+        platformAll: 'All Platforms',
+        reset: 'Reset',
+        emptyFiltered: 'No groups match the current filters',
+        filteredScopeHint: 'Applies only to {filtered} / {total} filtered groups'
+      },
       columns: {
         group: 'Group',
         platform: 'Platform',
@@ -190,6 +204,7 @@ export default {
         deltaPlaceholder: 'e.g. 0.05',
         uniformPlaceholder: 'e.g. 0.5',
         applyButton: 'Apply to All ({count})',
+        applyFilteredButton: 'Apply to Filtered ({count})',
         saveDirtyButton: 'Save Modified ({count})',
         nothingToApply: 'Select at least one change to apply',
         invalidDiscountRatio: 'Discount multiplier must be > 0 and < 1 (e.g. 0.8 for 20% off)',
@@ -303,6 +318,65 @@ export default {
       submit: 'Execute Security Action',
       resetSuccess: 'Subsite security configuration reset',
       disableSuccess: 'Subsite security configuration disabled'
+    },
+    selfOperated: {
+      description: 'Inspect and regulate subsite-hosted self-operated groups and upstream accounts across all subsites.',
+      subtabs: {
+        groups: 'Self-Operated Groups',
+        accounts: 'Upstream Accounts'
+      },
+      filters: {
+        subsiteIdPlaceholder: 'Subsite ID',
+        searchPlaceholder: 'Search name...',
+        allPlatforms: 'All Platforms',
+        allTypes: 'All Types',
+        allStatuses: 'All Statuses'
+      },
+      groups: {
+        empty: 'No self-operated groups found.',
+        columns: {
+          subsite: 'Subsite',
+          name: 'Group Name',
+          platform: 'Platform',
+          fundingMode: 'Funding Mode',
+          rate: 'Rate',
+          accounts: 'Accounts',
+          status: 'Status',
+          actions: 'Actions'
+        },
+        fundingModes: {
+          bonus_only: 'Bonus Only',
+          balance_only: 'Balance Only'
+        }
+      },
+      accounts: {
+        empty: 'No self-operated upstream accounts found.',
+        columns: {
+          subsite: 'Subsite',
+          name: 'Account Name',
+          platform: 'Platform',
+          type: 'Type',
+          concurrency: 'Concurrency / Priority',
+          schedulable: 'Schedulable',
+          status: 'Status',
+          actions: 'Actions'
+        },
+        schedulableOn: 'Schedulable',
+        schedulableOff: 'Paused'
+      },
+      actions: {
+        enable: 'Enable',
+        disable: 'Disable'
+      },
+      statusDialog: {
+        groupTitle: '{action} Self-Operated Group: {name}',
+        accountTitle: '{action} Self-Operated Account: {name}',
+        reasonLabel: 'Audit Reason (optional)',
+        reasonPlaceholder: 'Optional note recorded in subsite audit logs',
+        confirmEnable: 'Confirm Enable',
+        confirmDisable: 'Confirm Disable',
+        success: 'Self-operated resource status updated'
+      }
     }
   }
 }

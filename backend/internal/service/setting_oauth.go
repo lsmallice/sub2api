@@ -418,12 +418,12 @@ func (s *SettingService) OIDCSecurityWriteDefaults(ctx context.Context) (bool, b
 }
 
 func (s *SettingService) resolveSubsiteOAuthCustomGate(ctx context.Context, provider string) (*SubsiteTenant, *SubsiteResolvedOAuthConfig, bool, error) {
-	if s == nil || s.subsiteSecurityReader == nil {
-		return nil, nil, false, nil
-	}
 	tenant, ok := SubsiteTenantFromContext(ctx)
 	if !ok || tenant == nil || !tenant.IsActive() {
 		return nil, nil, false, nil
+	}
+	if s == nil || s.subsiteSecurityReader == nil {
+		return nil, nil, true, infraerrors.NotFound("OAUTH_DISABLED", "oauth login is disabled")
 	}
 	resolved, err := s.subsiteSecurityReader.GetOAuthProviderConfig(ctx, tenant.ID, provider)
 	if err != nil {
@@ -433,7 +433,7 @@ func (s *SettingService) resolveSubsiteOAuthCustomGate(ctx context.Context, prov
 		return nil, nil, true, infraerrors.NotFound("OAUTH_DISABLED", "oauth login is disabled")
 	}
 	if resolved.Mode == SubsiteOAuthModeInheritPlatform {
-		return nil, nil, true, infraerrors.BadRequest("OAUTH_BROKER_REQUIRED", "subsite oauth must be initiated via main-site broker")
+		return nil, nil, true, infraerrors.BadRequest("OAUTH_BROKER_REQUIRED", "third-party sign-in must be started from the login page")
 	}
 	if resolved.Mode != SubsiteOAuthModeCustom {
 		return nil, nil, true, infraerrors.NotFound("OAUTH_DISABLED", "oauth login is disabled")
@@ -448,10 +448,7 @@ func (s *SettingService) CheckSubsiteOAuthPolicy(ctx context.Context, subsiteID 
 		return ErrSubsiteDomainInvalid
 	}
 	if s == nil || s.subsiteSecurityReader == nil {
-		if requireCustom {
-			return infraerrors.BadRequest("OAUTH_BROKER_REQUIRED", "subsite oauth must be initiated via main-site broker")
-		}
-		return nil
+		return infraerrors.NotFound("OAUTH_DISABLED", "oauth login is disabled")
 	}
 	resolved, err := s.subsiteSecurityReader.GetOAuthProviderConfig(ctx, subsiteID, provider)
 	if err != nil {
@@ -462,12 +459,12 @@ func (s *SettingService) CheckSubsiteOAuthPolicy(ctx context.Context, subsiteID 
 	}
 	if requireCustom {
 		if resolved.Mode != SubsiteOAuthModeCustom {
-			return infraerrors.BadRequest("OAUTH_BROKER_REQUIRED", "subsite oauth must be initiated via main-site broker")
+			return infraerrors.BadRequest("OAUTH_BROKER_REQUIRED", "third-party sign-in must be started from the login page")
 		}
 		return nil
 	}
 	if resolved.Mode != SubsiteOAuthModeInheritPlatform {
-		return infraerrors.Forbidden("OAUTH_CUSTOM_DIRECT_REQUIRED", "subsite uses custom oauth and must start on its own domain")
+		return infraerrors.Forbidden("OAUTH_CUSTOM_DIRECT_REQUIRED", "third-party sign-in must be started directly on this domain")
 	}
 	return nil
 }

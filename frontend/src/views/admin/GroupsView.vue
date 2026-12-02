@@ -298,6 +298,7 @@
           <template #cell-capacity="{ row }">
             <GroupCapacityBadge
               v-if="capacityMap.get(row.id)"
+              :group-id="row.id"
               :concurrency-used="capacityMap.get(row.id)!.concurrencyUsed"
               :concurrency-max="capacityMap.get(row.id)!.concurrencyMax"
               :sessions-used="capacityMap.get(row.id)!.sessionsUsed"
@@ -1110,18 +1111,18 @@
                 </UFormField>
               </div>
             </div>
-            <!-- Grok 搜索单价 -->
+            <!-- Gemini grounding / Grok 搜索单价 -->
             <div
-              v-if="createForm.platform === 'grok'"
+              v-if="['gemini', 'grok'].includes(createForm.platform)"
             >
               <h4 class="text-sm font-medium text-default mb-1">
-                {{ t("admin.groups.explicitPricing.title") }}
+                {{ t(createForm.platform === "gemini" ? "admin.groups.geminiGroundingPricing.title" : "admin.groups.explicitPricing.title") }}
               </h4>
               <p class="text-xs text-muted mb-3">
-                {{ t("admin.groups.explicitPricing.description") }}
+                {{ t(createForm.platform === "gemini" ? "admin.groups.geminiGroundingPricing.description" : "admin.groups.explicitPricing.description") }}
               </p>
               <div class="grid grid-cols-1 gap-3 md:grid-cols-3">
-                <UFormField :label="t('admin.groups.explicitPricing.searchPricePer1k')">
+                <UFormField :label="t(createForm.platform === 'gemini' ? 'admin.groups.geminiGroundingPricing.price' : 'admin.groups.explicitPricing.searchPricePer1k')">
                   <UInput
                     v-model.number="createForm.search_price_per_1k"
                     type="number"
@@ -2607,18 +2608,18 @@
                 </UFormField>
               </div>
             </div>
-            <!-- Grok 搜索单价 -->
+            <!-- Gemini grounding / Grok 搜索单价 -->
             <div
-              v-if="editForm.platform === 'grok'"
+              v-if="['gemini', 'grok'].includes(editForm.platform)"
             >
               <h4 class="text-sm font-medium text-default mb-1">
-                {{ t("admin.groups.explicitPricing.title") }}
+                {{ t(editForm.platform === "gemini" ? "admin.groups.geminiGroundingPricing.title" : "admin.groups.explicitPricing.title") }}
               </h4>
               <p class="text-xs text-muted mb-3">
-                {{ t("admin.groups.explicitPricing.description") }}
+                {{ t(editForm.platform === "gemini" ? "admin.groups.geminiGroundingPricing.description" : "admin.groups.explicitPricing.description") }}
               </p>
               <div class="grid grid-cols-1 gap-3 md:grid-cols-3">
-                <UFormField :label="t('admin.groups.explicitPricing.searchPricePer1k')">
+                <UFormField :label="t(editForm.platform === 'gemini' ? 'admin.groups.geminiGroundingPricing.price' : 'admin.groups.explicitPricing.searchPricePer1k')">
                   <UInput
                     v-model.number="editForm.search_price_per_1k"
                     type="number"
@@ -4178,21 +4179,21 @@ if (typeof window !== "undefined") {
 
 // Filter options
 const statusOptions = computed(() => [
-  { value: "", label: t("admin.groups.allStatus") },
-  { value: "active", label: t("admin.accounts.status.active") },
-  { value: "inactive", label: t("admin.accounts.status.inactive") },
+  { value: "", label: t("admin.groups.allStatus"), icon: "i-lucide-layers" },
+  { value: "active", label: t("admin.accounts.status.active"), icon: "i-lucide-circle-check", iconClass: "text-emerald-500" },
+  { value: "inactive", label: t("admin.accounts.status.inactive"), icon: "i-lucide-circle-slash" },
 ]);
 
 const exclusiveOptions = computed(() => [
-  { value: "", label: t("admin.groups.allGroups") },
-  { value: "true", label: t("admin.groups.exclusive") },
-  { value: "false", label: t("admin.groups.nonExclusive") },
+  { value: "", label: t("admin.groups.allGroups"), icon: "i-lucide-layers" },
+  { value: "true", label: t("admin.groups.exclusive"), icon: "i-lucide-lock", iconClass: "text-amber-500" },
+  { value: "false", label: t("admin.groups.nonExclusive"), icon: "i-lucide-globe", iconClass: "text-emerald-500" },
 ]);
 
 const redactUpstreamErrorsFilterOptions = computed(() => [
-  { value: "", label: t("admin.groups.redactUpstreamErrors.filterAll") },
-  { value: "true", label: t("admin.groups.redactUpstreamErrors.filterEnabled") },
-  { value: "false", label: t("admin.groups.redactUpstreamErrors.filterDisabled") },
+  { value: "", label: t("admin.groups.redactUpstreamErrors.filterAll"), icon: "i-lucide-layers" },
+  { value: "true", label: t("admin.groups.redactUpstreamErrors.filterEnabled"), icon: "i-lucide-eye-off", iconClass: "text-primary" },
+  { value: "false", label: t("admin.groups.redactUpstreamErrors.filterDisabled"), icon: "i-lucide-eye" },
 ]);
 
 const platformOptions = computed(() =>
@@ -4202,7 +4203,7 @@ const platformOptions = computed(() =>
 );
 
 const platformFilterOptions = computed(() => [
-  { value: "", label: t("admin.groups.allPlatforms") },
+  { value: "", label: t("admin.groups.allPlatforms"), icon: "i-lucide-layers" },
   ...GROUP_PLATFORM_OPTIONS,
 ]);
 
@@ -4242,18 +4243,18 @@ const compositeRouteMatchOptions = computed(() => [
 ]);
 
 const editStatusOptions = computed(() => [
-  { value: "active", label: t("admin.accounts.status.active") },
-  { value: "inactive", label: t("admin.accounts.status.inactive") },
+  { value: "active", label: t("admin.accounts.status.active"), icon: "i-lucide-circle-check", iconClass: "text-emerald-500" },
+  { value: "inactive", label: t("admin.accounts.status.inactive"), icon: "i-lucide-circle-slash" },
 ]);
 
 const subscriptionTypeOptions = computed(() => [
-  { value: "standard", label: t("admin.groups.subscription.standard") },
-  { value: "subscription", label: t("admin.groups.subscription.subscription") },
+  { value: "standard", label: t("admin.groups.subscription.standard"), icon: "i-lucide-wallet" },
+  { value: "subscription", label: t("admin.groups.subscription.subscription"), icon: "i-lucide-credit-card", iconClass: "text-primary" },
 ]);
 
 const dailyResetModeOptions = computed(() => [
-  { value: "calendar", label: t("admin.groups.subscription.dailyResetCalendar") },
-  { value: "anchored_24h", label: t("admin.groups.subscription.dailyResetAnchored24h") },
+  { value: "calendar", label: t("admin.groups.subscription.dailyResetCalendar"), icon: "i-lucide-calendar-days" },
+  { value: "anchored_24h", label: t("admin.groups.subscription.dailyResetAnchored24h"), icon: "i-lucide-clock" },
 ]);
 
 // 降级分组选项（创建时）- 仅包含 anthropic 平台且未启用 claude_code_only 的分组

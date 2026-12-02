@@ -262,6 +262,7 @@ func ProvideHandlers(
 	ticketHandler *TicketHandler,
 	channelMonitorUserHandler *ChannelMonitorUserHandler,
 	channelMonitorV2Handler *ChannelMonitorV2Handler,
+	vendorStatusHandler *VendorStatusHandler,
 	groupWatchHandler *GroupWatchHandler,
 	adminHandlers *AdminHandlers,
 	gatewayHandler *GatewayHandler,
@@ -299,6 +300,7 @@ func ProvideHandlers(
 		Ticket:            ticketHandler,
 		ChannelMonitor:    channelMonitorUserHandler,
 		ChannelMonitorV2:  channelMonitorV2Handler,
+		VendorStatus:      vendorStatusHandler,
 		GroupWatch:        groupWatchHandler,
 		Admin:             adminHandlers,
 		Gateway:           gatewayHandler,
@@ -437,16 +439,18 @@ func ProvideSubsiteHandler(
 	return h
 }
 
-// ProvideUsageHandler attaches TeamService for validated optional team_id filtering.
+// ProvideUsageHandler attaches TeamService and ChannelService to UsageHandler.
 func ProvideUsageHandler(
 	usageService *service.UsageService,
 	apiKeyService *service.APIKeyService,
 	opsService *service.OpsService,
 	settingService *service.SettingService,
 	teamService *service.TeamService,
+	channelService *service.ChannelService,
 ) *UsageHandler {
 	h := NewUsageHandler(usageService, apiKeyService, opsService, settingService)
 	h.SetTeamService(teamService)
+	h.SetChannelService(channelService)
 	return h
 }
 
@@ -491,6 +495,7 @@ var ProviderSet = wire.NewSet(
 	NewTicketHandler,
 	NewChannelMonitorUserHandler,
 	NewChannelMonitorV2Handler,
+	NewVendorStatusHandler,
 	NewGroupWatchHandler,
 	ProvideGatewayHandler,
 	ProvideOpenAIGatewayHandler,

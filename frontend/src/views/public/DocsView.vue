@@ -26,11 +26,11 @@
           </button>
         </div>
 
-        <nav class="flex shrink-0 items-center gap-3.5 text-[14px] sm:gap-5" :aria-label="t('docs.title')">
+        <nav class="flex shrink-0 items-center gap-1.5 text-[14px] sm:gap-5" :aria-label="t('docs.title')">
           <button
             type="button"
             data-testid="docs-search-trigger-mobile"
-            class="rounded-full p-2 text-muted hover:bg-elevated hover:text-highlighted focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-primary md:hidden"
+            class="inline-flex min-h-11 min-w-11 items-center justify-center rounded-full p-2 text-muted hover:bg-elevated hover:text-highlighted focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-primary md:hidden"
             :aria-label="t('docs.searchModalTitle')"
             @click="searchModalOpen = true"
           >
@@ -40,13 +40,13 @@
           <router-link v-if="showModels" :to="modelsPath" class="hidden text-muted transition-colors hover:text-highlighted sm:block">{{ t('docs.models') }}</router-link>
           <span class="hidden font-medium text-highlighted sm:block" aria-current="page">{{ t('nav.docs') }}</span>
           <LocaleSwitcher />
-          <button type="button" class="rounded-full p-2 text-muted hover:bg-elevated hover:text-highlighted focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-primary" :aria-label="t('docs.theme')" @click="toggleTheme">
+          <button type="button" class="inline-flex min-h-11 min-w-11 items-center justify-center rounded-full p-2 text-muted hover:bg-elevated hover:text-highlighted focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-primary [@media(pointer:fine)]:sm:min-h-9 [@media(pointer:fine)]:sm:min-w-9" :aria-label="t('docs.theme')" @click="toggleTheme">
             <Icon :name="isDark ? 'sun' : 'moon'" size="sm" />
           </button>
         </nav>
       </div>
       <div class="flex h-12 items-center gap-6 overflow-x-auto border-t border-muted px-5 text-[14px] sm:px-7">
-        <button type="button" class="inline-flex shrink-0 items-center gap-2 font-semibold text-highlighted lg:pointer-events-none" :aria-expanded="mobileOpen" aria-controls="docs-sidebar" :aria-label="mobileOpen ? t('docs.closeNavigation') : t('docs.openNavigation')" @click="mobileOpen = !mobileOpen">
+        <button type="button" class="inline-flex min-h-11 shrink-0 items-center gap-2 font-semibold text-highlighted lg:pointer-events-none lg:min-h-0" :aria-expanded="mobileOpen" aria-controls="docs-sidebar" :aria-label="mobileOpen ? t('docs.closeNavigation') : t('docs.openNavigation')" @click="mobileOpen = !mobileOpen">
           <Icon name="menu" size="sm" class="lg:hidden" />
           <Icon name="book" size="sm" class="hidden text-primary lg:block" />
           <span>{{ t('docs.title') }}</span>
@@ -450,6 +450,7 @@ import {
   type DocsSummaryCard,
 } from '@/data/apiDocs'
 import { resolveAgentGatewayOrigin } from '@/data/agentSetupGuides'
+import { resolveEffectiveApiBaseUrl, resolveSiteDisplayName } from '@/utils/siteBrand'
 
 const route = useRoute()
 const router = useRouter()
@@ -459,8 +460,15 @@ const { t, locale } = useI18n()
 const { copyToClipboard } = useClipboard()
 const { syncedHttpLang, resolveLanguage, selectLanguage } = useDocsSyncTabs()
 
+const isSubsite = computed(() => (appStore.subsiteId ?? 0) > 0)
 const origin = resolveDocsOrigin(typeof window !== 'undefined' ? window.location.origin : '')
-const agentSetupOrigin = computed(() => resolveAgentGatewayOrigin(appStore.apiBaseUrl || appStore.cachedPublicSettings?.api_base_url, origin))
+const agentSetupOrigin = computed(() => {
+  const configured = resolveEffectiveApiBaseUrl(
+    appStore.apiBaseUrl || appStore.cachedPublicSettings?.api_base_url,
+    { isSubsite: isSubsite.value, subsiteDomain: appStore.subsiteDomain },
+  )
+  return resolveAgentGatewayOrigin(configured, origin)
+})
 const pages = computed(() => getApiDocs(locale.value, agentSetupOrigin.value))
 const page = computed(() => resolveDocsPage(pages.value, route.query.page))
 const isAgentSetupPage = computed(() => page.value.id === 'agent-setup')
@@ -474,7 +482,13 @@ const tocSections = computed<AgentTocItem[]>(() => (
 function onAgentTocChange(items: AgentTocItem[]) {
   agentToc.value = items
 }
-const siteName = computed(() => appStore.cachedPublicSettings?.site_name || appStore.siteName || 'Sub2API')
+const siteName = computed(() =>
+  resolveSiteDisplayName(appStore.cachedPublicSettings?.site_name || appStore.siteName, {
+    isSubsite: isSubsite.value,
+    subsiteDomain: appStore.subsiteDomain,
+    fallbackOrigin: agentSetupOrigin.value,
+  }),
+)
 const siteLogo = computed(() => sanitizeUrl(appStore.cachedPublicSettings?.site_logo || appStore.siteLogo || '', { allowRelative: true, allowDataUrl: true }))
 const showModels = computed(() => appStore.cachedPublicSettings?.model_plaza_enabled === true)
 const modelsPath = computed(() => (authStore.isAuthenticated ? { path: '/model-plaza', query: { embedded: '1' } } : '/model-plaza'))

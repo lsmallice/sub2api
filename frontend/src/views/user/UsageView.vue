@@ -33,13 +33,13 @@
             data-test="usage-team-scope"
           >
             <span class="text-sm font-medium text-muted">{{ t('teams.adapters.scopeLabel') }}</span>
-            <div class="min-w-36 w-auto sm:w-44">
+            <div class="min-w-40 w-auto sm:w-48">
               <Select v-model="selectedTeamId" :options="teamScopeOptions" @change="onTeamScopeChange" />
             </div>
           </div>
           <div class="ml-auto flex items-center gap-2">
             <span class="text-sm font-medium text-muted">{{ t('admin.dashboard.granularity') }}</span>
-            <div class="min-w-28 w-auto sm:w-32">
+            <div class="min-w-32 w-auto sm:w-36">
               <Select v-model="granularity" :options="granularityOptions" @change="loadChartData" />
             </div>
           </div>
@@ -339,10 +339,12 @@ const teamsStore = getActivePinia() ? useTeamsStore() : null
 const teamsEnabled = computed(() => appStore.cachedPublicSettings?.teams_enabled !== false)
 const selectedTeamId = ref<number | null>(null)
 const teamScopeOptions = computed<SelectOption[]>(() => [
-  { value: null, label: t('teams.adapters.scopePersonal') },
+  { value: null, label: t('teams.adapters.scopePersonal'), icon: 'i-lucide-user' },
   ...(teamsStore?.myTeams ?? []).map((team) => ({
     value: team.id,
     label: t('teams.adapters.scopeTeamOption', { name: team.name }),
+    icon: 'i-lucide-users-round',
+    iconClass: 'text-primary',
   })),
 ])
 const chartAnimationDuration = 0
@@ -400,11 +402,22 @@ const errorModelOptions = computed<SelectOption[]>(() => {
   return opts
 })
 
+const errorCategoryIcons: Record<string, { icon: string; iconClass?: string }> = {
+  auth: { icon: 'i-lucide-lock' },
+  rate_limit: { icon: 'i-lucide-gauge', iconClass: 'text-amber-500' },
+  quota: { icon: 'i-lucide-wallet' },
+  invalid_request: { icon: 'i-lucide-file-warning' },
+  model_not_found: { icon: 'i-lucide-search-x' },
+  service_unavailable: { icon: 'i-lucide-server-off', iconClass: 'text-amber-500' },
+  upstream: { icon: 'i-lucide-cloud-off' },
+  internal: { icon: 'i-lucide-bug', iconClass: 'text-error' },
+  cyber: { icon: 'i-lucide-shield-ban', iconClass: 'text-error' },
+}
 const errorCategoryCodes = ['auth', 'rate_limit', 'quota', 'invalid_request', 'model_not_found', 'service_unavailable', 'upstream', 'internal', 'cyber']
 
 const errorCategoryOptions = computed<SelectOption[]>(() => [
-  { value: '', label: t('usage.errors.allCategories') },
-  ...errorCategoryCodes.map((c) => ({ value: c, label: t('usage.errors.categories.' + c) })),
+  { value: '', label: t('usage.errors.allCategories'), icon: 'i-lucide-layers' },
+  ...errorCategoryCodes.map((c) => ({ value: c, label: t('usage.errors.categories.' + c), ...errorCategoryIcons[c] })),
 ])
 
 // 状态码候选用固定常用列表(与管理端 UsageFilters 共用常量),不受当前页数据限制:
@@ -515,31 +528,31 @@ const sortState = reactive({
 })
 
 const granularityOptions = computed<SelectOption[]>(() => [
-  { value: 'day', label: t('admin.dashboard.day') },
-  { value: 'hour', label: t('admin.dashboard.hour') },
+  { value: 'day', label: t('admin.dashboard.day'), icon: 'i-lucide-calendar-days' },
+  { value: 'hour', label: t('admin.dashboard.hour'), icon: 'i-lucide-clock' },
 ])
 const requestTypeOptions = computed<SelectOption[]>(() => [
-  { value: null, label: t('admin.usage.allTypes') },
-  { value: 'ws_v2', label: t('usage.ws') },
-  { value: 'live', label: t('usage.live') },
-  { value: 'stream', label: t('usage.stream') },
-  { value: 'sync', label: t('usage.sync') },
+  { value: null, label: t('admin.usage.allTypes'), icon: 'i-lucide-layers' },
+  { value: 'ws_v2', label: t('usage.ws'), icon: 'i-lucide-cable' },
+  { value: 'live', label: t('usage.live'), icon: 'i-lucide-radio' },
+  { value: 'stream', label: t('usage.stream'), icon: 'i-lucide-waves' },
+  { value: 'sync', label: t('usage.sync'), icon: 'i-lucide-arrow-left-right' },
 ])
 const compactionOptions = computed<SelectOption[]>(() => [
-  { value: null, label: t('usage.allCompactionTypes') },
-  { value: true, label: t('usage.compactionOnly') },
+  { value: null, label: t('usage.allCompactionTypes'), icon: 'i-lucide-layers' },
+  { value: true, label: t('usage.compactionOnly'), icon: 'i-lucide-minimize-2' },
 ])
 const billingTypeOptions = computed<SelectOption[]>(() => [
-  { value: null, label: t('admin.usage.allBillingTypes') },
-  { value: 0, label: t('admin.usage.billingTypeBalance') },
-  { value: 1, label: t('admin.usage.billingTypeSubscription') },
+  { value: null, label: t('admin.usage.allBillingTypes'), icon: 'i-lucide-layers' },
+  { value: 0, label: t('admin.usage.billingTypeBalance'), icon: 'i-lucide-wallet' },
+  { value: 1, label: t('admin.usage.billingTypeSubscription'), icon: 'i-lucide-credit-card' },
 ])
 const billingModeOptions = computed<SelectOption[]>(() => [
-  { value: null, label: t('admin.usage.allBillingModes') },
-  { value: 'token', label: t('admin.usage.billingModeToken') },
-  { value: 'per_request', label: t('admin.usage.billingModePerRequest') },
-  { value: 'image', label: t('admin.usage.billingModeImage') },
-  { value: 'video', label: t('admin.usage.billingModeVideo') },
+  { value: null, label: t('admin.usage.allBillingModes'), icon: 'i-lucide-layers' },
+  { value: 'token', label: t('admin.usage.billingModeToken'), icon: 'i-lucide-coins' },
+  { value: 'per_request', label: t('admin.usage.billingModePerRequest'), icon: 'i-lucide-hash' },
+  { value: 'image', label: t('admin.usage.billingModeImage'), icon: 'i-lucide-image' },
+  { value: 'video', label: t('admin.usage.billingModeVideo'), icon: 'i-lucide-video' },
 ])
 
 const apiKeys = ref<ApiKey[]>([])
@@ -557,8 +570,8 @@ const apiKeyOptions = computed<SelectOption[]>(() => [
   ...scopedApiKeys.value.map((key) => ({ value: key.id, label: key.name })),
 ])
 const groupOptions = computed<SelectOption[]>(() => [
-  { value: null, label: t('admin.usage.allGroups') },
-  ...groups.value.map((group) => ({ value: group.id, label: group.name })),
+  { value: null, label: t('admin.usage.allGroups'), icon: 'i-lucide-layers' },
+  ...groups.value.map((group) => ({ value: group.id, label: group.name, platformIcon: group.platform })),
 ])
 const modelOptions = computed<SelectOption[]>(() => [
   { value: null, label: t('admin.usage.allModels') },
@@ -963,8 +976,26 @@ const exportToCSV = async () => {
   try {
     const { signal } = controller
     const exportParams = buildUsageListParams(1, 100)
+    // Only request cursor_mode on page 1 (or when advancing an explicit cursor). If any node in a
+    // mixed-version rollout answers without has_more, drop cursor_mode for subsequent offset pages
+    // so new nodes never reject page>1 + cursor_mode=true with 400 Bad Request.
+    let preferCursorMode = true
     const allLogs = await collectUsageForExport(
-      (page, pageSize) => usageAPI.query({ ...exportParams, page, page_size: pageSize }, { signal }),
+      async (page, pageSize, cursor) => {
+        const useCursor = cursor !== undefined || (preferCursorMode && page === 1)
+        const res = await usageAPI.query(
+          cursor !== undefined
+            ? { ...exportParams, page: undefined, page_size: pageSize, cursor_mode: true, cursor }
+            : useCursor
+              ? { ...exportParams, page, page_size: pageSize, cursor_mode: true }
+              : { ...exportParams, page, page_size: pageSize },
+          { signal },
+        )
+        if (useCursor && typeof res?.has_more !== 'boolean') {
+          preferCursorMode = false
+        }
+        return res
+      },
       signal,
       (waiting) => { exportWaiting.value = waiting },
     )

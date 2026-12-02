@@ -19,7 +19,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
-const usageLogSelectColumns = "id, user_id, api_key_id, account_id, request_id, model, requested_model, upstream_model, upstream_response_model, upstream_model_mismatch, group_id, subscription_id, team_id, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, image_output_tokens, image_output_cost, image_input_tokens, image_input_cost, input_cost, output_cost, cache_creation_cost, cache_read_cost, total_cost, actual_cost, rate_multiplier, account_rate_multiplier, billing_type, request_type, stream, openai_ws_mode, duration_ms, first_token_ms, user_agent, ip_address, image_count, image_size, image_input_size, image_output_size, image_size_source, image_size_breakdown, video_count, video_resolution, video_duration_seconds, service_tier, reasoning_effort, requested_reasoning_effort, inbound_endpoint, upstream_endpoint, cache_ttl_overridden, long_context_billing_applied, channel_id, model_mapping_chain, billing_tier, billing_mode, account_stats_cost, response_request_id, client_request_id, response_msg_id, upstream_request_id, session_id, native_compaction_v2, service_tier_multiplier, created_at"
+const usageLogSelectColumns = "id, user_id, api_key_id, account_id, request_id, model, requested_model, upstream_model, upstream_response_model, upstream_model_mismatch, group_id, subscription_id, team_id, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, image_output_tokens, image_output_cost, image_input_tokens, image_input_cost, input_cost, output_cost, cache_creation_cost, cache_read_cost, total_cost, actual_cost, rate_multiplier, account_rate_multiplier, billing_type, request_type, stream, openai_ws_mode, duration_ms, first_token_ms, user_agent, ip_address, image_count, image_size, image_input_size, image_output_size, image_size_source, image_size_breakdown, video_count, video_resolution, video_duration_seconds, service_tier, reasoning_effort, requested_reasoning_effort, inbound_endpoint, upstream_endpoint, cache_ttl_overridden, long_context_billing_applied, channel_id, model_mapping_chain, billing_tier, billing_mode, account_stats_cost, response_request_id, client_request_id, response_msg_id, upstream_request_id, session_id, native_compaction_v2, service_tier_multiplier, subsite_id, subsite_funding_mode, subsite_bonus_deducted, created_at"
 
 func (r *usageLogRepository) GetByID(ctx context.Context, id int64) (log *service.UsageLog, err error) {
 	query := "SELECT " + usageLogSelectColumns + " FROM usage_logs WHERE id = $1"
@@ -153,7 +153,9 @@ func (r *usageLogRepository) ListWithFilters(ctx context.Context, params paginat
 		page *pagination.PaginationResult
 		err  error
 	)
-	if shouldUseFastUsageLogTotal(filters) {
+	if filters.CursorMode || filters.Cursor != nil {
+		logs, page, err = r.listUsageLogsWithCursor(ctx, conditions, args, params, filters.Cursor, preferCreatedAt)
+	} else if shouldUseFastUsageLogTotal(filters) {
 		logs, page, err = r.listUsageLogsWithFastPaginationOptions(ctx, whereClause, args, params, preferCreatedAt)
 	} else {
 		// A user's own list caches its total per minute per filter set; admin and ExactTotal callers count live.
@@ -374,30 +376,163 @@ func (r *usageLogRepository) listUsageLogsWithFastPaginationOptions(ctx context.
 	return logs, paginationResultFromTotal(total, params), nil
 }
 
-func usageLogOrderByWithDefault(params pagination.PaginationParams, preferCreatedAt bool) string {
-	sortBy := strings.ToLower(strings.TrimSpace(params.SortBy))
-	sortOrder := strings.ToUpper(params.NormalizedSortOrder(pagination.SortOrderDesc))
+const usageLogEffectiveModelExpr = "COALESCE(NULLIF(TRIM(requested_model), ''), model)"
 
-	var column string
+func resolveUsageLogSort(params pagination.PaginationParams, preferCreatedAt bool) (string, string) {
+	sortBy := strings.ToLower(strings.TrimSpace(params.SortBy))
+	sortOrder := params.NormalizedSortOrder(pagination.SortOrderDesc)
 	switch sortBy {
-	case "model":
-		column = "COALESCE(NULLIF(TRIM(requested_model), ''), model)"
-	case "created_at":
-		column = "created_at"
-	case "id":
-		column = "id"
+	case "model", "created_at", "id":
+		return sortBy, sortOrder
 	default:
 		if preferCreatedAt {
-			column = "created_at"
-		} else {
-			column = "id"
+			return "created_at", sortOrder
+		}
+		return "id", sortOrder
+	}
+}
+
+func usageLogOrderByWithDefault(params pagination.PaginationParams, preferCreatedAt bool) string {
+	sortBy, sortOrder := resolveUsageLogSort(params, preferCreatedAt)
+	orderDir := strings.ToUpper(sortOrder)
+
+	switch sortBy {
+	case "model":
+		return fmt.Sprintf("%s %s, id %s", usageLogEffectiveModelExpr, orderDir, orderDir)
+	case "created_at":
+		return fmt.Sprintf("created_at %s, id %s", orderDir, orderDir)
+	default:
+		return fmt.Sprintf("id %s", orderDir)
+	}
+}
+
+func encodeUsageLogCursorForRow(sortBy, sortOrder string, row service.UsageLog, effectiveModel string, maxID int64) string {
+	cursor := usagestats.UsageLogCursor{
+		SortBy:    sortBy,
+		SortOrder: sortOrder,
+		ID:        row.ID,
+		MaxID:     maxID,
+	}
+	switch sortBy {
+	case "created_at":
+		t := row.CreatedAt.UTC()
+		cursor.CreatedAt = &t
+	case "model":
+		m := effectiveModel
+		cursor.Model = &m
+	}
+	return usagestats.EncodeUsageLogCursor(cursor)
+}
+
+func (r *usageLogRepository) listUsageLogsWithCursor(
+	ctx context.Context,
+	baseConditions []string,
+	baseArgs []any,
+	params pagination.PaginationParams,
+	cursor *usagestats.UsageLogCursor,
+	preferCreatedAt bool,
+) ([]service.UsageLog, *pagination.PaginationResult, error) {
+	limit := params.Limit()
+	sortBy, sortOrder := resolveUsageLogSort(params, preferCreatedAt)
+
+	var maxID int64
+	if cursor == nil {
+		if err := scanSingleRow(ctx, r.sql, "SELECT COALESCE(MAX(id), 0) FROM usage_logs", nil, &maxID); err != nil {
+			return nil, nil, err
+		}
+		if maxID <= 0 {
+			return []service.UsageLog{}, &pagination.PaginationResult{
+				Page:     1,
+				PageSize: limit,
+				HasMore:  false,
+			}, nil
+		}
+	} else {
+		if cursor.ID <= 0 || cursor.MaxID < cursor.ID || cursor.SortBy != sortBy || cursor.SortOrder != sortOrder {
+			return nil, nil, usagestats.ErrInvalidUsageLogCursor
+		}
+		maxID = cursor.MaxID
+	}
+
+	conditions := make([]string, len(baseConditions), len(baseConditions)+2)
+	copy(conditions, baseConditions)
+	args := make([]any, len(baseArgs), len(baseArgs)+4)
+	copy(args, baseArgs)
+
+	conditions = append(conditions, fmt.Sprintf("id <= $%d", len(args)+1))
+	args = append(args, maxID)
+
+	if cursor != nil {
+		op, boundOp := "<", "<="
+		if sortOrder == pagination.SortOrderAsc {
+			op, boundOp = ">", ">="
+		}
+		switch sortBy {
+		case "created_at":
+			if cursor.CreatedAt == nil || cursor.CreatedAt.IsZero() {
+				return nil, nil, usagestats.ErrInvalidUsageLogCursor
+			}
+			tPos := len(args) + 1
+			idPos := len(args) + 2
+			conditions = append(conditions, fmt.Sprintf("created_at %s $%d AND (created_at %s $%d OR id %s $%d)", boundOp, tPos, op, tPos, op, idPos))
+			args = append(args, cursor.CreatedAt.UTC(), cursor.ID)
+		case "model":
+			if cursor.Model == nil {
+				return nil, nil, usagestats.ErrInvalidUsageLogCursor
+			}
+			mPos := len(args) + 1
+			idPos := len(args) + 2
+			conditions = append(conditions, fmt.Sprintf("%s %s $%d AND (%s %s $%d OR id %s $%d)", usageLogEffectiveModelExpr, boundOp, mPos, usageLogEffectiveModelExpr, op, mPos, op, idPos))
+			args = append(args, *cursor.Model, cursor.ID)
+		case "id":
+			idPos := len(args) + 1
+			conditions = append(conditions, fmt.Sprintf("id %s $%d", op, idPos))
+			args = append(args, cursor.ID)
+		default:
+			return nil, nil, usagestats.ErrInvalidUsageLogCursor
 		}
 	}
 
-	if column == "id" {
-		return fmt.Sprintf("id %s", sortOrder)
+	whereClause := buildWhere(conditions)
+	limitPos := len(args) + 1
+	listArgs := append(args, limit+1)
+
+	var (
+		logs            []service.UsageLog
+		effectiveModels []string
+		err             error
+	)
+	if sortBy == "model" {
+		// Select the exact DB-computed sort expression so the cursor matches PostgreSQL
+		// TRIM/BTRIM and NULL fallback semantics bit-for-bit without Go-side recomputation.
+		query := fmt.Sprintf("SELECT %s, %s FROM usage_logs %s ORDER BY %s LIMIT $%d", usageLogSelectColumns, usageLogEffectiveModelExpr, whereClause, usageLogOrderByWithDefault(params, preferCreatedAt), limitPos)
+		logs, effectiveModels, err = r.queryUsageLogsWithCursorModel(ctx, query, listArgs...)
+	} else {
+		query := fmt.Sprintf("SELECT %s FROM usage_logs %s ORDER BY %s LIMIT $%d", usageLogSelectColumns, whereClause, usageLogOrderByWithDefault(params, preferCreatedAt), limitPos)
+		logs, err = r.queryUsageLogs(ctx, query, listArgs...)
 	}
-	return fmt.Sprintf("%s %s, id %s", column, sortOrder, sortOrder)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	hasMore := false
+	nextCursor := ""
+	if len(logs) > limit {
+		hasMore = true
+		logs = logs[:limit]
+		cursorModel := ""
+		if len(effectiveModels) >= limit {
+			cursorModel = effectiveModels[limit-1]
+		}
+		nextCursor = encodeUsageLogCursorForRow(sortBy, sortOrder, logs[len(logs)-1], cursorModel, maxID)
+	}
+
+	return logs, &pagination.PaginationResult{
+		Page:       1,
+		PageSize:   limit,
+		HasMore:    hasMore,
+		NextCursor: nextCursor,
+	}, nil
 }
 
 func (r *usageLogRepository) queryUsageLogs(ctx context.Context, query string, args ...any) (logs []service.UsageLog, err error) {
@@ -427,6 +562,43 @@ func (r *usageLogRepository) queryUsageLogs(ctx context.Context, query string, a
 		return nil, err
 	}
 	return logs, nil
+}
+
+func (r *usageLogRepository) queryUsageLogsWithCursorModel(ctx context.Context, query string, args ...any) (logs []service.UsageLog, effectiveModels []string, err error) {
+	rows, err := r.sql.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+			logs = nil
+			effectiveModels = nil
+		}
+	}()
+
+	logs = make([]service.UsageLog, 0)
+	effectiveModels = make([]string, 0)
+	for rows.Next() {
+		var (
+			log            *service.UsageLog
+			effectiveModel sql.NullString
+		)
+		log, err = scanUsageLogWithExtra(rows, &effectiveModel)
+		if err != nil {
+			return nil, nil, err
+		}
+		logs = append(logs, *log)
+		if effectiveModel.Valid {
+			effectiveModels = append(effectiveModels, effectiveModel.String)
+		} else {
+			effectiveModels = append(effectiveModels, log.Model)
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	return logs, effectiveModels, nil
 }
 
 func (r *usageLogRepository) hydrateUsageLogAssociations(ctx context.Context, logs []service.UsageLog, compact bool) error {
@@ -688,6 +860,10 @@ func (r *usageLogRepository) loadSubscriptions(ctx context.Context, ids []int64)
 }
 
 func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, error) {
+	return scanUsageLogWithExtra(scanner)
+}
+
+func scanUsageLogWithExtra(scanner interface{ Scan(...any) error }, extraDest ...any) (*service.UsageLog, error) {
 	var (
 		id                        int64
 		userID                    int64
@@ -756,10 +932,14 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 		sessionID                 sql.NullString
 		nativeCompactionV2        bool
 		serviceTierMultiplier     sql.NullFloat64
+		subsiteID                 sql.NullInt64
+		subsiteFundingMode        sql.NullString
+		subsiteBonusDeducted      float64
 		createdAt                 time.Time
 	)
 
-	if err := scanner.Scan(
+	dest := make([]any, 0, 71+len(extraDest))
+	dest = append(dest,
 		&id,
 		&userID,
 		&apiKeyID,
@@ -827,8 +1007,13 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 		&sessionID,
 		&nativeCompactionV2,
 		&serviceTierMultiplier,
+		&subsiteID,
+		&subsiteFundingMode,
+		&subsiteBonusDeducted,
 		&createdAt,
-	); err != nil {
+	)
+	dest = append(dest, extraDest...)
+	if err := scanner.Scan(dest...); err != nil {
 		return nil, err
 	}
 
@@ -963,6 +1148,15 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 		value := serviceTierMultiplier.Float64
 		log.ServiceTierMultiplier = &value
 	}
+	if subsiteID.Valid {
+		value := subsiteID.Int64
+		log.SubsiteID = &value
+	}
+	if subsiteFundingMode.Valid {
+		value := subsiteFundingMode.String
+		log.SubsiteFundingMode = &value
+	}
+	log.SubsiteBonusDeducted = subsiteBonusDeducted
 	if accountStatsCost.Valid {
 		log.AccountStatsCost = &accountStatsCost.Float64
 	}

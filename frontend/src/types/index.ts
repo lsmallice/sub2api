@@ -104,6 +104,7 @@ export interface User {
   is_subsite_user?: boolean
   owns_subsite?: boolean
   owned_subsite_id?: number | null
+  subsite_bonus_balance?: number
   last_active_at?: string | null
   created_at: string
   updated_at: string
@@ -709,6 +710,8 @@ export interface Group {
   is_new?: boolean
   launched_at?: string | null
   launch_rate?: number | null
+  is_self_operated?: boolean
+  self_operated_funding_mode?: 'bonus_only' | 'balance_only' | null
 }
 
 export interface GroupRecentRateChange {
@@ -964,12 +967,23 @@ export interface ApiKeyPasskeyVerificationTicket {
 export interface UserPersonalApiKeyStatus {
   exists: boolean
   key_prefix?: string
+  allow_api_key_write: boolean
   created_at?: string | null
   updated_at?: string | null
   last_used_at?: string | null
   last_used_ip?: string
   rate_limit_rpm: number
   write_rate_limit_rpm: number
+}
+
+export interface CreateUserPersonalApiKeyRequest {
+  verification?: ApiKeyVerificationPayload
+  allow_api_key_write?: boolean
+}
+
+export interface UpdateUserPersonalApiKeyPermissionsRequest {
+  allow_api_key_write: boolean
+  verification?: ApiKeyVerificationPayload
 }
 
 export interface CreateUserPersonalApiKeyResponse {
@@ -1260,6 +1274,7 @@ export interface Proxy {
   quality_grade?: string
   quality_summary?: string
   quality_checked?: number
+  latency_checked_at?: string
   expires_at: string | null
   fallback_mode: 'none' | 'proxy' | 'direct'
   backup_proxy_id?: number | null
@@ -1293,6 +1308,8 @@ export interface ProxyQualityCheckResult {
   exit_ip?: string
   country?: string
   country_code?: string
+  region?: string
+  city?: string
   base_latency_ms?: number
   passed_count: number
   warn_count: number
@@ -1426,6 +1443,7 @@ export interface UpstreamBalanceData {
   // Account-level wallet balance, a different number from the key's remaining quota.
   wallet_balance?: number
   wallet_used?: number
+  wallet_unit?: string
   windows?: UpstreamBalanceWindow[]
   expires_at?: string
 }
@@ -1548,6 +1566,10 @@ export interface Account {
       credits?: { expires_at?: string }[]
     }
     auto_reset_credit_enabled?: boolean
+    auto_reset_credit_5h_disabled?: boolean
+    auto_reset_credit_7d_disabled?: boolean
+    auto_reset_credit_expiry_enabled?: boolean
+    auto_reset_credit_expiry_minutes?: number
     auto_reset_credit_5h_threshold?: number
     auto_reset_credit_7d_threshold?: number
     codex_auto_reset_credit_state?: {
@@ -2051,7 +2073,7 @@ export interface CodexSessionImportResult {
 
 // ==================== Usage & Redeem Types ====================
 
-export type RedeemCodeType = 'balance' | 'concurrency' | 'subscription' | 'invitation'
+export type RedeemCodeType = 'balance' | 'concurrency' | 'subscription' | 'invitation' | 'subsite_bonus'
 export type UsageRequestType = 'unknown' | 'sync' | 'stream' | 'ws_v2' | 'cyber' | 'live' | 'claude_refusal'
 export type ImageSizeSource = 'output' | 'input' | 'default' | 'legacy'
 export type ImageSizeBreakdown = Record<string, number>
@@ -2066,6 +2088,8 @@ export interface UsageLog {
   client_request_id?: string | null
   response_msg_id?: string | null
   model: string
+  /** Final response model; only present for user rows when the channel enables expose_response_model. */
+  response_model?: string | null
   /** Conservatively associated semantic error; not a durable delivery outcome or wire status. */
   failure_status_code?: number | null
   service_tier?: string | null
@@ -2224,6 +2248,8 @@ export interface RedeemCode {
   validity_days?: number // 订阅类型专用
   new_balance?: number // 余额兑换后后端权威账户余额
   new_concurrency?: number // 并发兑换后后端权威账户并发
+  new_subsite_bonus_balance?: number // 分站赠金兑换后后端权威分站赠金余额
+  subsite_id?: number
   user?: User
   group?: Group // 关联的分组
 }
@@ -2578,6 +2604,8 @@ export interface UsageQueryParams {
   include_inflight?: boolean
   inflight_only?: boolean
   request_id?: string
+  cursor_mode?: boolean
+  cursor?: string
 }
 
 // ==================== Account Usage Statistics ====================

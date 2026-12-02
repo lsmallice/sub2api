@@ -66,8 +66,9 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 	accessToken, err := s.tokenProvider.GetAccessToken(ctx, account)
 	if err != nil {
 		return nil, &UpstreamFailoverError{
-			StatusCode:   http.StatusBadGateway,
-			ResponseBody: []byte(`{"error":{"type":"authentication_error","message":"Failed to get upstream access token"},"type":"error"}`),
+			StatusCode:               http.StatusBadGateway,
+			ResponseBody:             []byte(`{"error":{"type":"authentication_error","message":"Failed to get upstream access token"},"type":"error"}`),
+			LocalSkipWithoutUpstream: true,
 		}
 	}
 
@@ -117,10 +118,7 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 	if err != nil {
 		// 检查是否是账号切换信号，转换为 UpstreamFailoverError 让 Handler 切换账号
 		if switchErr, ok := IsAntigravityAccountSwitchError(err); ok {
-			return nil, &UpstreamFailoverError{
-				StatusCode:        http.StatusServiceUnavailable,
-				ForceCacheBilling: switchErr.IsStickySession,
-			}
+			return nil, switchErr.toUpstreamFailoverError()
 		}
 		// 区分客户端取消和真正的上游失败，返回更准确的错误消息
 		if geminiClientGoneCtx(ctx, c) {
@@ -210,6 +208,11 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 					sessionHash:     "", // Forward 方法没有 sessionHash，由上层处理粘性会话清除
 				})
 				if retryErr != nil {
+					// 重试命中账号级限流/配额耗尽时，循环返回切换信号：与 Gemini 路径一致转为 failover，
+					// 不能吞掉后把原始 400 返回给客户端。
+					if failoverErr := antigravityRetrySwitchToFailover(c, account, retryErr); failoverErr != nil {
+						return nil, failoverErr
+					}
 					if geminiClientGoneCtx(ctx, c) {
 						clientErr := ctx.Err()
 						if clientErr == nil && c != nil && c.Request != nil {
@@ -369,6 +372,9 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 								}
 							}
 						} else {
+							if failoverErr := antigravityRetrySwitchToFailover(c, account, retryErr); failoverErr != nil {
+								return nil, failoverErr
+							}
 							if geminiClientGoneCtx(ctx, c) {
 								clientErr := ctx.Err()
 								if clientErr == nil && c != nil && c.Request != nil {
@@ -418,7 +424,7 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 				}
 			}
 
-			s.handleUpstreamError(ctx, prefix, account, resp.StatusCode, resp.Header, respBody, originalModel, 0, "", isStickySession)
+			s.handleUpstreamErrorAfterRetryLoop(ctx, c, prefix, account, resp.StatusCode, resp.Header, respBody, originalModel, 0, "", isStickySession)
 
 			// 精确匹配服务端配置类 400 错误，触发同账号重试 + failover
 			if resp.StatusCode == http.StatusBadRequest {
@@ -439,7 +445,7 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 						Message:            upstreamMsg,
 						Detail:             upstreamDetail,
 					})
-					return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody, RetryableOnSameAccount: true}
+					return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseHeaders: resp.Header.Clone(), ResponseBody: respBody, RetryableOnSameAccount: true}
 				}
 			}
 
@@ -459,7 +465,7 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 					Message:            upstreamMsg,
 					Detail:             upstreamDetail,
 				})
-				return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody}
+				return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseHeaders: resp.Header.Clone(), ResponseBody: respBody}
 			}
 
 			return nil, s.writeMappedClaudeError(c, account, resp.StatusCode, resp.Header.Get("x-request-id"), respBody)
@@ -477,6 +483,7 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 	var clientDisconnect bool
 	var responseErr error
 	balanceAborted := false
+	nonBillableUpstreamError := false
 	goneOutputTokens := 0
 	var estimatedInputTokens int
 	var hasEstimatedInputTokens bool
@@ -497,10 +504,11 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 		popRelease()
 		if err != nil {
 			logger.LegacyPrintf("service.antigravity_gateway", "%s status=stream_error error=%v", prefix, err)
-			if streamRes == nil || (!streamRes.balanceAborted && !isBalanceHoldTopUpError(err)) {
+			isBalanceAbort := isBalanceHoldTopUpError(err) || (streamRes != nil && streamRes.balanceAborted)
+			if !isBalanceAbort && (streamRes == nil || !streamRes.nonBillableUpstreamError) {
 				return nil, err
 			}
-			balanceAborted = true
+			balanceAborted = isBalanceAbort
 			responseErr = err
 		}
 		if streamRes != nil {
@@ -509,16 +517,18 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 			clientDisconnect = streamRes.clientDisconnect
 			goneOutputTokens = streamRes.outputTokens
 			hasFinalOutput = streamRes.hasFinalOutput
+			nonBillableUpstreamError = streamRes.nonBillableUpstreamError && !balanceAborted
 		}
 	} else {
 		// 客户端要求非流式，收集流式响应后转换返回
 		streamRes, err := s.handleClaudeStreamToNonStreaming(c, resp, startTime, originalModel)
 		if err != nil {
 			logger.LegacyPrintf("service.antigravity_gateway", "%s status=stream_collect_error error=%v", prefix, err)
-			if streamRes == nil || (!streamRes.balanceAborted && !isBalanceHoldTopUpError(err)) {
+			isBalanceAbort := isBalanceHoldTopUpError(err) || (streamRes != nil && streamRes.balanceAborted)
+			if !isBalanceAbort && (streamRes == nil || !streamRes.nonBillableUpstreamError) {
 				return nil, err
 			}
-			balanceAborted = true
+			balanceAborted = isBalanceAbort
 			responseErr = err
 		}
 		if streamRes != nil {
@@ -527,12 +537,13 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 			clientDisconnect = streamRes.clientDisconnect
 			goneOutputTokens = streamRes.outputTokens
 			hasFinalOutput = streamRes.hasFinalOutput
+			nonBillableUpstreamError = streamRes.nonBillableUpstreamError && !balanceAborted
 		}
 	}
 	if usage == nil {
 		usage = &ClaudeUsage{}
 	}
-	if clientDisconnect || balanceAborted {
+	if (clientDisconnect || balanceAborted) && !nonBillableUpstreamError {
 		// The client left or balance withholding aborted mid-stream: bill what the
 		// upstream reported and estimate the rest (gemini_family_incomplete_usage.go).
 		event := "antigravity_usage.client_gone_estimated"
@@ -555,6 +566,7 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 		Duration:                      time.Since(startTime),
 		FirstTokenMs:                  firstTokenMs,
 		ClientDisconnect:              clientDisconnect,
+		NonBillableUpstreamError:      nonBillableUpstreamError,
 	}, responseErr
 }
 

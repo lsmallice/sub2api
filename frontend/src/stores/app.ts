@@ -15,6 +15,7 @@ import {
 import { getPublicSettings as fetchPublicSettingsAPI } from '@/api/auth'
 import { DEFAULT_SITE_NAME } from '@/utils/branding'
 import { hasUnsafeControlOrBackslash, isForbiddenSvgUrl, sanitizeUrl } from '@/utils/url'
+import { resolveSiteDisplayName } from '@/utils/siteBrand'
 
 export const useAppStore = defineStore('app', () => {
   // ==================== State ====================
@@ -77,6 +78,7 @@ export const useAppStore = defineStore('app', () => {
   const backendModeEnabled = computed(() => cachedPublicSettings.value?.backend_mode_enabled ?? false)
   const publicSettings = computed(() => cachedPublicSettings.value)
   const subsiteId = computed(() => cachedPublicSettings.value?.subsite_id ?? 0)
+  const isSubsite = computed(() => subsiteId.value > 0)
   const subsiteDomain = computed(() => cachedPublicSettings.value?.subsite_domain ?? '')
   const oauthBrokerOrigin = computed(() => cachedPublicSettings.value?.oauth_broker_origin ?? '')
   const oauthCustomProviders = computed(() => cachedPublicSettings.value?.oauth_custom_providers ?? [])
@@ -336,7 +338,10 @@ export const useAppStore = defineStore('app', () => {
       window.__APP_CONFIG__ = { ...normalizedConfig }
     }
     cachedPublicSettings.value = normalizedConfig
-    siteName.value = normalizedConfig.site_name || DEFAULT_SITE_NAME
+    siteName.value = resolveSiteDisplayName(normalizedConfig.site_name, {
+      isSubsite: (normalizedConfig.subsite_id ?? 0) > 0,
+      subsiteDomain: normalizedConfig.subsite_domain
+    })
     siteLogo.value = normalizedConfig.site_logo || ''
     siteVersion.value = normalizedConfig.version || ''
     contactInfo.value = normalizedConfig.contact_info || ''
@@ -668,6 +673,7 @@ export const useAppStore = defineStore('app', () => {
     backendModeEnabled,
     publicSettings,
     subsiteId,
+    isSubsite,
     subsiteDomain,
     oauthBrokerOrigin,
     oauthCustomProviders,

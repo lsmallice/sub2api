@@ -191,6 +191,14 @@
               :ui="{ description: 'text-xs' }"
             />
 
+            <UCheckbox
+              v-model="form.expose_response_model"
+              data-testid="channel-expose-response-model"
+              :label="t('admin.channels.form.exposeResponseModel', 'Show Actual Model to Users')"
+              :description="t('admin.channels.form.exposeResponseModelHint')"
+              :ui="{ description: 'text-xs' }"
+            />
+
             <UFormField
               :label="t('admin.channels.form.billingModelSource', 'Billing Basis')"
               :description="t('admin.channels.form.billingModelSourceHint', 'Controls which model name is used for pricing lookup')"
@@ -705,21 +713,21 @@ const toggleFieldUi = { root: 'items-center gap-6', description: 'text-xs', cont
 const ruleFieldUi = { label: 'text-muted', help: 'mt-1.5 text-xs' }
 
 const statusFilterOptions = computed(() => [
-  { value: '', label: t('admin.channels.allStatus', 'All Status') },
-  { value: 'active', label: t('admin.channels.statusActive', 'Active') },
-  { value: 'disabled', label: t('admin.channels.statusDisabled', 'Disabled') }
+  { value: '', label: t('admin.channels.allStatus', 'All Status'), icon: 'i-lucide-layers' },
+  { value: 'active', label: t('admin.channels.statusActive', 'Active'), icon: 'i-lucide-circle-check', iconClass: 'text-emerald-500' },
+  { value: 'disabled', label: t('admin.channels.statusDisabled', 'Disabled'), icon: 'i-lucide-ban', iconClass: 'text-error' }
 ])
 
 const statusEditOptions = computed(() => [
-  { value: 'active', label: t('admin.channels.statusActive', 'Active') },
-  { value: 'disabled', label: t('admin.channels.statusDisabled', 'Disabled') }
+  { value: 'active', label: t('admin.channels.statusActive', 'Active'), icon: 'i-lucide-circle-check', iconClass: 'text-emerald-500' },
+  { value: 'disabled', label: t('admin.channels.statusDisabled', 'Disabled'), icon: 'i-lucide-ban', iconClass: 'text-error' }
 ])
 
 const billingModelSourceOptions = computed(() => [
-  { value: 'channel_mapped', label: t('admin.channels.form.billingModelSourceChannelMapped', 'Bill by channel-mapped model') },
-  { value: 'requested', label: t('admin.channels.form.billingModelSourceRequested', 'Bill by requested model') },
-  { value: 'upstream', label: t('admin.channels.form.billingModelSourceUpstream', 'Bill by final upstream model') },
-  { value: 'response_model', label: t('admin.channels.form.billingModelSourceResponse', 'Bill by upstream response model') }
+  { value: 'channel_mapped', label: t('admin.channels.form.billingModelSourceChannelMapped', 'Bill by channel-mapped model'), icon: 'i-lucide-git-branch' },
+  { value: 'requested', label: t('admin.channels.form.billingModelSourceRequested', 'Bill by requested model'), icon: 'i-lucide-arrow-up-right' },
+  { value: 'upstream', label: t('admin.channels.form.billingModelSourceUpstream', 'Bill by final upstream model'), icon: 'i-lucide-server' },
+  { value: 'response_model', label: t('admin.channels.form.billingModelSourceResponse', 'Bill by upstream response model'), icon: 'i-lucide-arrow-down-left' }
 ])
 
 // ── State ──
@@ -759,6 +767,7 @@ const form = reactive({
   description: '',
   status: 'active',
   restrict_models: false,
+  expose_response_model: false,
   billing_model_source: 'channel_mapped' as string,
   platforms: [] as PlatformSection[],
   apply_pricing_to_account_stats: false,
@@ -1300,6 +1309,8 @@ function formToAPI(): { group_ids: number[], model_pricing: ChannelModelPricing[
   } else {
     delete featuresConfig.bedrock_cc_compat
   }
+  // Channel-level boolean: lets users see the actual response model in usage records.
+  featuresConfig.expose_response_model = !!form.expose_response_model
 
   return { group_ids: uniqueGroupIds, model_pricing, model_mapping, features_config: featuresConfig }
 }
@@ -1470,6 +1481,7 @@ function resetForm() {
   form.description = ''
   form.status = 'active'
   form.restrict_models = false
+  form.expose_response_model = false
   form.billing_model_source = 'channel_mapped'
   form.platforms = []
   form.apply_pricing_to_account_stats = false
@@ -1492,6 +1504,7 @@ async function openEditDialog(channel: Channel) {
   form.description = channel.description || ''
   form.status = channel.status
   form.restrict_models = channel.restrict_models || false
+  form.expose_response_model = channel.features_config?.expose_response_model === true
   form.billing_model_source = channel.billing_model_source || 'channel_mapped'
   form.apply_pricing_to_account_stats = channel.apply_pricing_to_account_stats || false
   // Must load groups first so apiToForm can map groupID → platform

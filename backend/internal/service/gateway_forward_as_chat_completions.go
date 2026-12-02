@@ -107,8 +107,8 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	}
 
 	// Apply the same key/global TTL policy as native Messages requests.
-	if ttlMode, applyTTL := s.resolveAnthropicCacheTTLMode(ctx, c, account); applyTTL {
-		anthropicBody = forceEphemeralCacheControlTTL(anthropicBody, ttlMode)
+	if updatedBody, applyTTL := s.applyAnthropicCacheTTLForRequest(ctx, c, account, anthropicBody); applyTTL {
+		anthropicBody = updatedBody
 	}
 
 	// 7. Enforce cache_control block limit
@@ -212,6 +212,10 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		defer GuardUpstreamFinancialError(c, resp.StatusCode, respBody)()
 		writeGatewayCCError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", upstreamMsg)
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
+	}
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && s.rateLimitService != nil && account.IsAnthropicOAuthOrSetupToken() {
+		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 	}
 
 	// 14. Handle normal response

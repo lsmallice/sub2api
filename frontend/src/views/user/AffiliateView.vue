@@ -18,6 +18,24 @@
       </div>
 
       <template v-else-if="detail">
+        <UAlert
+          v-if="affiliateDisabled"
+          color="warning"
+          variant="subtle"
+          icon="i-lucide-pause-circle"
+          :title="t('affiliate.disabledNoticeTitle')"
+          :description="t('affiliate.disabledNoticeDescription')"
+          data-testid="affiliate-disabled-banner"
+        />
+        <UAlert
+          v-else-if="Number(detail.effective_rebate_rate_percent ?? 0) <= 0"
+          color="neutral"
+          variant="subtle"
+          icon="i-lucide-info"
+          :title="t('affiliate.zeroRateNoticeTitle')"
+          :description="t('affiliate.zeroRateNoticeDescription')"
+          data-testid="affiliate-zero-rate-banner"
+        />
         <div class="signal-affiliate-metrics affiliate-metrics grid rounded-lg sm:grid-cols-2 lg:grid-cols-4">
           <div class="surface-card p-5">
             <p class="flex items-center gap-1.5 text-sm text-muted">
@@ -106,6 +124,7 @@
                 <li>2. {{ t('affiliate.tips.line2', { rate: `${formattedRebateRate}%` }) }}</li>
                 <li>3. {{ t('affiliate.tips.line3') }}</li>
                 <li v-if="detail.aff_frozen_quota > 0">4. {{ t('affiliate.tips.line4') }}</li>
+                <li>{{ detail.aff_frozen_quota > 0 ? '5.' : '4.' }} {{ t('affiliate.tips.line5') }}</li>
               </ul>
             </template>
           </UAlert>
@@ -198,7 +217,7 @@
             </li>
           </ul>
 
-          <div v-if="customCodeQuota.limit > 0" class="mt-4 flex flex-col gap-2 sm:flex-row sm:items-center">
+          <div v-if="customCodeQuota.limit > 0 && !affiliateDisabled" class="mt-4 flex flex-col gap-2 sm:flex-row sm:items-center">
             <UInput
               v-model="newCode"
               type="text"
@@ -338,6 +357,7 @@ const inviteeColumns = computed<Column[]>(() => [
 
 const customCodes = computed<UserAffiliateCode[]>(() => detail.value?.custom_codes ?? [])
 const customCodeQuota = computed(() => detail.value?.custom_code_quota ?? { max: 9, used: 0, limit: 9 })
+const affiliateDisabled = computed(() => appStore.cachedPublicSettings?.affiliate_enabled === false)
 
 const inviteLink = computed(() => {
   if (!detail.value) return ''

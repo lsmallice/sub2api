@@ -18,6 +18,7 @@ const (
 	StatusUnused   = domain.StatusUnused
 	StatusUsed     = domain.StatusUsed
 	StatusExpired  = domain.StatusExpired
+	StatusRevoked  = domain.StatusRevoked
 )
 
 // Role constants
@@ -169,7 +170,14 @@ const (
 	RedeemTypeConcurrency      = domain.RedeemTypeConcurrency
 	RedeemTypeSubscription     = domain.RedeemTypeSubscription
 	RedeemTypeInvitation       = domain.RedeemTypeInvitation
+	RedeemTypeSubsiteBonus     = domain.RedeemTypeSubsiteBonus
 	RedeemTypeAffiliateBalance = "affiliate_balance"
+)
+
+// Subsite self-operated funding mode constants
+const (
+	SubsiteFundingModeBonusOnly   = domain.SubsiteFundingModeBonusOnly
+	SubsiteFundingModeBalanceOnly = domain.SubsiteFundingModeBalanceOnly
 )
 
 // PromoCode status constants
@@ -790,12 +798,14 @@ const SettingKeySubsiteCnameTarget = "subsite_cname_target"
 // Subsite self-application configuration keys and defaults.
 const (
 	SettingKeySubsiteSelfApplyEnabled       = "subsite_self_apply_enabled"
+	SettingKeySubsiteApplyAutoApprove       = "subsite_apply_auto_approve"
 	SettingKeySubsiteApplyMinTotalRecharged = "subsite_apply_min_total_recharged"
 	SettingKeySubsiteApplyBalanceFee        = "subsite_apply_balance_fee"
 )
 
 const (
 	SubsiteDefaultSelfApplyEnabled       = true
+	SubsiteDefaultApplyAutoApprove       = true
 	SubsiteDefaultApplyMinTotalRecharged = 1000.0
 	SubsiteDefaultApplyBalanceFee        = 188.0
 )

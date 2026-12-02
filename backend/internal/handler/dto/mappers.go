@@ -300,7 +300,7 @@ func GroupFromServiceAdmin(g *service.Group) *AdminGroup {
 }
 
 func groupFromServiceBase(g *service.Group) Group {
-	return Group{
+	out := Group{
 		ID:                             g.ID,
 		Name:                           g.Name,
 		Description:                    g.Description,
@@ -353,6 +353,11 @@ func groupFromServiceBase(g *service.Group) Group {
 		CreatedAt:                      g.CreatedAt,
 		UpdatedAt:                      g.UpdatedAt,
 	}
+	if g.SubsiteID != nil && *g.SubsiteID > 0 {
+		out.IsSelfOperated = true
+		out.SelfOperatedFundingMode = g.SelfOperatedFundingMode
+	}
+	return out
 }
 
 func AccountFromServiceShallow(a *service.Account) *Account {
@@ -679,6 +684,7 @@ func ProxyWithAccountCountFromService(p *service.ProxyWithAccountCount) *ProxyWi
 		QualityGrade:   p.QualityGrade,
 		QualitySummary: p.QualitySummary,
 		QualityChecked: p.QualityChecked,
+		LatencyChecked: p.LatencyChecked,
 	}
 }
 
@@ -724,6 +730,7 @@ func ProxyWithAccountCountFromServiceAdmin(p *service.ProxyWithAccountCount) *Ad
 		QualityGrade:   p.QualityGrade,
 		QualitySummary: p.QualitySummary,
 		QualityChecked: p.QualityChecked,
+		LatencyChecked: p.LatencyChecked,
 	}
 }
 
@@ -795,21 +802,26 @@ func redeemCodeFromServiceBase(rc *service.RedeemCode) RedeemCode {
 		ID:   rc.ID,
 		Code: rc.DisplayCode(),
 		// 前缀只对「真实卡密」有意义；合成展示行（返利流水）没有凭据前缀。
-		CodePrefix:     displayPrefixForDTO(rc),
-		Type:           rc.Type,
-		PaymentType:    rc.PaymentType,
-		Value:          rc.Value,
-		Status:         rc.Status,
-		UsedBy:         rc.UsedBy,
-		UsedAt:         rc.UsedAt,
-		CreatedAt:      rc.CreatedAt,
-		ExpiresAt:      rc.ExpiresAt,
-		GroupID:        rc.GroupID,
-		ValidityDays:   rc.ValidityDays,
-		User:           UserFromServiceShallow(rc.User),
-		Group:          GroupFromServiceShallow(rc.Group),
-		NewBalance:     rc.NewBalance,
-		NewConcurrency: rc.NewConcurrency,
+		CodePrefix:             displayPrefixForDTO(rc),
+		Type:                   rc.Type,
+		PaymentType:            rc.PaymentType,
+		Value:                  rc.Value,
+		Status:                 rc.Status,
+		UsedBy:                 rc.UsedBy,
+		UsedAt:                 rc.UsedAt,
+		CreatedAt:              rc.CreatedAt,
+		ExpiresAt:              rc.ExpiresAt,
+		GroupID:                rc.GroupID,
+		ValidityDays:           rc.ValidityDays,
+		User:                   UserFromServiceShallow(rc.User),
+		Group:                  GroupFromServiceShallow(rc.Group),
+		SubsiteID:              rc.SubsiteID,
+		NewBalance:             rc.NewBalance,
+		NewSubsiteBonusBalance: rc.NewSubsiteBonusBalance,
+		NewConcurrency:         rc.NewConcurrency,
+	}
+	if rc.Type == service.RedeemTypeSubsiteBonus && rc.NewSubsiteBonusBalance != nil {
+		out.Message = "Bonus balance redeemed successfully"
 	}
 	if rc.IsExpired() {
 		out.Status = service.StatusExpired
@@ -985,6 +997,31 @@ func UsageLogFromService(l *service.UsageLog) *UsageLog {
 	}
 	u := usageLogFromServiceUser(l)
 	return &u
+}
+
+// ApplyResponseModel fills ResponseModel with the final response model of l
+// (upstream_response_model → upstream_model → model). It is left empty when the
+// final model equals the client-facing requested model, so users only ever see
+// "requested model" and "final response model", never the mapping chain.
+func (u *UsageLog) ApplyResponseModel(l *service.UsageLog) {
+	if u == nil || l == nil {
+		return
+	}
+	var final string
+	if l.UpstreamResponseModel != nil {
+		final = strings.TrimSpace(*l.UpstreamResponseModel)
+	}
+	if final == "" && l.UpstreamModel != nil {
+		final = strings.TrimSpace(*l.UpstreamModel)
+	}
+	if final == "" {
+		final = strings.TrimSpace(l.Model)
+	}
+	if final == "" || final == u.Model {
+		u.ResponseModel = nil
+		return
+	}
+	u.ResponseModel = &final
 }
 
 // UsageLogFromServiceAdmin converts a service UsageLog to DTO for admin users.

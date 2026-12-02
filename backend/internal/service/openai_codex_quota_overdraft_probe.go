@@ -671,7 +671,7 @@ func (c *CodexQuotaOverdraftCoordinator) runProbeAttempt(ctx context.Context, ac
 	}
 	setOpenAIChatGPTAccountHeaders(req.Header, account)
 	enforceCodexIdentityHeadersWithUA(req.Header, account.GetOpenAIUserAgent())
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
 	proxyURL := boundAccountProxyURL(account)
 	var tlsProfile = (*tlsfingerprint.Profile)(nil)

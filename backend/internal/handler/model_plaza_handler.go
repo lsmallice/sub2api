@@ -2,6 +2,7 @@ package handler
 
 import (
 	"log/slog"
+	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -121,6 +122,8 @@ type modelPlazaGroup struct {
 	ToolRateMultiplier  float64 `json:"tool_rate_multiplier"`
 	// 分组是否启用长上下文阶梯计费；关闭时模型实付列只展示最低档/基础价。
 	LongContextPricingEnabled bool              `json:"long_context_pricing_enabled"`
+	IsSelfOperated            bool              `json:"is_self_operated,omitempty"`
+	SelfOperatedFundingMode   *string           `json:"self_operated_funding_mode,omitempty"`
 	Models                    []modelPlazaModel `json:"models"`
 	// QualityStatus 分组降智检测状态：healthy（近 1h 探测正常）/ suspect（降智占比≥50%）/
 	// unknown（未开启检测或无数据）；未开启检测的分组省略。
@@ -129,8 +132,9 @@ type modelPlazaGroup struct {
 
 // modelPlazaResponse 广场页响应。
 type modelPlazaResponse struct {
-	Description string            `json:"description"`
-	Groups      []modelPlazaGroup `json:"groups"`
+	Description          string            `json:"description"`
+	DescriptionIsSubsite bool              `json:"description_is_subsite,omitempty"`
+	Groups               []modelPlazaGroup `json:"groups"`
 }
 
 // Get 返回模型广场数据。
@@ -212,12 +216,14 @@ func (h *ModelPlazaHandler) Get(c *gin.Context) {
 	}
 
 	visible := filterPlazaVisibleGroups(groups, allowedGroups, restrictPublicGroups)
+	description := rt.Description
+	descriptionIsSubsite := false
+	tenant, _ := service.SubsiteTenantFromContext(c.Request.Context())
 	if h.apiKeyService != nil {
 		var userID int64
 		if authed {
 			userID = subject.UserID
 		}
-		tenant, _ := service.SubsiteTenantFromContext(c.Request.Context())
 		visible, userRates = h.apiKeyService.FilterAndOverlaySubsitePlazaGroups(
 			c.Request.Context(),
 			userID,
@@ -226,6 +232,21 @@ func (h *ModelPlazaHandler) Get(c *gin.Context) {
 			allowedGroups,
 			userRates,
 		)
+		if customDesc, ok := h.apiKeyService.ResolveSubsitePlazaDescription(c.Request.Context(), userID, tenant); ok {
+			description = customDesc
+			descriptionIsSubsite = true
+		} else if h.apiKeyService.IsSubsiteScopedPlazaView(c.Request.Context(), userID, tenant) {
+			// Active subsite or subsite-attributed user with empty subsite description
+			// must NEVER fall back to main-site Model Plaza copy (which may contain main brand/URLs).
+			description = ""
+		}
+	} else if tenant != nil && tenant.IsActive() {
+		if strings.TrimSpace(tenant.ModelPlazaDescription) != "" {
+			description = tenant.ModelPlazaDescription
+			descriptionIsSubsite = true
+		} else {
+			description = ""
+		}
 	}
 
 	out := make([]modelPlazaGroup, 0, len(visible))
@@ -233,8 +254,9 @@ func (h *ModelPlazaHandler) Get(c *gin.Context) {
 		out = append(out, toModelPlazaGroupDTO(&visible[i], userRates, qualityStatuses))
 	}
 	response.Success(c, modelPlazaResponse{
-		Description: rt.Description,
-		Groups:      out,
+		Description:          description,
+		DescriptionIsSubsite: descriptionIsSubsite,
+		Groups:               out,
 	})
 }
 
@@ -278,6 +300,9 @@ func (h *ModelPlazaHandler) AdminGet(c *gin.Context) {
 
 	out := make([]modelPlazaGroup, 0, len(groups))
 	for i := range groups {
+		if groups[i].SubsiteID != nil && *groups[i].SubsiteID > 0 {
+			continue
+		}
 		out = append(out, toModelPlazaGroupDTO(&groups[i], nil, qualityStatuses))
 	}
 	response.Success(c, modelPlazaResponse{Groups: out})
@@ -342,6 +367,8 @@ func toModelPlazaGroupDTO(g *service.PlazaGroup, userRates map[int64]float64, qu
 		ToolRateIndependent:       g.ToolRateIndependent,
 		ToolRateMultiplier:        g.ToolRateMultiplier,
 		LongContextPricingEnabled: g.LongContextPricingEnabled,
+		IsSelfOperated:            g.IsSelfOperated || (g.SubsiteID != nil && *g.SubsiteID > 0),
+		SelfOperatedFundingMode:   g.SelfOperatedFundingMode,
 		Models:                    models,
 	}
 	if rate, ok := userRates[g.ID]; ok {

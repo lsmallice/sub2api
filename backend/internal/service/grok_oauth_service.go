@@ -324,7 +324,7 @@ func (s *GrokOAuthService) RefreshAccountToken(ctx context.Context, account *Acc
 		return nil, infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_INVALID_ACCOUNT_TYPE", "account is not an OAuth account")
 	}
 
-	proxyURL, err := loadBoundAccountProxyURL(ctx, s.proxyRepo, account)
+	proxyURL, err := s.proxyURL(ctx, account.ProxyID)
 	if err != nil {
 		return nil, err
 	}
@@ -441,7 +441,7 @@ func (s *GrokOAuthService) tokenInfoFromResponse(tokenResp *xai.TokenResponse, c
 }
 
 func (s *GrokOAuthService) proxyURL(ctx context.Context, proxyID *int64) (string, error) {
-	if proxyID == nil {
+	if proxyID == nil || *proxyID <= 0 {
 		return "", nil
 	}
 	if s.proxyRepo == nil {
@@ -457,7 +457,11 @@ func (s *GrokOAuthService) proxyURL(ctx context.Context, proxyID *int64) (string
 	if proxy == nil {
 		return "", infraerrors.New(http.StatusBadRequest, "GROK_OAUTH_PROXY_NOT_FOUND", "configured proxy was not found")
 	}
-	return proxy.URL(), nil
+	proxyURL := boundAccountProxyURL(&Account{ProxyID: proxyID, Proxy: proxy})
+	if strings.HasPrefix(proxyURL, "unavailable://") {
+		return "", infraerrors.New(http.StatusServiceUnavailable, "GROK_OAUTH_PROXY_UNAVAILABLE", "configured proxy is temporarily unavailable")
+	}
+	return proxyURL, nil
 }
 
 func applyGrokTokenClaims(info *GrokTokenInfo, token string, includeTier bool) {

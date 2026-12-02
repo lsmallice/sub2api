@@ -65,6 +65,7 @@ type Account struct {
 	ParentAccountID *int64 // non-nil → 影子账号（不持凭据，透传母账号凭据）
 	CreatedBy       *int64 // 上传这只号的管理员；空表示功能上线前的历史号
 	QuotaDimension  string // 用量维度："" / "global" / "spark"
+	SubsiteID       *int64 // non-nil → 分站自营账号归属 subsite_id
 
 	Proxy         *Proxy
 	AccountGroups []AccountGroup
@@ -2277,6 +2278,8 @@ func (a *Account) SupportsOpenAIImageCapability(capability OpenAIImagesCapabilit
 		return false
 	}
 	switch capability {
+	case OpenAIImagesCapabilityAPIKey:
+		return a.Type == AccountTypeAPIKey
 	case OpenAIImagesCapabilityBasic, OpenAIImagesCapabilityNative:
 		return a.Type == AccountTypeOAuth || a.Type == AccountTypeSetupToken || a.Type == AccountTypeAPIKey
 	default:
@@ -3599,4 +3602,9 @@ func (a *Account) QuotaDimensionOrDefault() string {
 		return QuotaDimensionGlobal
 	}
 	return a.QuotaDimension
+}
+
+// IsSelfOperated reports whether this account is bound to a subsite's self-operated pool.
+func (a *Account) IsSelfOperated() bool {
+	return a != nil && a.SubsiteID != nil && *a.SubsiteID > 0
 }

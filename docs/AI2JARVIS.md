@@ -1,8 +1,14 @@
 # AI2Jarvis Distribution
 
-This branch adapts Kedaya v2.4.9 for AI2Jarvis. Upstream copyright notices and the
+This branch adapts Kedaya v2.4.23 for AI2Jarvis. Upstream copyright notices and the
 LGPL license are retained. The original source snapshot is preserved on
-`kedaya-v2.4.3`; development takes place on `codex/ai2jarvis-main`.
+`kedaya-v2.4.3`.
+
+## 2.4.23 Integration
+
+See [the integration report](merges/kedaya-v2.4.23.md) for upstream changes,
+retained distribution features, validation and deployment requirements.
+The source merge does not publish a release or switch production traffic.
 
 ## 2.4.9 Integration
 
@@ -51,7 +57,8 @@ weakened test assertions were introduced in this merge.
 
 The administrator's public settings remain authoritative for the site name,
 subtitle, logo, API base URL, documentation URL, and support contact. The initial
-browser title and fallback name are AI2Jarvis. Homepage and documentation examples
+browser title is generic until site settings load; the main-site fallback name is
+AI2Jarvis, while subsites use their own configured name or domain. Homepage and documentation examples
 use the configured API base URL, including when the console and API use different
 domains. Logo MIME types are not assumed to be SVG.
 

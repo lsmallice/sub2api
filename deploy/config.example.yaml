@@ -252,6 +252,7 @@ security:
     # Allowed hosts for pricing data download
     # 允许下载定价数据的主机列表
     pricing_hosts:
+      - "models.dev"
       - "raw.githubusercontent.com"
     # Allowed hosts for CRS sync (required when using CRS sync)
     # 允许 CRS 同步的主机列表（使用 CRS 同步功能时必须配置）
@@ -335,7 +336,7 @@ gateway:
   # OpenAI/Codex upstream response header timeout (seconds, 0=disabled)
   # OpenAI/Codex 等待上游响应头超时时间（秒，0=禁用本地响应头超时）
   openai_response_header_timeout: 90
-  # Opt out of the fixed 10-minute account cooldown for persistent OpenAI transport failures (DNS/proxy/network).
+  # Opt out of OpenAI gateway transport cooldowns (30 seconds for network reachability, 10 minutes for rejected proxy credentials).
   # Env: GATEWAY_DISABLE_OPENAI_TRANSPORT_ERROR_COOLDOWN=true; default false retains protection.
   disable_openai_transport_error_cooldown: false
   # Grok text Responses first-byte timeout (seconds, 0=disabled; default 120)
@@ -410,6 +411,19 @@ gateway:
   # 默认 false：保持纯文本 Codex 请求不被改写；客户端显式提供 image_generation tool 时，
   # 仍会在分组允许图片生成的情况下正常转发。
   codex_image_generation_bridge_enabled: false
+  # Extra model-name prefixes accepted by /v1/images/generations and /v1/images/edits.
+  # 扩展 `/v1/images/*` 放行的模型名前缀（内置之外追加自定义厂商生图模型前缀）。
+  #
+  # Matching is a case-insensitive prefix match; an entry may be a vendor prefix
+  # ("gemini-nano-banana-") or a full model name ("image2-pro"). Listed models are
+  # routed as-is to api_key accounts only.
+  # 条目按前缀（不区分大小写）匹配，可写厂商前缀或完整模型名；命中的模型只允许 api_key
+  # 账号承接，原样转发给上游。
+  # Default empty keeps the built-in whitelist only. Env: GATEWAY_OPENAI_IMAGES_EXTRA_MODEL_PREFIXES
+  # 默认空 = 只放行内置白名单；环境变量 GATEWAY_OPENAI_IMAGES_EXTRA_MODEL_PREFIXES（逗号分隔）等效。
+  #   openai_images_extra_model_prefixes:
+  #     - gemini-nano-banana-
+  openai_images_extra_model_prefixes: []
   # Optional: template file used to build the final top-level Codex `instructions`.
   # 可选：用于构建最终 Codex 顶层 `instructions` 的模板文件路径。
   #
@@ -573,6 +587,9 @@ gateway:
     sticky_escape_ttft_ms: 15000
     # 错误率 EWMA 超过该阈值时跳过 sticky，默认 0.5，仅在明显降级时触发
     sticky_escape_error_rate: 0.5
+    # 账号最近一次上游过载（503 / server_is_overloaded）后的 sticky 逃逸窗口（秒）；
+    # 默认 60，0 表示关闭该快速路径
+    sticky_escape_overload_window_seconds: 60
   # OpenAI HTTP upstream protocol strategy.
   # OpenAI HTTP 上游协议策略（默认 HTTP/2；代理明确不兼容时可临时回退 HTTP/1.1）。
   openai_http2:
@@ -1384,18 +1401,26 @@ plugins:
 # 定价数据源（可选）
 # =============================================================================
 pricing:
-  # URL to fetch model pricing data (default: model-price-repo main branch)
-  # 获取模型定价数据的 URL（默认：model-price-repo main 分支）
-  remote_url: "https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/refs/heads/main//model_prices_and_context_window.json"
-  # Hash verification URL (optional)
-  # 哈希校验 URL（可选）
-  hash_url: "https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/refs/heads/main//model_prices_and_context_window.sha256"
+  # URL to fetch model pricing data (default: models.dev public API; legacy LiteLLM flat JSON also supported).
+  # Upgrade note: if security.url_allowlist.enabled=true and you explicitly override security.url_allowlist.pricing_hosts
+  # without "models.dev", either add "models.dev" to pricing_hosts or explicitly pin both legacy pricing.remote_url and pricing.hash_url.
+  # 获取模型定价数据的 URL（默认：models.dev 公开 API；同时兼容旧 LiteLLM 扁平 JSON）。
+  # 升级提示：若开启了 security.url_allowlist.enabled 且手工配置了不含 "models.dev" 的 pricing_hosts，
+  # 请将 "models.dev" 加入 pricing_hosts，或显式固定旧版 pricing.remote_url 与 pricing.hash_url。
+  remote_url: "https://models.dev/api.json"
+  # Hash verification URL (optional; leave empty for ETag/If-None-Match conditional refresh on models.dev,
+  # or configure a .sha256 URL when pointing remote_url at a legacy LiteLLM JSON mirror)
+  # 哈希校验 URL（可选；使用 models.dev 时留空并自动走 ETag/If-None-Match 条件刷新，
+  # 指向旧 LiteLLM JSON 镜像时可一并填写 .sha256 地址）
+  hash_url: ""
   # Local data directory for caching
   # 本地数据缓存目录
   data_dir: "./data"
-  # Fallback pricing file: fills in models missing from the catalog. Edits are
-  # detected by content hash at the next hash check and reloaded without restart.
-  # 备用定价文件：只补目录缺失的模型。修改后在下一次哈希检查时按内容哈希自动重载，无需重启。
+  # Fallback pricing file: fills in missing models AND inherits advanced pricing fields
+  # (priority/flex tiers, 1h cache, long-context ladders, per-image rates) absent from models.dev.
+  # Edits are detected by content hash at the next hash check and reloaded without restart.
+  # 备用定价文件：补齐缺失模型，并按字段级继承 models.dev 中缺失的高阶计费字段
+  # （Priority 档价、1h 缓存、长上下文阶梯、图片按张/Token 价）。修改后自动热重载，无需重启。
   fallback_file: "./resources/model-pricing/model_prices_and_context_window.json"
   # Override patch file (optional, highest priority): entries are shallow-merged
   # field-by-field over catalog/fallback data; a null field value removes that field.

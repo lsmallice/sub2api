@@ -427,8 +427,14 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		pub.SubsiteContactURL = tenant.ContactURL
 		// H-7: WebAuthn Passkey RPID is bound to the main domain; disable Passkey UI on custom subsite domains.
 		pub.PasskeyEnabled = false
-		// B-6: Hide main-site affiliate entry and clear main-site branding/link fallbacks on subsite domains.
-		pub.AffiliateEnabled = false
+		// Isolate main-site legal agreements from subsites (they contain main-site brand/entity/URLs).
+		pub.LoginAgreementEnabled = false
+		pub.LoginAgreementDocuments = []LoginAgreementDocument{}
+		pub.LoginAgreementUpdatedAt = ""
+		pub.LoginAgreementRevision = ""
+		// B-6: Clear main-site branding/link fallbacks on subsite domains; subsite invite rebate
+		// requires both the platform affiliate switch and the subsite's invite_rebate_enabled toggle.
+		pub.AffiliateEnabled = pub.AffiliateEnabled && tenant.InviteRebateEnabled
 		pub.SubsiteSelfApplyEnabled = false
 		pub.DocURL = ""
 		pub.HomeContent = ""
@@ -441,12 +447,17 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		}
 		if name := strings.TrimSpace(tenant.SiteName); name != "" {
 			pub.SiteName = name
+		} else if domain := strings.TrimSpace(tenant.Domain); domain != "" {
+			pub.SiteName = domain
+		} else {
+			pub.SiteName = "Sub2API"
 		}
 		pub.SiteSubtitle = strings.TrimSpace(tenant.SiteSubtitle)
 		pub.SiteLogo = strings.TrimSpace(tenant.LogoURL)
 		pub.ContactInfo = strings.TrimSpace(tenant.ContactURL)
-		if tenant.Domain != "" {
-			pub.APIBaseURL = "https://" + tenant.Domain
+		pub.APIBaseURL = ""
+		if domain := strings.TrimSpace(tenant.Domain); domain != "" {
+			pub.APIBaseURL = "https://" + domain
 		}
 
 		// Subsite captcha isolation: always zero platform captcha keys first so
@@ -518,7 +529,7 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 					hasInheritProvider := false
 					for _, provider := range subsiteOAuthProviderOrder {
 						po, exists := sec.OAuthProviders[provider]
-						mode := SubsiteOAuthModeInheritPlatform
+						mode := SubsiteOAuthModeDisabled
 						if exists {
 							mode = normalizeSubsiteOAuthMode(po.Mode)
 						}
@@ -542,7 +553,32 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 								pub.DingTalkOAuthEnabled = false
 							}
 						case SubsiteOAuthModeInheritPlatform:
-							hasInheritProvider = true
+							switch provider {
+							case SubsiteOAuthProviderGitHub:
+								if pub.GitHubOAuthEnabled {
+									hasInheritProvider = true
+								}
+							case SubsiteOAuthProviderGoogle:
+								if pub.GoogleOAuthEnabled {
+									hasInheritProvider = true
+								}
+							case SubsiteOAuthProviderLinuxDo:
+								if pub.LinuxDoOAuthEnabled {
+									hasInheritProvider = true
+								}
+							case SubsiteOAuthProviderOIDC:
+								if pub.OIDCOAuthEnabled {
+									hasInheritProvider = true
+								}
+							case SubsiteOAuthProviderWeChat:
+								if pub.WeChatOAuthEnabled {
+									hasInheritProvider = true
+								}
+							case SubsiteOAuthProviderDingTalk:
+								if pub.DingTalkOAuthEnabled {
+									hasInheritProvider = true
+								}
+							}
 						case SubsiteOAuthModeCustom:
 							if po.Ready {
 								customProviders = append(customProviders, provider)
@@ -577,6 +613,22 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 					}
 				}
 			}
+		} else {
+			// Default subsite OAuth posture is disabled (never inherit platform OAuth by default).
+			pub.GitHubOAuthEnabled = false
+			pub.GoogleOAuthEnabled = false
+			pub.LinuxDoOAuthEnabled = false
+			pub.OIDCOAuthEnabled = false
+			pub.WeChatOAuthEnabled = false
+			pub.WeChatOAuthOpenEnabled = false
+			pub.WeChatOAuthMPEnabled = false
+			pub.WeChatOAuthMobileEnabled = false
+			pub.DingTalkOAuthEnabled = false
+			pub.OAuthBrokerOrigin = ""
+			pub.OAuthCustomProviders = nil
+		}
+		if !pub.OIDCOAuthEnabled {
+			pub.OIDCOAuthProviderName = ""
 		}
 	}
 

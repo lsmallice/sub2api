@@ -155,7 +155,7 @@ func TestSubsiteM3_RateResolutionHardClampingAndMainSiteInvariance(t *testing.T)
 		userRates: map[int64][]SubsiteUserGroupRate{
 			subID: {
 				{SubsiteID: subID, UserID: 201, GroupID: 5, RateMultiplier: 0.5},  // Below floor 1.5 -> clamp up to 1.5
-				{SubsiteID: subID, UserID: 202, GroupID: 5, RateMultiplier: 99.0}, // Above ceiling 1.5*3=4.5 -> clamp down to 4.5
+				{SubsiteID: subID, UserID: 202, GroupID: 5, RateMultiplier: 99.0}, // Above old 3x ceiling -> no upper cap
 				{SubsiteID: subID, UserID: 203, GroupID: 5, RateMultiplier: 3.2},  // Valid L2 override > L1 (2.2)
 			},
 		},
@@ -176,9 +176,9 @@ func TestSubsiteM3_RateResolutionHardClampingAndMainSiteInvariance(t *testing.T)
 	effLow, _, _, _ := svc.ResolveWithSubsiteSpread(ctx, &User{ID: 201, SubsiteID: &subID}, group)
 	require.InDelta(t, 1.5, effLow, 1e-9)
 
-	// L2 above ceiling -> hard clamped to floor * maxMarkup (4.5)
+	// L2 high rate -> no upper markup cap
 	effHigh, _, _, _ := svc.ResolveWithSubsiteSpread(ctx, &User{ID: 202, SubsiteID: &subID}, group)
-	require.InDelta(t, 4.5, effHigh, 1e-9)
+	require.InDelta(t, 99.0, effHigh, 1e-9)
 
 	// L2 valid override takes precedence over L1 (3.2 > 2.2)
 	effL2, _, _, _ := svc.ResolveWithSubsiteSpread(ctx, &User{ID: 203, SubsiteID: &subID}, group)
@@ -473,4 +473,68 @@ func TestSubsiteM3_GroupVisibilityAndOverlay(t *testing.T) {
 	require.Equal(t, "Partner Claude", overlaid.Name)
 	require.Equal(t, "Custom Desc", overlaid.Description)
 	require.InDelta(t, 1.8, overlaid.RateMultiplier, 1e-9)
+}
+
+func TestSubsiteM3_UnconfiguredGroupsDefaultHiddenAndNoWholesaleLeak(t *testing.T) {
+	subNew := int64(61)
+	subPartial := int64(62)
+	floor1 := 1.2
+	floor2 := 1.5
+	repo := &m3StubSubsiteRepo{
+		subsites: map[int64]*Subsite{
+			subNew:     {ID: subNew, OwnerUserID: 10, Status: SubsiteStatusActive, MaxMarkupRatio: 3.0},
+			subPartial: {ID: subPartial, OwnerUserID: 11, Status: SubsiteStatusActive, MaxMarkupRatio: 3.0},
+		},
+		distGroups: []SubsiteDistributableGroup{
+			{ID: 101, Name: "Claude Core", RateMultiplier: 1.0, SubsiteDistributable: true, SubsiteMinRateMultiplier: &floor1},
+			{ID: 102, Name: "New Platform Group", RateMultiplier: 1.0, SubsiteDistributable: true, SubsiteMinRateMultiplier: &floor2},
+		},
+		groupConfigs: map[int64][]SubsiteGroupConfig{
+			// subNew intentionally has 0 rows in subsite_group_configs.
+			subPartial: {
+				{SubsiteID: subPartial, GroupID: 101, Enabled: true, DisplayName: "Partner Claude", RateMultiplier: 2.0},
+			},
+		},
+	}
+	svc := NewSubsiteService(repo, nil, nil, nil, nil, nil)
+	ctx := context.Background()
+
+	g1 := &Group{ID: 101, Name: "Claude Core", RateMultiplier: 1.0, SubsiteDistributable: true, SubsiteMinRateMultiplier: &floor1}
+	g2 := &Group{ID: 102, Name: "New Platform Group", RateMultiplier: 1.0, SubsiteDistributable: true, SubsiteMinRateMultiplier: &floor2}
+
+	// 1. Brand-new subsite with 0 group_configs must hide every distributable group (no wholesale floor leak).
+	newUser := &User{ID: 910, SubsiteID: &subNew}
+	newTenant := &SubsiteTenant{ID: subNew, Status: SubsiteStatusActive}
+	require.False(t, svc.IsGroupAllowedForSubsiteUser(ctx, newUser, g1))
+	require.False(t, svc.IsGroupAllowedForSubsiteUser(ctx, newUser, g2))
+	_, vis1 := svc.OverlaySubsiteGroupForTenant(ctx, newTenant, *g1)
+	_, vis2 := svc.OverlaySubsiteGroupForTenant(ctx, newTenant, *g2)
+	require.False(t, vis1)
+	require.False(t, vis2)
+	effNew, floorNew, _, eligNew := svc.ResolveWithSubsiteSpread(ctx, newUser, g1)
+	require.InDelta(t, 1.2, effNew, 1e-9)
+	require.InDelta(t, 1.2, floorNew, 1e-9)
+	require.False(t, eligNew)
+
+	// 2. Existing subsite keeps configured+enabled g1 visible while newly added platform group g2 defaults hidden.
+	partialUser := &User{ID: 911, SubsiteID: &subPartial}
+	partialTenant := &SubsiteTenant{ID: subPartial, Status: SubsiteStatusActive}
+	require.True(t, svc.IsGroupAllowedForSubsiteUser(ctx, partialUser, g1))
+	require.False(t, svc.IsGroupAllowedForSubsiteUser(ctx, partialUser, g2))
+	overlaid1, visPartial1 := svc.OverlaySubsiteGroupForTenant(ctx, partialTenant, *g1)
+	require.True(t, visPartial1)
+	require.Equal(t, "Partner Claude", overlaid1.Name)
+	require.InDelta(t, 2.0, overlaid1.RateMultiplier, 1e-9)
+	_, visPartial2 := svc.OverlaySubsiteGroupForTenant(ctx, partialTenant, *g2)
+	require.False(t, visPartial2)
+	effPartial2, _, _, eligPartial2 := svc.ResolveWithSubsiteSpread(ctx, partialUser, g2)
+	require.InDelta(t, 1.5, effPartial2, 1e-9)
+	require.False(t, eligPartial2)
+
+	// 3. Unconfigured distributable group stays denied even if listed in user.AllowedGroups (no floor-rate leak),
+	// while direct platform-admin grants on non-distributable groups remain preserved.
+	gNonDist := &Group{ID: 103, Name: "Direct Admin Group", RateMultiplier: 1.0, SubsiteDistributable: false}
+	overrideUser := &User{ID: 912, SubsiteID: &subPartial, AllowedGroups: []int64{102, 103}}
+	require.False(t, svc.IsGroupAllowedForSubsiteUser(ctx, overrideUser, g2))
+	require.True(t, svc.IsGroupAllowedForSubsiteUser(ctx, overrideUser, gNonDist))
 }

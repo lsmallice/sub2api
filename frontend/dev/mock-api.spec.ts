@@ -208,6 +208,29 @@ describe('local demo API contracts', () => {
     expect(api.handle('GET', '/api/v1/user/api-keys/1/usage/daily', query('days=7'))).toMatchObject({ days: 7 })
   })
 
+  it('supports cursor_mode traversal on /api/v1/usage without duplicating rows', () => {
+    const api = createMockApi(date)
+    const full = api.handle('GET', '/api/v1/usage', query('page=1&page_size=100')) as PaginatedResponse<UsageLog>
+    expect(full.items.length).toBeGreaterThan(2)
+
+    const seen: number[] = []
+    let cursor: string | undefined
+    for (let step = 0; step < 50; step++) {
+      const qs = cursor ? `cursor_mode=true&page_size=2&cursor=${encodeURIComponent(cursor)}` : 'cursor_mode=true&page=1&page_size=2'
+      const res = api.handle('GET', '/api/v1/usage', query(qs)) as { items: UsageLog[]; has_more: boolean; next_cursor?: string }
+      seen.push(...res.items.map(row => row.id))
+      if (!res.has_more) break
+      cursor = res.next_cursor
+      expect(cursor).toBeTruthy()
+    }
+    expect(seen).toEqual(full.items.map(row => row.id))
+    expect(() => api.handle('GET', '/api/v1/usage', query('cursor_mode=true&cursor=missing-id'))).toThrow('Invalid cursor')
+    expect(() => api.handle('GET', '/api/v1/usage', query('cursor_mode=banana'))).toThrow('Invalid cursor_mode')
+    expect(() => api.handle('GET', '/api/v1/usage', query('cursor_mode=false&cursor=1'))).toThrow('cursor cannot be combined with cursor_mode=false')
+    expect(() => api.handle('GET', '/api/v1/usage', query('cursor_mode=true&page=2'))).toThrow('cursor cannot be combined with page')
+    expect(() => api.handle('GET', '/api/v1/usage', query('cursor_mode=true&inflight_only=true'))).toThrow('cursor cannot be combined with inflight_only')
+  })
+
   it('enables preview navigation, defaults monitor to V3 and keeps V1 switching local', () => {
     const api = createMockApi(date)
     expect(api.handle('GET', '/api/v1/settings/public', query())).toMatchObject({
@@ -1056,5 +1079,56 @@ describe('local custom usage fixtures', () => {
     expect(api.handle('GET', `/api/v1/admin/users/${api.user.id}/teams`, query())).toEqual(
       expect.arrayContaining([expect.objectContaining({ team_id: 1 })]),
     )
+  })
+
+  it('serves R1 affiliate, R2 self-operated, R3 bonus codes, and super-admin supervision mocks', () => {
+    const api = createMockApi(date)
+
+    const affCfg = api.handle('GET', '/api/v1/subsite-admin/affiliate-config', query()) as { enabled: boolean; rate_percent: number }
+    expect(affCfg.enabled).toBe(true)
+    expect(api.handle('PUT', '/api/v1/subsite-admin/affiliate-config', query(), { enabled: true, rate_percent: 6.5 })).toMatchObject({ rate_percent: 6.5 })
+    expect(api.handle('PUT', '/api/v1/subsite-admin/users/910001/affiliate-rate', query(), { rate_percent: 9 })).toMatchObject({ rate_percent: 9 })
+
+    const createdAcc = api.handle('POST', '/api/v1/subsite-admin/self-operated/accounts', query(), {
+      name: 'Mock Anthropic',
+      platform: 'anthropic',
+      type: 'apikey',
+      credentials: { api_key: 'test-key-must-not-leak' },
+    }) as { id: number }
+    const createdGrp = api.handle('POST', '/api/v1/subsite-admin/self-operated/groups', query(), {
+      name: 'Mock Bonus Group',
+      platform: 'anthropic',
+      rate_multiplier: 1,
+      self_operated_funding_mode: 'bonus_only',
+    }) as { id: number }
+    expect(api.handle('PUT', `/api/v1/subsite-admin/self-operated/groups/${createdGrp.id}/accounts`, query(), {
+      account_ids: [createdAcc.id],
+    })).toMatchObject({ group_id: createdGrp.id, account_ids: [createdAcc.id] })
+    expect(api.handle('PATCH', `/api/v1/subsite-admin/self-operated/groups/${createdGrp.id}/funding-mode`, query(), {
+      self_operated_funding_mode: 'balance_only',
+    })).toMatchObject({ self_operated_funding_mode: 'balance_only' })
+
+    const issuedBonus = api.handle('POST', '/api/v1/subsite-admin/bonus-redeem-codes', query(), {
+      value: 12,
+      count: 1,
+    }) as { codes: string[]; count: number }
+    expect(issuedBonus.count).toBe(1)
+    expect(api.handle('POST', '/api/v1/redeem', query(), { code: issuedBonus.codes[0] })).toMatchObject({
+      type: 'subsite_bonus',
+      value: 12,
+      new_subsite_bonus_balance: 27,
+    })
+    expect(api.handle('GET', '/api/v1/user/subsite-bonus', query())).toMatchObject({
+      balance: 27,
+      ledger: { items: expect.any(Array) },
+    })
+
+    expect(api.handle('GET', '/api/v1/admin/subsites/self-operated/groups', query())).toMatchObject({
+      items: expect.arrayContaining([expect.objectContaining({ id: createdGrp.id })]),
+    })
+    expect(api.handle('PATCH', `/api/v1/admin/subsites/self-operated/groups/${createdGrp.id}/status`, query(), {
+      status: 'disabled',
+      reason: 'QA audit',
+    })).toMatchObject({ status: 'disabled' })
   })
 })

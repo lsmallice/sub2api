@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 )
@@ -92,6 +94,38 @@ type AntigravityAccountSwitchError struct {
 	OriginalAccountID int64
 	RateLimitedModel  string
 	IsStickySession   bool // 是否为粘性会话切换（决定是否缓存计费）
+	StatusCode        int
+	ResponseHeaders   http.Header
+	ResponseBody      []byte
+	PreCheckSkip      bool
+}
+
+func (e *AntigravityAccountSwitchError) toUpstreamFailoverError() *UpstreamFailoverError {
+	statusCode := http.StatusServiceUnavailable
+	if e != nil && e.StatusCode >= http.StatusBadRequest && e.StatusCode <= 599 {
+		statusCode = e.StatusCode
+	}
+	var headers http.Header
+	var body []byte
+	isSticky := false
+	preCheckSkip := false
+	if e != nil {
+		isSticky = e.IsStickySession
+		preCheckSkip = e.PreCheckSkip
+		if e.ResponseHeaders != nil {
+			headers = e.ResponseHeaders.Clone()
+		}
+		if len(e.ResponseBody) > 0 {
+			body = append([]byte(nil), e.ResponseBody...)
+		}
+	}
+	return &UpstreamFailoverError{
+		StatusCode:               statusCode,
+		ResponseHeaders:          headers,
+		ResponseBody:             body,
+		ForceCacheBilling:        isSticky,
+		LocalSkipWithoutUpstream: preCheckSkip,
+	}
 }
 
 func (e *AntigravityAccountSwitchError) Error() string {
@@ -106,6 +140,28 @@ func IsAntigravityAccountSwitchError(err error) (*AntigravityAccountSwitchError,
 		return switchErr, true
 	}
 	return nil, false
+}
+
+// antigravityRetrySwitchToFailover 把二次重试（签名/预算修正等）中收到的账号切换信号
+// 转为 UpstreamFailoverError，让 Handler 切换账号；不是切换信号时返回 nil。
+// 与 Gemini 路径对二次重试切换信号的处理一致。
+func antigravityRetrySwitchToFailover(c *gin.Context, account *Account, retryErr error) *UpstreamFailoverError {
+	switchErr, ok := IsAntigravityAccountSwitchError(retryErr)
+	if !ok {
+		return nil
+	}
+	failoverErr := switchErr.toUpstreamFailoverError()
+	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+		ProxyID:            opsUpstreamProxyID(account),
+		ProxyName:          opsUpstreamProxyName(account),
+		Platform:           account.Platform,
+		AccountID:          account.ID,
+		AccountName:        account.Name,
+		UpstreamStatusCode: failoverErr.StatusCode,
+		Kind:               "failover",
+		Message:            sanitizeUpstreamErrorMessage(retryErr.Error()),
+	})
+	return failoverErr
 }
 
 // PromptTooLongError 表示上游明确返回 prompt too long
@@ -225,7 +281,14 @@ func (s *AntigravityGatewayService) applyErrorPolicy(p antigravityRetryLoopParam
 	case ErrorPolicyTempUnscheduled:
 		slog.Info("temp_unschedulable_matched",
 			"prefix", p.prefix, "status_code", statusCode, "account_id", p.account.ID)
-		return true, statusCode, &AntigravityAccountSwitchError{OriginalAccountID: p.account.ID, RateLimitedModel: p.requestedModel, IsStickySession: p.isStickySession}
+		return true, statusCode, &AntigravityAccountSwitchError{
+			OriginalAccountID: p.account.ID,
+			RateLimitedModel:  p.requestedModel,
+			IsStickySession:   p.isStickySession,
+			StatusCode:        statusCode,
+			ResponseHeaders:   headers.Clone(),
+			ResponseBody:      append([]byte(nil), respBody...),
+		}
 	}
 	return false, statusCode, nil
 }
@@ -504,6 +567,9 @@ func (s *AntigravityGatewayService) buildClaudeTestRequest(projectID, mappedMode
 
 func (s *AntigravityGatewayService) getClaudeTransformOptions(ctx context.Context) antigravity.TransformOptions {
 	opts := antigravity.DefaultTransformOptions()
+	if group, ok := ctx.Value(ctxkey.Group).(*Group); ok && group != nil {
+		opts.EnableMCPXML = group.MCPXMLInject
+	}
 	if s.settingService == nil {
 		return opts
 	}

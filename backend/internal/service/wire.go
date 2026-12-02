@@ -70,6 +70,9 @@ func ProvideUpdateService(cache UpdateCache, githubClient GitHubReleaseClient, b
 func ProvideEmailQueueService(emailService *EmailService, subsiteService *SubsiteService) *EmailQueueService {
 	svc := NewEmailQueueService(emailService, 3)
 	svc.SetSubsiteService(subsiteService)
+	if emailService != nil {
+		emailService.SetSubsiteService(subsiteService)
+	}
 	return svc
 }
 
@@ -202,6 +205,7 @@ func ProvideOpenAIGatewayService(
 	if rec, ok := any(teamRepo).(TeamUsageDailyRecorder); ok {
 		svc.SetTeamUsageDailyRecorder(rec)
 	}
+	svc.EnableAsyncResponseBinding()
 	return svc
 }
 
@@ -627,6 +631,7 @@ func ProvideDeferredService(accountRepo AccountRepository, apiKeyRepo APIKeyRepo
 // ProvideConcurrencyService creates ConcurrencyService and starts slot cleanup worker.
 func ProvideConcurrencyService(cache ConcurrencyCache, accountRepo AccountRepository, cfg *config.Config) *ConcurrencyService {
 	svc := NewConcurrencyService(cache)
+	svc.EnableAsyncSlotRelease()
 	if cfg != nil {
 		svc.SetAPIKeyQueuePolicy(APIKeyQueuePolicy{MaxWaiting: cfg.Gateway.APIKeyQueue.MaxWaiting, Timeout: time.Duration(cfg.Gateway.APIKeyQueue.TimeoutSeconds) * time.Second})
 		svc.SetAccountLoadBatchCacheTTL(time.Duration(cfg.Gateway.Scheduling.LoadBatchCacheTTLMS) * time.Millisecond)
@@ -1037,10 +1042,12 @@ func ProvideBillingCacheService(
 	userPlatformQuotaRepo UserPlatformQuotaRepository,
 	settingService *SettingService,
 	teamRepo TeamRepository,
+	subsiteBonusRepo SubsiteBonusRepository,
 ) *BillingCacheService {
 	svc := NewBillingCacheService(cache, userRepo, subRepo, apiKeyRepo, rpmCache, rateRepo, cfg, userPlatformQuotaRepo)
 	svc.SetSettingServiceForBilling(settingService)
 	svc.SetTeamRepository(teamRepo)
+	svc.SetSubsiteBonusRepository(subsiteBonusRepo)
 	return svc
 }
 
@@ -1174,7 +1181,7 @@ var ProviderSet = wire.NewSet(
 	NewCompositeRouteResolver,
 	NewAccountService,
 	NewProxyService,
-	NewRedeemService,
+	ProvideRedeemService,
 	NewPromoService,
 	NewUsageService,
 	NewDashboardService,
@@ -1306,6 +1313,7 @@ var ProviderSet = wire.NewSet(
 	ProvideGroupWatchService,
 	ProvideChannelMonitorV2Aggregator,
 	NewChannelMonitorRequestTemplateService,
+	ProvideVendorStatusService,
 	ProvideUserPlatformQuotaUsageFlusher,
 	NewUserPersonalAPIKeyService,
 )
@@ -1351,6 +1359,7 @@ func ProvideUsageBalanceSettlementWorker(repo UsageBalanceSettlementRepository, 
 // ProvideSubsiteService builds SubsiteService and starts its Redis Pub/Sub cache invalidation subscriber.
 func ProvideSubsiteService(
 	repo SubsiteRepository,
+	bonusRepo SubsiteBonusRepository,
 	cfg *config.Config,
 	settingService *SettingService,
 	cacheBus SubsiteCacheBus,
@@ -1359,6 +1368,7 @@ func ProvideSubsiteService(
 	apiKeyService *APIKeyService,
 ) *SubsiteService {
 	svc := NewSubsiteService(repo, cfg, settingService, cacheBus, tlsRateLimiter, affiliateService)
+	svc.SetBonusRepository(bonusRepo)
 	if affiliateService != nil {
 		// Wire back-reference without creating a Wire dependency cycle so
 		// recharge affiliate rebates enforce subsite rebate_mode anti-arbitrage.
@@ -1370,6 +1380,24 @@ func ProvideSubsiteService(
 		apiKeyService.SetSubsiteService(svc)
 	}
 	startBackgroundJob(svc.StartInvalidationSubscriber)
+	return svc
+}
+
+// ProvideRedeemService wraps NewRedeemService and attaches SubsiteBonusRepository
+// for isolated subsite bonus code redemptions.
+func ProvideRedeemService(
+	redeemRepo RedeemCodeRepository,
+	userRepo UserRepository,
+	subscriptionService *SubscriptionService,
+	cache RedeemCache,
+	billingCacheService *BillingCacheService,
+	entClient *dbent.Client,
+	authCacheInvalidator APIKeyAuthCacheInvalidator,
+	affiliateService *AffiliateService,
+	subsiteBonusRepo SubsiteBonusRepository,
+) *RedeemService {
+	svc := NewRedeemService(redeemRepo, userRepo, subscriptionService, cache, billingCacheService, entClient, authCacheInvalidator, affiliateService)
+	svc.SetSubsiteBonusRepository(subsiteBonusRepo)
 	return svc
 }
 
@@ -1398,7 +1426,9 @@ func ProvideSubsiteSecurityService(
 	return svc
 }
 
-// ProvideSubsiteConsoleService wraps NewSubsiteConsoleService and attaches SubsiteSecurityService.
+// ProvideSubsiteConsoleService wraps NewSubsiteConsoleService and attaches
+// SubsiteSecurityService, GroupWatch subsite price-change notifications,
+// and self-operated account/group repositories + scheduler snapshot cache.
 func ProvideSubsiteConsoleService(
 	subsiteService *SubsiteService,
 	userRepo UserRepository,
@@ -1411,9 +1441,23 @@ func ProvideSubsiteConsoleService(
 	authCache APIKeyAuthCacheInvalidator,
 	settingService *SettingService,
 	securityService *SubsiteSecurityService,
+	groupWatchService *GroupWatchService,
+	accountRepo AccountRepository,
+	groupRepo GroupRepository,
+	schedulerSnapshot *SchedulerSnapshotService,
 ) *SubsiteConsoleService {
 	svc := NewSubsiteConsoleService(subsiteService, userRepo, apiKeyRepo, announcementSvc, authService, emailService, totpService, billingCache, authCache, settingService)
 	svc.SetSecurityService(securityService)
+	if totpService != nil && subsiteService != nil {
+		totpService.SetSubsiteService(subsiteService)
+	}
+	if groupWatchService != nil {
+		if subsiteService != nil {
+			groupWatchService.SetSubsiteService(subsiteService)
+		}
+		svc.SetGroupPriceChangeNotifier(groupWatchService)
+	}
+	svc.SetSelfOperatedDeps(accountRepo, groupRepo, schedulerSnapshot)
 	return svc
 }
 
@@ -1455,6 +1499,9 @@ func ProvideTurnstileService(settingService *SettingService, verifier TurnstileV
 func ProvideNotificationEmailService(settingRepo SettingRepository, emailService *EmailService, subsiteService *SubsiteService) *NotificationEmailService {
 	svc := NewNotificationEmailService(settingRepo, emailService)
 	svc.SetSubsiteService(subsiteService)
+	if emailService != nil && subsiteService != nil {
+		emailService.SetSubsiteService(subsiteService)
+	}
 	return svc
 }
 
@@ -1631,4 +1678,25 @@ func ProvideClaudeResetCreditService(accounts AccountRepository, tokens *ClaudeT
 // remain disabled until explicitly configured by the primary administrator.
 func NewIPRiskManager(settings *SettingService, client *redis.Client) *iprisk.Manager {
 	return iprisk.New(settings.IPRiskStore(), client, iprisk.NewGeoJSResolver(client), false)
+}
+
+type redisVendorStatusCache struct {
+	client *redis.Client
+}
+
+func (c *redisVendorStatusCache) Get(ctx context.Context, key string) ([]byte, error) {
+	return c.client.Get(ctx, key).Bytes()
+}
+
+func (c *redisVendorStatusCache) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
+	return c.client.Set(ctx, key, value, ttl).Err()
+}
+
+// ProvideVendorStatusService constructs VendorStatusService with optional Redis shared cache.
+func ProvideVendorStatusService(rdb *redis.Client) *VendorStatusService {
+	var cache VendorStatusSnapshotCache
+	if rdb != nil {
+		cache = &redisVendorStatusCache{client: rdb}
+	}
+	return NewVendorStatusService(cache)
 }

@@ -552,6 +552,17 @@ func (s *APIKeyService) applyAuthCacheEntry(key string, entry *APIKeyAuthCacheEn
 		(!group.SearchProviderConfigLoaded || !group.ToolPricingConfigLoaded) {
 		return nil, false, nil
 	}
+	// Rolling upgrade guard: Grok snapshots written before GrokModerationRefusalPrice
+	// was selected and serialized always decode with nil price, silently falling back
+	// to the $0.10 default even when the group explicitly configured 0.
+	if group := entry.Snapshot.Group; group != nil && group.Platform == PlatformGrok &&
+		!group.GrokModerationRefusalConfigLoaded {
+		return nil, false, nil
+	}
+	if group := entry.Snapshot.Group; group != nil && !group.SelfOperatedConfigLoaded &&
+		entry.Snapshot.User.SubsiteID != nil && *entry.Snapshot.User.SubsiteID > 0 {
+		return nil, false, nil
+	}
 	if !entry.Snapshot.TeamIdentityLoaded {
 		return nil, false, nil
 	}
@@ -628,79 +639,84 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 	}
 	if apiKey.Group != nil {
 		snapshot.Group = &APIKeyAuthGroupSnapshot{
-			ID:                              apiKey.Group.ID,
-			Name:                            apiKey.Group.Name,
-			Platform:                        apiKey.Group.Platform,
-			IsExclusive:                     apiKey.Group.IsExclusive,
-			Status:                          apiKey.Group.Status,
-			SubscriptionType:                apiKey.Group.SubscriptionType,
-			DailyResetMode:                  apiKey.Group.EffectiveDailyResetMode(),
-			RateMultiplier:                  apiKey.Group.RateMultiplier,
-			DailyLimitUSD:                   apiKey.Group.DailyLimitUSD,
-			WeeklyLimitUSD:                  apiKey.Group.WeeklyLimitUSD,
-			MonthlyLimitUSD:                 apiKey.Group.MonthlyLimitUSD,
-			AllowImageGeneration:            apiKey.Group.AllowImageGeneration,
-			AllowBatchImageGeneration:       apiKey.Group.AllowBatchImageGeneration,
-			ImageRateIndependent:            apiKey.Group.ImageRateIndependent,
-			ImageRateMultiplier:             apiKey.Group.ImageRateMultiplier,
-			ImagePrice1K:                    apiKey.Group.ImagePrice1K,
-			ImagePrice2K:                    apiKey.Group.ImagePrice2K,
-			ImagePrice4K:                    apiKey.Group.ImagePrice4K,
-			VideoRateIndependent:            apiKey.Group.VideoRateIndependent,
-			VideoRateMultiplier:             apiKey.Group.VideoRateMultiplier,
-			VideoPrice480P:                  apiKey.Group.VideoPrice480P,
-			VideoPrice720P:                  apiKey.Group.VideoPrice720P,
-			VideoPrice1080P:                 apiKey.Group.VideoPrice1080P,
-			VideoModelPrices:                NormalizeVideoModelPrices(apiKey.Group.VideoModelPrices),
-			WebSearchPricePerCall:           apiKey.Group.WebSearchPricePerCall,
-			ToolRateIndependent:             apiKey.Group.ToolRateIndependent,
-			ToolRateMultiplier:              apiKey.Group.ToolRateMultiplier,
-			SearchPricePer1k:                cloneGroupValuePointer(apiKey.Group.SearchPricePer1k),
-			FetchPricePer1k:                 cloneGroupValuePointer(apiKey.Group.FetchPricePer1k),
-			OCRPricePer1kPages:              cloneGroupValuePointer(apiKey.Group.OCRPricePer1kPages),
-			ToolPricingConfigLoaded:         true,
-			SearchProviderBaseURL:           apiKey.Group.SearchProviderBaseURL,
-			SearchProviderAPIKey:            apiKey.Group.SearchProviderAPIKey,
-			SearchProviderConfigLoaded:      true,
-			AudioRealtimePricePerMin:        apiKey.Group.AudioRealtimePricePerMin,
-			AudioTTSPricePerMillionChars:    apiKey.Group.AudioTTSPricePerMillionChars,
-			AudioSTTPricePerHour:            apiKey.Group.AudioSTTPricePerHour,
-			LongContextPricingEnabled:       apiKey.Group.LongContextPricingEnabled,
-			ModelPricing:                    apiKey.Group.ModelPricing,
-			ClaudeCodeOnly:                  apiKey.Group.ClaudeCodeOnly,
-			FallbackGroupID:                 apiKey.Group.FallbackGroupID,
-			FallbackGroupIDOnInvalidRequest: apiKey.Group.FallbackGroupIDOnInvalidRequest,
-			ModelRouting:                    apiKey.Group.ModelRouting,
-			ModelRoutingEnabled:             apiKey.Group.ModelRoutingEnabled,
-			MCPXMLInject:                    apiKey.Group.MCPXMLInject,
-			SupportedModelScopes:            apiKey.Group.SupportedModelScopes,
-			AllowMessagesDispatch:           apiKey.Group.AllowMessagesDispatch,
-			CrossProtocolConversionEnabled:  boolPtr(apiKey.Group.CrossProtocolConversionEnabled),
-			ReturnRequestedModel:            apiKey.Group.ReturnRequestedModel,
-			SaveResponseMsgID:               apiKey.Group.SaveResponseMsgID,
-			RedactUpstreamErrors:            boolPtr(apiKey.Group.RedactUpstreamErrors),
-			AllowLive:                       apiKey.Group.AllowLive,
-			ForceOpenAIFast:                 apiKey.Group.ForceOpenAIFast,
-			FreeOpenAIFast:                  apiKey.Group.FreeOpenAIFast,
-			OpenAIFastMultiplier:            cloneGroupValuePointer(apiKey.Group.OpenAIFastMultiplier),
-			OpenAIUltrafastMultiplier:       cloneGroupValuePointer(apiKey.Group.OpenAIUltrafastMultiplier),
-			DefaultMappedModel:              apiKey.Group.DefaultMappedModel,
-			MessagesDispatchModelConfig:     apiKey.Group.MessagesDispatchModelConfig,
-			ModelAllowlist:                  apiKey.Group.ModelAllowlist,
-			CodexModelsManifestConfig:       apiKey.Group.CodexModelsManifestConfig,
-			RPMLimit:                        apiKey.Group.RPMLimit,
-			MaxReasoningEffort:              apiKey.Group.MaxReasoningEffort,
-			MaxReasoningEffortOverLimit:     apiKey.Group.MaxReasoningEffortOverLimit,
-			ReasoningEffortMappings:         apiKey.Group.ReasoningEffortMappings,
-			PeakRateEnabled:                 apiKey.Group.PeakRateEnabled,
-			PeakStart:                       apiKey.Group.PeakStart,
-			PeakEnd:                         apiKey.Group.PeakEnd,
-			PeakRateMultiplier:              apiKey.Group.PeakRateMultiplier,
-			ProfitControlEnabled:            apiKey.Group.ProfitControlEnabled,
-			ProfitMinMargin:                 apiKey.Group.ProfitMinMargin,
-			ProfitSafetyBuffer:              apiKey.Group.ProfitSafetyBuffer,
-			SubsiteDistributable:            apiKey.Group.SubsiteDistributable,
-			SubsiteMinRateMultiplier:        cloneGroupValuePointer(apiKey.Group.SubsiteMinRateMultiplier),
+			ID:                                apiKey.Group.ID,
+			Name:                              apiKey.Group.Name,
+			Platform:                          apiKey.Group.Platform,
+			IsExclusive:                       apiKey.Group.IsExclusive,
+			Status:                            apiKey.Group.Status,
+			SubscriptionType:                  apiKey.Group.SubscriptionType,
+			DailyResetMode:                    apiKey.Group.EffectiveDailyResetMode(),
+			RateMultiplier:                    apiKey.Group.RateMultiplier,
+			DailyLimitUSD:                     apiKey.Group.DailyLimitUSD,
+			WeeklyLimitUSD:                    apiKey.Group.WeeklyLimitUSD,
+			MonthlyLimitUSD:                   apiKey.Group.MonthlyLimitUSD,
+			AllowImageGeneration:              apiKey.Group.AllowImageGeneration,
+			AllowBatchImageGeneration:         apiKey.Group.AllowBatchImageGeneration,
+			ImageRateIndependent:              apiKey.Group.ImageRateIndependent,
+			ImageRateMultiplier:               apiKey.Group.ImageRateMultiplier,
+			ImagePrice1K:                      apiKey.Group.ImagePrice1K,
+			ImagePrice2K:                      apiKey.Group.ImagePrice2K,
+			ImagePrice4K:                      apiKey.Group.ImagePrice4K,
+			VideoRateIndependent:              apiKey.Group.VideoRateIndependent,
+			VideoRateMultiplier:               apiKey.Group.VideoRateMultiplier,
+			VideoPrice480P:                    apiKey.Group.VideoPrice480P,
+			VideoPrice720P:                    apiKey.Group.VideoPrice720P,
+			VideoPrice1080P:                   apiKey.Group.VideoPrice1080P,
+			VideoModelPrices:                  NormalizeVideoModelPrices(apiKey.Group.VideoModelPrices),
+			WebSearchPricePerCall:             apiKey.Group.WebSearchPricePerCall,
+			ToolRateIndependent:               apiKey.Group.ToolRateIndependent,
+			ToolRateMultiplier:                apiKey.Group.ToolRateMultiplier,
+			SearchPricePer1k:                  cloneGroupValuePointer(apiKey.Group.SearchPricePer1k),
+			FetchPricePer1k:                   cloneGroupValuePointer(apiKey.Group.FetchPricePer1k),
+			OCRPricePer1kPages:                cloneGroupValuePointer(apiKey.Group.OCRPricePer1kPages),
+			ToolPricingConfigLoaded:           true,
+			GrokModerationRefusalPrice:        cloneGroupValuePointer(apiKey.Group.GrokModerationRefusalPrice),
+			GrokModerationRefusalConfigLoaded: true,
+			SearchProviderBaseURL:             apiKey.Group.SearchProviderBaseURL,
+			SearchProviderAPIKey:              apiKey.Group.SearchProviderAPIKey,
+			SearchProviderConfigLoaded:        true,
+			AudioRealtimePricePerMin:          apiKey.Group.AudioRealtimePricePerMin,
+			AudioTTSPricePerMillionChars:      apiKey.Group.AudioTTSPricePerMillionChars,
+			AudioSTTPricePerHour:              apiKey.Group.AudioSTTPricePerHour,
+			LongContextPricingEnabled:         apiKey.Group.LongContextPricingEnabled,
+			ModelPricing:                      apiKey.Group.ModelPricing,
+			ClaudeCodeOnly:                    apiKey.Group.ClaudeCodeOnly,
+			FallbackGroupID:                   apiKey.Group.FallbackGroupID,
+			FallbackGroupIDOnInvalidRequest:   apiKey.Group.FallbackGroupIDOnInvalidRequest,
+			ModelRouting:                      apiKey.Group.ModelRouting,
+			ModelRoutingEnabled:               apiKey.Group.ModelRoutingEnabled,
+			MCPXMLInject:                      apiKey.Group.MCPXMLInject,
+			SupportedModelScopes:              apiKey.Group.SupportedModelScopes,
+			AllowMessagesDispatch:             apiKey.Group.AllowMessagesDispatch,
+			CrossProtocolConversionEnabled:    boolPtr(apiKey.Group.CrossProtocolConversionEnabled),
+			ReturnRequestedModel:              apiKey.Group.ReturnRequestedModel,
+			SaveResponseMsgID:                 apiKey.Group.SaveResponseMsgID,
+			RedactUpstreamErrors:              boolPtr(apiKey.Group.RedactUpstreamErrors),
+			AllowLive:                         apiKey.Group.AllowLive,
+			ForceOpenAIFast:                   apiKey.Group.ForceOpenAIFast,
+			FreeOpenAIFast:                    apiKey.Group.FreeOpenAIFast,
+			OpenAIFastMultiplier:              cloneGroupValuePointer(apiKey.Group.OpenAIFastMultiplier),
+			OpenAIUltrafastMultiplier:         cloneGroupValuePointer(apiKey.Group.OpenAIUltrafastMultiplier),
+			DefaultMappedModel:                apiKey.Group.DefaultMappedModel,
+			MessagesDispatchModelConfig:       apiKey.Group.MessagesDispatchModelConfig,
+			ModelAllowlist:                    apiKey.Group.ModelAllowlist,
+			CodexModelsManifestConfig:         apiKey.Group.CodexModelsManifestConfig,
+			RPMLimit:                          apiKey.Group.RPMLimit,
+			MaxReasoningEffort:                apiKey.Group.MaxReasoningEffort,
+			MaxReasoningEffortOverLimit:       apiKey.Group.MaxReasoningEffortOverLimit,
+			ReasoningEffortMappings:           apiKey.Group.ReasoningEffortMappings,
+			PeakRateEnabled:                   apiKey.Group.PeakRateEnabled,
+			PeakStart:                         apiKey.Group.PeakStart,
+			PeakEnd:                           apiKey.Group.PeakEnd,
+			PeakRateMultiplier:                apiKey.Group.PeakRateMultiplier,
+			ProfitControlEnabled:              apiKey.Group.ProfitControlEnabled,
+			ProfitMinMargin:                   apiKey.Group.ProfitMinMargin,
+			ProfitSafetyBuffer:                apiKey.Group.ProfitSafetyBuffer,
+			SubsiteDistributable:              apiKey.Group.SubsiteDistributable,
+			SubsiteMinRateMultiplier:          cloneGroupValuePointer(apiKey.Group.SubsiteMinRateMultiplier),
+			SubsiteID:                         cloneInt64Pointer(apiKey.Group.SubsiteID),
+			SelfOperatedFundingMode:           cloneStringPtr(apiKey.Group.SelfOperatedFundingMode),
+			SelfOperatedConfigLoaded:          true,
 		}
 	}
 	if apiKey.Team != nil {
@@ -814,6 +830,7 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			SearchPricePer1k:                cloneGroupValuePointer(snapshot.Group.SearchPricePer1k),
 			FetchPricePer1k:                 cloneGroupValuePointer(snapshot.Group.FetchPricePer1k),
 			OCRPricePer1kPages:              cloneGroupValuePointer(snapshot.Group.OCRPricePer1kPages),
+			GrokModerationRefusalPrice:      cloneGroupValuePointer(snapshot.Group.GrokModerationRefusalPrice),
 			SearchProviderBaseURL:           snapshot.Group.SearchProviderBaseURL,
 			SearchProviderAPIKey:            snapshot.Group.SearchProviderAPIKey,
 			AudioRealtimePricePerMin:        snapshot.Group.AudioRealtimePricePerMin,
@@ -855,6 +872,8 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			ProfitSafetyBuffer:              snapshot.Group.ProfitSafetyBuffer,
 			SubsiteDistributable:            snapshot.Group.SubsiteDistributable,
 			SubsiteMinRateMultiplier:        cloneGroupValuePointer(snapshot.Group.SubsiteMinRateMultiplier),
+			SubsiteID:                       cloneInt64Pointer(snapshot.Group.SubsiteID),
+			SelfOperatedFundingMode:         cloneStringPtr(snapshot.Group.SelfOperatedFundingMode),
 		}
 	}
 	if snapshot.Team != nil {
@@ -903,6 +922,14 @@ func cloneTimePointer(v *time.Time) *time.Time {
 	}
 	t := *v
 	return &t
+}
+
+func cloneStringPtr(v *string) *string {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
 }
 
 // snapshotRedactUpstreamErrors 解析认证快照里的上游报错脱敏开关。

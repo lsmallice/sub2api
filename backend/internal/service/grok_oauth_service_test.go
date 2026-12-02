@@ -16,6 +16,8 @@ import (
 
 type grokOAuthClientStub struct {
 	refreshResponse     *xai.TokenResponse
+	refreshCalls        int
+	refreshProxyURL     string
 	ssoResponse         *xai.TokenResponse
 	loginResult         *GrokPasswordLoginResult
 	loginEmail          string
@@ -30,7 +32,9 @@ func (s *grokOAuthClientStub) ExchangeCode(_ context.Context, _, _, redirectURI,
 	return &xai.TokenResponse{AccessToken: "access-token"}, nil
 }
 
-func (s *grokOAuthClientStub) RefreshToken(context.Context, string, string, string) (*xai.TokenResponse, error) {
+func (s *grokOAuthClientStub) RefreshToken(_ context.Context, _, proxyURL, _ string) (*xai.TokenResponse, error) {
+	s.refreshCalls++
+	s.refreshProxyURL = proxyURL
 	return s.refreshResponse, nil
 }
 
@@ -71,6 +75,39 @@ func TestGrokOAuthServiceRefreshTokenRejectsEmptyUpstreamResponse(t *testing.T) 
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "GROK_OAUTH_INVALID_TOKEN_RESPONSE")
 	})
+}
+
+func TestGrokOAuthServiceRefreshAccountPreservesBoundEgress(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		proxy     *Proxy
+		wantError bool
+	}{
+		{name: "active proxy", proxy: &Proxy{ID: 41, Protocol: "http", Host: "127.0.0.1", Port: 8888, Status: StatusActive}},
+		{name: "disabled proxy", proxy: &Proxy{ID: 41, Protocol: "http", Host: "127.0.0.1", Port: 8888, Status: StatusDisabled}, wantError: true},
+		{name: "different binding", proxy: &Proxy{ID: 42, Protocol: "http", Host: "127.0.0.1", Port: 8888, Status: StatusActive}, wantError: true},
+		{name: "unready Ipv6", proxy: &Proxy{ID: 41, Protocol: "ipv6", Host: "2001:db8:feed:ff::1", Status: StatusActive}, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proxyID := int64(41)
+			account := &Account{Platform: PlatformGrok, Type: AccountTypeOAuth, ProxyID: &proxyID, Credentials: map[string]any{"refresh_token": "refresh-token"}}
+			client := &grokOAuthClientStub{refreshResponse: &xai.TokenResponse{AccessToken: "new-access-token"}}
+			svc := NewGrokOAuthService(&grokCredentialProxyRepoStub{proxy: tc.proxy}, client)
+			defer svc.Stop()
+
+			info, err := svc.RefreshAccountToken(context.Background(), account)
+			if tc.wantError {
+				require.ErrorContains(t, err, "GROK_OAUTH_PROXY_UNAVAILABLE")
+				require.Nil(t, info)
+				require.Zero(t, client.refreshCalls)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "new-access-token", info.AccessToken)
+			require.Equal(t, 1, client.refreshCalls)
+			require.Equal(t, "http://127.0.0.1:8888", client.refreshProxyURL)
+		})
+	}
 }
 
 func TestGrokOAuthServiceExchangeCodeConsumesOnlyAfterValidation(t *testing.T) {

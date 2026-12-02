@@ -6,13 +6,17 @@ export default {
       subsites: '分站与域名',
       applications: '开通申请',
       groups: '分销分组',
+      selfOperated: '自营监管',
       ledger: '分润总账',
       audit: '操作审计'
     },
     selfApplyConfig: {
       title: '自助开通申请门槛配置',
-      description: '配置主站用户自助申请开通分站的开关及「累充免开通费 / 余额付费开通」二选一门槛。',
+      description: '配置主站用户自助申请开通分站的开关、提交后自动审核开关及「累充免开通费 / 余额付费开通」二选一门槛。',
       enabledLabel: '允许主站自助申请',
+      autoApproveLabel: '提交后自动审核开通',
+      autoApproveOnBadge: '自动审核 · 即时开通',
+      autoApproveOffBadge: '需人工审核',
       minTotalRechargedLabel: '累充免开通费门槛 ($)',
       balanceFeeLabel: '未达标余额开通费 ($)',
       save: '保存门槛配置',
@@ -114,10 +118,10 @@ export default {
     domainsDialog: {
       title: '域名管理：{name}',
       empty: '暂无自定义域名',
-      verifyToken: 'TXT 令牌',
+      verifyToken: '兼容 TXT 令牌',
       certErrorLabel: '证书 / HTTPS 异常',
-      awaitingHighlight: 'TXT 已验证，可一键启用',
-      txtRequiredHint: '需先完成 TXT 验证',
+      awaitingHighlight: 'DNS 已验证，可一键启用',
+      txtRequiredHint: '需先完成 DNS 解析核验',
       activateSuccess: '域名已启用',
       disableSuccess: '域名已停用',
       deleteConfirm: '确定删除 {domain}？',
@@ -154,8 +158,18 @@ export default {
     policyDaysFormat: '{days} 天',
     empty: '暂无分站记录',
     groups: {
-      description: '配置可分销分组及平台批发底价（支持低于基础倍率的优惠底价或上浮底价）。',
+      description: '配置可分销分组及平台批发底价（支持低于基础倍率的优惠底价或上浮底价）。新开放的分组在各分站侧默认隐藏，分站长手动定价上架后才会对下级用户可见。',
       empty: '暂无分组',
+      filters: {
+        all: '全部',
+        distributable: '已开放分销',
+        closed: '未开放',
+        searchPlaceholder: '搜索分组名称或 ID...',
+        platformAll: '全部平台',
+        reset: '重置筛选',
+        emptyFiltered: '当前筛选条件下没有匹配的分组',
+        filteredScopeHint: '当前仅作用于筛选出的 {filtered} / {total} 个分组'
+      },
       columns: {
         group: '分组',
         platform: '平台',
@@ -190,6 +204,7 @@ export default {
         deltaPlaceholder: '如 0.05',
         uniformPlaceholder: '如 0.5',
         applyButton: '一键应用 ({count})',
+        applyFilteredButton: '应用到筛选 ({count})',
         saveDirtyButton: '保存已修改 ({count})',
         nothingToApply: '请先选择至少一项变更',
         invalidDiscountRatio: '优惠倍率系数须大于 0 且小于 1（如 0.8 表示 8 折）',
@@ -303,6 +318,65 @@ export default {
       submit: '执行安全处置',
       resetSuccess: '分站安全配置已重置并清空密钥',
       disableSuccess: '分站安全配置已强制禁用并锁定'
+    },
+    selfOperated: {
+      description: '跨分站巡检所有分站长自建的自营分组与自营上游账号，支持强制启用或停用处置。',
+      subtabs: {
+        groups: '自营分组',
+        accounts: '自营上游账号'
+      },
+      filters: {
+        subsiteIdPlaceholder: '分站 ID',
+        searchPlaceholder: '搜索名称...',
+        allPlatforms: '全部平台',
+        allTypes: '全部接入类型',
+        allStatuses: '全部状态'
+      },
+      groups: {
+        empty: '暂无分站自营分组',
+        columns: {
+          subsite: '所属分站',
+          name: '分组名称',
+          platform: '平台',
+          fundingMode: '消费资金模式',
+          rate: '倍率',
+          accounts: '挂载账号',
+          status: '状态',
+          actions: '操作'
+        },
+        fundingModes: {
+          bonus_only: '仅使用赠金',
+          balance_only: '仅使用余额'
+        }
+      },
+      accounts: {
+        empty: '暂无分站自营上游账号',
+        columns: {
+          subsite: '所属分站',
+          name: '账号名称',
+          platform: '平台',
+          type: '类型',
+          concurrency: '并发 / 优先级',
+          schedulable: '可调度',
+          status: '状态',
+          actions: '操作'
+        },
+        schedulableOn: '可调度',
+        schedulableOff: '已暂停调度'
+      },
+      actions: {
+        enable: '启用',
+        disable: '停用'
+      },
+      statusDialog: {
+        groupTitle: '{action}自营分组：{name}',
+        accountTitle: '{action}自营上游账号：{name}',
+        reasonLabel: '处置备注（可选）',
+        reasonPlaceholder: '可填写强制启停原因，将记入分站操作审计日志',
+        confirmEnable: '确认启用',
+        confirmDisable: '确认停用',
+        success: '自营资源状态已更新'
+      }
     }
   }
 }

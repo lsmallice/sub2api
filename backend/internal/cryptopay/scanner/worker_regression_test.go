@@ -14,6 +14,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/rpc"
+	"github.com/Wei-Shaw/sub2api/internal/cryptopay/usdtrate"
 )
 
 type recordingHandler struct {
@@ -49,6 +50,7 @@ func logFor(tr Transfer) evmLog {
 type rpcFixture struct {
 	receipt   any
 	canonical any
+	blocks    map[uint64]any
 	safe      any
 	finalized any
 	head      any
@@ -92,13 +94,13 @@ func (f *rpcFixture) pool(t *testing.T) *rpc.Pool {
 			return
 		}
 		key := request.Method
+		var blockTag string
 		if key == "eth_getBlockByNumber" {
-			var tag string
-			if len(request.Params) == 0 || json.Unmarshal(request.Params[0], &tag) != nil {
+			if len(request.Params) == 0 || json.Unmarshal(request.Params[0], &blockTag) != nil {
 				t.Error("missing block tag")
 				return
 			}
-			switch tag {
+			switch blockTag {
 			case "safe":
 				key = "safe"
 			case "finalized":
@@ -118,6 +120,15 @@ func (f *rpcFixture) pool(t *testing.T) *rpc.Pool {
 			}
 		}
 		httpFail, rpcFail := f.httpFail, f.fail
+		headVal, logsVal, receiptVal := f.head, f.logs, f.receipt
+		safeVal, finalizedVal, canonicalVal := f.safe, f.finalized, f.canonical
+		if key == "canonical" && f.blocks != nil {
+			if num, err := hexQuantity(blockTag); err == nil {
+				if blk, ok := f.blocks[num]; ok {
+					canonicalVal = blk
+				}
+			}
+		}
 		f.mu.Unlock()
 		if key == httpFail {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -134,21 +145,21 @@ func (f *rpcFixture) pool(t *testing.T) *rpc.Pool {
 		case "eth_chainId":
 			result = f.chainID
 		case "eth_blockNumber":
-			result = f.head
+			result = headVal
 		case "eth_getLogs":
-			result = f.logs
-			if f.logs == nil {
+			result = logsVal
+			if logsVal == nil {
 				// A successful empty eth_getLogs response is [], never null.
 				result = []evmLog{}
 			}
 		case "eth_getTransactionReceipt":
-			result = f.receipt
+			result = receiptVal
 		case "safe":
-			result = f.safe
+			result = safeVal
 		case "finalized":
-			result = f.finalized
+			result = finalizedVal
 		case "canonical":
-			result = f.canonical
+			result = canonicalVal
 		default:
 			t.Errorf("unexpected RPC %q", request.Method)
 		}
@@ -801,5 +812,27 @@ func TestReceiptAbsenceIsDistinctFromMalformedResponse(t *testing.T) {
 				t.Fatal("failed mined receipts must remain available for canonical checks")
 			}
 		})
+	}
+}
+
+func TestProcessTransferContinuesWhenCreditRateUnavailable(t *testing.T) {
+	tr := testTransfer()
+	fixture := newRPCFixture(tr)
+	w, _, handler := workerFixture(t, fixture)
+
+	// When ledger returns usdtrate.ErrUnavailable, the pending row is already
+	// durably queued in deposit_transactions, so scanning must continue.
+	handler.processErr = fmt.Errorf("credit rate unavailable: %w", usdtrate.ErrUnavailable)
+	if err := w.processTransfer(t.Context(), w.pools["bsc"], w.chains[0], tr, 6); err != nil {
+		t.Fatalf("expected nil when deposit is queued pending credit rate, got %v", err)
+	}
+	if len(handler.processed) != 1 {
+		t.Fatalf("expected handler.Process to be called once, got %d", len(handler.processed))
+	}
+
+	// Non-rate persistence errors must still fail the range and block cursor advancement.
+	handler.processErr = errors.New("db write failed")
+	if err := w.processTransfer(t.Context(), w.pools["bsc"], w.chains[0], tr, 6); err == nil {
+		t.Fatal("expected persistence error to fail processTransfer")
 	}
 }

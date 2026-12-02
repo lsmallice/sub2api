@@ -67,6 +67,86 @@ func (c *gatewayCache) SetSessionAccountID(ctx context.Context, groupID int64, s
 	return setHealthySessionScript.Run(ctx, c.rdb, []string{key, fmt.Sprintf("%s:failed:%d", key, accountID)}, accountID, ttl.Milliseconds()).Err()
 }
 
+// GetSessionAccountIDs fetches multiple sticky-session bindings in a single MGET round-trip.
+func (c *gatewayCache) GetSessionAccountIDs(ctx context.Context, groupID int64, sessionHashes []string) (map[string]int64, error) {
+	result := make(map[string]int64, len(sessionHashes))
+	if len(sessionHashes) == 0 {
+		return result, nil
+	}
+	keys := make([]string, len(sessionHashes))
+	for i, hash := range sessionHashes {
+		keys[i] = buildSessionKey(groupID, hash)
+	}
+	values, err := c.rdb.MGet(ctx, keys...).Result()
+	if err != nil {
+		return nil, err
+	}
+	for i, raw := range values {
+		if raw == nil || i >= len(sessionHashes) {
+			continue
+		}
+		var text string
+		switch v := raw.(type) {
+		case string:
+			text = v
+		case []byte:
+			text = string(v)
+		default:
+			return nil, fmt.Errorf("unexpected sticky session cache type: %T", raw)
+		}
+		id, parseErr := strconv.ParseInt(text, 10, 64)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		result[sessionHashes[i]] = id
+	}
+	return result, nil
+}
+
+// SetSessionAccountIDs writes multiple sticky-session bindings in one Redis pipeline round-trip.
+func (c *gatewayCache) SetSessionAccountIDs(ctx context.Context, groupID int64, entries map[string]int64, ttl time.Duration) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	type binding struct {
+		key       string
+		failedKey string
+		accountID int64
+	}
+	items := make([]binding, 0, len(entries))
+	for hash, accountID := range entries {
+		if hash == "" || accountID <= 0 {
+			continue
+		}
+		key := buildSessionKey(groupID, hash)
+		items = append(items, binding{
+			key:       key,
+			failedKey: fmt.Sprintf("%s:failed:%d", key, accountID),
+			accountID: accountID,
+		})
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	ttlMs := ttl.Milliseconds()
+	execPipeline := func() error {
+		pipe := c.rdb.Pipeline()
+		for _, item := range items {
+			setHealthySessionScript.EvalSha(ctx, pipe, []string{item.key, item.failedKey}, item.accountID, ttlMs)
+		}
+		_, err := pipe.Exec(ctx)
+		return err
+	}
+	err := execPipeline()
+	if err != nil && strings.Contains(err.Error(), "NOSCRIPT") {
+		if loadErr := setHealthySessionScript.Load(ctx, c.rdb).Err(); loadErr != nil {
+			return loadErr
+		}
+		return execPipeline()
+	}
+	return err
+}
+
 // buildBlockedSessionKey keeps blocked sessions in their own namespace so a
 // block can never be mistaken for a sticky-account binding (and vice versa).
 func buildBlockedSessionKey(groupID int64, sessionHash string) string {
@@ -156,6 +236,55 @@ func (c *gatewayCache) DeleteSessionAccountID(ctx context.Context, groupID int64
 	key := buildSessionKey(groupID, sessionHash)
 	return c.rdb.Del(ctx, key).Err()
 }
+
+// compareAndBindStickySessionScript writes the served account unless another
+// request rebound the key during the forward. ARGV[1] is the account, ARGV[2]
+// the TTL in milliseconds and ARGV[3..] the accounts this request failed over
+// from, which it may have written itself. A key already holding the account only
+// gets its TTL refreshed; a missing key and one holding a replaceable account
+// are written; any other value is left alone and 0 is returned.
+var compareAndBindStickySessionScript = redis.NewScript(`
+local current = redis.call('GET', KEYS[1])
+if current == ARGV[1] then
+  redis.call('PEXPIRE', KEYS[1], ARGV[2])
+  return 1
+end
+if current == false then
+  redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+  return 1
+end
+for i = 3, #ARGV do
+  if current == ARGV[i] then
+    redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+    return 1
+  end
+end
+return 0
+`)
+
+func (c *gatewayCache) CompareAndBindSessionAccountID(ctx context.Context, groupID int64, sessionHash string, accountID int64, replaceableAccountIDs []int64, ttl time.Duration) (bool, error) {
+	if c == nil || c.rdb == nil {
+		return false, errors.New("gateway cache unavailable")
+	}
+	if strings.TrimSpace(sessionHash) == "" || ttl <= 0 {
+		return false, errors.New("invalid sticky session bind")
+	}
+	// The bound values are stored as decimal strings (see SetSessionAccountID).
+	args := make([]any, 0, 2+len(replaceableAccountIDs))
+	args = append(args, strconv.FormatInt(accountID, 10), ttl.Milliseconds())
+	for _, replaceableAccountID := range replaceableAccountIDs {
+		args = append(args, strconv.FormatInt(replaceableAccountID, 10))
+	}
+	n, err := compareAndBindStickySessionScript.Run(
+		ctx,
+		c.rdb,
+		[]string{buildSessionKey(groupID, sessionHash)},
+		args...,
+	).Int()
+	return n == 1, err
+}
+
+var _ service.GatewayStickySessionCompareCache = (*gatewayCache)(nil)
 
 // routeGroupPrefix namespaces the smart-routing group bindings away from the
 // account-level sticky sessions above.

@@ -505,6 +505,7 @@ func registerGroupRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth
 		groups.PUT("/:id", h.Admin.Group.Update)
 		groups.DELETE("/:id", h.Admin.Group.Delete)
 		groups.GET("/:id/stats", h.Admin.Group.GetStats)
+		groups.GET("/:id/load", h.Admin.Group.GetLoad)
 		groups.GET("/:id/rate-multipliers", h.Admin.Group.GetGroupRateMultipliers)
 		// 分组专属倍率 = 用户实付价格：批量改价/清空会直接改钱，要求 step-up 2FA。
 		// （分组默认倍率与各模态单价走 PUT /groups/:id，由 handler 按实际改动判定。）
@@ -866,6 +867,11 @@ func registerBackupRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAut
 		// 与改配置同级：要求 step-up 2FA。
 		backup.POST("/s3-config/test", gin.HandlerFunc(stepUpAuth), h.Admin.Backup.TestS3Connection)
 
+		// GitHub Releases 私有仓库备份存储配置（GET 仅返脱敏元数据，PUT/测试探测要求 step-up 2FA）
+		backup.GET("/github-config", h.Admin.Backup.GetGitHubConfig)
+		backup.PUT("/github-config", gin.HandlerFunc(stepUpAuth), h.Admin.Backup.UpdateGitHubConfig)
+		backup.POST("/github-config/test", gin.HandlerFunc(stepUpAuth), h.Admin.Backup.TestGitHubConnection)
+
 		// 异步生图对象存储配置（与备份共用 S3 客户端，可直接复用备份凭证）
 		backup.GET("/image-storage", h.Admin.Backup.GetImageStorageConfig)
 		// 同 S3 配置：改写对象存储目标可将生成内容导向外部账号——要求 step-up 2FA
@@ -1109,6 +1115,10 @@ func registerAdminSubsiteRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		subsites.GET("/distributable-groups", h.Admin.Subsite.ListDistributableGroups)
 		subsites.PUT("/distributable-groups/batch", h.Admin.Subsite.BatchUpdateDistributableGroups)
 		subsites.PUT("/distributable-groups/:group_id", h.Admin.Subsite.UpdateDistributableGroup)
+		subsites.GET("/self-operated/groups", h.Admin.Subsite.ListSelfOperatedGroups)
+		subsites.PATCH("/self-operated/groups/:id/status", h.Admin.Subsite.UpdateSelfOperatedGroupStatus)
+		subsites.GET("/self-operated/accounts", h.Admin.Subsite.ListSelfOperatedAccounts)
+		subsites.PATCH("/self-operated/accounts/:id/status", h.Admin.Subsite.UpdateSelfOperatedAccountStatus)
 		subsites.GET("/ledger", h.Admin.Subsite.ListLedger)
 		subsites.GET("/audit-logs", h.Admin.Subsite.ListAuditLogs)
 		subsites.GET("/:id", h.Admin.Subsite.Get)

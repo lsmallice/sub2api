@@ -190,17 +190,22 @@
           </template>
 
           <template #cell-location="{ row }">
-            <div class="flex items-center gap-2">
-              <UBadge
-                v-if="row.country_code"
-                color="neutral"
-                variant="outline"
-                size="xs"
-                class="shrink-0 font-mono uppercase"
-                :label="row.country_code.toUpperCase()"
-              />
-              <span v-if="formatLocation(row)" class="text-default">{{ formatLocation(row) }}</span>
-              <span v-else class="text-dimmed">-</span>
+            <div class="flex flex-col">
+              <div class="flex items-center gap-2">
+                <UBadge
+                  v-if="row.country_code"
+                  color="neutral"
+                  variant="outline"
+                  size="xs"
+                  class="shrink-0 font-mono uppercase"
+                  :label="row.country_code.toUpperCase()"
+                />
+                <span v-if="formatLocation(row)" class="text-default">{{ formatLocation(row) }}</span>
+                <span v-else class="text-dimmed">-</span>
+              </div>
+              <span v-if="row.ip_address" class="font-mono text-xs text-muted">
+                {{ row.ip_address }}
+              </span>
             </div>
           </template>
 
@@ -255,7 +260,12 @@
           </template>
 
           <template #cell-created_at="{ row }">
-            <span class="text-muted">{{ formatDateTime(row.created_at) }}</span>
+            <div class="flex flex-col text-xs">
+              <span class="text-muted">{{ formatDateTime(row.created_at) }}</span>
+              <span v-if="row.latency_checked_at" class="text-dimmed">
+                {{ t('admin.proxies.lastCheckedAt', { time: formatDateTime(row.latency_checked_at) }) }}
+              </span>
+            </div>
           </template>
 
           <template #cell-status="{ value }">
@@ -790,32 +800,32 @@ const fallbackModeOptions = computed(() => [
 
 // Filter options
 const protocolOptions = computed(() => [
-  { value: 'ipv6', label: 'Ipv6' },
-  { value: '', label: t('admin.proxies.allProtocols') },
-  { value: 'http', label: 'HTTP' },
-  { value: 'https', label: 'HTTPS' },
-  { value: 'socks5', label: 'SOCKS5' },
-  { value: 'socks5h', label: 'SOCKS5H' }
+  { value: '', label: t('admin.proxies.allProtocols'), icon: 'i-lucide-layers' },
+  { value: 'ipv6', label: 'Ipv6', icon: 'i-lucide-network' },
+  { value: 'http', label: 'HTTP', icon: 'i-lucide-globe' },
+  { value: 'https', label: 'HTTPS', icon: 'i-lucide-lock', iconClass: 'text-emerald-500' },
+  { value: 'socks5', label: 'SOCKS5', icon: 'i-lucide-shield', iconClass: 'text-primary' },
+  { value: 'socks5h', label: 'SOCKS5H', icon: 'i-lucide-shield-check', iconClass: 'text-primary' }
 ])
 
 const statusOptions = computed(() => [
-  { value: '', label: t('admin.proxies.allStatus') },
-  { value: 'active', label: t('admin.accounts.status.active') },
-  { value: 'inactive', label: t('admin.accounts.status.inactive') },
-  { value: 'expired', label: t('admin.proxies.expired') }
+  { value: '', label: t('admin.proxies.allStatus'), icon: 'i-lucide-layers' },
+  { value: 'active', label: t('admin.accounts.status.active'), icon: 'i-lucide-circle-check', iconClass: 'text-emerald-500' },
+  { value: 'inactive', label: t('admin.accounts.status.inactive'), icon: 'i-lucide-circle-slash' },
+  { value: 'expired', label: t('admin.proxies.expired'), icon: 'i-lucide-calendar-off' }
 ])
 
 // Form options
 const protocolSelectOptions = computed(() => [
-  { value: 'http', label: t('admin.proxies.protocols.http') },
-  { value: 'https', label: t('admin.proxies.protocols.https') },
-  { value: 'socks5', label: t('admin.proxies.protocols.socks5') },
-  { value: 'socks5h', label: t('admin.proxies.protocols.socks5h') }
+  { value: 'http', label: t('admin.proxies.protocols.http'), icon: 'i-lucide-globe' },
+  { value: 'https', label: t('admin.proxies.protocols.https'), icon: 'i-lucide-lock', iconClass: 'text-emerald-500' },
+  { value: 'socks5', label: t('admin.proxies.protocols.socks5'), icon: 'i-lucide-shield', iconClass: 'text-primary' },
+  { value: 'socks5h', label: t('admin.proxies.protocols.socks5h'), icon: 'i-lucide-shield-check', iconClass: 'text-primary' }
 ])
 
 const editStatusOptions = computed(() => [
-  { value: 'active', label: t('admin.accounts.status.active') },
-  { value: 'inactive', label: t('admin.accounts.status.inactive') }
+  { value: 'active', label: t('admin.accounts.status.active'), icon: 'i-lucide-circle-check', iconClass: 'text-emerald-500' },
+  { value: 'inactive', label: t('admin.accounts.status.inactive'), icon: 'i-lucide-circle-slash' }
 ])
 
 const proxies = ref<Proxy[]>([])
@@ -1289,6 +1299,23 @@ const applyLatencyResult = (
     target.city = undefined
   }
   target.latency_message = result.message
+  target.latency_checked_at = new Date().toISOString()
+}
+
+// Mirrors the backend quality snapshot: it overwrites latency/IP/location whether or not
+// base connectivity passed, so the row stays consistent without a reload.
+const applyQualityLatencyResult = (proxyId: number, result: ProxyQualityCheckResult) => {
+  const baseStep = result.items.find((item) => item.target === 'base_connectivity')
+  applyLatencyResult(proxyId, {
+    success: baseStep?.status === 'pass',
+    latency_ms: result.base_latency_ms || undefined,
+    message: result.summary,
+    ip_address: result.exit_ip,
+    country: result.country,
+    country_code: result.country_code,
+    region: result.region,
+    city: result.city
+  })
 }
 
 const summarizeQualityStatus = (result: ProxyQualityCheckResult): Proxy['quality_status'] => {
@@ -1374,17 +1401,7 @@ const handleQualityCheck = async (proxy: Proxy) => {
     qualityReport.value = result
     showQualityReportDialog.value = true
 
-    const baseStep = result.items.find((item) => item.target === 'base_connectivity')
-    if (baseStep && baseStep.status === 'pass') {
-      applyLatencyResult(proxy.id, {
-        success: true,
-        latency_ms: result.base_latency_ms,
-        message: result.summary,
-        ip_address: result.exit_ip,
-        country: result.country,
-        country_code: result.country_code
-      })
-    }
+    applyQualityLatencyResult(proxy.id, result)
     applyQualityResult(proxy.id, result)
 
     appStore.showSuccess(
@@ -1416,20 +1433,7 @@ const runBatchProxyQualityChecks = async (ids: number[]) => {
       startQualityCheckingProxy(current)
       try {
         const result = await adminAPI.proxies.checkProxyQuality(current)
-        const target = proxies.value.find((proxy) => proxy.id === current)
-        if (target) {
-          const baseStep = result.items.find((item) => item.target === 'base_connectivity')
-          if (baseStep && baseStep.status === 'pass') {
-            applyLatencyResult(current, {
-              success: true,
-              latency_ms: result.base_latency_ms,
-              message: result.summary,
-              ip_address: result.exit_ip,
-              country: result.country,
-              country_code: result.country_code
-            })
-          }
-        }
+        applyQualityLatencyResult(current, result)
         applyQualityResult(current, result)
         if (result.challenge_count > 0) {
           challenge++

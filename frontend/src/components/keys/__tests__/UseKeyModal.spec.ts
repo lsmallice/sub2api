@@ -179,7 +179,7 @@ describe('UseKeyModal', () => {
 
     const parsed = JSON.parse(wrapper.find('pre code').text())
     expect(parsed.provider.grok.npm).toBe('@ai-sdk/openai-compatible')
-    expect(parsed.provider.grok.name).toBe('Grok via Sub2API')
+    expect(parsed.provider.grok.name).toBe('Grok via AI2Jarvis')
     expect(parsed.provider.grok.options).toEqual({
       baseURL: 'https://example.com/v1',
       apiKey: 'sk-grok-test'
@@ -326,12 +326,12 @@ describe('UseKeyModal', () => {
     await nextTick()
 
     let codeBlocks = wrapper.findAll('pre code').map((code) => code.text())
-    const configToml = codeBlocks.find((content) => content.includes('[model_providers.sub2api]'))
+    const configToml = codeBlocks.find((content) => content.includes('[model_providers.ai2jarvis]'))
     expect(configToml).toBeDefined()
-    expect(configToml).toContain('model_provider = "sub2api"')
+    expect(configToml).toContain('model_provider = "ai2jarvis"')
     expect(configToml).toContain('model = "grok-4.5"')
     expect(configToml).toContain('base_url = "https://example.com/v1"')
-    expect(configToml).toContain('env_key = "SUB2API_API_KEY"')
+    expect(configToml).toContain('env_key = "AI2JARVIS_API_KEY"')
     expect(configToml).toContain('wire_api = "responses"')
     // API-key provider: Codex must not require a ChatGPT OAuth login.
     expect(configToml).toContain('requires_openai_auth = false')
@@ -344,7 +344,7 @@ describe('UseKeyModal', () => {
     expect(configToml).not.toContain('supports_websockets = true')
     expect(configToml).not.toContain('responses_websockets_v2')
     expect(wrapper.text()).not.toContain('auth.json')
-    expect(codeBlocks.join('\n')).toContain('SUB2API_API_KEY')
+    expect(codeBlocks.join('\n')).toContain('AI2JARVIS_API_KEY')
 
     const windowsTab = wrapper.findAll('button').find(
       (button) => button.text().trim() === 'Windows'
@@ -897,10 +897,10 @@ describe('UseKeyModal', () => {
 
     const unixConfig = wrapper.findAll('pre code')
       .map((code) => code.text())
-      .find((content) => content.includes('[model_providers.sub2api]'))
-    expect(unixConfig).toContain('[model_providers.sub2api]\nname = "Sub2API Composite"\nbase_url = "https://example.com/v1"\nmodel_catalog_url = "https://example.com/v1/models"')
+      .find((content) => content.includes('[model_providers.ai2jarvis]'))
+    expect(unixConfig).toContain('[model_providers.ai2jarvis]\nname = "AI2Jarvis Composite"\nbase_url = "https://example.com/v1"\nmodel_catalog_url = "https://example.com/v1/models"')
     expect(unixConfig).not.toContain('model_catalog_json')
-    expect(unixConfig).toContain('env_key = "SUB2API_API_KEY"')
+    expect(unixConfig).toContain('env_key = "AI2JARVIS_API_KEY"')
     expect(fetchMock).not.toHaveBeenCalled()
 
     await wrapper.get('[data-testid="codex-model-catalog-mode"]').setValue('file')
@@ -919,7 +919,7 @@ describe('UseKeyModal', () => {
 
     const loadedUnixConfig = wrapper.findAll('pre code')
       .map((code) => code.text())
-      .find((content) => content.includes('[model_providers.sub2api]'))
+      .find((content) => content.includes('[model_providers.ai2jarvis]'))
     expect(loadedUnixConfig).toContain('model = "claude-opus-4-8"')
     expect(loadedUnixConfig).toContain('review_model = "claude-opus-4-8"')
     expect(loadedUnixConfig).not.toContain('model = "gpt-5.5"')
@@ -942,7 +942,7 @@ describe('UseKeyModal', () => {
 
     const windowsConfig = wrapper.findAll('pre code')
       .map((code) => code.text())
-      .find((content) => content.includes('[model_providers.sub2api]'))
+      .find((content) => content.includes('[model_providers.ai2jarvis]'))
     // The displayed save location follows the OS; TOML uses the client's home-relative path.
     expect(wrapper.get('[data-testid="codex-model-catalog"]').text())
       .toContain('%userprofile%\\.codex\\codex-models.json')
@@ -982,7 +982,7 @@ describe('UseKeyModal', () => {
       expect(wrapper.find('[data-testid="codex-model-catalog"]').exists()).toBe(true)
       const config = wrapper.findAll('pre code')
         .map((code) => code.text())
-        .find((content) => content.includes('[model_providers.sub2api]'))
+        .find((content) => content.includes('[model_providers.ai2jarvis]'))
       expect(config).toContain('model_catalog_url = "https://example.com/v1/models"')
       expect(config).not.toContain('model_catalog_json')
       expect(config).toContain('base_url = "https://example.com/v1"')
@@ -1033,7 +1033,7 @@ describe('UseKeyModal', () => {
 
     const config = wrapper.findAll('pre code')
       .map((code) => code.text())
-      .find((content) => content.includes('[model_providers.sub2api]'))
+      .find((content) => content.includes('[model_providers.ai2jarvis]'))
     expect(config).toContain('model = "gpt-5.5"')
     expect(config).toContain('review_model = "gpt-5.5"')
   })
@@ -1342,5 +1342,101 @@ describe('UseKeyModal no-group warning', () => {
     expect(codexTab.attributes('aria-selected')).toBe('true')
     expect(codexTab.attributes('tabindex')).toBe('0')
     expect(wrapper.get('#use-key-client-panel').attributes('aria-labelledby')).toBe('use-key-client-tab-codex')
+  })
+
+  it('replaces Sub2API brand/env/provider identifiers with dynamic subsite brand and blocks cross-host main URLs', async () => {
+    const windowAny = window as Window & { __APP_CONFIG__?: Record<string, unknown> }
+    windowAny.__APP_CONFIG__ = {
+      subsite_id: 101,
+      subsite_domain: 'partner.example.test',
+      site_name: 'Partner "Cloud"\nAI',
+    }
+    try {
+      const grokWrapper = mount(UseKeyModal, {
+        props: {
+          show: true,
+          apiKey: 'test-key-partner-001',
+          baseUrl: 'https://api.main-platform.test/v1',
+          platform: 'grok',
+          isSubsite: true,
+        },
+        global: {
+          stubs: {
+            BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' },
+            Icon: { template: '<span />' },
+            Select: SelectStub,
+          },
+        },
+      })
+
+      const grokBuildCode = grokWrapper.findAll('pre code').map((code) => code.text()).join('\n')
+      expect(grokBuildCode).toContain('https://partner.example.test/v1')
+      expect(grokBuildCode).not.toContain('main-platform.test')
+      expect(grokBuildCode).not.toMatch(/sub2api/i)
+      expect(grokBuildCode).toContain('description = "Grok 4.5 via Partner \\"Cloud\\" AI (Responses)"')
+
+      // Grok Codex tab
+      const codexTab = grokWrapper.findAll('button').find((b) =>
+        b.text().includes('keys.useKeyModal.cliTabs.codexCli'),
+      )!
+      await codexTab.trigger('click')
+      await nextTick()
+      const grokCodexCode = grokWrapper.findAll('pre code').map((code) => code.text()).join('\n')
+      expect(grokCodexCode).toContain('model_provider = "partner_cloud_ai"')
+      expect(grokCodexCode).toContain('[model_providers.partner_cloud_ai]')
+      expect(grokCodexCode).toContain('env_key = "PARTNER_CLOUD_AI_API_KEY"')
+      expect(grokCodexCode).toContain('base_url = "https://partner.example.test/v1"')
+      expect(grokCodexCode).not.toMatch(/sub2api/i)
+
+      // OpenCode tab
+      const opencodeTab = grokWrapper.findAll('button').find((b) =>
+        b.text().includes('keys.useKeyModal.cliTabs.opencode'),
+      )!
+      await opencodeTab.trigger('click')
+      await nextTick()
+      const opencodeJson = JSON.parse(grokWrapper.find('pre code').text())
+      expect(opencodeJson.provider.grok.name).toContain('Grok via Partner')
+      expect(opencodeJson.provider.grok.name).not.toMatch(/sub2api/i)
+      expect(opencodeJson.provider.grok.options.baseURL).toBe('https://partner.example.test/v1')
+      grokWrapper.unmount()
+
+      // Routed Codex (deepseek) with blank/fallback "Sub2API" siteName on subsite falls back to subsite hostname
+      windowAny.__APP_CONFIG__ = {
+        subsite_id: 101,
+        subsite_domain: 'relay.partner.test',
+        site_name: 'Sub2API',
+      }
+      const deepseekWrapper = mount(UseKeyModal, {
+        props: {
+          show: true,
+          apiKey: 'test-key-partner-002',
+          baseUrl: '',
+          siteName: 'Sub2API',
+          platform: 'deepseek',
+          isSubsite: true,
+        },
+        global: {
+          stubs: {
+            BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' },
+            Icon: { template: '<span />' },
+            Select: SelectStub,
+          },
+        },
+      })
+      const dsCodexTab = deepseekWrapper.findAll('button').find((b) =>
+        b.text().includes('keys.useKeyModal.cliTabs.codexCli'),
+      )!
+      await dsCodexTab.trigger('click')
+      await nextTick()
+      const dsCodexCode = deepseekWrapper.findAll('pre code').map((code) => code.text()).join('\n')
+      expect(dsCodexCode).toContain('model_provider = "relay_partner_test"')
+      expect(dsCodexCode).toContain('name = "relay.partner.test DeepSeek"')
+      expect(dsCodexCode).toContain('env_key = "RELAY_PARTNER_TEST_API_KEY"')
+      expect(dsCodexCode).toContain('base_url = "https://relay.partner.test/v1"')
+      expect(dsCodexCode).not.toMatch(/sub2api/i)
+      deepseekWrapper.unmount()
+    } finally {
+      delete windowAny.__APP_CONFIG__
+    }
   })
 })

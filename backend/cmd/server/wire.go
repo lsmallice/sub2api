@@ -139,6 +139,7 @@ func provideCleanup(
 	cryptoService *cryptopay.Service,
 	channelMonitorRunner *service.ChannelMonitorRunner,
 	channelMonitorV2Aggregator *service.ChannelMonitorV2Aggregator,
+	vendorStatusService *service.VendorStatusService,
 	quotaFlusher *service.UserPlatformQuotaUsageFlusher,
 	upstreamBillingProbe *service.UpstreamBillingProbeService,
 	modelWhitelistAutoSync *service.ModelWhitelistAutoSyncService,
@@ -407,6 +408,13 @@ func provideCleanup(
 				}
 				return nil
 			}},
+			{"OpenAIAsyncResponseBindings", func() error {
+				if openAIGateway != nil {
+					openAIGateway.DrainAsyncResponseBindings(ctx)
+					openAIGateway.DrainAsyncSlotReleases()
+				}
+				return nil
+			}},
 			{"OpenAICodexTicketHarvester", func() error {
 				if openAIGateway != nil {
 					openAIGateway.StopOpenAICodexTicketHarvester()
@@ -446,6 +454,12 @@ func provideCleanup(
 			{"ChannelMonitorRunner", func() error {
 				if channelMonitorRunner != nil {
 					channelMonitorRunner.Stop()
+				}
+				return nil
+			}},
+			{"VendorStatusService", func() error {
+				if vendorStatusService != nil {
+					vendorStatusService.Stop()
 				}
 				return nil
 			}},

@@ -283,6 +283,44 @@ func TestSubsiteSecurity_H4_N9_NoWholesaleFloorOrRawNameLeak(t *testing.T) {
 	usageH.overlaySubsiteGroupStats(ctx, userID, groupStats)
 	require.Equal(t, "Subsite Retail", groupStats[0].GroupName)
 
+	// D2. GET /api/v1/usage?cursor_mode=true applies subsite display-name & rate overlay on cursor responses.
+	cursorUsageRepo := &liveCursorUsageRepoStub{
+		rows: []service.UsageLog{{
+			ID:        11,
+			UserID:    userID,
+			Model:     "gpt-5.4",
+			CreatedAt: time.Date(2026, 12, 1, 11, 5, 27, 0, time.UTC),
+			Group:     &service.Group{ID: gidAllowed, Name: "Wholesale Raw", RateMultiplier: 1.0},
+			APIKey:    &service.APIKey{ID: 1, Name: "sub-key", Group: &service.Group{ID: gidAllowed, Name: "Wholesale Raw", RateMultiplier: 1.0}},
+		}},
+	}
+	cursorUsageHandler := NewUsageHandler(service.NewUsageService(cursorUsageRepo, nil, nil, nil), apiKeySvc, nil, nil)
+	cursorRouter := gin.New()
+	cursorRouter.Use(func(c *gin.Context) {
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: userID})
+		c.Next()
+	})
+	cursorRouter.GET("/api/v1/usage", cursorUsageHandler.List)
+	wUsageCursor := httptest.NewRecorder()
+	cursorRouter.ServeHTTP(wUsageCursor, httptest.NewRequest(http.MethodGet, "/api/v1/usage?cursor_mode=true&page_size=10", nil))
+	require.Equal(t, http.StatusOK, wUsageCursor.Code, wUsageCursor.Body.String())
+	var cursorOverlayEnv struct {
+		Data struct {
+			Items   []dto.UsageLog `json:"items"`
+			HasMore bool           `json:"has_more"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(wUsageCursor.Body.Bytes(), &cursorOverlayEnv))
+	require.False(t, cursorOverlayEnv.Data.HasMore)
+	require.Len(t, cursorOverlayEnv.Data.Items, 1)
+	require.NotNil(t, cursorOverlayEnv.Data.Items[0].Group)
+	require.Equal(t, "Subsite Retail", cursorOverlayEnv.Data.Items[0].Group.Name)
+	require.InDelta(t, 1.8, cursorOverlayEnv.Data.Items[0].Group.RateMultiplier, 1e-9)
+	require.NotNil(t, cursorOverlayEnv.Data.Items[0].APIKey)
+	require.NotNil(t, cursorOverlayEnv.Data.Items[0].APIKey.Group)
+	require.Equal(t, "Subsite Retail", cursorOverlayEnv.Data.Items[0].APIKey.Group.Name)
+	require.InDelta(t, 1.8, cursorOverlayEnv.Data.Items[0].APIKey.Group.RateMultiplier, 1e-9)
+
 	// E. PaymentHandler overlaySubsitePlanGroupInfo overlays for subsite user & anonymous subsite tenant
 	paySvc := &service.PaymentService{}
 	paySvc.SetSubsiteService(subSvc)
@@ -505,6 +543,12 @@ func TestSubsiteSecurity_N7_WeChatPaymentOAuthSubsiteOriginValidation(t *testing
 		},
 	}
 	subSvc := service.NewSubsiteService(repo, &config.Config{}, nil, nil, nil, nil)
+	secSvc := service.NewSubsiteSecurityService(newHandlerStubSubsiteSecurityRepo(), nil, nil, nil, nil)
+	_, secErr := secSvc.UpdateOAuthConfig(context.Background(), 2, 20, map[string]service.SubsiteOAuthProviderUpdateInput{
+		service.SubsiteOAuthProviderWeChat: {Mode: service.SubsiteOAuthModeInheritPlatform},
+	}, "127.0.0.1")
+	require.NoError(t, secErr)
+	authH.settingSvc.SetSubsiteSecurityReader(secSvc)
 	broker := service.NewSubsiteOAuthBrokerService(&stubHandlerTicketStore{tickets: map[string]*service.SubsiteOAuthTicket{}}, subSvc)
 	authH.SetSubsiteServices(subSvc, broker)
 
@@ -598,4 +642,111 @@ func TestSubsiteSecurity_N7_WeChatPaymentOAuthSubsiteOriginValidation(t *testing
 	require.Equal(t, http.StatusFound, wCBMain.Code)
 	require.True(t, strings.HasPrefix(wCBMain.Header().Get("Location"), wechatPaymentOAuthFrontendCB+"#"), "main-site payment callback must stay on main site")
 	require.NotContains(t, wCBMain.Header().Get("Location"), "other.sub.example.com")
+}
+
+func TestSubsite_ModelPlazaDescriptionResolutionAndTenantIsolation(t *testing.T) {
+	ctx := context.Background()
+	subA := int64(51)
+	subB := int64(52)
+	subEmpty := int64(53)
+	userSubA := int64(601)
+	userSubEmpty := int64(602)
+	ownerUser := int64(603) // subsite owner has SubsiteID == nil
+
+	subRepo := &h4SubsiteRepoStub{
+		subsites: map[int64]*service.Subsite{
+			subA: {
+				ID:                    subA,
+				OwnerUserID:           ownerUser,
+				Status:                service.SubsiteStatusActive,
+				SiteName:              "Sub A",
+				ModelPlazaDescription: "### Sub A 价格说明\n- **1R=1USD**",
+			},
+			subB: {
+				ID:                    subB,
+				OwnerUserID:           604,
+				Status:                service.SubsiteStatusActive,
+				SiteName:              "Sub B",
+				ModelPlazaDescription: "### Sub B 专属说明",
+			},
+			subEmpty: {
+				ID:                    subEmpty,
+				OwnerUserID:           605,
+				Status:                service.SubsiteStatusActive,
+				SiteName:              "Sub Empty",
+				ModelPlazaDescription: "",
+			},
+		},
+		userSubsite: map[int64]*int64{
+			userSubA:     &subA,
+			userSubEmpty: &subEmpty,
+		},
+	}
+	subSvc := service.NewSubsiteService(subRepo, nil, nil, nil, nil, nil)
+	userRepo := &h4UserRepoStub{
+		users: map[int64]*service.User{
+			userSubA:     {ID: userSubA, Email: "a@sub.test", Role: service.RoleUser, Status: service.StatusActive, SubsiteID: &subA},
+			userSubEmpty: {ID: userSubEmpty, Email: "e@sub.test", Role: service.RoleUser, Status: service.StatusActive, SubsiteID: &subEmpty},
+			ownerUser:    {ID: ownerUser, Email: "owner@sub.test", Role: service.RoleUser, Status: service.StatusActive, SubsiteID: nil},
+		},
+	}
+	apiKeySvc := service.NewAPIKeyService(nil, userRepo, nil, &h4UserSubRepoStub{}, nil, nil, &config.Config{})
+	apiKeySvc.SetSubsiteService(subSvc)
+
+	tenantA := &service.SubsiteTenant{
+		ID:                    subA,
+		Status:                service.SubsiteStatusActive,
+		Domain:                "a.example.test",
+		DomainStatus:          service.SubsiteDomainStatusActive,
+		ModelPlazaDescription: "### Sub A 价格说明\n- **1R=1USD**",
+	}
+	tenantB := &service.SubsiteTenant{
+		ID:                    subB,
+		Status:                service.SubsiteStatusActive,
+		Domain:                "b.example.test",
+		DomainStatus:          service.SubsiteDomainStatusActive,
+		ModelPlazaDescription: "### Sub B 专属说明",
+	}
+	tenantSuspended := &service.SubsiteTenant{
+		ID:                    subA,
+		Status:                service.SubsiteStatusSuspended,
+		Domain:                "a.example.test",
+		DomainStatus:          service.SubsiteDomainStatusActive,
+		ModelPlazaDescription: "### Sub A 价格说明\n- **1R=1USD**",
+	}
+
+	// 1. Authenticated subsite A user visiting main site (nil tenant) still gets Sub A custom description
+	desc, ok := apiKeySvc.ResolveSubsitePlazaDescription(ctx, userSubA, nil)
+	require.True(t, ok)
+	require.Equal(t, "### Sub A 价格说明\n- **1R=1USD**", desc)
+
+	// 2. Authenticated subsite A user visiting Sub B domain MUST NOT see Sub B's copy
+	desc, ok = apiKeySvc.ResolveSubsitePlazaDescription(ctx, userSubA, tenantB)
+	require.True(t, ok)
+	require.Equal(t, "### Sub A 价格说明\n- **1R=1USD**", desc)
+
+	// 3. Authenticated subsite user whose subsite left description empty falls back to main (never leaks tenantB)
+	desc, ok = apiKeySvc.ResolveSubsitePlazaDescription(ctx, userSubEmpty, tenantB)
+	require.False(t, ok)
+	require.Empty(t, desc)
+
+	// 4. Anonymous visitor on active Sub A domain gets Sub A custom description
+	desc, ok = apiKeySvc.ResolveSubsitePlazaDescription(ctx, 0, tenantA)
+	require.True(t, ok)
+	require.Equal(t, "### Sub A 价格说明\n- **1R=1USD**", desc)
+
+	// 5. Subsite owner (SubsiteID == nil) previewing active Sub A domain sees Sub A custom description
+	desc, ok = apiKeySvc.ResolveSubsitePlazaDescription(ctx, ownerUser, tenantA)
+	require.True(t, ok)
+	require.Equal(t, "### Sub A 价格说明\n- **1R=1USD**", desc)
+
+	// 6. Main-site user / anonymous visitor on main domain gets fallback (ok=false)
+	desc, ok = apiKeySvc.ResolveSubsitePlazaDescription(ctx, ownerUser, nil)
+	require.False(t, ok)
+	require.Empty(t, desc)
+
+	// 7. Suspended tenant falls back cleanly
+	desc, ok = apiKeySvc.ResolveSubsitePlazaDescription(ctx, 0, tenantSuspended)
+	require.False(t, ok)
+	require.Empty(t, desc)
 }

@@ -37,6 +37,7 @@ type subsiteProfileDTO struct {
 	LogoURL               string    `json:"logo_url"`
 	ContactURL            string    `json:"contact_url"`
 	FooterText            string    `json:"footer_text"`
+	ModelPlazaDescription string    `json:"model_plaza_description"`
 	ShowMainAnnouncements bool      `json:"show_main_announcements"`
 	RebateMode            string    `json:"rebate_mode"`
 	MaxMarkupRatio        float64   `json:"max_markup_ratio"`
@@ -82,16 +83,17 @@ type subsiteDailyTrendPointDTO struct {
 }
 
 type subsiteOverviewDTO struct {
-	Subsite           subsiteProfileDTO           `json:"subsite"`
-	Wallet            subsiteWalletDTO            `json:"wallet"`
-	Stats             subsiteOverviewStatsDTO     `json:"stats"`
-	DailyTrend        []subsiteDailyTrendPointDTO `json:"daily_trend"`
-	PrimaryDomain     string                      `json:"primary_domain,omitempty"`
-	CnameTarget       string                      `json:"cname_target,omitempty"`
-	DomainsCount      int                         `json:"domains_count"`
-	ActiveGroupsCount int                         `json:"active_groups_count"`
-	OpenTicketsCount  int64                       `json:"open_tickets_count"`
-	TwoFactorEnabled  bool                        `json:"two_factor_enabled"`
+	Subsite             subsiteProfileDTO           `json:"subsite"`
+	Wallet              subsiteWalletDTO            `json:"wallet"`
+	Stats               subsiteOverviewStatsDTO     `json:"stats"`
+	DailyTrend          []subsiteDailyTrendPointDTO `json:"daily_trend"`
+	PrimaryDomain       string                      `json:"primary_domain,omitempty"`
+	CnameTarget         string                      `json:"cname_target,omitempty"`
+	DomainsCount        int                         `json:"domains_count"`
+	ErroredDomainsCount int                         `json:"errored_domains_count"`
+	ActiveGroupsCount   int                         `json:"active_groups_count"`
+	OpenTicketsCount    int64                       `json:"open_tickets_count"`
+	TwoFactorEnabled    bool                        `json:"two_factor_enabled"`
 }
 
 type subsiteBrandDTO struct {
@@ -100,6 +102,7 @@ type subsiteBrandDTO struct {
 	LogoURL               string `json:"logo_url"`
 	ContactURL            string `json:"contact_url"`
 	FooterText            string `json:"footer_text"`
+	ModelPlazaDescription string `json:"model_plaza_description"`
 	ShowMainAnnouncements bool   `json:"show_main_announcements"`
 }
 
@@ -149,6 +152,7 @@ type subsiteGroupConfigDTO struct {
 	MaxRateMultiplier   float64    `json:"max_rate_multiplier"`
 	RateMultiplier      float64    `json:"rate_multiplier"`
 	Enabled             bool       `json:"enabled"`
+	Configured          bool       `json:"configured"`
 	DisplayName         string     `json:"display_name"`
 	Description         string     `json:"description"`
 	SortOrder           int        `json:"sort_order"`
@@ -256,12 +260,14 @@ type subsiteTicketSummaryDTO struct {
 }
 
 type subsiteTicketMessageDTO struct {
-	ID         int64     `json:"id"`
-	SenderID   int64     `json:"sender_id"`
-	SenderRole string    `json:"sender_role"`
-	SenderName string    `json:"sender_name,omitempty"`
-	Content    string    `json:"content"`
-	CreatedAt  time.Time `json:"created_at"`
+	ID          int64                      `json:"id"`
+	SenderID    int64                      `json:"sender_id"`
+	SenderRole  string                     `json:"sender_role"`
+	SenderName  string                     `json:"sender_name,omitempty"`
+	Content     string                     `json:"content"`
+	ImageOnly   bool                       `json:"image_only,omitempty"`
+	Attachments []service.TicketAttachment `json:"attachments,omitempty"`
+	CreatedAt   time.Time                  `json:"created_at"`
 }
 
 type subsiteTicketDetailDTO struct {
@@ -332,6 +338,7 @@ func toSubsiteProfileDTO(s *service.Subsite) subsiteProfileDTO {
 		LogoURL:               s.LogoURL,
 		ContactURL:            s.ContactURL,
 		FooterText:            s.FooterText,
+		ModelPlazaDescription: s.ModelPlazaDescription,
 		ShowMainAnnouncements: s.ShowMainAnnouncements,
 		RebateMode:            s.RebateMode,
 		MaxMarkupRatio:        s.MaxMarkupRatio,
@@ -351,6 +358,7 @@ func toSubsiteGroupConfigDTO(v service.SubsiteOwnerGroupView) subsiteGroupConfig
 		MaxRateMultiplier:   v.MaxRateMultiplier,
 		RateMultiplier:      v.RateMultiplier,
 		Enabled:             v.Enabled,
+		Configured:          v.Configured,
 		DisplayName:         v.DisplayName,
 		Description:         v.Description,
 		SortOrder:           v.SortOrder,
@@ -536,13 +544,14 @@ func (h *SubsiteAdminHandler) GetOverview(c *gin.Context) {
 			D30Spread:     res.Summary.Last30DaysSpread,
 			D30Recharge:   res.Summary.Last30DaysRecharge,
 		},
-		DailyTrend:        trend,
-		PrimaryDomain:     res.PrimaryDomain,
-		CnameTarget:       res.CnameTarget,
-		DomainsCount:      res.DomainsCount,
-		ActiveGroupsCount: res.ActiveGroupsCount,
-		OpenTicketsCount:  res.OpenTicketsCount,
-		TwoFactorEnabled:  res.TwoFactorEnabled,
+		DailyTrend:          trend,
+		PrimaryDomain:       res.PrimaryDomain,
+		CnameTarget:         res.CnameTarget,
+		DomainsCount:        res.DomainsCount,
+		ErroredDomainsCount: res.ErroredDomainsCount,
+		ActiveGroupsCount:   res.ActiveGroupsCount,
+		OpenTicketsCount:    res.OpenTicketsCount,
+		TwoFactorEnabled:    res.TwoFactorEnabled,
 	})
 }
 
@@ -558,6 +567,7 @@ func (h *SubsiteAdminHandler) GetBrand(c *gin.Context) {
 		LogoURL:               subsite.LogoURL,
 		ContactURL:            subsite.ContactURL,
 		FooterText:            subsite.FooterText,
+		ModelPlazaDescription: subsite.ModelPlazaDescription,
 		ShowMainAnnouncements: subsite.ShowMainAnnouncements,
 	})
 }
@@ -574,6 +584,7 @@ func (h *SubsiteAdminHandler) UpdateBrand(c *gin.Context) {
 		LogoURL               *string `json:"logo_url"`
 		ContactURL            *string `json:"contact_url"`
 		FooterText            *string `json:"footer_text"`
+		ModelPlazaDescription *string `json:"model_plaza_description"`
 		ShowMainAnnouncements *bool   `json:"show_main_announcements"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -586,6 +597,7 @@ func (h *SubsiteAdminHandler) UpdateBrand(c *gin.Context) {
 		LogoURL:               req.LogoURL,
 		ContactURL:            req.ContactURL,
 		FooterText:            req.FooterText,
+		ModelPlazaDescription: req.ModelPlazaDescription,
 		ShowMainAnnouncements: req.ShowMainAnnouncements,
 	})
 	if err != nil {
@@ -593,8 +605,9 @@ func (h *SubsiteAdminHandler) UpdateBrand(c *gin.Context) {
 		return
 	}
 	h.consoleSvc.RecordAuditLog(c.Request.Context(), subsite.ID, actorID, "subsite.brand.update", "subsite", strconv.FormatInt(subsite.ID, 10), map[string]any{
-		"site_name":               updated.SiteName,
-		"show_main_announcements": updated.ShowMainAnnouncements,
+		"site_name":                   updated.SiteName,
+		"show_main_announcements":     updated.ShowMainAnnouncements,
+		"model_plaza_description_len": len([]rune(updated.ModelPlazaDescription)),
 	}, ip.GetClientIP(c))
 
 	response.Success(c, subsiteBrandDTO{
@@ -603,6 +616,7 @@ func (h *SubsiteAdminHandler) UpdateBrand(c *gin.Context) {
 		LogoURL:               updated.LogoURL,
 		ContactURL:            updated.ContactURL,
 		FooterText:            updated.FooterText,
+		ModelPlazaDescription: updated.ModelPlazaDescription,
 		ShowMainAnnouncements: updated.ShowMainAnnouncements,
 	})
 }
@@ -1500,6 +1514,7 @@ func (h *SubsiteAdminHandler) ListRedeemCodes(c *gin.Context) {
 	items, pageRes, err := h.consoleSvc.SubsiteService().Repository().ListSubsiteRedeemCodes(c.Request.Context(), subsite.ID, service.SubsiteRedeemCodeFilter{
 		Status:           strings.TrimSpace(c.Query("status")),
 		Search:           strings.TrimSpace(c.Query("search")),
+		ExcludeCodeType:  service.RedeemTypeSubsiteBonus,
 		PaginationParams: pagination.PaginationParams{Page: page, PageSize: pageSize},
 	})
 	if err != nil {
@@ -1599,6 +1614,134 @@ func (h *SubsiteAdminHandler) RevokeRedeemCode(c *gin.Context) {
 	})
 }
 
+// --- 7b. Subsite Bonus Redeem Codes (Zero-Cost Isolated Wallet, R3) ---
+
+type subsiteBonusRedeemCodeDTO struct {
+	ID          int64      `json:"id"`
+	CodePrefix  string     `json:"code_prefix"`
+	Value       float64    `json:"value"`
+	Status      string     `json:"status"`
+	Notes       string     `json:"notes"`
+	ExpiresAt   *time.Time `json:"expires_at"`
+	UsedBy      *int64     `json:"used_by"`
+	UsedByEmail *string    `json:"used_by_email,omitempty"`
+	UsedAt      *time.Time `json:"used_at"`
+	CreatedAt   time.Time  `json:"created_at"`
+}
+
+func toSubsiteBonusRedeemCodeDTO(r service.SubsiteRedeemCodeSummary) subsiteBonusRedeemCodeDTO {
+	var usedEmail *string
+	if strings.TrimSpace(r.UsedByEmail) != "" {
+		v := r.UsedByEmail
+		usedEmail = &v
+	}
+	status := r.Status
+	if status == service.StatusUnused && r.ExpiresAt != nil && r.ExpiresAt.Before(time.Now().UTC()) {
+		status = "expired"
+	}
+	return subsiteBonusRedeemCodeDTO{
+		ID:          r.ID,
+		CodePrefix:  strings.TrimSpace(r.CodePrefix),
+		Value:       r.Value,
+		Status:      status,
+		Notes:       r.Notes,
+		ExpiresAt:   r.ExpiresAt,
+		UsedBy:      r.UsedBy,
+		UsedByEmail: usedEmail,
+		UsedAt:      r.UsedAt,
+		CreatedAt:   r.CreatedAt,
+	}
+}
+
+// ListBonusRedeemCodes GET /api/v1/subsite-admin/bonus-redeem-codes
+func (h *SubsiteAdminHandler) ListBonusRedeemCodes(c *gin.Context) {
+	subsite, _, ok := h.requireSubsite(c)
+	if !ok {
+		return
+	}
+	page, pageSize := response.ParsePagination(c)
+	items, pageRes, err := h.consoleSvc.ListOwnerBonusRedeemCodes(c.Request.Context(), subsite, service.SubsiteRedeemCodeFilter{
+		Status:           strings.TrimSpace(c.Query("status")),
+		Search:           strings.TrimSpace(c.Query("search")),
+		PaginationParams: pagination.PaginationParams{Page: page, PageSize: pageSize},
+	})
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	out := make([]subsiteBonusRedeemCodeDTO, 0, len(items))
+	for _, item := range items {
+		out = append(out, toSubsiteBonusRedeemCodeDTO(item))
+	}
+	var total int64
+	if pageRes != nil {
+		total = pageRes.Total
+	}
+	response.Paginated(c, out, total, page, pageSize)
+}
+
+// CreateBonusRedeemCodes POST /api/v1/subsite-admin/bonus-redeem-codes
+func (h *SubsiteAdminHandler) CreateBonusRedeemCodes(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	subsite, actorID, ok := h.requireSubsite(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		Value     float64    `json:"value" binding:"required"`
+		Count     int        `json:"count" binding:"required"`
+		Notes     string     `json:"notes"`
+		ExpiresAt *time.Time `json:"expires_at"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid request parameters", "INVALID_REQUEST", nil)
+		return
+	}
+	res, err := h.consoleSvc.IssueOwnerBonusRedeemCodes(c.Request.Context(), subsite, req.Value, req.Count, req.Notes, req.ExpiresAt)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	// NEVER log plaintext redeem codes into audit logs!
+	h.consoleSvc.RecordAuditLog(c.Request.Context(), subsite.ID, actorID, "subsite.bonus_redeem_codes.create", "redeem_code", strconv.FormatInt(subsite.ID, 10), map[string]any{
+		"count":      res.Count,
+		"unit_value": res.Value,
+	}, ip.GetClientIP(c))
+
+	plainCodes := make([]string, 0, len(res.Codes))
+	for _, rc := range res.Codes {
+		plainCodes = append(plainCodes, rc.Code)
+	}
+	response.Success(c, gin.H{
+		"codes": plainCodes,
+		"count": res.Count,
+		"value": res.Value,
+	})
+}
+
+// RevokeBonusRedeemCode POST /api/v1/subsite-admin/bonus-redeem-codes/:id/revoke
+func (h *SubsiteAdminHandler) RevokeBonusRedeemCode(c *gin.Context) {
+	subsite, actorID, ok := h.requireSubsite(c)
+	if !ok {
+		return
+	}
+	codeID, valid := parsePositiveInt64Param(c, "id")
+	if !valid {
+		return
+	}
+	summary, err := h.consoleSvc.RevokeOwnerBonusRedeemCode(c.Request.Context(), subsite, codeID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	h.consoleSvc.RecordAuditLog(c.Request.Context(), subsite.ID, actorID, "subsite.bonus_redeem_codes.revoke", "redeem_code", strconv.FormatInt(codeID, 10), map[string]any{
+		"status": summary.Status,
+	}, ip.GetClientIP(c))
+	response.Success(c, gin.H{
+		"code": toSubsiteBonusRedeemCodeDTO(*summary),
+	})
+}
+
 // CreateBalanceTransfer POST /api/v1/subsite-admin/balance-transfers
 func (h *SubsiteAdminHandler) CreateBalanceTransfer(c *gin.Context) {
 	subsite, actorID, ok := h.requireSubsite(c)
@@ -1671,24 +1814,121 @@ func (h *SubsiteAdminHandler) CreateTicket(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Subject  string `json:"subject" binding:"required"`
-		Content  string `json:"content" binding:"required"`
-		Priority string `json:"priority"`
+		Subject       string  `json:"subject" binding:"required"`
+		Content       string  `json:"content"`
+		Priority      string  `json:"priority"`
+		AttachmentIDs []int64 `json:"attachment_ids"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid request parameters", "INVALID_REQUEST", nil)
 		return
 	}
-	detail, err := h.consoleSvc.CreateOwnerTicket(c.Request.Context(), subsite, req.Subject, req.Content, req.Priority)
+	detail, err := h.consoleSvc.CreateOwnerTicketWithAttachments(c.Request.Context(), subsite, req.Subject, req.Content, req.Priority, req.AttachmentIDs)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
 	h.consoleSvc.RecordAuditLog(c.Request.Context(), subsite.ID, actorID, "subsite.ticket.create", "ticket", strconv.FormatInt(detail.Ticket.ID, 10), map[string]any{
-		"subject":  detail.Ticket.Subject,
-		"priority": detail.Ticket.Priority,
+		"subject":           detail.Ticket.Subject,
+		"priority":          detail.Ticket.Priority,
+		"attachments_count": len(req.AttachmentIDs),
 	}, ip.GetClientIP(c))
 	response.Success(c, toSubsiteTicketDetailDTO(detail))
+}
+
+// UploadTicketAttachment POST /api/v1/subsite-admin/tickets/attachments
+func (h *SubsiteAdminHandler) UploadTicketAttachment(c *gin.Context) {
+	subsite, _, ok := h.requireSubsite(c)
+	if !ok {
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, service.TicketMaxAttachmentBytes+(1<<20))
+	if err := c.Request.ParseMultipartForm(service.TicketMaxAttachmentBytes + (256 << 10)); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			_ = response.ErrorFrom(c, service.ErrTicketAttachmentTooLarge)
+			return
+		}
+		response.BadRequest(c, "invalid multipart image upload")
+		return
+	}
+	if c.Request.MultipartForm != nil {
+		defer func() { _ = c.Request.MultipartForm.RemoveAll() }()
+	}
+	file, header, err := c.Request.FormFile("file")
+	if err != nil {
+		response.BadRequest(c, "missing image file")
+		return
+	}
+	defer func() { _ = file.Close() }()
+	data, err := io.ReadAll(io.LimitReader(file, service.TicketMaxAttachmentBytes+1))
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			_ = response.ErrorFrom(c, service.ErrTicketAttachmentTooLarge)
+			return
+		}
+		response.BadRequest(c, "failed to read image file")
+		return
+	}
+	if len(data) > service.TicketMaxAttachmentBytes {
+		_ = response.ErrorFrom(c, service.ErrTicketAttachmentTooLarge)
+		return
+	}
+	att, err := h.consoleSvc.UploadOwnerTicketAttachment(c.Request.Context(), subsite, service.UploadTicketAttachmentInput{
+		FileName: header.Filename,
+		Data:     data,
+	})
+	if response.ErrorFrom(c, err) {
+		return
+	}
+	response.Success(c, att)
+}
+
+// DeletePendingTicketAttachment DELETE /api/v1/subsite-admin/tickets/attachments/:attachmentId
+func (h *SubsiteAdminHandler) DeletePendingTicketAttachment(c *gin.Context) {
+	subsite, _, ok := h.requireSubsite(c)
+	if !ok {
+		return
+	}
+	attachmentID, valid := parsePositiveInt64Param(c, "attachmentId")
+	if !valid {
+		return
+	}
+	if response.ErrorFrom(c, h.consoleSvc.DeletePendingOwnerTicketAttachment(c.Request.Context(), subsite, attachmentID)) {
+		return
+	}
+	response.Success(c, gin.H{"message": "ok"})
+}
+
+// GetTicketAttachment GET /api/v1/subsite-admin/tickets/:id/attachments/:attachmentId
+func (h *SubsiteAdminHandler) GetTicketAttachment(c *gin.Context) {
+	subsite, _, ok := h.requireSubsite(c)
+	if !ok {
+		return
+	}
+	ticketID, valid := parsePositiveInt64Param(c, "id")
+	if !valid {
+		return
+	}
+	attachmentID, valid := parsePositiveInt64Param(c, "attachmentId")
+	if !valid {
+		return
+	}
+	att, err := h.consoleSvc.GetOwnerTicketAttachment(c.Request.Context(), subsite, ticketID, attachmentID)
+	if response.ErrorFrom(c, err) {
+		return
+	}
+	if !service.IsAllowedTicketImageContentType(att.ContentType) {
+		_ = response.ErrorFrom(c, service.ErrTicketAttachmentNotFound)
+		return
+	}
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Content-Security-Policy", "default-src 'none'; sandbox")
+	c.Header("Cache-Control", "private, no-store")
+	c.Header("Vary", "Authorization, Cookie")
+	c.Header("Content-Disposition", "inline")
+	c.Data(http.StatusOK, att.ContentType, att.Data)
 }
 
 // GetTicket GET /api/v1/subsite-admin/tickets/:id
@@ -1720,25 +1960,30 @@ func (h *SubsiteAdminHandler) ReplyTicket(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Content string `json:"content" binding:"required"`
+		Content       string  `json:"content"`
+		AttachmentIDs []int64 `json:"attachment_ids"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid request parameters", "INVALID_REQUEST", nil)
 		return
 	}
-	msg, err := h.consoleSvc.ReplyOwnerTicket(c.Request.Context(), subsite, ticketID, req.Content)
+	msg, err := h.consoleSvc.ReplyOwnerTicketWithAttachments(c.Request.Context(), subsite, ticketID, req.Content, req.AttachmentIDs)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
-	h.consoleSvc.RecordAuditLog(c.Request.Context(), subsite.ID, actorID, "subsite.ticket.reply", "ticket", strconv.FormatInt(ticketID, 10), nil, ip.GetClientIP(c))
+	h.consoleSvc.RecordAuditLog(c.Request.Context(), subsite.ID, actorID, "subsite.ticket.reply", "ticket", strconv.FormatInt(ticketID, 10), map[string]any{
+		"attachments_count": len(req.AttachmentIDs),
+	}, ip.GetClientIP(c))
 	response.Success(c, subsiteTicketMessageDTO{
-		ID:         msg.ID,
-		SenderID:   msg.SenderID,
-		SenderRole: msg.SenderRole,
-		SenderName: msg.SenderName,
-		Content:    msg.Content,
-		CreatedAt:  msg.CreatedAt,
+		ID:          msg.ID,
+		SenderID:    msg.SenderID,
+		SenderRole:  msg.SenderRole,
+		SenderName:  msg.SenderName,
+		Content:     msg.Content,
+		ImageOnly:   msg.ImageOnly,
+		Attachments: msg.Attachments,
+		CreatedAt:   msg.CreatedAt,
 	})
 }
 
@@ -1774,12 +2019,14 @@ func toSubsiteTicketDetailDTO(d *service.SubsiteTicketDetail) subsiteTicketDetai
 	msgs := make([]subsiteTicketMessageDTO, 0, len(d.Messages))
 	for _, m := range d.Messages {
 		msgs = append(msgs, subsiteTicketMessageDTO{
-			ID:         m.ID,
-			SenderID:   m.SenderID,
-			SenderRole: m.SenderRole,
-			SenderName: m.SenderName,
-			Content:    m.Content,
-			CreatedAt:  m.CreatedAt,
+			ID:          m.ID,
+			SenderID:    m.SenderID,
+			SenderRole:  m.SenderRole,
+			SenderName:  m.SenderName,
+			Content:     m.Content,
+			ImageOnly:   m.ImageOnly,
+			Attachments: m.Attachments,
+			CreatedAt:   m.CreatedAt,
 		})
 	}
 	return subsiteTicketDetailDTO{
@@ -1951,4 +2198,139 @@ func (h *SubsiteAdminHandler) TestSecuritySMTP(c *gin.Context) {
 		return
 	}
 	response.Success(c, gin.H{"ok": true})
+}
+
+// --- R1: Subsite Custom Invite Rebate Config & Per-User Rates ---
+
+type optionalNullableFloat64 struct {
+	Set   bool
+	Value *float64
+}
+
+func (o *optionalNullableFloat64) UnmarshalJSON(data []byte) error {
+	o.Set = true
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		o.Value = nil
+		return nil
+	}
+	var v float64
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	o.Value = &v
+	return nil
+}
+
+// GetAffiliateConfig GET /api/v1/subsite-admin/affiliate-config
+func (h *SubsiteAdminHandler) GetAffiliateConfig(c *gin.Context) {
+	subsite, _, ok := h.requireSubsite(c)
+	if !ok {
+		return
+	}
+	cfg, err := h.consoleSvc.GetOwnerAffiliateConfig(c.Request.Context(), subsite)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, cfg)
+}
+
+// UpdateAffiliateConfig PUT /api/v1/subsite-admin/affiliate-config
+func (h *SubsiteAdminHandler) UpdateAffiliateConfig(c *gin.Context) {
+	subsite, actorID, ok := h.requireSubsite(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		Enabled          *bool                   `json:"enabled"`
+		RatePercent      optionalNullableFloat64 `json:"rate_percent"`
+		ClearRatePercent bool                    `json:"clear_rate_percent"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid request parameters", "INVALID_REQUEST", nil)
+		return
+	}
+	clearRate := req.ClearRatePercent || (req.RatePercent.Set && req.RatePercent.Value == nil)
+	cfg, err := h.consoleSvc.UpdateOwnerAffiliateConfig(c.Request.Context(), subsite, req.Enabled, req.RatePercent.Value, clearRate)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	h.consoleSvc.RecordAuditLog(c.Request.Context(), subsite.ID, actorID, "subsite.affiliate_config.update", "subsite", strconv.FormatInt(subsite.ID, 10), map[string]any{
+		"enabled":            cfg.Enabled,
+		"rate_percent":       cfg.RatePercent,
+		"clear_rate_percent": clearRate,
+	}, ip.GetClientIP(c))
+	response.Success(c, cfg)
+}
+
+// ListAffiliateUserRates GET /api/v1/subsite-admin/affiliate-user-rates
+func (h *SubsiteAdminHandler) ListAffiliateUserRates(c *gin.Context) {
+	subsite, _, ok := h.requireSubsite(c)
+	if !ok {
+		return
+	}
+	page, pageSize := response.ParsePagination(c)
+	configuredOnly := strings.EqualFold(strings.TrimSpace(c.Query("configured_only")), "true") || strings.TrimSpace(c.Query("configured_only")) == "1"
+	items, pageRes, err := h.consoleSvc.ListOwnerAffiliateUserRates(c.Request.Context(), subsite, service.SubsiteUserFilter{
+		Search:           strings.TrimSpace(c.Query("search")),
+		Status:           strings.TrimSpace(c.Query("status")),
+		PaginationParams: pagination.PaginationParams{Page: page, PageSize: pageSize},
+	}, configuredOnly)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	var total int64
+	if pageRes != nil {
+		total = pageRes.Total
+	}
+	response.Paginated(c, items, total, page, pageSize)
+}
+
+// SetUserAffiliateRate PUT /api/v1/subsite-admin/users/:id/affiliate-rate
+func (h *SubsiteAdminHandler) SetUserAffiliateRate(c *gin.Context) {
+	subsite, actorID, ok := h.requireSubsite(c)
+	if !ok {
+		return
+	}
+	userID, valid := parsePositiveInt64Param(c, "id")
+	if !valid {
+		return
+	}
+	var req struct {
+		RatePercent *float64 `json:"rate_percent"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.RatePercent == nil {
+		response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid request parameters", "INVALID_REQUEST", nil)
+		return
+	}
+	saved, err := h.consoleSvc.SetOwnerUserAffiliateRate(c.Request.Context(), subsite, actorID, userID, *req.RatePercent)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	h.consoleSvc.RecordAuditLog(c.Request.Context(), subsite.ID, actorID, "subsite.user.affiliate_rate.set", "user", strconv.FormatInt(userID, 10), map[string]any{
+		"rate_percent": saved.RatePercent,
+	}, ip.GetClientIP(c))
+	response.Success(c, saved)
+}
+
+// DeleteUserAffiliateRate DELETE /api/v1/subsite-admin/users/:id/affiliate-rate
+func (h *SubsiteAdminHandler) DeleteUserAffiliateRate(c *gin.Context) {
+	subsite, actorID, ok := h.requireSubsite(c)
+	if !ok {
+		return
+	}
+	userID, valid := parsePositiveInt64Param(c, "id")
+	if !valid {
+		return
+	}
+	if err := h.consoleSvc.DeleteOwnerUserAffiliateRate(c.Request.Context(), subsite, userID); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	h.consoleSvc.RecordAuditLog(c.Request.Context(), subsite.ID, actorID, "subsite.user.affiliate_rate.delete", "user", strconv.FormatInt(userID, 10), map[string]any{}, ip.GetClientIP(c))
+	response.Success(c, gin.H{"message": "User affiliate rate deleted"})
 }

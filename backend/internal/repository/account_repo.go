@@ -262,6 +262,9 @@ func createAccountRecord(ctx context.Context, client *dbent.Client, account *ser
 	if account.ParentAccountID != nil {
 		builder.SetParentAccountID(*account.ParentAccountID)
 	}
+	if account.SubsiteID != nil {
+		builder.SetSubsiteID(*account.SubsiteID)
+	}
 
 	created, err := builder.Save(ctx)
 	if err != nil {
@@ -304,6 +307,34 @@ func (r *accountRepository) CreateWithAccountGroups(ctx context.Context, account
 	}
 	if err := lockLiveGroups(ctx, txClient, groupIDs); err != nil {
 		return err
+	}
+	if len(groupIDs) > 0 && account != nil {
+		uniqueGroupIDs := make([]int64, 0, len(groupIDs))
+		seenGroupIDs := make(map[int64]struct{}, len(groupIDs))
+		for _, gid := range groupIDs {
+			if gid <= 0 {
+				return service.ErrGroupNotFound
+			}
+			if _, ok := seenGroupIDs[gid]; !ok {
+				seenGroupIDs[gid] = struct{}{}
+				uniqueGroupIDs = append(uniqueGroupIDs, gid)
+			}
+		}
+		grpRows, grpErr := txClient.Group.Query().
+			Where(dbgroup.IDIn(uniqueGroupIDs...)).
+			Select(dbgroup.FieldID, dbgroup.FieldSubsiteID).
+			All(ctx)
+		if grpErr != nil {
+			return grpErr
+		}
+		if len(grpRows) != len(uniqueGroupIDs) {
+			return service.ErrGroupNotFound
+		}
+		for _, g := range grpRows {
+			if !subsiteIDPtrEqual(account.SubsiteID, g.SubsiteID) {
+				return service.ErrSubsiteSelfOperatedIsolation
+			}
+		}
 	}
 
 	if err := createAccountRecord(ctx, txClient, account); err != nil {
@@ -950,6 +981,7 @@ func (r *accountRepository) updateLockedAccount(
 
 	builder.SetQuotaDimension(dbaccount.QuotaDimension(account.QuotaDimensionOrDefault()))
 	builder.SetNillableParentAccountID(account.ParentAccountID)
+	builder.SetNillableSubsiteID(account.SubsiteID)
 
 	return builder.Save(ctx)
 }
@@ -1168,6 +1200,16 @@ func lockAndMergeAccountProbeExtra(
 			extra[service.UpstreamBillingProbeExtraKey] = snapshot
 		}
 	}
+	if !identityUnchanged {
+		// Clearing the probe snapshot on credential/identity changes must also
+		// drop any stale upstream_billing_user_id carried over from the old key
+		// so a re-probed replacement key cannot join the previous user's wallet.
+		if incomingUID, hasIncoming := extra[service.UpstreamBillingUserIDExtraKey]; hasIncoming {
+			if prevUID, hasPrev := currentExtra[service.UpstreamBillingUserIDExtraKey]; hasPrev && sameUpstreamBillingUserID(incomingUID, prevUID) {
+				delete(extra, service.UpstreamBillingUserIDExtraKey)
+			}
+		}
+	}
 
 	if service.IsOllamaCloudUsageAccount(account) && ollamaGroupIdentityUnchanged {
 		for key, raw := range map[string][]byte{
@@ -1200,6 +1242,31 @@ func decodeAccountExtraJSON(raw []byte) (any, bool, error) {
 		return nil, false, err
 	}
 	return value, true, nil
+}
+
+func parseUpstreamBillingUserID(raw any) (int64, bool) {
+	switch v := raw.(type) {
+	case int64:
+		return v, v > 0
+	case int:
+		return int64(v), v > 0
+	case float64:
+		return int64(v), v > 0 && float64(int64(v)) == v
+	case string:
+		parsed, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		return parsed, err == nil && parsed > 0
+	default:
+		return 0, false
+	}
+}
+
+func sameUpstreamBillingUserID(a, b any) bool {
+	if ai, aok := parseUpstreamBillingUserID(a); aok {
+		if bi, bok := parseUpstreamBillingUserID(b); bok {
+			return ai == bi
+		}
+	}
+	return fmt.Sprint(a) == fmt.Sprint(b)
 }
 
 func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, credentials map[string]any) error {
@@ -1257,14 +1324,15 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 					)
 				THEN COALESCE(extra, '{}'::jsonb)
 					- 'upstream_billing_probe'
+					- 'upstream_billing_user_id'
 					- 'ollama_cloud_usage_session'
 					- 'ollama_cloud_usage_auto_refresh'
 					- 'ollama_cloud_usage_snapshot'
 				-- 上游倍率探测已放宽到全部 API-key 平台：凭证变化即视为探测
-				-- 身份变化，丢弃 stale 快照。
+				-- 身份变化，丢弃 stale 快照与旧用户归属 ID。
 				WHEN type = 'apikey'
 					AND credentials IS DISTINCT FROM $1::jsonb
-				THEN COALESCE(extra, '{}'::jsonb) - 'upstream_billing_probe'
+				THEN COALESCE(extra, '{}'::jsonb) - 'upstream_billing_probe' - 'upstream_billing_user_id'
 				ELSE extra
 			END,
 			updated_at = NOW()
@@ -1384,6 +1452,7 @@ func (r *accountRepository) updateCredentialsAtRest(ctx context.Context, id int6
 				extraChanged = true
 				for _, key := range []string{
 					service.UpstreamBillingProbeExtraKey,
+					service.UpstreamBillingUserIDExtraKey,
 					service.OllamaCloudUsageSessionExtraKey,
 					service.OllamaCloudUsageAutoRefreshExtraKey,
 					service.OllamaCloudUsageSnapshotExtraKey,
@@ -1394,6 +1463,7 @@ func (r *accountRepository) updateCredentialsAtRest(ctx context.Context, id int6
 		} else if accountType == service.AccountTypeAPIKey {
 			extraChanged = true
 			delete(extra, service.UpstreamBillingProbeExtraKey)
+			delete(extra, service.UpstreamBillingUserIDExtraKey)
 		}
 	}
 
@@ -1495,6 +1565,11 @@ func (r *accountRepository) List(ctx context.Context, params pagination.Paginati
 }
 
 func (r *accountRepository) accountListFilteredQuery(platform, accountType, status, search string, groupID int64, privacyMode string) *dbent.AccountQuery {
+	return r.accountListFilteredBaseQuery(platform, accountType, status, search, groupID, privacyMode).
+		Where(dbaccount.SubsiteIDIsNil())
+}
+
+func (r *accountRepository) accountListFilteredBaseQuery(platform, accountType, status, search string, groupID int64, privacyMode string) *dbent.AccountQuery {
 	q := r.client.Account.Query()
 
 	if platform != "" {
@@ -2506,6 +2581,41 @@ func (r *accountRepository) BindGroups(ctx context.Context, accountID int64, gro
 	if err := lockLiveGroups(ctx, txClient, groupIDs); err != nil {
 		return err
 	}
+	if len(groupIDs) > 0 {
+		accRow, accErr := txClient.Account.Query().
+			Where(dbaccount.IDEQ(accountID)).
+			Select(dbaccount.FieldID, dbaccount.FieldSubsiteID).
+			Only(ctx)
+		if accErr != nil {
+			return translatePersistenceError(accErr, service.ErrAccountNotFound, nil)
+		}
+		uniqueGroupIDs := make([]int64, 0, len(groupIDs))
+		seenGroupIDs := make(map[int64]struct{}, len(groupIDs))
+		for _, gid := range groupIDs {
+			if gid <= 0 {
+				return service.ErrGroupNotFound
+			}
+			if _, ok := seenGroupIDs[gid]; !ok {
+				seenGroupIDs[gid] = struct{}{}
+				uniqueGroupIDs = append(uniqueGroupIDs, gid)
+			}
+		}
+		grpRows, grpErr := txClient.Group.Query().
+			Where(dbgroup.IDIn(uniqueGroupIDs...)).
+			Select(dbgroup.FieldID, dbgroup.FieldSubsiteID).
+			All(ctx)
+		if grpErr != nil {
+			return grpErr
+		}
+		if len(grpRows) != len(uniqueGroupIDs) {
+			return service.ErrGroupNotFound
+		}
+		for _, g := range grpRows {
+			if !subsiteIDPtrEqual(accRow.SubsiteID, g.SubsiteID) {
+				return service.ErrSubsiteSelfOperatedIsolation
+			}
+		}
+	}
 
 	if _, err := txClient.AccountGroup.Delete().Where(dbaccountgroup.AccountIDEQ(accountID)).Exec(ctx); err != nil {
 		return err
@@ -2693,6 +2803,7 @@ func (r *accountRepository) ListSchedulableByPlatform(ctx context.Context, platf
 			dbaccount.PlatformEQ(platform),
 			dbaccount.StatusEQ(service.StatusActive),
 			dbaccount.SchedulableEQ(true),
+			dbaccount.SubsiteIDIsNil(),
 			tempUnschedulablePredicate(),
 			notExpiredPredicate(now),
 			dbaccount.Or(dbaccount.OverloadUntilIsNil(), dbaccount.OverloadUntilLTE(now)),
@@ -2727,6 +2838,7 @@ func (r *accountRepository) ListSchedulableByPlatforms(ctx context.Context, plat
 			dbaccount.PlatformIn(platforms...),
 			dbaccount.StatusEQ(service.StatusActive),
 			dbaccount.SchedulableEQ(true),
+			dbaccount.SubsiteIDIsNil(),
 			tempUnschedulablePredicate(),
 			notExpiredPredicate(now),
 			dbaccount.Or(dbaccount.OverloadUntilIsNil(), dbaccount.OverloadUntilLTE(now)),
@@ -2747,6 +2859,7 @@ func (r *accountRepository) ListSchedulableUngroupedByPlatform(ctx context.Conte
 			dbaccount.PlatformEQ(platform),
 			dbaccount.StatusEQ(service.StatusActive),
 			dbaccount.SchedulableEQ(true),
+			dbaccount.SubsiteIDIsNil(),
 			dbaccount.Not(dbaccount.HasAccountGroups()),
 			tempUnschedulablePredicate(),
 			notExpiredPredicate(now),
@@ -2771,6 +2884,7 @@ func (r *accountRepository) ListSchedulableUngroupedByPlatforms(ctx context.Cont
 			dbaccount.PlatformIn(platforms...),
 			dbaccount.StatusEQ(service.StatusActive),
 			dbaccount.SchedulableEQ(true),
+			dbaccount.SubsiteIDIsNil(),
 			dbaccount.Not(dbaccount.HasAccountGroups()),
 			tempUnschedulablePredicate(),
 			notExpiredPredicate(now),
@@ -2890,6 +3004,7 @@ func (r *accountRepository) listModelAvailabilityCandidatesEnt(
 	preds := []dbpredicate.Account{
 		dbaccount.StatusEQ(service.StatusActive),
 		dbaccount.SchedulableEQ(true),
+		dbaccount.SubsiteIDIsNil(),
 		dbaccount.PlatformIn(platforms...),
 	}
 	if !includeGrouped {
@@ -3759,6 +3874,7 @@ func (r *accountRepository) bulkMergeCredentialsAtRest(
 					extraChanged = true
 					for _, key := range []string{
 						service.UpstreamBillingProbeExtraKey,
+						service.UpstreamBillingUserIDExtraKey,
 						service.OllamaCloudUsageSessionExtraKey,
 						service.OllamaCloudUsageAutoRefreshExtraKey,
 						service.OllamaCloudUsageSnapshotExtraKey,
@@ -3769,6 +3885,7 @@ func (r *accountRepository) bulkMergeCredentialsAtRest(
 			} else if row.accountType == service.AccountTypeAPIKey {
 				extraChanged = true
 				delete(extra, service.UpstreamBillingProbeExtraKey)
+				delete(extra, service.UpstreamBillingUserIDExtraKey)
 			}
 		}
 		plainJSON, sealedJSON, cipherValue, err := credentialsStorageParams(next)
@@ -3940,16 +4057,21 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 	}
 
 	ollamaGroupIdentityChanges := make([]string, 0, 2)
+	apiKeyCredentialIdentityChanges := make([]string, 0, 2)
 	if _, ok := updates.Credentials["api_key"]; ok {
-		ollamaGroupIdentityChanges = append(ollamaGroupIdentityChanges, "credentials -> 'api_key' IS DISTINCT FROM "+credentialPlaceholder+"::jsonb -> 'api_key'")
+		clause := "credentials -> 'api_key' IS DISTINCT FROM " + credentialPlaceholder + "::jsonb -> 'api_key'"
+		ollamaGroupIdentityChanges = append(ollamaGroupIdentityChanges, clause)
+		apiKeyCredentialIdentityChanges = append(apiKeyCredentialIdentityChanges, clause)
 	}
 	if _, ok := updates.Credentials["base_url"]; ok {
 		ollamaGroupIdentityChanges = append(ollamaGroupIdentityChanges,
 			"NOT ("+ollamaCloudBaseURLMatchesSQL("credentials ->> 'base_url'")+
 				" AND "+ollamaCloudBaseURLMatchesSQL(credentialPlaceholder+"::jsonb ->> 'base_url'")+")")
+		apiKeyCredentialIdentityChanges = append(apiKeyCredentialIdentityChanges,
+			"credentials -> 'base_url' IS DISTINCT FROM "+credentialPlaceholder+"::jsonb -> 'base_url'")
 	}
 
-	if len(updates.Extra) > 0 || len(ollamaGroupIdentityChanges) > 0 || ollamaProxyIdentityChanged != "" || updates.EnsureCodexFingerprintSeed || manualSchedulingOverride {
+	if len(updates.Extra) > 0 || len(ollamaGroupIdentityChanges) > 0 || len(apiKeyCredentialIdentityChanges) > 0 || ollamaProxyIdentityChanged != "" || updates.EnsureCodexFingerprintSeed || manualSchedulingOverride {
 		extraExpression := "COALESCE(extra, '{}'::jsonb)"
 		if len(updates.Extra) > 0 {
 			patchExtra := copyJSONMap(updates.Extra)
@@ -3969,6 +4091,10 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 			if ollamaCloudUsageSnapshotClearRequested(updates.Extra) {
 				extraExpression = "(" + extraExpression + ") - 'ollama_cloud_usage_snapshot'"
 			}
+		}
+		if len(apiKeyCredentialIdentityChanges) > 0 {
+			cond := "(type = 'apikey' AND (" + joinClauses(apiKeyCredentialIdentityChanges, " OR ") + "))"
+			extraExpression = "CASE WHEN " + cond + " THEN (" + extraExpression + ") - 'upstream_billing_probe' - 'upstream_billing_user_id' ELSE " + extraExpression + " END"
 		}
 		eligibleAccount := "platform IN (" + ollamaCloudUsagePlatformsSQL + ") AND type = 'apikey'"
 		groupIdentityChanged := ""
@@ -4156,8 +4282,8 @@ func (r *accountRepository) queryAccountsByGroup(ctx context.Context, groupID in
 		Where(dbaccountgroup.GroupIDEQ(groupID))
 
 	// 通过 account_groups 中间表查询账号，并按需叠加状态/平台/调度能力过滤。
-	preds := make([]dbpredicate.Account, 0, 6)
-	preds = append(preds, dbaccount.DeletedAtIsNil())
+	preds := make([]dbpredicate.Account, 0, 7)
+	preds = append(preds, dbaccount.DeletedAtIsNil(), sameGroupSubsitePredicate(groupID))
 	if opts.status != "" {
 		preds = append(preds, dbaccount.StatusEQ(opts.status))
 	}
@@ -4521,6 +4647,7 @@ func accountEntityToService(m *dbent.Account) (*service.Account, error) {
 		SessionWindowStatus:     derefString(m.SessionWindowStatus),
 		ParentAccountID:         m.ParentAccountID,
 		QuotaDimension:          string(m.QuotaDimension),
+		SubsiteID:               m.SubsiteID,
 	}
 	return out, nil
 }
@@ -4680,7 +4807,7 @@ func (r *accountRepository) ListDueUpstreamBillingProbeAccounts(ctx context.Cont
 			OR probe_status IS NULL
 			OR next_probe_at IS NULL
 			OR NOT valid_next_probe_at
-			OR CASE WHEN valid_next_probe_at THEN parsed_next_probe_at::timestamptz <= $1 ELSE FALSE END
+			OR CASE WHEN valid_next_probe_at THEN parsed_next_probe_at::timestamptz <= $1 OR parsed_next_probe_at::timestamptz >= '9999-01-01T00:00:00Z'::timestamptz ELSE FALSE END
 		ORDER BY
 			CASE
 				WHEN probe_status NOT IN ('ok', 'unsupported', 'failed')
@@ -4962,4 +5089,74 @@ func (r *accountRepository) ListShadowsByParent(ctx context.Context, parentID in
 		out = append(out, account)
 	}
 	return out, nil
+}
+
+func sameGroupSubsitePredicate(groupID int64) dbpredicate.Account {
+	return func(s *entsql.Selector) {
+		s.Where(entsql.P(func(b *entsql.Builder) {
+			col := s.C(dbaccount.FieldSubsiteID)
+			b.WriteString("((")
+			b.WriteString(col)
+			b.WriteString(" IS NULL AND (SELECT g.subsite_id FROM groups g WHERE g.id = ")
+			b.Arg(groupID)
+			b.WriteString(" AND g.deleted_at IS NULL) IS NULL) OR (")
+			b.WriteString(col)
+			b.WriteString(" = (SELECT g.subsite_id FROM groups g WHERE g.id = ")
+			b.Arg(groupID)
+			b.WriteString(" AND g.deleted_at IS NULL)))")
+		}))
+	}
+}
+
+func (r *accountRepository) listSubsiteScopedAccounts(ctx context.Context, q *dbent.AccountQuery, params pagination.PaginationParams) ([]service.Account, *pagination.PaginationResult, error) {
+	total, err := q.Clone().Count(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	accountsQuery := q.Offset(params.Offset()).Limit(params.Limit())
+	for _, order := range accountListOrder(params) {
+		accountsQuery = accountsQuery.Order(order)
+	}
+	accounts, err := accountsQuery.All(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	outAccounts, err := r.accountsToService(ctx, accounts)
+	if err != nil {
+		return nil, nil, err
+	}
+	return outAccounts, paginationResultFromTotal(int64(total), params), nil
+}
+
+func (r *accountRepository) ListBySubsiteID(ctx context.Context, subsiteID int64, params pagination.PaginationParams, platform, accountType, status, search string) ([]service.Account, *pagination.PaginationResult, error) {
+	if subsiteID <= 0 {
+		return []service.Account{}, paginationResultFromTotal(0, params), nil
+	}
+	q := r.accountListFilteredBaseQuery(platform, accountType, status, search, 0, "").
+		Where(dbaccount.SubsiteIDEQ(subsiteID))
+	return r.listSubsiteScopedAccounts(ctx, q, params)
+}
+
+func (r *accountRepository) ListAllSelfOperated(ctx context.Context, subsiteID *int64, params pagination.PaginationParams, platform, accountType, status, search string) ([]service.Account, *pagination.PaginationResult, error) {
+	q := r.accountListFilteredBaseQuery(platform, accountType, status, search, 0, "")
+	if subsiteID != nil && *subsiteID > 0 {
+		q = q.Where(dbaccount.SubsiteIDEQ(*subsiteID))
+	} else {
+		q = q.Where(dbaccount.SubsiteIDNotNil())
+	}
+	return r.listSubsiteScopedAccounts(ctx, q, params)
+}
+
+func (r *accountRepository) GetByIDForSubsite(ctx context.Context, id, subsiteID int64) (*service.Account, error) {
+	if id <= 0 || subsiteID <= 0 {
+		return nil, service.ErrAccountNotFound
+	}
+	m, err := r.client.Account.Query().
+		Where(dbaccount.IDEQ(id), dbaccount.SubsiteIDEQ(subsiteID)).
+		WithProxy().
+		Only(ctx)
+	if err != nil {
+		return nil, translatePersistenceError(err, service.ErrAccountNotFound, nil)
+	}
+	return accountEntityToService(m)
 }

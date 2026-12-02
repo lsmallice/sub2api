@@ -5,6 +5,24 @@ import type { SignerShardStatus } from '@/api/admin/cryptoSigner'
 // Crypto deposit channel admin API. The channel is additive and gated by
 // the server-side config; the UI simply reflects what the API returns.
 
+export type CreditRateMode = 'custom' | 'okx_c2c'
+
+export interface CryptoCreditRatePreview {
+  mode: CreditRateMode
+  configured_mode: CreditRateMode
+  custom_rate: number
+  effective_rate?: number | null
+  source?: string
+  cached: boolean
+  cache_ttl_seconds: number
+  observed_at?: string
+  expires_at?: string
+  sample_count?: number
+  total_orders?: number
+  sample_prices?: string[]
+  error?: string
+}
+
 export interface CryptoConfig {
   enabled: boolean
   chains: string[]
@@ -22,9 +40,28 @@ export interface CryptoConfig {
   confirmations: Record<string, number>
   scan_range: Record<string, number>
   scan_concurrency: Record<string, number>
+  scan_interval_seconds?: number
+  scan_interval_by_chain?: Record<string, number>
+  observe_head_enabled?: boolean
+  observe_head_interval_seconds?: number
+  recent_replay_interval_seconds?: number
+  recent_replay_window?: number
+  recent_replay_batch_blocks?: number
+  get_logs_address_batch_size?: number
+  credited_recheck_interval_seconds?: number
+  provisional_recheck_interval_seconds?: number
+  credited_recheck_window_minutes?: number
+  idle_guard_interval_seconds?: number
+  chain_proof_ttl_seconds?: number
+  node_status_tick_seconds?: number
+  node_status_cache_ttl_seconds?: number
   credit_min_amount: number
   credit_max_amount: number
   credit_multiplier: number
+  // USDT-to-balance conversion mode: fixed custom multiplier or OKX C2C lowest-10 average (10m cache).
+  credit_rate_mode?: CreditRateMode
+  // Optional override for OKX's public C2C order-book URL; blank keeps the stored URL.
+  okx_c2c_price_url?: string
   // Ticker endpoint that settles native-coin (ETH/BNB) credits. Empty uses the
   // server's public default.
   native_price_url: string
@@ -130,6 +167,20 @@ export async function getCryptoConfig(): Promise<CryptoConfig> {
 // Private RPC settings require a current server-verified payment credential.
 export async function getCryptoConfigPrivate(verification: CryptoVerification): Promise<CryptoConfig> {
   const { data } = await apiClient.get('/admin/crypto/config/private', cryptoRequestOptions(verification))
+  return data.data
+}
+
+export async function getCryptoCreditRate(options?: {
+  mode?: CreditRateMode
+  refresh?: boolean
+}): Promise<CryptoCreditRatePreview> {
+  const params: Record<string, string> = {}
+  if (options?.mode) params.mode = options.mode
+  if (options?.refresh) params.refresh = '1'
+  const { data } = await apiClient.get('/admin/crypto/rate', {
+    ...cryptoRequestOptions(),
+    params
+  })
   return data.data
 }
 

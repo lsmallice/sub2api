@@ -872,6 +872,11 @@ import {
 import type { ApiKey } from '@/types'
 import type { Column } from '@/components/common/types'
 import { confirm } from '@/composables/useConfirmation'
+import {
+  resolveEffectiveApiBaseUrl,
+  resolveSiteDisplayName,
+  resolveSiteProviderSlug,
+} from '@/utils/siteBrand'
 
 type BatchImageJobRow = Pick<BatchImageJob, 'id' | 'task_name' | 'parent_batch_id' | 'status' | 'model' | 'provider' | 'item_count' | 'success_count' | 'fail_count' | 'estimated_cost' | 'hold_amount' | 'actual_cost' | 'created_at' | 'downloaded_at'> & {
   api_key_id: number
@@ -959,21 +964,21 @@ const columns = computed<Column[]>(() => [
 ])
 
 const statusFilterOptions = computed<SelectOption[]>(() => [
-  { value: '', label: t('batchImage.filters.allStatuses') },
-  { value: 'queued', label: t('batchImage.status.queued') },
-  { value: 'running', label: t('batchImage.status.running') },
-  { value: 'processing_results', label: t('batchImage.status.processingResults') },
-  { value: 'settling', label: t('batchImage.status.settling') },
-  { value: 'completed', label: t('batchImage.status.completed') },
-  { value: 'failed', label: t('batchImage.status.failed') },
-  { value: 'cancelled', label: t('batchImage.status.cancelled') },
-  { value: 'output_deleted', label: t('batchImage.status.outputDeleted') },
+  { value: '', label: t('batchImage.filters.allStatuses'), icon: 'i-lucide-layers' },
+  { value: 'queued', label: t('batchImage.status.queued'), icon: 'i-lucide-clock', iconClass: 'text-amber-500' },
+  { value: 'running', label: t('batchImage.status.running'), icon: 'i-lucide-loader-circle', iconClass: 'text-sky-500' },
+  { value: 'processing_results', label: t('batchImage.status.processingResults'), icon: 'i-lucide-cog', iconClass: 'text-sky-500' },
+  { value: 'settling', label: t('batchImage.status.settling'), icon: 'i-lucide-calculator', iconClass: 'text-primary' },
+  { value: 'completed', label: t('batchImage.status.completed'), icon: 'i-lucide-circle-check', iconClass: 'text-emerald-500' },
+  { value: 'failed', label: t('batchImage.status.failed'), icon: 'i-lucide-circle-x', iconClass: 'text-error' },
+  { value: 'cancelled', label: t('batchImage.status.cancelled'), icon: 'i-lucide-circle-slash' },
+  { value: 'output_deleted', label: t('batchImage.status.outputDeleted'), icon: 'i-lucide-trash-2' },
 ])
 
 const downloadFilterOptions = computed<SelectOption[]>(() => [
-  { value: '', label: t('batchImage.filters.allDownloadStates') },
-  { value: 'true', label: t('batchImage.filters.downloaded') },
-  { value: 'false', label: t('batchImage.filters.notDownloaded') },
+  { value: '', label: t('batchImage.filters.allDownloadStates'), icon: 'i-lucide-layers' },
+  { value: 'true', label: t('batchImage.filters.downloaded'), icon: 'i-lucide-download', iconClass: 'text-emerald-500' },
+  { value: 'false', label: t('batchImage.filters.notDownloaded'), icon: 'i-lucide-cloud-download' },
 ])
 
 const form = reactive({
@@ -1141,11 +1146,32 @@ const currentDisplayJob = computed(() => {
   return displayJob(currentJob.value)
 })
 
+const isSubsite = computed(() => (appStore.subsiteId ?? 0) > 0)
+
 const endpointBase = computed(() => {
-  const configured = appStore.apiBaseUrl?.trim()
+  const configured = resolveEffectiveApiBaseUrl(appStore.apiBaseUrl, {
+    isSubsite: isSubsite.value,
+    subsiteDomain: appStore.subsiteDomain,
+  })
   if (configured) return configured.replace(/\/+$/, '')
   if (typeof window !== 'undefined') return window.location.origin.replace(/\/+$/, '')
-  return '<你的 Sub2API API 端点>'
+  return '<你的 API 端点>'
+})
+
+const batchImageSkillName = computed(() => {
+  const siteDisplayName = resolveSiteDisplayName(
+    appStore.cachedPublicSettings?.site_name || appStore.siteName,
+    {
+      isSubsite: isSubsite.value,
+      subsiteDomain: appStore.subsiteDomain,
+      fallbackOrigin: endpointBase.value,
+    },
+  )
+  const slug = resolveSiteProviderSlug(siteDisplayName, {
+    isSubsite: isSubsite.value,
+    fallbackOrigin: endpointBase.value,
+  })
+  return `${slug}-batch-image`
 })
 
 const selectedModelReferenceLimit = computed(() => referenceImageLimitForModel(form.model))
@@ -1180,7 +1206,7 @@ function referenceImageLimitForModel(model: string) {
 }
 
 const agentInstruction = computed(() => `---
-name: sub2api-batch-image
+name: ${batchImageSkillName.value}
 description: 当用户希望用 Gemini/Vertex 批量生成图片、批量跑提示词、下载批量生图结果、重试失败图片时使用。
 ---
 

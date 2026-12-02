@@ -186,7 +186,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 				return
 			}
 			if !teamInt64PtrEqual(apiKey.Team.SubsiteID, apiKey.User.SubsiteID) {
-				AbortWithError(c, http.StatusForbidden, "TEAM_SUBSITE_MISMATCH", "User subsite does not match team subsite")
+				AbortWithError(c, http.StatusForbidden, "TEAM_SUBSITE_MISMATCH", "User does not belong to the same site as this team")
 				return
 			}
 			if apiKey.Group != nil && apiKey.Group.IsSubscriptionType() {
@@ -200,7 +200,20 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		if abortIfAPIKeyGroupNotAllowed(c, apiKeyService, apiKey) {
 			return
 		}
+		var selfOperatedSnap *service.SubsiteSelfOperatedSnapshot
+		if apiKey.Group != nil && apiKey.Group.IsSelfOperated() {
+			if apiKey.TeamID != nil && *apiKey.TeamID > 0 {
+				AbortWithError(c, http.StatusForbidden, "TEAM_SELF_OPERATED_NOT_SUPPORTED", "Team API keys are not supported on this group")
+				return
+			}
+			selfOperatedSnap = service.ResolveSubsiteSelfOperatedSnapshot(apiKey.Group, nil)
+		}
 		ctx := context.WithValue(c.Request.Context(), ctxkey.UserID, apiKey.User.ID)
+		// 请求头覆写变量（{{user_id}} 等）的取值来源：只在此处由已认证的 Key 建立。
+		ctx = service.WithHeaderOverrideRequestScope(ctx, apiKey.User.ID, apiKey.ID, apiKey.GroupID)
+		if selfOperatedSnap != nil {
+			ctx = service.WithSubsiteSelfOperatedSnapshot(ctx, selfOperatedSnap)
+		}
 		if apiKey.TeamID != nil && *apiKey.TeamID > 0 {
 			ctx = context.WithValue(ctx, ctxkey.TeamID, *apiKey.TeamID)
 			if apiKey.Team != nil && apiKey.Team.SubsiteID != nil && *apiKey.Team.SubsiteID > 0 {
@@ -316,6 +329,23 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 					AbortWithError(c, status, code, validateErr.Error())
 					return
 				}
+			} else if service.IsSelfOperatedBonusOnly(selfOperatedSnap) {
+				// 自营 bonus_only 仅校验子站点赠送余额，忽略 users.balance。
+				var bonusBalance float64
+				if subSvc := apiKeyService.SubsiteService(); subSvc != nil {
+					if bonusRepo := subSvc.BonusRepository(); bonusRepo != nil {
+						balDec, balErr := bonusRepo.GetBalance(c.Request.Context(), selfOperatedSnap.SubsiteID, apiKey.User.ID)
+						if balErr != nil {
+							AbortWithError(c, http.StatusServiceUnavailable, "BILLING_SERVICE_ERROR", "Billing service temporarily unavailable. Please retry later.")
+							return
+						}
+						bonusBalance, _ = balDec.Float64()
+					}
+				}
+				if bonusBalance <= 0 {
+					abortWithInsufficientSubsiteBonus(c)
+					return
+				}
 			} else {
 				// 非订阅模式 或 订阅模式但 subscriptionService 未注入：回退到余额检查
 				if apiKeyBalanceBelowAuthThreshold(apiKey.User.Balance, cfg) {
@@ -394,6 +424,15 @@ func abortWithInsufficientBalance(c *gin.Context) {
 		return
 	}
 	AbortWithError(c, http.StatusTooManyRequests, "INSUFFICIENT_BALANCE", message)
+}
+
+func abortWithInsufficientSubsiteBonus(c *gin.Context) {
+	const message = "Insufficient bonus balance"
+	if isOpenAICompatibleAPIKeyRequest(c) || isOpenAIV1APIKeyRequest(c) {
+		abortWithOpenAIQuotaError(c, http.StatusTooManyRequests, message)
+		return
+	}
+	AbortWithError(c, http.StatusTooManyRequests, "INSUFFICIENT_BONUS_BALANCE", message)
 }
 
 func abortWithAPIKeyAuthError(c *gin.Context, statusCode int, code, message string) {

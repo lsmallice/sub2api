@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -45,11 +46,42 @@ const (
 	// 1-in-flight ack backpressure, as does the pre-output firstOutputScanGuard).
 	openAIStreamEventQueueSize    = 16
 	openAIStreamAsyncAckLineBytes = 4 * 1024
-	openAISSELineSlabSize         = 4 * 1024
-	openAISSELineSlabMaxItem      = 1024
+	openAISSELineRingSize         = 32 * 1024
+	openAISSELargeLinePoolCap     = 64 * 1024
 
 	streamOutcomeReporterContextKey = "sub2api.stream_outcome_reporter"
 )
+
+type openAISSELineRing struct {
+	ring     [openAISSELineRingSize]byte
+	largeBuf []byte
+}
+
+// bodytop-ok: pooled upstream SSE response line ring for OpenAI streaming scanner; never holds or returns request body byte slices.
+var openAISSELineRingPool = sync.Pool{
+	New: func() any {
+		return &openAISSELineRing{}
+	},
+}
+
+func getOpenAISSELineRing() *openAISSELineRing {
+	if r, ok := openAISSELineRingPool.Get().(*openAISSELineRing); ok && r != nil {
+		return r
+	}
+	return &openAISSELineRing{}
+}
+
+func putOpenAISSELineRing(r *openAISSELineRing) {
+	if r == nil {
+		return
+	}
+	if cap(r.largeBuf) > openAISSELargeLinePoolCap {
+		r.largeBuf = nil
+	} else {
+		r.largeBuf = r.largeBuf[:0]
+	}
+	openAISSELineRingPool.Put(r)
+}
 
 var (
 	sseNewlineBytes = []byte("\n")
@@ -276,6 +308,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		watchCtx = context.Background()
 	}
 	var scannerDone <-chan struct{}
+	var lineRing *openAISSELineRing
 	var drainTimer *time.Timer
 	var drainCh <-chan time.Time
 	clientDisconnected := false
@@ -311,9 +344,12 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		if scannerDone != nil {
 			select {
 			case <-scannerDone:
+				putOpenAISSELineRing(lineRing)
 			case <-time.After(openAIStreamScannerShutdownTimeout):
 				logger.LegacyPrintf("service.openai_gateway", "OpenAI stream scanner did not exit after upstream body close: account=%d model=%s", streamAccountID, originalModel)
 			}
+		} else {
+			putOpenAISSELineRing(lineRing)
 		}
 	}()
 
@@ -1054,6 +1090,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			if responseID == "" {
 				responseID = strings.Clone(extractOpenAIResponseIDFromSSEFrame(frame))
 			}
+			if eventType == "response.failed" || eventType == "error" {
+				// Detach rare terminal error payloads from the pooled scanner ring once so
+				// failover errors, ops context marks, and account side-effects never alias it.
+				dataBytes = append([]byte(nil), dataBytes...)
+			}
 			if refusalErr := grokModerationRefusalProtocolError(account, dataBytes); refusalErr != nil &&
 				(eventType == "response.failed" || eventType == "error") {
 				// An HTTP 200 stream can carry an authoritative 403. Preserve its
@@ -1559,9 +1600,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	}
 
 	type scanEvent struct {
-		line    []byte
-		err     error
-		needAck bool
+		line       []byte
+		err        error
+		needAck    bool
+		ringEndPos uint64
 	}
 	// 独立 goroutine 读上游，好发 keepalive / 做超时。
 	// 有界通道（cap=16）让多帧同批到达时 len(events) > 0 真正生效，恢复批量 flush；
@@ -1593,42 +1635,58 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	}
 	var lastReadAt int64
 	atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
+	var ringConsumed atomic.Uint64
+	lineRing = getOpenAISSELineRing()
 	scanDone := make(chan struct{})
 	scannerDone = scanDone
-	go func(scanBuf *sseScannerBuf64K) {
+	go func(scanBuf *sseScannerBuf64K, ring *openAISSELineRing) {
 		defer close(scanDone)
 		defer putSSEScannerBuf64K(scanBuf)
 		defer close(events)
-		var lineSlab []byte
-		copyLine := func(raw []byte) []byte {
+		var ringWrite uint64
+		copyLine := func(raw []byte, needAck bool) ([]byte, uint64) {
 			if len(raw) == 0 {
-				return nil
+				return nil, 0
 			}
 			if staticLine := canonicalOpenAISSEEventLineBytes(raw); staticLine != nil {
-				return staticLine
+				return staticLine, 0
 			}
-			if len(raw) > openAISSELineSlabMaxItem {
-				return append([]byte(nil), raw...)
+			if needAck {
+				// Single-in-flight ack guarantees the consumer finishes reading
+				// largeBuf before this goroutine scans the next line.
+				ring.largeBuf = append(ring.largeBuf[:0], raw...)
+				return ring.largeBuf[:len(raw):len(raw)], 0
 			}
-			if len(raw) > cap(lineSlab)-len(lineSlab) {
-				lineSlab = make([]byte, 0, openAISSELineSlabSize)
+			n := uint64(len(raw))
+			if n <= openAISSELineRingSize {
+				offset := ringWrite % openAISSELineRingSize
+				candidateStart := ringWrite
+				if n > openAISSELineRingSize-offset {
+					candidateStart = ringWrite + (openAISSELineRingSize - offset)
+				}
+				candidateEnd := candidateStart + n
+				if candidateEnd-ringConsumed.Load() <= openAISSELineRingSize {
+					physStart := int(candidateStart % openAISSELineRingSize)
+					copy(ring.ring[physStart:], raw)
+					ringWrite = candidateEnd
+					return ring.ring[physStart : physStart+len(raw) : physStart+len(raw)], candidateEnd
+				}
 			}
-			start := len(lineSlab)
-			lineSlab = append(lineSlab, raw...)
-			return lineSlab[start:len(lineSlab):len(lineSlab)]
+			return append([]byte(nil), raw...), 0
 		}
 		for documentScanner.Scan() {
 			atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
 			raw := documentScanner.Bytes()
 			needAck := firstOutputScanGuard.Load() || len(raw) > openAIStreamAsyncAckLineBytes
-			if !sendEvent(scanEvent{line: copyLine(raw), needAck: needAck}) {
+			line, endPos := copyLine(raw, needAck)
+			if !sendEvent(scanEvent{line: line, needAck: needAck, ringEndPos: endPos}) {
 				return
 			}
 		}
 		if err := documentScanner.Err(); err != nil {
 			_ = sendEvent(scanEvent{err: err, needAck: true})
 		}
-	}(scanBuf)
+	}(scanBuf, lineRing)
 	defer close(done)
 
 	for {
@@ -1655,6 +1713,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				return result, err
 			}
 			processSSELine(ev.line, len(events) == 0)
+			if ev.ringEndPos != 0 {
+				ringConsumed.Store(ev.ringEndPos)
+			}
 			if streamEarlyErr != nil {
 				return resultWithUsage(), streamEarlyErr
 			}
@@ -2353,6 +2414,77 @@ func (s *OpenAIGatewayService) BindOpenAIHTTPResponseOwner(
 	)
 }
 
+const openAIResponseBindAsyncLimit = 512
+
+// EnableAsyncResponseBinding enables bounded non-blocking Redis persistence for
+// post-stream HTTP response-id affinity writes after the local in-process maps
+// have been updated synchronously. Intended for production Wire bootstrap so
+// cross-region Redis RTTs do not delay HTTP/2 END_STREAM after response.completed.
+func (s *OpenAIGatewayService) EnableAsyncResponseBinding() {
+	if s == nil {
+		return
+	}
+	s.responseBindMu.Lock()
+	defer s.responseBindMu.Unlock()
+	if s.responseBindStopped {
+		return
+	}
+	if s.responseBindAsyncSem == nil {
+		s.responseBindAsyncSem = make(chan struct{}, openAIResponseBindAsyncLimit)
+	}
+}
+
+func (s *OpenAIGatewayService) dispatchAsyncResponseBind(fn func()) bool {
+	if s == nil || fn == nil {
+		return false
+	}
+	s.responseBindMu.RLock()
+	sem := s.responseBindAsyncSem
+	stopped := s.responseBindStopped
+	if sem != nil && !stopped {
+		select {
+		case sem <- struct{}{}:
+			s.responseBindWG.Add(1)
+			s.responseBindMu.RUnlock()
+			go func() {
+				defer s.responseBindWG.Done()
+				defer func() { <-sem }()
+				fn()
+			}()
+			return true
+		default:
+		}
+	}
+	s.responseBindMu.RUnlock()
+	return false
+}
+
+// DrainAsyncResponseBindings stops admitting new asynchronous response-binding
+// goroutines and waits for already-admitted Redis writes to complete, bounded
+// by ctx so graceful shutdown flushes affinity writes before Redis closes.
+func (s *OpenAIGatewayService) DrainAsyncResponseBindings(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	s.responseBindMu.Lock()
+	s.responseBindStopped = true
+	s.responseBindMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		s.responseBindWG.Wait()
+		close(done)
+	}()
+	if ctx == nil {
+		<-done
+		return
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
 func (s *OpenAIGatewayService) bindHTTPResponseAccount(ctx context.Context, c *gin.Context, account *Account, responseID string) {
 	if s == nil || account == nil || account.ID <= 0 {
 		return
@@ -2373,25 +2505,51 @@ func (s *OpenAIGatewayService) bindHTTPResponseAccount(ctx context.Context, c *g
 	if ctx != nil {
 		bindBaseCtx = context.WithoutCancel(ctx)
 	}
-	bindCtx, cancel := context.WithTimeout(bindBaseCtx, openAIWSStateStoreRedisTimeout)
-	defer cancel()
 
 	groupID := getOpenAIGroupIDFromContext(c)
 	ttl := s.openAIWSResponseStickyTTL()
-	logOpenAIWSBindResponseAccountWarn(groupID, account.ID, responseID, store.BindResponseAccount(bindCtx, groupID, responseID, account.ID, ttl))
-	if rawOwner, ok := c.Get(openAIHTTPResponseOwnerContextKey); ok {
-		if owner, ok := rawOwner.(openAIHTTPResponseOwner); ok && owner.userID > 0 && owner.apiKeyID > 0 {
-			if err := s.BindOpenAIHTTPResponseOwner(bindCtx, groupID, responseID, owner.userID, owner.apiKeyID); err != nil {
-				logger.L().Warn(
-					"openai.http_bind_response_owner_failed",
-					zap.Int64("group_id", groupID),
-					zap.Int64("account_id", account.ID),
-					zap.Int64("user_id", owner.userID),
-					zap.Int64("api_key_id", owner.apiKeyID),
-					zap.String("response_id", truncateOpenAIWSLogValue(responseID, openAIWSIDValueMaxLen)),
-					zap.Error(err),
-				)
+	var ownerUserID, ownerAPIKeyID int64
+	if c != nil {
+		if rawOwner, ok := c.Get(openAIHTTPResponseOwnerContextKey); ok {
+			if owner, ok := rawOwner.(openAIHTTPResponseOwner); ok && owner.userID > 0 && owner.apiKeyID > 0 {
+				ownerUserID = owner.userID
+				ownerAPIKeyID = owner.apiKeyID
 			}
+		}
+	}
+
+	if batchBinder, ok := store.(openAIHTTPResponseLocalBatchBinder); ok {
+		persist := batchBinder.BindHTTPResponseAccountAndOwnerLocal(groupID, responseID, account.ID, ownerUserID, ownerAPIKeyID, ttl)
+		if persist == nil {
+			return
+		}
+		accountID := account.ID
+		runPersist := func() {
+			bindCtx, cancel := context.WithTimeout(bindBaseCtx, openAIWSStateStoreRedisTimeout)
+			defer cancel()
+			logOpenAIWSBindResponseAccountWarn(groupID, accountID, responseID, persist(bindCtx))
+		}
+		if s.dispatchAsyncResponseBind(runPersist) {
+			return
+		}
+		runPersist()
+		return
+	}
+
+	bindCtx, cancel := context.WithTimeout(bindBaseCtx, openAIWSStateStoreRedisTimeout)
+	defer cancel()
+	logOpenAIWSBindResponseAccountWarn(groupID, account.ID, responseID, store.BindResponseAccount(bindCtx, groupID, responseID, account.ID, ttl))
+	if ownerUserID > 0 && ownerAPIKeyID > 0 {
+		if err := s.BindOpenAIHTTPResponseOwner(bindCtx, groupID, responseID, ownerUserID, ownerAPIKeyID); err != nil {
+			logger.L().Warn(
+				"openai.http_bind_response_owner_failed",
+				zap.Int64("group_id", groupID),
+				zap.Int64("account_id", account.ID),
+				zap.Int64("user_id", ownerUserID),
+				zap.Int64("api_key_id", ownerAPIKeyID),
+				zap.String("response_id", truncateOpenAIWSLogValue(responseID, openAIWSIDValueMaxLen)),
+				zap.Error(err),
+			)
 		}
 	}
 }
@@ -2975,6 +3133,33 @@ func buildOpenAIResponseFailedSSEWithRedaction(responseID, model string, source 
 	return "event: response.failed\ndata: " + string(payload) + "\n\n"
 }
 
+// stripOpenAISafetyReviewMisalignmentDetails removes cross-tenant safety-review
+// details from OpenAI OAuth response.failed / error payloads while preserving
+// stable status, code, and message. This runs unconditionally regardless of
+// groups.redact_upstream_errors.
+func stripOpenAISafetyReviewMisalignmentDetails(payload []byte) ([]byte, bool) {
+	if len(payload) == 0 || (!bytes.Contains(payload, []byte("misalignment")) && !bytes.Contains(payload, []byte(`\u`))) {
+		return payload, false
+	}
+	if !gjson.ValidBytes(payload) {
+		return payload, false
+	}
+	updated := payload
+	changed := false
+	for _, path := range []string{"response.error.misalignment", "error.misalignment"} {
+		if !gjson.GetBytes(updated, path).Exists() {
+			continue
+		}
+		next, err := sjson.DeleteBytes(updated, path)
+		if err != nil {
+			return updated, changed
+		}
+		updated = next
+		changed = true
+	}
+	return updated, changed
+}
+
 func sanitizeOpenAIResponseFailedEventForClient(payload []byte, eventType string, clientOutputStarted bool) ([]byte, bool) {
 	return sanitizeOpenAIResponseFailedEventForClientWithRedaction(payload, eventType, clientOutputStarted, true)
 }
@@ -3030,6 +3215,13 @@ func sanitizeOpenAIResponseFailedEventForClientWithRedaction(payload []byte, eve
 	// 总是先推 error 帧再收 failed，两帧携带同一个错误。
 	if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(updated); changed {
 		updated = rewritten
+	}
+	// A shared OAuth account can return a safety-review explanation that
+	// belongs to another downstream user's session. Keep the stable status,
+	// code and message, but never forward the review body regardless of
+	// groups.redact_upstream_errors.
+	if stripped, changed := stripOpenAISafetyReviewMisalignmentDetails(updated); changed {
+		updated = stripped
 	}
 	if !isFailedEvent {
 		return updated, !bytes.Equal(updated, payload)

@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -56,6 +57,7 @@ type UsageHandler struct {
 	opsService     *service.OpsService
 	settingService *service.SettingService
 	teamService    *service.TeamService
+	channelService *service.ChannelService
 }
 
 // NewUsageHandler creates a new UsageHandler
@@ -79,6 +81,47 @@ func (h *UsageHandler) SetTeamService(teamService *service.TeamService) {
 		return
 	}
 	h.teamService = teamService
+}
+
+// SetChannelService attaches ChannelService for channel-level response_model exposure on /api/v1/usage.
+func (h *UsageHandler) SetChannelService(channelService *service.ChannelService) {
+	if h == nil {
+		return
+	}
+	h.channelService = channelService
+}
+
+// userUsageLogs 将使用记录转换为普通用户 DTO。对于所属渠道开启了
+// "向用户显示实际响应模型"的记录，额外填充 response_model。
+// 渠道开关一次性从渠道内存缓存中批量读取，不产生额外数据库查询。
+func (h *UsageHandler) userUsageLogs(c *gin.Context, records []service.UsageLog) []dto.UsageLog {
+	var exposed map[int64]bool
+	if h.channelService != nil && len(records) > 0 {
+		seen := make(map[int64]struct{}, 2)
+		ids := make([]int64, 0, 2)
+		for i := range records {
+			if records[i].ChannelID == nil {
+				continue
+			}
+			id := *records[i].ChannelID
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			ids = append(ids, id)
+		}
+		exposed = h.channelService.ResponseModelExposedChannels(c.Request.Context(), ids)
+	}
+
+	out := make([]dto.UsageLog, 0, len(records))
+	for i := range records {
+		item := dto.UsageLogFromService(&records[i])
+		if records[i].ChannelID != nil && exposed[*records[i].ChannelID] {
+			item.ApplyResponseModel(&records[i])
+		}
+		out = append(out, *item)
+	}
+	return out
 }
 
 func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) (*userUsageFilters, bool) {
@@ -303,6 +346,13 @@ func derefTime(value *time.Time) time.Time {
 	return *value
 }
 
+type usageCursorPageResponse struct {
+	Items      []dto.UsageLog `json:"items"`
+	PageSize   int            `json:"page_size"`
+	HasMore    bool           `json:"has_more"`
+	NextCursor string         `json:"next_cursor,omitempty"`
+}
+
 // List handles listing usage records with pagination
 // GET /api/v1/usage
 func (h *UsageHandler) List(c *gin.Context) {
@@ -316,6 +366,36 @@ func (h *UsageHandler) List(c *gin.Context) {
 		return
 	}
 
+	cursorMode := false
+	cursorModeExplicitFalse := false
+	if rawCursorMode := strings.TrimSpace(c.Query("cursor_mode")); rawCursorMode != "" {
+		val, err := strconv.ParseBool(rawCursorMode)
+		if err != nil {
+			response.BadRequest(c, "Invalid cursor_mode value, use true or false")
+			return
+		}
+		cursorMode = val
+		cursorModeExplicitFalse = !val
+	}
+	rawCursor := strings.TrimSpace(c.Query("cursor"))
+	if rawCursor != "" {
+		if cursorModeExplicitFalse {
+			response.BadRequest(c, "cursor cannot be combined with cursor_mode=false")
+			return
+		}
+		cursorMode = true
+	}
+	if cursorMode {
+		if rawPage := strings.TrimSpace(c.Query("page")); rawPage != "" && rawPage != "1" {
+			response.BadRequest(c, "cursor cannot be combined with page")
+			return
+		}
+		if queryInflightOnly(c) {
+			response.BadRequest(c, "cursor cannot be combined with inflight_only")
+			return
+		}
+	}
+
 	sortBy := strings.ToLower(strings.TrimSpace(c.DefaultQuery("sort_by", "created_at")))
 	switch sortBy {
 	case "created_at", "model":
@@ -324,11 +404,23 @@ func (h *UsageHandler) List(c *gin.Context) {
 		// or id sort fallbacks that force full-history sorting for high-volume users.
 		sortBy = "created_at"
 	}
+	rawSortOrder := c.DefaultQuery("sort_order", "desc")
+	normalizedSortOrder := pagination.NormalizeSortOrder(rawSortOrder, pagination.SortOrderDesc)
+	if rawCursor != "" {
+		cursor, err := usagestats.ParseUsageLogCursor(rawCursor, sortBy, normalizedSortOrder)
+		if err != nil {
+			response.BadRequest(c, "Invalid cursor")
+			return
+		}
+		parsed.Filters.Cursor = cursor
+	}
+	parsed.Filters.CursorMode = cursorMode
+
 	params := pagination.PaginationParams{
 		Page:      page,
 		PageSize:  pageSize,
 		SortBy:    sortBy,
-		SortOrder: c.DefaultQuery("sort_order", "desc"),
+		SortOrder: rawSortOrder,
 	}
 
 	if queryInflightOnly(c) {
@@ -338,15 +430,16 @@ func (h *UsageHandler) List(c *gin.Context) {
 
 	records, result, err := h.usageService.ListWithFilters(c.Request.Context(), params, parsed.Filters)
 	if err != nil {
+		if errors.Is(err, usagestats.ErrInvalidUsageLogCursor) {
+			response.BadRequest(c, "Invalid cursor")
+			return
+		}
 		response.ErrorFrom(c, err)
 		return
 	}
 
-	out := make([]dto.UsageLog, 0, len(records))
-	for i := range records {
-		out = append(out, *dto.UsageLogFromService(&records[i]))
-	}
-	if page == 1 && (service.QueryIncludesUsageInflight(c.Query("include_inflight")) || parsed.Filters.RequestID != "") {
+	out := h.userUsageLogs(c, records)
+	if !cursorMode && page == 1 && (service.QueryIncludesUsageInflight(c.Query("include_inflight")) || parsed.Filters.RequestID != "") {
 		finished := make(map[string]struct{}, len(out))
 		for i := range out {
 			if out[i].RequestID != "" {
@@ -365,6 +458,21 @@ func (h *UsageHandler) List(c *gin.Context) {
 		}
 	}
 	h.overlaySubsiteUsageLogs(c.Request.Context(), parsed.ViewerUserID, out)
+	if cursorMode {
+		hasMore := false
+		nextCursor := ""
+		if result != nil {
+			hasMore = result.HasMore
+			nextCursor = result.NextCursor
+		}
+		response.Success(c, usageCursorPageResponse{
+			Items:      out,
+			PageSize:   pageSize,
+			HasMore:    hasMore,
+			NextCursor: nextCursor,
+		})
+		return
+	}
 	response.Paginated(c, out, result.Total, page, pageSize)
 }
 
@@ -509,10 +617,9 @@ func (h *UsageHandler) GetByID(c *gin.Context) {
 		return
 	}
 
-	out := dto.UsageLogFromService(record)
-	if out != nil {
-		h.overlaySubsiteUsageLog(c.Request.Context(), subject.UserID, out)
-	}
+	items := h.userUsageLogs(c, []service.UsageLog{*record})
+	out := &items[0]
+	h.overlaySubsiteUsageLog(c.Request.Context(), subject.UserID, out)
 	response.Success(c, out)
 }
 

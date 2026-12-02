@@ -7,15 +7,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/cespare/xxhash/v2"
 	"github.com/redis/go-redis/v9"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -34,11 +37,15 @@ const (
 
 	defaultSchedulerSnapshotMGetChunkSize  = 128
 	defaultSchedulerSnapshotWriteChunkSize = 256
+	defaultSchedulerSnapshotInlineLuaLimit = 256
 	schedulerLastUsedUpdateChunkSize       = 256
 
 	// snapshotGraceTTLSeconds 旧快照过期的宽限期（秒）。
 	// 替代立即 DEL，让正在读取旧版本的 reader 有足够时间完成 ZRANGE。
 	snapshotGraceTTLSeconds = 60
+
+	// schedulerSharedLoadTimeout 是并发合并读取快照的上下文时限，不随单个调用方取消。
+	schedulerSharedLoadTimeout = 10 * time.Second
 )
 
 const (
@@ -221,12 +228,76 @@ end
 
 return 1
 `)
+
+	// getSnapshotInlineScript collapses ready + active + ZRANGE (and up to
+	// inlineLimit meta/last_used GETs) into a single Redis round-trip so
+	// cross-region replicas avoid 3-5 serial RTTs per bucket.
+	// Key prefixes are passed in KEYS[3..5] so Redis key-prefix hooks (e.g.
+	// integration test namespaces) rewrite them identically to KEYS[1..2].
+	// Return format:
+	//   {0[, active]}                           -> not ready / missing metadata (miss)
+	//   {1, active}                             -> ready but empty snapshot (miss)
+	//   {2, active, id1, id2, ...}              -> large snapshot (> inlineLimit); caller pipelines MGETs
+	//   {3, active, meta1, last1, meta2, ...}   -> complete snapshot payload inline (1 RTT)
+	getSnapshotInlineScript = redis.NewScript(`
+local ready = redis.call('GET', KEYS[1])
+if ready ~= '1' then
+    return {0}
+end
+
+local active = redis.call('GET', KEYS[2])
+if not active or active == '' then
+    return {0}
+end
+
+local ids = redis.call('ZRANGE', KEYS[3] .. active, 0, -1)
+local count = #ids
+if count == 0 then
+    return {1, active}
+end
+
+local inlineLimit = tonumber(ARGV[1]) or 0
+if inlineLimit > 0 and count <= inlineLimit then
+    local out = {3, active}
+    local pos = 3
+    for i = 1, count do
+        local id = ids[i]
+        local meta = redis.call('GET', KEYS[4] .. id)
+        if meta == false then
+            return {0, active}
+        end
+        local lastUsed = redis.call('GET', KEYS[5] .. id)
+        out[pos] = meta
+        out[pos + 1] = lastUsed
+        pos = pos + 2
+    end
+    return out
+end
+
+local out = {2, active}
+for i = 1, count do
+    out[i + 2] = ids[i]
+end
+return out
+`)
 )
+
+type schedulerSnapshotFlightResult struct {
+	accounts []*service.Account
+	active   string
+	flightID uint64
+}
 
 type schedulerCache struct {
 	rdb            *redis.Client
 	mgetChunkSize  int
 	writeChunkSize int
+
+	// snapshotLoads 合并同一 bucket 的并发快照读取。
+	snapshotLoads singleflight.Group
+	// activeChecks 合并同一 flightID 跟随者的活跃版本复核，避免并发击穿放大为多次 GET。
+	activeChecks     singleflight.Group
+	snapshotFlightID atomic.Uint64
 }
 
 func NewSchedulerCache(rdb *redis.Client) service.SchedulerCache {
@@ -248,53 +319,379 @@ func newSchedulerCacheWithChunkSizes(rdb *redis.Client, mgetChunkSize, writeChun
 }
 
 func (c *schedulerCache) GetSnapshot(ctx context.Context, bucket service.SchedulerBucket) ([]*service.Account, bool, error) {
-	readyKey := schedulerBucketKey(schedulerReadyPrefix, bucket)
-	readyVal, err := c.rdb.Get(ctx, readyKey).Result()
+	const maxStaleFollowerRetries = 2
+	loadKey := bucket.String()
+	for attempt := 0; attempt <= maxStaleFollowerRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		var isLeader atomic.Bool
+		loadCtx := context.WithoutCancel(ctx)
+		results := c.snapshotLoads.DoChan(loadKey, recoverSchedulerSharedLoad("scheduler snapshot load", func() (any, error) {
+			isLeader.Store(true)
+			flightID := c.snapshotFlightID.Add(1)
+			sharedCtx, cancel := context.WithTimeout(loadCtx, schedulerSharedLoadTimeout)
+			defer cancel()
+			accounts, active, hit, err := c.loadSnapshotInline(sharedCtx, bucket)
+			if err != nil {
+				return nil, err
+			}
+			if !hit {
+				return schedulerSnapshotFlightResult{active: active, flightID: flightID}, nil
+			}
+			return schedulerSnapshotFlightResult{accounts: accounts, active: active, flightID: flightID}, nil
+		}))
+		var result singleflight.Result
+		select {
+		case result = <-results:
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
+		if result.Err != nil {
+			return nil, false, result.Err
+		}
+		loaded, _ := result.Val.(schedulerSnapshotFlightResult)
+		// Leader issued the Redis read after entering GetSnapshot, so its
+		// observation is already linearizable without an extra round-trip.
+		// Followers that joined an in-flight load confirm the current active
+		// version (coalesced per flightID) so a newer activation or retirement
+		// cannot be masked by an earlier version's payload.
+		if !isLeader.Load() {
+			currentActive, checkErr := c.confirmActiveVersion(ctx, bucket, loaded.flightID)
+			if checkErr != nil {
+				return nil, false, checkErr
+			}
+			if currentActive != loaded.active {
+				continue
+			}
+		}
+		if loaded.accounts == nil {
+			return nil, false, nil
+		}
+		if !result.Shared {
+			return loaded.accounts, true, nil
+		}
+		// 并发合并命中时为每个等待方提供独立副本，防止调用方原地修改嵌套 map/指针互相污染。
+		cloned := make([]*service.Account, len(loaded.accounts))
+		for i, acc := range loaded.accounts {
+			cloned[i] = cloneDecodedCachedAccount(acc)
+		}
+		return cloned, true, nil
+	}
+	// After repeated consecutive mid-flight version flips, bypass shared flights
+	// and perform a direct read so the caller observes a linearizable snapshot.
+	accounts, _, hit, err := c.loadSnapshotInline(ctx, bucket)
+	return accounts, hit, err
+}
+
+func (c *schedulerCache) confirmActiveVersion(ctx context.Context, bucket service.SchedulerBucket, flightID uint64) (string, error) {
+	checkKey := fmt.Sprintf("%s\x00%d", bucket.String(), flightID)
+	checkCtx := context.WithoutCancel(ctx)
+	results := c.activeChecks.DoChan(checkKey, recoverSchedulerSharedLoad("scheduler active version confirm", func() (any, error) {
+		sharedCtx, cancel := context.WithTimeout(checkCtx, schedulerSharedLoadTimeout)
+		defer cancel()
+		val, err := c.rdb.Get(sharedCtx, schedulerBucketKey(schedulerActivePrefix, bucket)).Result()
+		if err == redis.Nil {
+			return "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		return val, nil
+	}))
+	select {
+	case result := <-results:
+		if result.Err != nil {
+			return "", result.Err
+		}
+		val, _ := result.Val.(string)
+		return val, nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func (c *schedulerCache) loadSnapshotInline(ctx context.Context, bucket service.SchedulerBucket) ([]*service.Account, string, bool, error) {
+	snapshotKeyPrefix := fmt.Sprintf("%s%d:%s:%s:v", schedulerSnapshotPrefix, bucket.GroupID, bucket.Platform, bucket.Mode)
+	raw, err := getSnapshotInlineScript.Run(
+		ctx,
+		c.rdb,
+		[]string{
+			schedulerBucketKey(schedulerReadyPrefix, bucket),
+			schedulerBucketKey(schedulerActivePrefix, bucket),
+			snapshotKeyPrefix,
+			schedulerAccountMetaPrefix,
+			schedulerAccountLastUsedPrefix,
+		},
+		defaultSchedulerSnapshotInlineLuaLimit,
+	).Result()
 	if err == redis.Nil {
-		return nil, false, nil
+		return nil, "", false, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, "", false, err
 	}
-	if readyVal != "1" {
-		return nil, false, nil
+	status, active, ids, pairs, err := parseSnapshotScriptReply(raw)
+	if err != nil {
+		return nil, "", false, err
+	}
+	switch status {
+	case 0, 1:
+		// 未就绪或空快照均视为缓存未命中，保持与原有回退语义一致。
+		return nil, active, false, nil
+	case 3:
+		accounts, hit, decErr := decodeInlineSnapshotPairs(pairs)
+		return accounts, active, hit, decErr
+	case 2:
+		accounts, hit, decErr := c.decodeSnapshotFromIDs(ctx, ids)
+		return accounts, active, hit, decErr
+	default:
+		return nil, "", false, fmt.Errorf("unexpected scheduler snapshot script status %d", status)
+	}
+}
+
+// GetSnapshotsBatch reads multiple buckets in a single pipelined Redis round-trip
+// (plus one optional pipelined MGET round-trip only for buckets exceeding the
+// inline Lua limit). Empty or unready buckets are reported with hit=false.
+func (c *schedulerCache) GetSnapshotsBatch(
+	ctx context.Context,
+	buckets []service.SchedulerBucket,
+) (map[service.SchedulerBucket][]*service.Account, map[service.SchedulerBucket]bool, error) {
+	snapshots := make(map[service.SchedulerBucket][]*service.Account, len(buckets))
+	hits := make(map[service.SchedulerBucket]bool, len(buckets))
+	if len(buckets) == 0 {
+		return snapshots, hits, nil
+	}
+	if len(buckets) == 1 {
+		accounts, hit, err := c.GetSnapshot(ctx, buckets[0])
+		if err != nil {
+			return nil, nil, err
+		}
+		if hit {
+			snapshots[buckets[0]] = accounts
+			hits[buckets[0]] = true
+		}
+		return snapshots, hits, nil
 	}
 
-	activeKey := schedulerBucketKey(schedulerActivePrefix, bucket)
-	activeVal, err := c.rdb.Get(ctx, activeKey).Result()
-	if err == redis.Nil {
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, err
-	}
-
-	snapshotKey := schedulerSnapshotKey(bucket, activeVal)
-	ids, err := c.rdb.ZRange(ctx, snapshotKey, 0, -1).Result()
-	if err != nil {
-		return nil, false, err
-	}
-	if len(ids) == 0 {
-		// 空快照视为缓存未命中，触发数据库回退查询
-		// 这解决了新分组创建后立即绑定账号时的竞态条件问题
-		return nil, false, nil
+	unique := make([]service.SchedulerBucket, 0, len(buckets))
+	seen := make(map[service.SchedulerBucket]struct{}, len(buckets))
+	for _, b := range buckets {
+		if _, exists := seen[b]; exists {
+			continue
+		}
+		seen[b] = struct{}{}
+		unique = append(unique, b)
 	}
 
-	keys := make([]string, 0, len(ids))
-	lastUsedKeys := make([]string, 0, len(ids))
-	for _, id := range ids {
-		keys = append(keys, schedulerAccountMetaKey(id))
-		lastUsedKeys = append(lastUsedKeys, schedulerLastUsedKey(id))
-	}
-	values, err := c.mgetChunked(ctx, keys)
-	if err != nil {
-		return nil, false, err
-	}
-	lastUsedValues, err := c.mgetChunked(ctx, lastUsedKeys)
-	if err != nil {
-		return nil, false, err
+	execBatch := func() ([]*redis.Cmd, error) {
+		pipe := c.rdb.Pipeline()
+		cmds := make([]*redis.Cmd, len(unique))
+		for i, bucket := range unique {
+			snapshotKeyPrefix := fmt.Sprintf("%s%d:%s:%s:v", schedulerSnapshotPrefix, bucket.GroupID, bucket.Platform, bucket.Mode)
+			cmds[i] = getSnapshotInlineScript.EvalSha(
+				ctx,
+				pipe,
+				[]string{
+					schedulerBucketKey(schedulerReadyPrefix, bucket),
+					schedulerBucketKey(schedulerActivePrefix, bucket),
+					snapshotKeyPrefix,
+					schedulerAccountMetaPrefix,
+					schedulerAccountLastUsedPrefix,
+				},
+				defaultSchedulerSnapshotInlineLuaLimit,
+			)
+		}
+		_, err := pipe.Exec(ctx)
+		return cmds, err
 	}
 
+	cmds, err := execBatch()
+	if err != nil && strings.Contains(err.Error(), "NOSCRIPT") {
+		if loadErr := getSnapshotInlineScript.Load(ctx, c.rdb).Err(); loadErr != nil {
+			return nil, nil, loadErr
+		}
+		cmds, err = execBatch()
+	}
+	if err != nil && err != redis.Nil {
+		return nil, nil, err
+	}
+
+	type overflowItem struct {
+		bucket service.SchedulerBucket
+		ids    []string
+	}
+	var overflow []overflowItem
+
+	for i, bucket := range unique {
+		raw, cmdErr := cmds[i].Result()
+		if cmdErr == redis.Nil {
+			continue
+		}
+		if cmdErr != nil {
+			return nil, nil, cmdErr
+		}
+		status, _, ids, pairs, parseErr := parseSnapshotScriptReply(raw)
+		if parseErr != nil {
+			return nil, nil, parseErr
+		}
+		switch status {
+		case 0, 1:
+			continue
+		case 3:
+			accounts, hit, decErr := decodeInlineSnapshotPairs(pairs)
+			if decErr != nil {
+				return nil, nil, decErr
+			}
+			if hit {
+				snapshots[bucket] = accounts
+				hits[bucket] = true
+			}
+		case 2:
+			overflow = append(overflow, overflowItem{bucket: bucket, ids: ids})
+		}
+	}
+
+	if len(overflow) == 0 {
+		return snapshots, hits, nil
+	}
+
+	// Fetch all large buckets' metadata and last_used side keys in one shared pipeline.
+	chunkSize := c.mgetChunkSize
+	if chunkSize <= 0 {
+		chunkSize = defaultSchedulerSnapshotMGetChunkSize
+	}
+	type overflowCmds struct {
+		bucket       service.SchedulerBucket
+		metaCmds     []*redis.SliceCmd
+		lastUsedCmds []*redis.SliceCmd
+		count        int
+	}
+	pipe := c.rdb.Pipeline()
+	pending := make([]overflowCmds, len(overflow))
+	for i, item := range overflow {
+		metaKeys := make([]string, len(item.ids))
+		lastUsedKeys := make([]string, len(item.ids))
+		for j, id := range item.ids {
+			metaKeys[j] = schedulerAccountMetaKey(id)
+			lastUsedKeys[j] = schedulerLastUsedKey(id)
+		}
+		entry := overflowCmds{bucket: item.bucket, count: len(item.ids)}
+		for start := 0; start < len(metaKeys); start += chunkSize {
+			end := start + chunkSize
+			if end > len(metaKeys) {
+				end = len(metaKeys)
+			}
+			entry.metaCmds = append(entry.metaCmds, pipe.MGet(ctx, metaKeys[start:end]...))
+			entry.lastUsedCmds = append(entry.lastUsedCmds, pipe.MGet(ctx, lastUsedKeys[start:end]...))
+		}
+		pending[i] = entry
+	}
+	if _, pipeErr := pipe.Exec(ctx); pipeErr != nil {
+		return nil, nil, pipeErr
+	}
+
+	for _, entry := range pending {
+		metaValues := make([]any, 0, entry.count)
+		lastUsedValues := make([]any, 0, entry.count)
+		for _, cmd := range entry.metaCmds {
+			part, cmdErr := cmd.Result()
+			if cmdErr != nil {
+				return nil, nil, cmdErr
+			}
+			metaValues = append(metaValues, part...)
+		}
+		for _, cmd := range entry.lastUsedCmds {
+			part, cmdErr := cmd.Result()
+			if cmdErr != nil {
+				return nil, nil, cmdErr
+			}
+			lastUsedValues = append(lastUsedValues, part...)
+		}
+		accounts, hit, decErr := decodeSnapshotAccountSlices(metaValues, lastUsedValues)
+		if decErr != nil {
+			return nil, nil, decErr
+		}
+		if hit {
+			snapshots[entry.bucket] = accounts
+			hits[entry.bucket] = true
+		}
+	}
+
+	return snapshots, hits, nil
+}
+
+func parseSnapshotScriptReply(raw any) (int64, string, []string, []any, error) {
+	arr, ok := raw.([]any)
+	if !ok || len(arr) == 0 {
+		return 0, "", nil, nil, fmt.Errorf("unexpected scheduler snapshot script reply type: %T", raw)
+	}
+	status, ok := arr[0].(int64)
+	if !ok {
+		return 0, "", nil, nil, fmt.Errorf("unexpected scheduler snapshot script status type: %T", arr[0])
+	}
+	var active string
+	if len(arr) >= 2 && arr[1] != nil {
+		var activeErr error
+		active, activeErr = schedulerCachePayload(arr[1])
+		if activeErr != nil {
+			return 0, "", nil, nil, fmt.Errorf("unexpected scheduler snapshot active type: %T", arr[1])
+		}
+	}
+	switch status {
+	case 0, 1:
+		return status, active, nil, nil, nil
+	case 3:
+		if len(arr) < 2 {
+			return 0, "", nil, nil, fmt.Errorf("malformed inline scheduler snapshot reply length: %d", len(arr))
+		}
+		return 3, active, nil, arr[2:], nil
+	case 2:
+		if len(arr) < 2 {
+			return 0, "", nil, nil, fmt.Errorf("malformed overflow scheduler snapshot reply length: %d", len(arr))
+		}
+		ids := make([]string, 0, len(arr)-2)
+		for _, item := range arr[2:] {
+			switch v := item.(type) {
+			case string:
+				ids = append(ids, v)
+			case []byte:
+				ids = append(ids, string(v))
+			default:
+				return 0, "", nil, nil, fmt.Errorf("unexpected scheduler snapshot id type: %T", item)
+			}
+		}
+		return 2, active, ids, nil, nil
+	default:
+		return 0, "", nil, nil, fmt.Errorf("unexpected scheduler snapshot script status: %d", status)
+	}
+}
+
+func decodeInlineSnapshotPairs(pairs []any) ([]*service.Account, bool, error) {
+	if len(pairs)%2 != 0 {
+		return nil, false, fmt.Errorf("malformed inline scheduler snapshot reply length: %d", len(pairs))
+	}
+	accounts := make([]*service.Account, 0, len(pairs)/2)
+	for i := 0; i < len(pairs); i += 2 {
+		if pairs[i] == nil {
+			return nil, false, nil
+		}
+		account, err := decodeCachedAccount(pairs[i])
+		if err != nil {
+			return nil, false, err
+		}
+		if err := applySchedulerLastUsed(account, pairs[i+1]); err != nil {
+			return nil, false, err
+		}
+		accounts = append(accounts, account)
+	}
+	return accounts, true, nil
+}
+
+func decodeSnapshotAccountSlices(values, lastUsedValues []any) ([]*service.Account, bool, error) {
+	if len(values) != len(lastUsedValues) {
+		return nil, false, fmt.Errorf("mismatched scheduler snapshot lengths: meta=%d last_used=%d", len(values), len(lastUsedValues))
+	}
 	accounts := make([]*service.Account, 0, len(values))
 	for i, val := range values {
 		if val == nil {
@@ -309,8 +706,46 @@ func (c *schedulerCache) GetSnapshot(ctx context.Context, bucket service.Schedul
 		}
 		accounts = append(accounts, account)
 	}
-
 	return accounts, true, nil
+}
+
+// recoverSchedulerSharedLoad 包装合并加载：加载 panic 时记录堆栈并转成错误交给全部等待方。
+func recoverSchedulerSharedLoad(name string, load func() (any, error)) func() (any, error) {
+	return func() (result any, err error) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				slog.Error("scheduler shared load panicked", "load", name, "panic", recovered, "stack", string(debug.Stack()))
+				result, err = nil, fmt.Errorf("%s panicked: %v", name, recovered)
+			}
+		}()
+		return load()
+	}
+}
+
+// schedulerCachePayload 取出 Redis 返回的字符串或字节载荷原文。
+func schedulerCachePayload(val any) (string, error) {
+	switch raw := val.(type) {
+	case string:
+		return raw, nil
+	case []byte:
+		return string(raw), nil
+	default:
+		return "", fmt.Errorf("unexpected account cache type: %T", val)
+	}
+}
+
+func (c *schedulerCache) decodeSnapshotFromIDs(ctx context.Context, ids []string) ([]*service.Account, bool, error) {
+	keys := make([]string, 0, len(ids))
+	lastUsedKeys := make([]string, 0, len(ids))
+	for _, id := range ids {
+		keys = append(keys, schedulerAccountMetaKey(id))
+		lastUsedKeys = append(lastUsedKeys, schedulerLastUsedKey(id))
+	}
+	values, lastUsedValues, err := c.mgetChunkedPair(ctx, keys, lastUsedKeys)
+	if err != nil {
+		return nil, false, err
+	}
+	return decodeSnapshotAccountSlices(values, lastUsedValues)
 }
 
 func (c *schedulerCache) CaptureBucketWriteToken(ctx context.Context, bucket service.SchedulerBucket) (service.SchedulerBucketWriteToken, error) {
@@ -342,6 +777,7 @@ func (c *schedulerCache) RetireBucket(ctx context.Context, bucket service.Schedu
 	if result < 1 {
 		return fmt.Errorf("retire scheduler bucket %s returned invalid epoch %d", bucket.String(), result)
 	}
+	c.snapshotLoads.Forget(bucket.String())
 	return nil
 }
 
@@ -360,6 +796,7 @@ func (c *schedulerCache) ReopenBucket(ctx context.Context, bucket service.Schedu
 	if err := schedulerBucketWriteResultError(result, bucket); err != nil {
 		return service.SchedulerBucketWriteToken{}, err
 	}
+	c.snapshotLoads.Forget(bucket.String())
 	return service.SchedulerBucketWriteToken{Bucket: bucket, Epoch: result}, nil
 }
 
@@ -556,7 +993,13 @@ func (c *schedulerCache) activateSnapshotVersion(ctx context.Context, bucket ser
 	if err != nil {
 		return err
 	}
-	return schedulerBucketWriteResultError(result, bucket)
+	if err := schedulerBucketWriteResultError(result, bucket); err != nil {
+		return err
+	}
+	if result == 1 {
+		c.snapshotLoads.Forget(bucket.String())
+	}
+	return nil
 }
 
 func schedulerBucketWriteResultError(result int64, bucket service.SchedulerBucket) error {
@@ -1005,26 +1448,44 @@ func decodeCachedAccount(val any) (*service.Account, error) {
 	}
 }
 
+// schedulerAccountCacheWrite 是一个已编码、待写入的账号载荷。
+type schedulerAccountCacheWrite struct {
+	keyID       string
+	fullPayload []byte
+	metaPayload []byte
+}
+
+// schedulerCachedAccountPayload 是写前从 Redis 读回的旧载荷；present 为 false 表示键不存在。
+type schedulerCachedAccountPayload struct {
+	full        string
+	fullPresent bool
+	meta        string
+	metaPresent bool
+}
+
+// schedulerAccountCacheChange 描述一个账号相对 Redis 中旧载荷的变化。
+type schedulerAccountCacheChange struct {
+	fullChanged bool
+	metaChanged bool
+}
+
+// writeAccountIDs 分块写入整账号与精简记录，返回成功编码并写入的有序账号 ID。
+// 写入前按块读回旧载荷（完整记录与精简记录同批 MGET），只写入发生变化的账号：
+// 调度刷新反复写入相同内容时不再产生整键 SET，避免 AOF/复制放大。
+// 未变化的账号仍返回其 ID，调用方需要的成员列表不因此改变。
+// 读取失败时降级为原全量写（fail-open），确保缓存不会停留在旧值。
 func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service.Account) ([]int64, error) {
 	if len(accounts) == 0 {
 		return nil, nil
 	}
 
-	pipe := c.rdb.Pipeline()
-	accountIDs := make([]int64, 0, len(accounts))
-	pending := 0
-	flush := func() error {
-		if pending == 0 {
-			return nil
-		}
-		if _, err := pipe.Exec(ctx); err != nil {
-			return err
-		}
-		pipe = c.rdb.Pipeline()
-		pending = 0
-		return nil
+	chunkSize := c.writeChunkSize
+	if chunkSize <= 0 {
+		chunkSize = defaultSchedulerSnapshotWriteChunkSize
 	}
 
+	writes := make([]schedulerAccountCacheWrite, 0, len(accounts))
+	accountIDs := make([]int64, 0, len(accounts))
 	for _, account := range accounts {
 		fullPayload, metaPayload, err := marshalSchedulerCacheAccount(account)
 		if err != nil {
@@ -1034,28 +1495,130 @@ func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service
 			)
 			continue
 		}
-
-		id := strconv.FormatInt(account.ID, 10)
-		pipe.Set(ctx, schedulerAccountKey(id), fullPayload, 0)
-		pipe.Set(ctx, schedulerAccountMetaKey(id), metaPayload, 0)
+		writes = append(writes, schedulerAccountCacheWrite{
+			keyID:       strconv.FormatInt(account.ID, 10),
+			fullPayload: fullPayload,
+			metaPayload: metaPayload,
+		})
 		// Keep the hot LastUsedAt side key untouched: a lagging snapshot rebuild
 		// must not overwrite a newer scheduler update.
 		accountIDs = append(accountIDs, account.ID)
-		pending++
-		if pending >= c.writeChunkSize {
-			if err := flush(); err != nil {
-				return nil, err
-			}
-		}
+	}
+	if len(writes) == 0 {
+		return accountIDs, nil
 	}
 
-	if err := flush(); err != nil {
-		return nil, err
+	changes, hasChanges := c.planSchedulerAccountWrites(ctx, writes, chunkSize)
+	if !hasChanges {
+		return accountIDs, nil
+	}
+
+	for start := 0; start < len(writes); start += chunkSize {
+		end := min(start+chunkSize, len(writes))
+		chunk := writes[start:end]
+		pipe := c.rdb.Pipeline()
+		queued := 0
+		for offset := range chunk {
+			change := changes[start+offset]
+			if !change.fullChanged && !change.metaChanged {
+				continue
+			}
+			write := chunk[offset]
+			if change.fullChanged {
+				pipe.Set(ctx, schedulerAccountKey(write.keyID), write.fullPayload, 0)
+				queued++
+			}
+			if change.metaChanged {
+				pipe.Set(ctx, schedulerAccountMetaKey(write.keyID), write.metaPayload, 0)
+				queued++
+			}
+		}
+		if queued == 0 {
+			continue
+		}
+		if _, err := pipe.Exec(ctx); err != nil {
+			return nil, err
+		}
 	}
 	return accountIDs, nil
 }
 
+// planSchedulerAccountWrites 按块读回旧载荷并标记需要写入的账号。
+// 读取失败时把剩余块标记为全量写（fail-open），确保不漏写。
+func (c *schedulerCache) planSchedulerAccountWrites(ctx context.Context, writes []schedulerAccountCacheWrite, chunkSize int) ([]schedulerAccountCacheChange, bool) {
+	changes := make([]schedulerAccountCacheChange, len(writes))
+	unconditional := false
+	hasChanges := false
+	for start := 0; start < len(writes); start += chunkSize {
+		end := min(start+chunkSize, len(writes))
+		chunk := writes[start:end]
+		var previous []schedulerCachedAccountPayload
+		if !unconditional {
+			cached, err := c.readSchedulerAccountPayloads(ctx, chunk)
+			if err != nil {
+				// 读失败时不能跳过任何账号，否则缓存可能停留在旧值；降级为原全量写。
+				slog.Warn("scheduler cache falls back to unconditional account writes", "error", err)
+				unconditional = true
+			} else {
+				previous = cached
+			}
+		}
+		for offset := range chunk {
+			change := schedulerAccountCacheChange{fullChanged: true, metaChanged: true}
+			if !unconditional {
+				cached := previous[offset]
+				change.fullChanged = !cached.fullPresent || cached.full != string(chunk[offset].fullPayload)
+				change.metaChanged = !cached.metaPresent || cached.meta != string(chunk[offset].metaPayload)
+			}
+			changes[start+offset] = change
+			if change.fullChanged || change.metaChanged {
+				hasChanges = true
+			}
+		}
+	}
+	return changes, hasChanges
+}
+
+// readSchedulerAccountPayloads 读回一批账号的完整与精简记录旧值，键顺序与 writes 一致。
+func (c *schedulerCache) readSchedulerAccountPayloads(ctx context.Context, writes []schedulerAccountCacheWrite) ([]schedulerCachedAccountPayload, error) {
+	keys := make([]string, 0, len(writes)*2)
+	for _, write := range writes {
+		keys = append(keys, schedulerAccountKey(write.keyID), schedulerAccountMetaKey(write.keyID))
+	}
+	values, err := c.mgetChunked(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
+	if len(values) != len(keys) {
+		return nil, fmt.Errorf("scheduler cache read %d cached payloads for %d keys", len(values), len(keys))
+	}
+	cached := make([]schedulerCachedAccountPayload, len(writes))
+	for index := range writes {
+		if raw := values[index*2]; raw != nil {
+			payload, err := schedulerCachePayload(raw)
+			if err != nil {
+				return nil, err
+			}
+			cached[index].full = payload
+			cached[index].fullPresent = true
+		}
+		if raw := values[index*2+1]; raw != nil {
+			payload, err := schedulerCachePayload(raw)
+			if err != nil {
+				return nil, err
+			}
+			cached[index].meta = payload
+			cached[index].metaPresent = true
+		}
+	}
+	return cached, nil
+}
+
 func marshalSchedulerCacheAccount(account service.Account) ([]byte, []byte, error) {
+	// Hydration needs account configuration and group membership, not expanded
+	// group objects (also repeated in AccountGroups). Keep the caller's graph intact.
+	account.Groups = nil
+	account.AccountGroups = filterSchedulerAccountGroups(account.AccountGroups)
 	fullPayload, err := json.Marshal(account)
 	if err != nil {
 		return nil, nil, fmt.Errorf("marshal account: %w", err)
@@ -1072,23 +1635,75 @@ func (c *schedulerCache) mgetChunked(ctx context.Context, keys []string) ([]any,
 		return []any{}, nil
 	}
 
-	out := make([]any, 0, len(keys))
 	chunkSize := c.mgetChunkSize
 	if chunkSize <= 0 {
 		chunkSize = defaultSchedulerSnapshotMGetChunkSize
 	}
+	if len(keys) <= chunkSize {
+		return c.rdb.MGet(ctx, keys...).Result()
+	}
+	// 多个分块的 MGET 放在同一个 pipeline 里，一次往返发出。
+	pipe := c.rdb.Pipeline()
+	cmds := make([]*redis.SliceCmd, 0, (len(keys)+chunkSize-1)/chunkSize)
 	for start := 0; start < len(keys); start += chunkSize {
 		end := start + chunkSize
 		if end > len(keys) {
 			end = len(keys)
 		}
-		part, err := c.rdb.MGet(ctx, keys[start:end]...).Result()
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, part...)
+		cmds = append(cmds, pipe.MGet(ctx, keys[start:end]...))
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, err
+	}
+	out := make([]any, 0, len(keys))
+	for _, cmd := range cmds {
+		out = append(out, cmd.Val()...)
 	}
 	return out, nil
+}
+
+func (c *schedulerCache) mgetChunkedPair(ctx context.Context, metaKeys, lastUsedKeys []string) ([]any, []any, error) {
+	if len(metaKeys) == 0 {
+		return []any{}, []any{}, nil
+	}
+
+	chunkSize := c.mgetChunkSize
+	if chunkSize <= 0 {
+		chunkSize = defaultSchedulerSnapshotMGetChunkSize
+	}
+	pipe := c.rdb.Pipeline()
+	chunks := (len(metaKeys) + chunkSize - 1) / chunkSize
+	metaCmds := make([]*redis.SliceCmd, 0, chunks)
+	lastUsedCmds := make([]*redis.SliceCmd, 0, chunks)
+	for start := 0; start < len(metaKeys); start += chunkSize {
+		end := start + chunkSize
+		if end > len(metaKeys) {
+			end = len(metaKeys)
+		}
+		metaCmds = append(metaCmds, pipe.MGet(ctx, metaKeys[start:end]...))
+		lastUsedCmds = append(lastUsedCmds, pipe.MGet(ctx, lastUsedKeys[start:end]...))
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, nil, err
+	}
+
+	metaOut := make([]any, 0, len(metaKeys))
+	for _, cmd := range metaCmds {
+		part, err := cmd.Result()
+		if err != nil {
+			return nil, nil, err
+		}
+		metaOut = append(metaOut, part...)
+	}
+	lastUsedOut := make([]any, 0, len(lastUsedKeys))
+	for _, cmd := range lastUsedCmds {
+		part, err := cmd.Result()
+		if err != nil {
+			return nil, nil, err
+		}
+		lastUsedOut = append(lastUsedOut, part...)
+	}
+	return metaOut, lastUsedOut, nil
 }
 
 func buildSchedulerMetadataAccount(account service.Account) service.Account {
@@ -1273,6 +1888,14 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		"auto_pause_7d_threshold",
 		"auto_pause_5h_disabled",
 		"auto_pause_7d_disabled",
+		service.OpenAIAutoResetCreditEnabledExtraKey,
+		service.OpenAIAutoResetCredit5hThresholdExtraKey,
+		service.OpenAIAutoResetCredit7dThresholdExtraKey,
+		service.OpenAIAutoResetCredit5hDisabledExtraKey,
+		service.OpenAIAutoResetCredit7dDisabledExtraKey,
+		service.OpenAIAutoResetCreditExpiryEnabledExtraKey,
+		service.OpenAIAutoResetCreditExpiryMinutesExtraKey,
+		service.OpenAIAutoResetCreditStateExtraKey,
 		"model_rate_limits",
 		service.UpstreamBillingProbeExtraKey,
 		service.GrokMediaEligibleExtraKey,

@@ -1,12 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
+import { createI18n } from 'vue-i18n'
+import zhUpstreamChannels from '@/i18n/locales/zh/upstreamChannels'
 import ApiKeysPanel from '../upstream/ApiKeysPanel.vue'
 import * as api from '@/api/admin/upstreamChannel'
 
 const { copy } = vi.hoisted(() => ({ copy: vi.fn() }))
 const demoKey = 'demo-upstream-key-not-a-real-credential'
-vi.mock('vue-i18n', () => ({ useI18n: () => ({ locale: { value: 'zh' } }) }))
 vi.mock('@/composables/useClipboard', () => ({ useClipboard: () => ({ copyToClipboard: copy }) }))
 vi.mock('@/composables/useStepUp', () => ({
   useStepUp: () => ({ run: (action: () => unknown) => action() }),
@@ -27,8 +28,9 @@ beforeEach(() => {
 })
 function panel() {
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: { template: '<div />' } }] })
+  const i18n = createI18n({ legacy: false, locale: 'zh', messages: { zh: { upstreamChannels: zhUpstreamChannels } } })
   // Keep the real UAlert: its named-slot contract caused the original bug.
-  return mount(ApiKeysPanel, { global: { plugins: [router] } })
+  return mount(ApiKeysPanel, { global: { plugins: [router, i18n] } })
 }
 const button = (w: ReturnType<typeof panel>, label: string) => w.findAll('button').find(b => b.text() === label || b.attributes('aria-label') === label)!
 

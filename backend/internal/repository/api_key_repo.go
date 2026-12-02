@@ -286,6 +286,7 @@ func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*se
 					group.FieldSearchPricePer1k,
 					group.FieldFetchPricePer1k,
 					group.FieldOcrPricePer1kPages,
+					group.FieldGrokModerationRefusalPrice,
 					// 搜索专用凭据随分组一起取回：执行搜索要用，
 					// 但只有配了搜索的分组才会走这条路径。
 					group.FieldSearchProviderBaseURL,
@@ -332,6 +333,8 @@ func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*se
 					group.FieldProfitSafetyBuffer,
 					group.FieldSubsiteDistributable,
 					group.FieldSubsiteMinRateMultiplier,
+					group.FieldSubsiteID,
+					group.FieldSelfOperatedFundingMode,
 				)
 			})
 	})
@@ -1399,6 +1402,7 @@ func groupEntityToService(g *dbent.Group) *service.Group {
 		SearchPricePer1k:             g.SearchPricePer1k,
 		FetchPricePer1k:              g.FetchPricePer1k,
 		OCRPricePer1kPages:           g.OcrPricePer1kPages,
+		GrokModerationRefusalPrice:   g.GrokModerationRefusalPrice,
 		// 搜索专用凭据必须一并映射：执行搜索时用的是这条投影出来的
 		// Group，缺了它就会静默回落到账号凭据，分组配置等于没生效。
 		SearchProviderBaseURL:           g.SearchProviderBaseURL,
@@ -1446,6 +1450,8 @@ func groupEntityToService(g *dbent.Group) *service.Group {
 		ProfitSafetyBuffer:              g.ProfitSafetyBuffer,
 		SubsiteDistributable:            g.SubsiteDistributable,
 		SubsiteMinRateMultiplier:        g.SubsiteMinRateMultiplier,
+		SubsiteID:                       g.SubsiteID,
+		SelfOperatedFundingMode:         g.SelfOperatedFundingMode,
 		CreatedAt:                       g.CreatedAt,
 		UpdatedAt:                       g.UpdatedAt,
 	}

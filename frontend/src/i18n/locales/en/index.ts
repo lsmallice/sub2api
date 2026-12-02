@@ -2,11 +2,13 @@ import adminAccessKeys from './adminAccessKeys'
 import { deploymentMessages } from '@/components/admin/operations/deploymentMessages'
 import { ipv6Messages } from '@/components/admin/proxy/ipv6Messages'
 import opsCenter from './opsCenter'
+import upstreamChannels from './upstreamChannels'
 import landing from './landing'
 import common from './common'
 import dashboard from './dashboard'
 import channelMonitorV2 from './channelMonitorV2'
 import channelMonitorV3 from './channelMonitorV3'
+import vendorStatus from './vendorStatus'
 import groupSignals from './groupSignals'
 import batchImage from './batchImage'
 import tickets from './tickets'
@@ -35,7 +37,7 @@ export default {
  ipv6: ipv6Messages.en,
  serverless: serverlessMessages.en.serverless,
   opsAutomation: opsAutomationMessages.en.opsAutomation,
-  accountOps, channelOps, opsCenter,
+  accountOps, channelOps, opsCenter, upstreamChannels,
   qualityOps: { refresh: 'Refresh', accounts: 'Accounts', loadMore: 'Load more' },
   adminAccessKeys,
   ...landing,
@@ -43,6 +45,7 @@ export default {
   ...dashboard,
   ...channelMonitorV2,
   ...channelMonitorV3,
+  ...vendorStatus,
   ...groupSignals,
   ...batchImage,
   ...tickets,

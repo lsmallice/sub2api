@@ -18,9 +18,11 @@ import type {
   UserAffiliateCodeQuota,
   AffiliateTransferResponse,
   PlatformQuotasResponse,
-  ApiKeyVerificationPayload,
+  CreateUserPersonalApiKeyRequest,
+  UpdateUserPersonalApiKeyPermissionsRequest,
   UserPersonalApiKeyStatus,
   CreateUserPersonalApiKeyResponse,
+  PaginatedResponse,
 } from '@/types'
 
 /**
@@ -263,10 +265,29 @@ export async function getPersonalApiKey(): Promise<UserPersonalApiKeyStatus> {
  * Plaintext key is returned once in the response and never stored or shown again.
  */
 export async function createOrRegeneratePersonalApiKey(
-  verification?: ApiKeyVerificationPayload,
+  options?: CreateUserPersonalApiKeyRequest,
 ): Promise<CreateUserPersonalApiKeyResponse> {
-  const payload = verification ? { verification } : {}
+  const payload: Record<string, unknown> = {}
+  if (options?.verification) {
+    payload.verification = options.verification
+  }
+  if (typeof options?.allow_api_key_write === 'boolean') {
+    payload.allow_api_key_write = options.allow_api_key_write
+  }
   const { data } = await apiClient.post<CreateUserPersonalApiKeyResponse>('/user/personal-api-key', payload, {
+    headers: { 'Cache-Control': 'no-store', Pragma: 'no-cache' },
+  })
+  return data
+}
+
+/**
+ * Update permission scope on the current personal API key in place (no key rotation).
+ * Enabling write access requires strict identity verification; reverting to read-only applies immediately.
+ */
+export async function updatePersonalApiKeyPermissions(
+  payload: UpdateUserPersonalApiKeyPermissionsRequest,
+): Promise<UserPersonalApiKeyStatus> {
+  const { data } = await apiClient.put<UserPersonalApiKeyStatus>('/user/personal-api-key', payload, {
     headers: { 'Cache-Control': 'no-store', Pragma: 'no-cache' },
   })
   return data
@@ -277,6 +298,36 @@ export async function createOrRegeneratePersonalApiKey(
  */
 export async function deletePersonalApiKey(): Promise<{ deleted: boolean; message: string }> {
   const { data } = await apiClient.delete<{ deleted: boolean; message: string }>('/user/personal-api-key')
+  return data
+}
+
+export interface SubsiteBonusLedgerItem {
+  id: number
+  subsite_id: number
+  user_id: number
+  action: string
+  amount: number
+  balance_before: number
+  balance_after: number
+  redeem_code_id?: number | null
+  request_id?: string | null
+  remark?: string | null
+  created_at: string
+}
+
+export interface SubsiteBonusWalletSummary {
+  subsite_id: number
+  balance: number
+  total_redeemed: number
+  total_consumed: number
+  ledger: PaginatedResponse<SubsiteBonusLedgerItem>
+}
+
+export async function getSubsiteBonusSummary(params?: {
+  page?: number
+  page_size?: number
+}): Promise<SubsiteBonusWalletSummary> {
+  const { data } = await apiClient.get<SubsiteBonusWalletSummary>('/user/subsite-bonus', { params })
   return data
 }
 
@@ -302,7 +353,9 @@ export const userAPI = {
   getMyPlatformQuotas,
   getPersonalApiKey,
   createOrRegeneratePersonalApiKey,
+  updatePersonalApiKeyPermissions,
   deletePersonalApiKey,
+  getSubsiteBonusSummary,
 }
 
 export default userAPI
