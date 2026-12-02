@@ -15,6 +15,8 @@ type AccountOpsNotificationSettings struct {
 	UseAdminBark    *bool   `json:"use_admin_bark"`
 	BalanceLow      *bool   `json:"balance_low"`
 	WeeklyQuota     *bool   `json:"weekly_quota"`
+	HealthChanges   *bool   `json:"health_changes"`
+	RequestFallback *bool   `json:"request_fallback"`
 	CooldownMinutes *int    `json:"cooldown_minutes"`
 }
 type AccountOpsRuleUpdate struct {
@@ -151,6 +153,12 @@ func (s *AccountOpsService) SaveNotificationSettings(ctx context.Context, v Acco
 		}
 		if v.WeeklyQuota != nil {
 			c.WeeklyQuota = *v.WeeklyQuota
+		}
+		if v.HealthChanges != nil {
+			c.HealthChanges = *v.HealthChanges
+		}
+		if v.RequestFallback != nil {
+			c.RequestFallback = *v.RequestFallback
 		}
 		if v.CooldownMinutes != nil {
 			c.CooldownMinutes = *v.CooldownMinutes

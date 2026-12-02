@@ -290,6 +290,9 @@ func existingAccountIPv6Selection(ctx context.Context, repo ProxyRepository, acc
 // A bound-but-missing proxy must not become an empty (direct) URL. The invalid
 // selector deliberately fails the shared transport's validation before dialing.
 func boundAccountProxyURL(a *Account) string {
+	if HasAccountOperationsPendingEgress(a) {
+		return "unavailable://delivery-egress"
+	}
 	if a == nil || a.ProxyID == nil || *a.ProxyID <= 0 {
 		return ""
 	}
@@ -303,6 +306,9 @@ func boundAccountProxyURL(a *Account) string {
 }
 
 func loadBoundAccountProxyURL(ctx context.Context, repo ProxyRepository, a *Account) (string, error) {
+	if HasAccountOperationsPendingEgress(a) {
+		return "", errors.New("account delivery egress is pending")
+	}
 	if a.ProxyID == nil || *a.ProxyID <= 0 {
 		return "", nil
 	}

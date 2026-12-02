@@ -21,6 +21,8 @@ type AccountOpsConfig struct {
 	UseAdminBark        *bool                   `json:"use_admin_bark,omitempty"`
 	BalanceLow          bool                    `json:"balance_low"`
 	WeeklyQuota         bool                    `json:"weekly_quota"`
+	HealthChanges       bool                    `json:"health_changes"`
+	RequestFallback     bool                    `json:"request_fallback"`
 	CooldownMinutes     int                     `json:"cooldown_minutes"`
 	Webhooks            []AccountOpsWebhook     `json:"webhooks"`
 	Groups              []AccountOpsGroup       `json:"groups"`
@@ -50,7 +52,7 @@ func ValidateAccountOpsConfig(c AccountOpsConfig) (err error) {
 	if err := validateAccountOpsExtras(c); err != nil {
 		return err
 	}
-	if c.Enabled && (!c.hasDestination() || (!c.BalanceLow && !c.WeeklyQuota && !c.hasThreshold() && !c.hasQuotaThreshold())) {
+	if c.Enabled && (!c.hasDestination() || (!c.BalanceLow && !c.WeeklyQuota && !c.HealthChanges && !c.RequestFallback && !c.hasThreshold() && !c.hasQuotaThreshold())) {
 		return errors.New("select an alert type and configure a recipient before enabling")
 	}
 	return nil
@@ -66,6 +68,9 @@ func validateAccountOpsRecipient(recipient string) error {
 }
 
 func (c AccountOpsConfig) Allows(kind string) bool {
+	if isAccountOperationsNotification(kind) {
+		return c.Enabled && c.hasDestination() && ((isAccountHealthNotification(kind) && c.HealthChanges) || (!isAccountHealthNotification(kind) && c.RequestFallback))
+	}
 	return c.Enabled && c.hasDestination() && ((kind == "balance_low" && c.BalanceLow) || (kind == "weekly_quota" && c.WeeklyQuota) || (kind == "balance_threshold" && c.hasThreshold()) || (kind == "quota_threshold" && c.hasQuotaThreshold()))
 }
 
@@ -262,6 +267,9 @@ func (s *AccountOpsService) start(runSharedJobs bool) {
 						s.scanBalances(ctx)
 					}
 					s.deliver(ctx)
+				}
+				if runSharedJobs {
+					s.projectOperationsNotifications(ctx)
 				}
 			}
 		}

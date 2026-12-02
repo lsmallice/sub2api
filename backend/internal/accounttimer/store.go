@@ -440,6 +440,11 @@ func CancelPending(ctx context.Context, exec Executor, id int64, now time.Time) 
 	if scope, ok := ctx.Value(manualAccountKey{}).(int64); ok && scope != id {
 		return nil
 	}
+	// Account operations uses explicit scheduling intent to distinguish a manual
+	// enable from an unrelated full-row save of an already enabled fallback.
+	if _, err := exec.ExecContext(ctx, `SELECT set_config('sub2api.account_operations_manual_accounts',COALESCE(current_setting('sub2api.account_operations_manual_accounts',true),'')||','||$1::text,true)`, id); err != nil {
+		return err
+	}
 	if err := CancelOneShotPending(ctx, exec, id, actor, now, "manual_override"); err != nil {
 		return err
 	}

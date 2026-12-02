@@ -215,6 +215,9 @@ func (a *Account) EffectiveLoadFactor() int {
 }
 
 func (a *Account) IsSchedulable() bool {
+	if HasAccountOperationsPause(a) {
+		return false
+	}
 	if a.Proxy != nil && a.Proxy.Protocol == nativeipv6.Scheme && (!a.Proxy.IsActive() || !nativeipv6.IsReady(a.Proxy.Host)) {
 		return false
 	}
@@ -260,6 +263,9 @@ func (a *Account) IsSchedulable() bool {
 // 不应连坐 spark(否则重新耦合影子架构本应解耦的两条 429 道)。nil receiver 返回 false。
 func (a *Account) IsCredentialUsableForShadow() bool {
 	if a == nil || !a.IsActive() {
+		return false
+	}
+	if HasAccountOperationsPause(a) {
 		return false
 	}
 	now := time.Now()

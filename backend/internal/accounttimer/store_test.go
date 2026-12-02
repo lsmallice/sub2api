@@ -157,6 +157,7 @@ func TestManualOverrideCancelsBothActionsAndPublishesOnlyAfterCommit(t *testing.
 	s.AfterCommit = func(context.Context, int64) { notified++ }
 	m.ExpectBegin()
 	expectAccount(m, "active", false)
+	m.ExpectExec("SELECT set_config").WithArgs(int64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
 	m.ExpectExec("WITH cancelled AS").WithArgs(int64(7), int64(9), now, "manual_override").WillReturnResult(sqlmock.NewResult(0, 2))
 	m.ExpectExec("WITH cancelled AS").WithArgs(int64(7), now, "manual_override", int64(9)).WillReturnResult(sqlmock.NewResult(0, 0))
 	m.ExpectExec("UPDATE accounts SET schedulable").WithArgs(false, now, int64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
@@ -175,6 +176,7 @@ func TestManualOutboxFailureRollsBackCancellationAndSwitch(t *testing.T) {
 	s.AfterCommit = func(context.Context, int64) { t.Error("cache must not change before commit") }
 	m.ExpectBegin()
 	expectAccount(m, "active", false)
+	m.ExpectExec("SELECT set_config").WithArgs(int64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
 	m.ExpectExec("WITH cancelled AS").WithArgs(int64(7), int64(9), s.now(), "manual_override").WillReturnResult(sqlmock.NewResult(0, 2))
 	m.ExpectExec("WITH cancelled AS").WithArgs(int64(7), s.now(), "manual_override", int64(9)).WillReturnResult(sqlmock.NewResult(0, 0))
 	m.ExpectExec("UPDATE accounts SET schedulable").WillReturnResult(sqlmock.NewResult(0, 1))

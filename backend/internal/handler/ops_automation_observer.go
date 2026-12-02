@@ -3,6 +3,7 @@ package handler
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 // This writer forwards bytes immediately. Only bounded frame metadata is kept;
@@ -27,6 +29,10 @@ type automationObserverWriter struct {
 	bodyTruncated      bool
 	contentTypeChecked bool
 	isSSE              bool
+	healthErrorClass   string
+	healthErrorCode    string
+	healthStatus       int
+	healthFailed       bool
 }
 
 func (w *automationObserverWriter) isSSELocked() bool {
@@ -135,7 +141,9 @@ func (w *automationObserverWriter) observeLine(line []byte) {
 		Type     string          `json:"type"`
 		Error    json.RawMessage `json:"error"`
 		Response struct {
-			Status string `json:"status"`
+			Status            string          `json:"status"`
+			Error             json.RawMessage `json:"error"`
+			IncompleteDetails json.RawMessage `json:"incomplete_details"`
 		} `json:"response"`
 		Choices []struct {
 			Finish *string `json:"finish_reason"`
@@ -149,7 +157,33 @@ func (w *automationObserverWriter) observeLine(line []byte) {
 	}
 	if len(item.Error) > 0 && string(item.Error) != "null" {
 		w.failed = true
+		w.healthErrorClass, w.healthErrorCode, w.healthStatus = automationHealthErrorMetadata(item.Error)
 	}
+	if len(item.Response.Error) > 0 && string(item.Response.Error) != "null" {
+		w.healthFailed = true
+		w.healthErrorClass, w.healthErrorCode, w.healthStatus = automationHealthErrorMetadata(item.Response.Error)
+	}
+	terminal := item.Type
+	if strings.HasPrefix(terminal, "response.") && (item.Response.Status == "failed" || item.Response.Status == "incomplete" || item.Response.Status == "cancelled" || item.Response.Status == "canceled") {
+		terminal = "response." + item.Response.Status
+	}
+	switch terminal {
+	case "error", "response.failed":
+		w.healthFailed = true
+		if w.healthErrorClass == "" {
+			w.healthErrorClass = "account_upstream"
+		}
+	case "response.incomplete", "response.cancelled", "response.canceled":
+		w.healthFailed = true
+		var details struct {
+			Reason string `json:"reason"`
+		}
+		_ = json.Unmarshal(item.Response.IncompleteDetails, &details)
+		w.healthErrorCode = service.AccountHealthErrorCode(details.Reason)
+		w.healthErrorClass = service.AccountHealthProtocolErrorClass(0, w.healthErrorCode, "", terminal)
+	}
+	// Preserve the existing ramp verdict; operations uses its separate failure
+	// classification for cancellation and failures inside completed envelopes.
 	switch item.Type {
 	case "error", "response.failed", "response.incomplete":
 		w.failed = true
@@ -161,15 +195,100 @@ func (w *automationObserverWriter) observeLine(line []byte) {
 		}
 	}
 	for _, v := range item.Choices {
+		if v.Finish != nil && *v.Finish == "length" {
+			w.healthFailed, w.healthErrorClass, w.healthErrorCode = true, "request_content", "max_output_tokens"
+		}
 		if v.Finish != nil && (*v.Finish == "stop" || *v.Finish == "length" || *v.Finish == "tool_calls" || *v.Finish == "function_call") {
 			w.terminal = true
 		}
 	}
 	for _, v := range item.Candidates {
+		if v.Finish == "MAX_TOKENS" {
+			w.healthFailed, w.healthErrorClass, w.healthErrorCode = true, "request_content", "max_tokens"
+		}
 		if v.Finish == "STOP" || v.Finish == "MAX_TOKENS" {
 			w.terminal = true
 		}
 	}
+}
+
+func automationHealthErrorClass(raw json.RawMessage) string {
+	class, _, _ := automationHealthErrorMetadata(raw)
+	return class
+}
+
+func automationHealthErrorMetadata(raw json.RawMessage) (string, string, int) {
+	var item struct {
+		Code   json.RawMessage `json:"code"`
+		Type   string          `json:"type"`
+		Status json.RawMessage `json:"status"`
+	}
+	if json.Unmarshal(raw, &item) != nil {
+		return "unknown", "", 0
+	}
+	var rawCode, rawStatus string
+	var status int
+	_ = json.Unmarshal(item.Code, &rawCode)
+	_ = json.Unmarshal(item.Status, &rawStatus)
+	_ = json.Unmarshal(item.Status, &status)
+	if status == 0 {
+		_ = json.Unmarshal(item.Code, &status)
+	}
+	if rawCode == "" {
+		rawCode = rawStatus
+	}
+	code := service.AccountHealthErrorCode(rawCode)
+	if rawCode == "" {
+		code = service.AccountHealthErrorCode(item.Type)
+	}
+	return service.AccountHealthProtocolErrorClass(status, rawCode, item.Type, ""), code, status
+}
+
+// Read only bounded structured error metadata. Messages and response content
+// never leave the request-local parser or enter the operations outcome.
+func automationBodyHealthMetadata(raw []byte) (class, code string, status int) {
+	if len(raw) > 64<<10 {
+		return "", "", 0
+	}
+	var item struct {
+		Error    json.RawMessage `json:"error"`
+		Status   string          `json:"status"`
+		Response struct {
+			Error  json.RawMessage `json:"error"`
+			Status string          `json:"status"`
+		} `json:"response"`
+		Choices []struct {
+			Finish string `json:"finish_reason"`
+		} `json:"choices"`
+		Candidates []struct {
+			Finish string `json:"finishReason"`
+		} `json:"candidates"`
+	}
+	if json.Unmarshal(raw, &item) != nil {
+		return "", "", 0
+	}
+	for _, state := range []string{item.Status, item.Response.Status} {
+		if state == "incomplete" || state == "cancelled" || state == "canceled" {
+			return service.AccountHealthProtocolErrorClass(0, "", "", "response."+state), "", 0
+		}
+	}
+	if len(item.Error) > 0 && string(item.Error) != "null" {
+		return automationHealthErrorMetadata(item.Error)
+	}
+	if len(item.Response.Error) > 0 && string(item.Response.Error) != "null" {
+		return automationHealthErrorMetadata(item.Response.Error)
+	}
+	for _, v := range item.Choices {
+		if v.Finish == "length" {
+			return "request_content", "max_output_tokens", 0
+		}
+	}
+	for _, v := range item.Candidates {
+		if v.Finish == "MAX_TOKENS" {
+			return "request_content", "max_tokens", 0
+		}
+	}
+	return "", "", 0
 }
 
 // Every verdict observeLine can reach hinges on one of a few JSON string
@@ -245,7 +364,7 @@ func parseAutomationHex4(b []byte) (uint32, bool) {
 
 // The closing quote is part of each literal: they must be whole strings.
 var (
-	automationResponseLiterals  = []string{`response.failed"`, `response.incomplete"`, `response.completed"`}
+	automationResponseLiterals  = []string{`response.failed"`, `response.incomplete"`, `response.completed"`, `response.cancelled"`, `response.canceled"`}
 	automationMessageLiterals   = []string{`message_stop"`}
 	automationStopLiterals      = []string{`stop"`}
 	automationLengthLiterals    = []string{`length"`}
@@ -381,4 +500,130 @@ func automationNonstreamSuccess(body []byte) bool {
 		}
 	}
 	return false
+}
+
+// AccountOperationsObserver is independent from ramp/notification switches.
+// Requests with no beta policy enabled incur only the atomic fast gate.
+func AccountOperationsObserver(engine *service.AccountOperationsService) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if engine == nil || !engine.ObservationEnabled() {
+			c.Next()
+			return
+		}
+		path := c.Request.URL.Path
+		protocol := ""
+		switch {
+		case strings.HasSuffix(path, "/responses"):
+			protocol = "responses"
+		case strings.HasSuffix(path, "/chat/completions"):
+			protocol = "chat_completions"
+		case strings.HasSuffix(path, "/messages"):
+			protocol = "messages"
+		case strings.Contains(path, ":generateContent"), strings.Contains(path, ":streamGenerateContent"):
+			protocol = "gemini_generate_content"
+		}
+		if protocol != "" && c.Request.Method == http.MethodPost {
+			c.Request = c.Request.WithContext(service.WithAccountOperationsProtocol(c.Request.Context(), protocol))
+		}
+		if c.Request.Method != http.MethodPost || protocol == "" {
+			c.Next()
+			return
+		}
+		observationContext, epoch := engine.BeginObservation(c.Request.Context())
+		c.Request = c.Request.WithContext(observationContext)
+		started := time.Now().UTC()
+		requestID := uuid.NewString()
+		writer := &automationObserverWriter{ResponseWriter: c.Writer}
+		c.Writer = writer
+		c.Next()
+		if c.Request.Context().Err() != nil {
+			return
+		}
+		groupID := int64(0)
+		if g, ok := c.Request.Context().Value(ctxkey.Group).(*service.Group); ok && g != nil {
+			groupID = g.ID
+		}
+		native, hasNative := service.ObservedNativeSmartWSOutcome(c)
+		failed := map[int64]bool{}
+		seen := map[string]bool{}
+		if raw, found := c.Get(service.OpsUpstreamErrorsKey); found {
+			if events, ok := raw.([]*service.OpsUpstreamErrorEvent); ok {
+				for _, e := range events {
+					if e == nil || e.AccountID <= 0 || e.AccountOperationsAttemptID != "" {
+						continue
+					}
+					key := fmt.Sprintf("%d:%d:%s:%d", e.AccountID, e.AtUnixMs, e.UpstreamRequestID, e.UpstreamStatusCode)
+					if seen[key] {
+						continue
+					}
+					seen[key] = true
+					failed[e.AccountID] = true
+					metadataClass, code, _ := automationBodyHealthMetadata([]byte(e.UpstreamResponseBody))
+					class := service.AccountHealthProtocolErrorClass(e.UpstreamStatusCode, code, "", "")
+					if metadataClass != "" && metadataClass != "unknown" {
+						class = metadataClass
+					}
+					if e.Scope == "local" || e.Scope == "request" {
+						class = service.AccountHealthErrorClass(e.UpstreamStatusCode, false, e.Scope == "local", e.Scope == "request")
+					}
+					if e.Kind == "request_error" && class == "unknown" && e.Scope != "local" && e.Scope != "request" {
+						class = "account_transport"
+					}
+					engine.ObserveOutcome(service.AccountOperationsOutcome{AttemptID: requestID + ":" + fmt.Sprint(len(seen)), AccountID: e.AccountID, GroupID: groupID, StartedAt: started, CompletedAt: time.Now().UTC(), Terminal: true, ErrorClass: class, ErrorCode: code, StatusCode: e.UpstreamStatusCode, Protocol: protocol, EvidenceEpoch: &epoch})
+				}
+			}
+		}
+		id := c.GetInt64(opsAccountIDKey)
+		if id <= 0 || hasNative && native.AccountID == id {
+			return
+		}
+		writer.mu.Lock()
+		status := writer.Status()
+		streaming := c.GetBool(opsStreamKey) || writer.isSSELocked()
+		success := status >= 200 && status < 300 && !writer.failed && !writer.healthFailed && len(c.Errors) == 0 && (streaming && writer.terminal || !streaming && automationNonstreamSuccess(writer.body))
+		protocolClass := writer.healthErrorClass
+		code := writer.healthErrorCode
+		upstreamStatus := writer.healthStatus
+		if !streaming && status >= 200 && status < 300 {
+			protocolClass, code, upstreamStatus = automationBodyHealthMetadata(writer.body)
+			if protocolClass != "" {
+				success = false
+			}
+		}
+		writer.mu.Unlock()
+		class := service.AccountHealthErrorClass(status, false, true, false) // un-attributed gateway failures are local
+		if protocolClass != "" {
+			class = protocolClass
+		}
+		for _, e := range service.GetOpsStreamErrors(c) {
+			success = false
+			if e.RequestScoped {
+				class = "request_content"
+				continue
+			}
+			if e.AccountID == id && !e.RequestScoped {
+				upstream := e.UpstreamStatus
+				if upstream == 0 {
+					upstream = e.IntendedStatus
+				}
+				upstreamStatus = upstream
+				if e.Code != "" {
+					code = service.AccountHealthErrorCode(e.Code)
+				}
+				candidate := service.AccountHealthProtocolErrorClass(upstream, code, e.ErrType, "")
+				if protocolClass != "request_content" && protocolClass != "canceled" {
+					class = candidate
+				}
+			} else {
+				class = "local_capacity"
+			}
+		}
+		if !success && failed[id] {
+			return
+		}
+		if upstreamStatus >= 400 && upstreamStatus <= 599 {
+			status = upstreamStatus
+		}
+		engine.ObserveOutcome(service.AccountOperationsOutcome{AttemptID: requestID + ":terminal", AccountID: id, GroupID: groupID, StartedAt: started, CompletedAt: time.Now().UTC(), Terminal: true, Success: success, ErrorClass: class, ErrorCode: code, StatusCode: status, Protocol: protocol, Model: c.GetString(opsModelKey), EvidenceEpoch: &epoch})
+	}
 }

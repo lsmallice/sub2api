@@ -155,6 +155,7 @@ func normalizeGrokAccountTestMode(mode string) string {
 
 // AccountTestService handles account testing operations
 type AccountTestService struct {
+	accountOperations                *AccountOperationsService
 	accountRepo                      AccountRepository
 	geminiTokenProvider              *GeminiTokenProvider
 	claudeTokenProvider              *ClaudeTokenProvider
@@ -404,7 +405,7 @@ func createTestPayload(modelID string, prompts ...string) (map[string]any, error
 // modelID is optional - if empty, defaults to claude.DefaultTestModel
 // mode is optional - "compact" routes OpenAI accounts to the /responses/compact probe path
 // opts is optional media (image/audio data URLs for real generation / STT).
-func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int64, modelID string, prompt string, mode string, opts ...AccountTestOptions) error {
+func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int64, modelID string, prompt string, mode string, opts ...AccountTestOptions) (testErr error) {
 	ctx := c.Request.Context()
 	testOpts := firstAccountTestOptions(opts)
 
@@ -412,6 +413,9 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 	account, err := s.accountRepo.GetByID(ctx, accountID)
 	if err != nil {
 		return s.sendErrorAndEnd(c, "Account not found")
+	}
+	if HasAccountOperationsPendingEgress(account) {
+		return s.sendErrorAndEnd(c, "Account delivery egress is still pending")
 	}
 
 	// Synthetic UI load-test accounts exercise the real SSE parsing and modal
@@ -427,6 +431,8 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 		s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
 		return nil
 	}
+	finishOperationsProbe := s.beginAccountOperationsProbe(c, account, mode)
+	defer func() { finishOperationsProbe(testErr) }()
 
 	// Route to platform-specific test method
 	if account.IsCNProvider() {
@@ -3359,6 +3365,7 @@ func (s *AccountTestService) sendEvent(c *gin.Context, event TestEvent) {
 			}
 		}
 	}
+	observeAccountOperationsProbeEvent(c, event)
 	eventJSON, _ := json.Marshal(event)
 	if _, err := fmt.Fprintf(c.Writer, "data: %s\n\n", eventJSON); err != nil {
 		log.Printf("failed to write SSE event: %v", err)

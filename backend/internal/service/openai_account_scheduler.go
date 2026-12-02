@@ -670,6 +670,9 @@ func openAIStickyAccountMatchesGroup(account *Account, groupID *int64) bool {
 	if account == nil {
 		return false
 	}
+	if !AccountOperationsFallbackEligible(account, groupID, "", "") {
+		return false
+	}
 	if groupID == nil {
 		return len(account.AccountGroups) == 0 && len(account.GroupIDs) == 0
 	}
@@ -2061,6 +2064,9 @@ func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatibleReason(ctx con
 	}
 	if req.RequestedModel != "" && !account.IsModelSupported(req.RequestedModel) {
 		return false, "model_not_supported"
+	}
+	if !AccountOperationsRequestEligible(ctx, account, req.RequestedModel) {
+		return false, "operations_fallback_scope"
 	}
 	if req.RequestedModel != "" && !account.IsSchedulableForModelWithContext(ctx, req.RequestedModel) {
 		if !account.IsSchedulable() {
