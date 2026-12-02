@@ -302,6 +302,7 @@ func runMainServer() {
 		log.Fatalf("Failed to initialize application: %v", err)
 	}
 	defer app.Cleanup()
+	app.Server.Handler = app.WebSocketDrain.Wrap(app.Server.Handler)
 	profiler, err := startPprofServerFromEnv()
 	if err != nil {
 		_, _ = os.Stderr.WriteString("Failed to start pprof diagnostics: " + err.Error() + "\n")
@@ -347,8 +348,12 @@ func runMainServer() {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 
+	app.WebSocketDrain.Begin()
 	if err := app.Server.Shutdown(ctx); err != nil {
 		log.Printf("Server forced to shutdown: %v", err)
+	}
+	if err := app.WebSocketDrain.Wait(ctx); err != nil {
+		log.Printf("WebSocket drain deadline reached: %v", err)
 	}
 
 	log.Println("Server exited")

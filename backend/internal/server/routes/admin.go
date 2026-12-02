@@ -58,6 +58,7 @@ func RegisterAdminRoutes(
 	}
 	registerAdminTicketRoutes(admin, h.Ticket)
 	registerAccountOperationsRoutes(admin, h)
+	registerBetaOperationsRoutes(admin, h)
 	registerMihomoRoutes(admin, h)
 	if h.Admin.IPRisk != nil {
 		risk := admin.Group("/settings/ip-risk")

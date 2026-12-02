@@ -113,6 +113,9 @@ func SetupRouter(
 	if handlers.Admin != nil && handlers.Admin.OpsAutomation != nil {
 		r.Use(handler.OpsAutomationObserver(handlers.Admin.OpsAutomation.Engine()))
 	}
+	if handlers.Admin != nil && handlers.Admin.AccountOperations != nil {
+		r.Use(handler.AccountOperationsObserver(handlers.Admin.AccountOperations.Engine()))
+	}
 	if handlers.Gateway != nil && db != nil {
 		handlers.Gateway.ConfigureGeminiExplicitCache(repository.NewGeminiCachedContentRepository(db), cfg)
 	}

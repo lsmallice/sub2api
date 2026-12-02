@@ -28,10 +28,11 @@ import (
 )
 
 type Application struct {
-	Server        *http.Server
-	PromptAudit   *securityaudit.PromptService
-	PluginManager *service.PluginManager
-	Cleanup       func()
+	Server         *http.Server
+	WebSocketDrain *server.WebSocketDrain
+	PromptAudit    *securityaudit.PromptService
+	PluginManager  *service.PluginManager
+	Cleanup        func()
 }
 
 func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
@@ -66,7 +67,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 		provideCleanup,
 
 		// Application struct
-		wire.Struct(new(Application), "Server", "PromptAudit", "PluginManager", "Cleanup"),
+		wire.Struct(new(Application), "Server", "WebSocketDrain", "PromptAudit", "PluginManager", "Cleanup"),
 	)
 	return nil, nil
 }
@@ -182,6 +183,12 @@ func provideCleanup(
 					}
 					if handlers.Admin.OpsAutomation != nil {
 						handlers.Admin.OpsAutomation.Stop()
+					}
+					if handlers.Admin.AccountProcurement != nil {
+						handlers.Admin.AccountProcurement.Stop()
+					}
+					if handlers.Admin.AccountOperations != nil {
+						handlers.Admin.AccountOperations.Stop()
 					}
 					if handlers.Admin.CredentialGuard != nil {
 						handlers.Admin.CredentialGuard.Stop()

@@ -350,13 +350,24 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	opsAutomationRepository := repository.NewOpsAutomationRepository(db, accountRepository)
 	opsAutomationService := service.ProvideOpsAutomationService(settingRepository, groupRepository, opsAutomationRepository, accountTestService, openAIGatewayService, accountRepository, concurrencyService, contentModerationService)
 	opsAutomationHandler := admin.NewOpsAutomationHandler(opsAutomationService)
+	accountOperationsRepository := repository.NewAccountOperationsRepository(db, accountRepository)
+	accountOperationsService := service.ProvideAccountOperationsService(accountOperationsRepository, settingRepository, groupRepository, proxyRepository, accountTestService, openAIGatewayService)
+	accountOperationsHandler := admin.NewAccountOperationsHandler(accountOperationsService)
+	accountSupplierRepository := repository.NewAccountSupplierRepository(db)
+	accountSupplierService := service.NewAccountSupplierService(accountSupplierRepository, secretEncryptor, configConfig)
+	accountSupplierHandler := admin.NewAccountSupplierHandler(accountSupplierService)
+	accountProcurementRepository := repository.NewAccountProcurementRepository(db)
+	accountProcurementOperations := service.NewProcurementOperationsAdapter(accountOperationsService)
+	accountProcurementService := service.ProvideAccountProcurementService(accountProcurementRepository, accountSupplierService, accountProcurementOperations)
+	accountProcurementHandler := admin.NewAccountProcurementHandler(accountProcurementService)
+	nativeSmartWSHandler := admin.NewNativeSmartWSHandler(openAIGatewayService)
 	excelGrantRepository := repository.NewExcelGrantRepository(db)
 	excelGrantService := service.NewExcelGrantService(excelGrantRepository, accountRepository, openAIOAuthClient, secretEncryptor)
 	stateStore := repository.NewExcelBPSStateRepository(db, secretEncryptor)
 	excelBPSChannel := service.NewExcelBPSChannel(excelGrantService, stateStore)
 	excelGrantHandler := handler.ProvideExcelGrantHandler(excelGrantService, excelBPSChannel, openAIGatewayService, totpService, userService)
 	admin2FAResetService := service.ProvideAdmin2FAResetService(userRepository, totpService, refreshTokenCache, notificationEmailService, auditLogService)
-	adminHandlers := handler.ProvideAdminHandlers(dashboardHandler, adminUserHandler, groupHandler, accountHandler, adminAnnouncementHandler, dataManagementHandler, backupHandler, oAuthHandler, openAIOAuthHandler, geminiOAuthHandler, antigravityOAuthHandler, grokOAuthHandler, cnProviderHandler, proxyHandler, adminRedeemHandler, promoHandler, settingHandler, opsHandler, systemHandler, adminSubscriptionHandler, adminUsageHandler, userAttributeHandler, errorPassthroughHandler, tlsFingerprintProfileHandler, pluginHandler, adminAPIKeyHandler, scheduledTestHandler, channelHandler, channelMonitorHandler, channelMonitorRequestTemplateHandler, contentModerationHandler, promptAdminHandler, paymentHandler, affiliateHandler, complianceHandler, auditLogHandler, groupQualityCheckHandler, subsiteHandler, teamHandler, upstreamBillingProbeService, ollamaCloudUsageService, settingService, claudeResetCreditService, accountOpsHandler, mihomoHandler, credentialGuardHandler, opsAutomationHandler, excelGrantHandler, totpService, userService, admin2FAResetService)
+	adminHandlers := handler.ProvideAdminHandlers(dashboardHandler, adminUserHandler, groupHandler, accountHandler, adminAnnouncementHandler, dataManagementHandler, backupHandler, oAuthHandler, openAIOAuthHandler, geminiOAuthHandler, antigravityOAuthHandler, grokOAuthHandler, cnProviderHandler, proxyHandler, adminRedeemHandler, promoHandler, settingHandler, opsHandler, systemHandler, adminSubscriptionHandler, adminUsageHandler, userAttributeHandler, errorPassthroughHandler, tlsFingerprintProfileHandler, pluginHandler, adminAPIKeyHandler, scheduledTestHandler, channelHandler, channelMonitorHandler, channelMonitorRequestTemplateHandler, contentModerationHandler, promptAdminHandler, paymentHandler, affiliateHandler, complianceHandler, auditLogHandler, groupQualityCheckHandler, subsiteHandler, teamHandler, upstreamBillingProbeService, ollamaCloudUsageService, settingService, claudeResetCreditService, accountOpsHandler, mihomoHandler, credentialGuardHandler, opsAutomationHandler, accountOperationsHandler, accountSupplierHandler, accountProcurementHandler, nativeSmartWSHandler, excelGrantHandler, totpService, userService, admin2FAResetService)
 	usageRecordWorkerPool := service.NewUsageRecordWorkerPool(configConfig)
 	userMsgQueueCache := repository.NewUserMsgQueueCache(redisClient)
 	userMessageQueueService := service.ProvideUserMessageQueueService(userMsgQueueCache, rpmCache, configConfig)
@@ -414,6 +425,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	subsiteOwnerStepUpMiddleware := middleware.NewSubsiteOwnerStepUpMiddleware(totpService, userService)
 	engine := server.ProvideRouter(configConfig, handlers, jwtAuthMiddleware, optionalJWTAuthMiddleware, adminAuthMiddleware, apiKeyAuthMiddleware, auditLogMiddleware, stepUpAuthMiddleware, keyRotationGateMiddleware, subsiteOwnerAuthMiddleware, subsiteOwnerStepUpMiddleware, apiKeyService, subscriptionService, opsService, settingService, compositeRouteResolver, redisClient, db)
 	httpServer := server.ProvideHTTPServer(configConfig, engine)
+	webSocketDrain := server.NewWebSocketDrain()
 	opsMetricsCollector := service.ProvideOpsMetricsCollector(opsRepository, settingRepository, accountRepository, concurrencyService, db, redisClient, configConfig)
 	opsAggregationService := service.ProvideOpsAggregationService(opsRepository, settingRepository, db, redisClient, configConfig)
 	opsAlertEvaluatorService := service.ProvideOpsAlertEvaluatorService(opsService, opsRepository, emailService, redisClient, configConfig, proxyRepository)
@@ -437,10 +449,11 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	subsiteCommissionThawWorker := service.ProvideSubsiteCommissionThawWorker(subsiteRepository, leaderLockCache, db)
 	v := provideCleanup(handlers, settingService, client, redisClient, opsMetricsCollector, opsAggregationService, opsAlertEvaluatorService, opsCleanupService, opsScheduledReportService, opsSystemLogSink, opsService, opsIngressRejectAggregator, apiKeyService, authCacheInvalidationWorker, schedulerSnapshotService, tokenRefreshService, accountExpiryService, cnProviderBalanceCheckService, openAICodexVersionSyncService, proxyExpiryService, subscriptionExpiryService, usageCleanupService, idempotencyCleanupService, batchImageCleanupService, batchImageWorkerRuntime, pricingService, emailQueueService, billingCacheService, usageRecordWorkerPool, balancePreauthorizationRecoveryWorker, usageBalanceSettlementWorker, liveBalanceAdjustmentOutboxWorker, subscriptionService, oAuthService, openAIOAuthService, geminiOAuthService, antigravityOAuthService, grokOAuthService, openAIGatewayService, scheduledTestRunnerService, backupService, paymentOrderExpiryService, cryptopayService, channelMonitorRunner, channelMonitorV2Aggregator, vendorStatusService, userPlatformQuotaUsageFlusher, upstreamBillingProbeService, modelWhitelistAutoSyncService, apiKeyDatacenterAutoBlockService, ollamaCloudUsageService, auditLogService, openAIQuotaAutoResetService, promptService, pluginManager, subsiteService, subsiteCommissionThawWorker)
 	application := &Application{
-		Server:        httpServer,
-		PromptAudit:   promptService,
-		PluginManager: pluginManager,
-		Cleanup:       v,
+		Server:         httpServer,
+		WebSocketDrain: webSocketDrain,
+		PromptAudit:    promptService,
+		PluginManager:  pluginManager,
+		Cleanup:        v,
 	}
 	return application, nil
 }
@@ -448,10 +461,11 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 // wire.go:
 
 type Application struct {
-	Server        *http.Server
-	PromptAudit   *securityaudit.PromptService
-	PluginManager *service.PluginManager
-	Cleanup       func()
+	Server         *http.Server
+	WebSocketDrain *server.WebSocketDrain
+	PromptAudit    *securityaudit.PromptService
+	PluginManager  *service.PluginManager
+	Cleanup        func()
 }
 
 func provideAccountOpsAdminChannels(users service.UserRepository, db *sql.DB, encryptor service.SecretEncryptor) service.AccountOpsAdminChannels {
@@ -564,6 +578,12 @@ func provideCleanup(
 					}
 					if handlers.Admin.OpsAutomation != nil {
 						handlers.Admin.OpsAutomation.Stop()
+					}
+					if handlers.Admin.AccountProcurement != nil {
+						handlers.Admin.AccountProcurement.Stop()
+					}
+					if handlers.Admin.AccountOperations != nil {
+						handlers.Admin.AccountOperations.Stop()
 					}
 					if handlers.Admin.CredentialGuard != nil {
 						handlers.Admin.CredentialGuard.Stop()

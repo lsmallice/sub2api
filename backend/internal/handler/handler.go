@@ -10,6 +10,10 @@ type AdminHandlers struct {
 	Serverless             *admin.ServerlessHandler
 	ExcelGrant             *admin.ExcelGrantHandler
 	OpsAutomation          *admin.OpsAutomationHandler
+	AccountOperations      *admin.AccountOperationsHandler
+	AccountSupplier        *admin.AccountSupplierHandler
+	AccountProcurement     *admin.AccountProcurementHandler
+	NativeSmartWS          *admin.NativeSmartWSHandler
 	CredentialGuard        *admin.CredentialGuardHandler
 	AccountOps             *admin.AccountOpsHandler
 	UpstreamMonitor        *admin.UpstreamMonitorHandler
