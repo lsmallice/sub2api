@@ -50,6 +50,11 @@ func (s *GeminiMessagesCompatService) forwardGeminiNativeViaOpenAICompat(
 	if baseURL == "" {
 		return nil, s.writeGoogleError(c, http.StatusBadGateway, "OpenAI-compatible Gemini base_url is not configured")
 	}
+	normalizedBaseURL, err := s.validateUpstreamBaseURL(baseURL)
+	if err != nil {
+		return nil, s.writeGoogleError(c, http.StatusBadGateway, "Invalid Gemini upstream base_url")
+	}
+	baseURL = normalizedBaseURL
 	mappedModel := account.GetMappedModel(originalModel)
 	if action == "countTokens" {
 		return s.writeGeminiCountTokensFromBody(c, mappedModel, body)
@@ -99,6 +104,7 @@ func (s *GeminiMessagesCompatService) forwardGeminiNativeViaOpenAICompat(
 	}
 
 	proxyURL := boundAccountProxyURL(account)
+	req = applySelfOperatedAccountOutboundGuard(req, account)
 	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
 	releaseUpstreamRequestPayload(req, resp)
 	if err != nil {

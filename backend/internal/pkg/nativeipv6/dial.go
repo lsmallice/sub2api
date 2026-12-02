@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"sync"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 )
 
 const Scheme = "ipv6"
@@ -60,7 +62,7 @@ func Dialer(u *url.URL) (func(context.Context, string, string) (net.Conn, error)
 			return nil, errors.New("Ipv6 destination has no available AAAA address")
 		}
 		for _, ip := range ips {
-			if !ip.Is6() || ip.Is4In6() || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.Zone() != "" {
+			if !ip.Is6() || ip.Is4In6() || ip.Zone() != "" || !urlvalidator.IsPublicResolvedIP(ip) {
 				return nil, errors.New("Ipv6 destination must resolve only to public IPv6 addresses")
 			}
 		}

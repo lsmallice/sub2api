@@ -125,6 +125,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 		}
 		requestIDHeader = idHeader
 
+		upstreamReq = applySelfOperatedAccountOutboundGuard(upstreamReq, account)
 		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 		releaseUpstreamRequestPayload(upstreamReq, resp)
 		if err != nil {

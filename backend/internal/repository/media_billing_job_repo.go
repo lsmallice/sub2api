@@ -110,8 +110,8 @@ func (r *usageBillingRepository) CreateMediaBillingJob(ctx context.Context, inpu
 		}
 	}()
 
-	if job.Intent != nil && job.Intent.Command.TeamID != nil && *job.Intent.Command.TeamID > 0 {
-		tid := *job.Intent.Command.TeamID
+	if teamID := resolveMediaBillingJobTeamID(job); teamID != nil && *teamID > 0 {
+		tid := *teamID
 		if _, lockErr := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared($1::bigint)`, teamBalanceWithdrawLockKey(tid)); lockErr != nil {
 			return nil, lockErr
 		}
@@ -577,12 +577,25 @@ func (r *usageBillingRepository) ApplyMediaBillingJob(ctx context.Context, id st
 		}
 	} else {
 		effectsCommand := cmd
+		if !bonusOnly && !effectsCommand.BalancePreauthorized && effectsCommand.SubscriptionCost <= 0 &&
+			effectsCommand.BalanceCost > 0 && (effectsCommand.TeamID == nil || *effectsCommand.TeamID <= 0) {
+			if job.Intent.SubsiteSpreadEligible ||
+				(job.Intent.SubsiteSelfOperated && job.Intent.SubsiteFundingMode == service.SubsiteFundingModeBalanceOnly) ||
+				(job.SubsiteID != nil && *job.SubsiteID > 0) ||
+				(job.Intent.Usage.SubsiteID != nil && *job.Intent.Usage.SubsiteID > 0) {
+				effectsCommand.SyncBalanceForSubsiteSpread = true
+			}
+		}
 		if !bonusOnly && job.Kind == service.MediaBillingKindGrokVideo && job.SubscriptionID == nil {
 			holdResult, captureErr := r.captureMediaBillingVideoBalance(ctx, tx, job, cmd.BalanceCost)
 			if captureErr != nil {
 				return nil, captureErr
 			}
 			result.NewBalance = holdResult.NewBalance
+			if cmd.BalanceCost > 0 {
+				collected := service.QuantizeUsageBillingAmount(cmd.BalanceCost)
+				result.CollectedAmount = &collected
+			}
 			effectsCommand.BalanceCost = 0
 			effectsCommand.BalancePreauthorized = false
 		}

@@ -92,6 +92,7 @@ func (s *OpenAIGatewayService) ForwardGrokVoice(ctx context.Context, c *gin.Cont
 
 	proxyURL := boundAccountProxyURL(account)
 	started := time.Now()
+	req = applySelfOperatedAccountOutboundGuard(req, account)
 	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(started).Milliseconds())
 	if err != nil {
@@ -184,7 +185,8 @@ func (s *OpenAIGatewayService) OpenGrokRealtime(ctx context.Context, account *Ac
 	}
 	account.ApplyHeaderOverrides(ctx, headers)
 	proxyURL := boundAccountProxyURL(account)
-	conn, status, handshakeHeaders, err := s.getOpenAIWSPassthroughDialer().Dial(ctx, u.String(), headers, proxyURL)
+	dialCtx := WithSelfOperatedAccountOutboundGuard(ctx, account)
+	conn, status, handshakeHeaders, err := s.getOpenAIWSPassthroughDialer().Dial(dialCtx, u.String(), headers, proxyURL)
 	if err != nil {
 		return nil, &GrokRealtimeDialError{StatusCode: status, Headers: handshakeHeaders.Clone(), Err: err}
 	}
@@ -316,7 +318,8 @@ func (s *OpenAIGatewayService) ProbeGrokRealtime(ctx context.Context, account *A
 	account.ApplyHeaderOverrides(ctx, headers)
 	proxyURL := boundAccountProxyURL(account)
 	dialer := s.getOpenAIWSPassthroughDialer()
-	conn, _, _, err := dialer.Dial(ctx, u.String(), headers, proxyURL)
+	dialCtx := WithSelfOperatedAccountOutboundGuard(ctx, account)
+	conn, _, _, err := dialer.Dial(dialCtx, u.String(), headers, proxyURL)
 	if err != nil {
 		return err
 	}

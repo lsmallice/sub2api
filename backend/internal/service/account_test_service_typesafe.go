@@ -66,6 +66,7 @@ func (s *AccountTestService) testTypeSafeAccountConnection(c *gin.Context, accou
 		return s.sendErrorAndEnd(c, "Failed to create request")
 	}
 	proxyURL := boundAccountProxyURL(account)
+	req = s.guardTestOutboundRequest(req, account)
 	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Request failed: %s", sanitizeUpstreamErrorMessage(err.Error())))

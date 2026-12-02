@@ -191,6 +191,10 @@ func TestNativeIPv6NoDirectFallback(t *testing.T) {
 	defer SetReady(u.Hostname(), false)
 	_, err = dial(context.Background(), "tcp", "[::1]:80")
 	require.ErrorContains(t, err, "public IPv6")
+	for _, target := range []string{"[2001:db8::2]:80", "[100::1]:80", "[fd00::2]:80", "[fe80::2]:80"} {
+		_, err = dial(context.Background(), "tcp", target)
+		require.ErrorContains(t, err, "public IPv6", target)
+	}
 	_, err = dial(context.Background(), "tcp", "127.0.0.1:80")
 	require.Error(t, err)
 	_, err = dial(context.Background(), "tcp4", "example.com:443")

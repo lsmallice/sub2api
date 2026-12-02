@@ -55,6 +55,49 @@ func TestAccountTestPrivateOriginConfigurationRejectsBroadTargets(t *testing.T) 
 	require.Equal(t, "https://[fd00::1]:443", accountTestPrivateOrigin("https://[fd00:0:0:0:0:0:0:1]", true))
 }
 
+func TestOpenAIAccountTestPrivateOriginPreservesOutboundGuards(t *testing.T) {
+	restrictAccountTestTargets(t)
+	const origin = "http://172.18.0.1:18095"
+	for _, tc := range []struct {
+		name, target, platform string
+		subsite, publicOnly    bool
+		wantPublicOnly         bool
+	}{
+		{"approved main origin", origin + "/v1/responses", PlatformOpenAI, false, false, false},
+		{"different port", "http://172.18.0.1:18096/v1/responses", PlatformOpenAI, false, false, true},
+		{"subsite cannot inherit exception", origin + "/v1/responses", PlatformOpenAI, true, false, true},
+		{"existing public guard wins", origin + "/v1/responses", PlatformOpenAI, false, true, true},
+		{"other platform cannot inherit exception", origin + "/v1/messages", PlatformAnthropic, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &Account{ID: 42, Platform: tc.platform, Type: AccountTypeAPIKey}
+			if tc.subsite {
+				id := int64(7)
+				account.SubsiteID = &id
+			}
+			ctx := context.Background()
+			if tc.publicOnly {
+				ctx = WithHTTPUpstreamPublicHostsOnly(ctx)
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, tc.target, nil)
+			require.NoError(t, err)
+			upstream := &queuedHTTPUpstream{responses: []*http.Response{newJSONResponse(http.StatusOK, "{}")}}
+			svc := &AccountTestService{
+				cfg: modelSyncConfig(config.URLAllowlistConfig{
+					AllowInsecureHTTP: true, AllowPrivateHosts: true, AccountTestPrivateOrigins: []string{origin},
+				}),
+				httpUpstream: upstream,
+			}
+			resp, err := svc.doOpenAIAccountTestUpstream(req, "", account, true)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = resp.Body.Close() })
+			require.Len(t, upstream.requests, 1)
+			require.Equal(t, tc.wantPublicOnly, HTTPUpstreamPublicHostsOnly(upstream.requests[0].Context()))
+			require.True(t, HTTPUpstreamRedirectsDisabled(upstream.requests[0].Context()))
+		})
+	}
+}
+
 func TestLocalQualitySampleAllowsOnlyConfiguredPrivateOrigin(t *testing.T) {
 	restrictAccountTestTargets(t)
 	const origin = "http://172.18.0.1:18095"

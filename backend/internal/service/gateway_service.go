@@ -790,6 +790,9 @@ type UpstreamFailoverError struct {
 	// RedactUpstreamErrors 记录捕获该错误时原分组是否开启了上游错误脱敏。
 	// 跨分组 failover 切到更宽松分组后渲染保留错误时，须取原分组与当前分组中更严格的脱敏策略（CWE-209）。
 	RedactUpstreamErrors bool
+	// AnthropicPassthrough 记录本次上游 HTTP 错误来自 Anthropic API Key 透传账号，
+	// 供 failover 耗尽时在分组未开启错误脱敏的前提下原样回传上游 JSON 错误体。
+	AnthropicPassthrough bool
 }
 
 func (e *UpstreamFailoverError) Error() string {
@@ -1497,6 +1500,7 @@ func (s *GatewayService) DoGrokNativeResponsesJSON(ctx context.Context, account 
 	applyGrokCLIHeaders(upstreamReq.Header)
 	account.ApplyHeaderOverrides(upstreamReq.Context(), upstreamReq.Header)
 	proxyURL := boundAccountProxyURL(account)
+	upstreamReq = applySelfOperatedAccountOutboundGuard(upstreamReq, account)
 	resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 	if err != nil {
 		return nil, &UpstreamFailoverError{StatusCode: http.StatusBadGateway, Reason: GatewayFailureReason("grok_search_transport")}

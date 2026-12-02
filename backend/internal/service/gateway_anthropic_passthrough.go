@@ -118,15 +118,9 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 	if c != nil {
 		c.Set("anthropic_passthrough", true)
 	}
-	// Pre-filter: strip empty text blocks (including nested in tool_result) to prevent upstream 400.
-	input.Body = StripEmptyTextBlocks(input.Body)
-	// Pre-filter: strip web-search history blocks the upstream cannot accept
-	// (emulation-synthesized ones always; genuine ones additionally for
-	// passback-required third-party upstreams such as GLM/Kimi/DeepSeek,
-	// which reject server_tool_use with 400). input.RequestModel 已是映射后的模型 ID。
-	input.Body = FilterWebSearchHistoryBlocks(input.Body, input.RequestModel)
-	if input.Parsed != nil {
-		// 透传分支也会改写实际 wire body，成功 usage hash 依赖这里同步当前 body。
+	// Strict passthrough: do not strip empty text blocks or web-search history blocks;
+	// forward the client body verbatim (except explicit model mapping applied by caller).
+	if input.Parsed != nil && !bytes.Equal(input.Body, input.Parsed.Body.Bytes()) {
 		if err := input.Parsed.ReplaceBody(input.Body); err != nil {
 			return nil, err
 		}
@@ -145,13 +139,14 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		}
 		sentBody = wireBody
 		if input.Parsed != nil && !bytes.Equal(wireBody, input.Body) {
-			// build 阶段会按 beta 能力清理 body，发送前同步到 ParsedRequest 当前视图。
+			// build 阶段可能应用密钥级缓存 TTL 或整流器改写，发送前同步到 ParsedRequest 当前视图。
 			if err := input.Parsed.ReplaceBody(wireBody); err != nil {
 				return nil, err
 			}
 			input.Body = input.Parsed.Body.Bytes()
 		}
 
+		upstreamReq = applySelfOperatedAccountOutboundGuard(upstreamReq, account)
 		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 		releaseUpstreamRequestPayload(upstreamReq, resp)
 		if err != nil {
@@ -276,6 +271,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 					ResponseBody:           respBody,
 					ResponseHeaders:        resp.Header.Clone(),
 					RetryableOnSameAccount: PoolModeSameAccountRetry(account, resp.StatusCode, resp.Header, respBody),
+					AnthropicPassthrough:   true,
 				}
 			}
 			return s.handleRetryExhaustedError(ctx, resp, c, account)
@@ -309,6 +305,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 				ResponseBody:           respBody,
 				ResponseHeaders:        resp.Header.Clone(),
 				RetryableOnSameAccount: PoolModeSameAccountRetry(account, resp.StatusCode, resp.Header, respBody),
+				AnthropicPassthrough:   true,
 			}
 		}
 		return s.handleErrorResponse(ctx, resp, c, account, input.RequestModel)
@@ -395,17 +392,14 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 	body []byte,
 	token string,
 ) (*http.Request, []byte, error) {
-	body = stripDeferredToolCacheControl(body)
 	// 密钥级 cache TTL 覆盖（见 anthropic_cache_ttl_override.go）：正常 Forward 路径在
 	// 透传分支之前就 return 了，这里必须自己补上，否则密钥上设的「强制 1h/5m」对
 	// passthrough 账号完全无效。inherit 时 resolve 返回 apply=false，一字不改。
-	if updatedBody, applyTTL := s.applyAnthropicCacheTTLForRequest(ctx, c, account, body); applyTTL {
+	updatedBody, applyTTL := s.applyAnthropicCacheTTLForRequest(ctx, c, account, body)
+	if applyTTL {
 		body = updatedBody
 	}
-	// 透传路径只替换认证，但这两条是上游硬约束，不规整就是必然 400：
-	//   - cache_control 的 ttl 顺序（1h 不得跟在 5m 后面）
-	//   - Claude 5.x 不接受 thinking.type="enabled"（「请求整流器」开关控制，默认关闭）
-	body = normalizeCacheControlTTLOrder(body)
+	// Claude 5.x thinking 改写受「请求整流器」开关控制，默认关闭即原样透传。
 	body = s.settingService.RewriteAnthropicThinkingForModel(ctx, body, gjson.GetBytes(body, "model").String())
 	targetURL := claudeAPIURL
 	baseURL := account.GetBaseURL()
@@ -417,23 +411,10 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 		targetURL = buildAnthropicMessagesURLWithBeta(validatedURL)
 	}
 
-	// 能力维度 body sanitize：透传路径上 anthropic-beta header 原样透传客户端值，
-	// 依此决定是否保留 body 中的 context_management。避免“客户端 body 带字段但
-	// header 忘记带 beta token”的客户端 bug 在透传场景下让上游 400。
-	clientBeta := ""
-	if c != nil && c.Request != nil {
-		clientBeta = getHeaderRaw(c.Request.Header, "anthropic-beta")
-	}
-	// 账号覆写了 anthropic-beta 时，覆写值即最终上游值：净化以覆写值为准
-	if beta, ok := account.HeaderOverrideValue("anthropic-beta"); ok {
-		clientBeta = beta
-	}
-	if sanitized, changed := sanitizeAnthropicBodyForBetaTokens(body, clientBeta); changed {
-		body = sanitized
-	}
-	if sanitized, changed := sanitizeAnthropicFallbackFields(body, clientBeta); changed {
-		body = sanitized
-	}
+	// Strict passthrough: do not strip beta-gated fields (context_management,
+	// thinking.block_binding, fallbacks, fallback_credit_token, messages[].output_config),
+	// deferred tool cache_control, or normalize cache_control TTL order. Forward the
+	// client's body and anthropic-beta header verbatim so upstream validates them directly.
 
 	// Ollama Cloud DeepSeek 出站 max_tokens clamp：判定与上方 targetURL 的
 	// base 取值同源（GetBaseURL），详见 helper 注释。
@@ -473,13 +454,11 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 		setHeaderRaw(req.Header, "anthropic-version", "2023-06-01")
 	}
 
-	// body 声明了 thinking.display="updates" 时补上它的必需 beta（透传路径原样转发
-	// 客户端 beta，不会自动补；账号级覆写仍在下一行最终生效）。
-	applyThinkingDisplayUpdatesBetaHeader(req.Header, body)
-
-	// body 里有 ttl="1h" 断点（客户端自带，或上面密钥级覆盖刚写入）时必须带
-	// extended-cache-ttl beta，否则上游静默按 5m 建缓存。
-	applyExtendedCacheTTLBetaHeader(req.Header, body)
+	// 仅当网关自己因密钥级覆盖把 TTL 改写为 1h 时才补 extended-cache-ttl beta；
+	// 其余情况完全原样转发客户端 anthropic-beta 头，不做隐式注入。
+	if applyTTL {
+		applyExtendedCacheTTLBetaHeader(req.Header, body)
+	}
 
 	// 账号级请求头覆写（最终生效，覆盖上面所有来源的同名头）
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
@@ -503,7 +482,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
 	}
 
-	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	writeAnthropicPassthroughResponseHeadersForContext(c, c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
 	if contentType == "" {
@@ -1079,17 +1058,17 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage) {
 	case "message_start":
 		msgUsage = parsed.Get("message.usage")
 		if msgUsage.Exists() {
-			usage.InputTokens = int(msgUsage.Get("input_tokens").Int())
-			usage.OutputTokens = int(msgUsage.Get("output_tokens").Int())
-			usage.CacheCreationInputTokens = int(msgUsage.Get("cache_creation_input_tokens").Int())
-			usage.CacheReadInputTokens = int(msgUsage.Get("cache_read_input_tokens").Int())
+			usage.InputTokens = clampNonNegativeInt(int(msgUsage.Get("input_tokens").Int()))
+			usage.OutputTokens = clampNonNegativeInt(int(msgUsage.Get("output_tokens").Int()))
+			usage.CacheCreationInputTokens = clampNonNegativeInt(int(msgUsage.Get("cache_creation_input_tokens").Int()))
+			usage.CacheReadInputTokens = clampNonNegativeInt(int(msgUsage.Get("cache_read_input_tokens").Int()))
 
 			// 保持与通用解析一致：message_start 允许覆盖 5m/1h 明细（包括 0）。
 			cc5m := msgUsage.Get("cache_creation.ephemeral_5m_input_tokens")
 			cc1h := msgUsage.Get("cache_creation.ephemeral_1h_input_tokens")
 			if cc5m.Exists() || cc1h.Exists() {
-				usage.CacheCreation5mTokens = int(cc5m.Int())
-				usage.CacheCreation1hTokens = int(cc1h.Int())
+				usage.CacheCreation5mTokens = clampNonNegativeInt(int(cc5m.Int()))
+				usage.CacheCreation1hTokens = clampNonNegativeInt(int(cc1h.Int()))
 			}
 			mergeAnthropicWebSearchRequests(usage, msgUsage)
 		}
@@ -1105,31 +1084,34 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage) {
 			// relays emit - must keep the message_start input, otherwise the
 			// whole uncached-input bucket disappears from billing.
 			if v := topUsage.Get("input_tokens"); v.Exists() && v.Type != gjson.Null {
-				if v.Int() != 0 || anthropicDeltaCarriesPositiveCacheUsage(topUsage) {
-					usage.InputTokens = int(v.Int())
+				raw := int(v.Int())
+				val := clampNonNegativeInt(raw)
+				if val != 0 || (raw == 0 && anthropicDeltaCarriesPositiveCacheUsage(topUsage)) {
+					usage.InputTokens = val
 				}
 			}
 			if v := topUsage.Get("output_tokens"); v.Exists() && v.Type != gjson.Null {
-				usage.OutputTokens = int(v.Int())
+				usage.OutputTokens = clampNonNegativeInt(int(v.Int()))
 			}
 			if v := topUsage.Get("cache_creation_input_tokens"); v.Exists() && v.Type != gjson.Null {
-				usage.CacheCreationInputTokens = int(v.Int())
-				if v.Int() == 0 && !topUsage.Get("cache_creation").IsObject() {
+				val := clampNonNegativeInt(int(v.Int()))
+				usage.CacheCreationInputTokens = val
+				if val == 0 && !topUsage.Get("cache_creation").IsObject() {
 					usage.CacheCreation5mTokens = 0
 					usage.CacheCreation1hTokens = 0
 				}
 			}
 			if v := topUsage.Get("cache_read_input_tokens"); v.Exists() && v.Type != gjson.Null {
-				usage.CacheReadInputTokens = int(v.Int())
+				usage.CacheReadInputTokens = clampNonNegativeInt(int(v.Int()))
 			}
 
 			cc5m := topUsage.Get("cache_creation.ephemeral_5m_input_tokens")
 			cc1h := topUsage.Get("cache_creation.ephemeral_1h_input_tokens")
 			if cc5m.Exists() {
-				usage.CacheCreation5mTokens = int(cc5m.Int())
+				usage.CacheCreation5mTokens = clampNonNegativeInt(int(cc5m.Int()))
 			}
 			if cc1h.Exists() {
-				usage.CacheCreation1hTokens = int(cc1h.Int())
+				usage.CacheCreation1hTokens = clampNonNegativeInt(int(cc1h.Int()))
 			}
 			mergeAnthropicWebSearchRequests(usage, topUsage)
 		}
@@ -1161,18 +1143,18 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage) {
 		}
 	}
 	if usage.CacheCreationInputTokens == 0 {
-		var cc5m, cc1h int64
+		var cc5m, cc1h int
 		if msgUsage.Exists() {
-			cc5m = msgUsage.Get("cache_creation.ephemeral_5m_input_tokens").Int()
-			cc1h = msgUsage.Get("cache_creation.ephemeral_1h_input_tokens").Int()
+			cc5m = clampNonNegativeInt(int(msgUsage.Get("cache_creation.ephemeral_5m_input_tokens").Int()))
+			cc1h = clampNonNegativeInt(int(msgUsage.Get("cache_creation.ephemeral_1h_input_tokens").Int()))
 		}
 		if cc5m == 0 && cc1h == 0 && topUsage.Exists() {
-			cc5m = topUsage.Get("cache_creation.ephemeral_5m_input_tokens").Int()
-			cc1h = topUsage.Get("cache_creation.ephemeral_1h_input_tokens").Int()
+			cc5m = clampNonNegativeInt(int(topUsage.Get("cache_creation.ephemeral_5m_input_tokens").Int()))
+			cc1h = clampNonNegativeInt(int(topUsage.Get("cache_creation.ephemeral_1h_input_tokens").Int()))
 		}
 		total := cc5m + cc1h
 		if total > 0 {
-			usage.CacheCreationInputTokens = int(total)
+			usage.CacheCreationInputTokens = total
 		}
 	}
 
@@ -1187,6 +1169,7 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage) {
 	}
 	mergeAnthropicWebSearchRequests(usage, usageNode)
 	normalizeAnthropicCompatiblePromptUsage(usageNode, usage)
+	clampNonNegativeClaudeUsage(usage)
 }
 
 // anthropicDeltaCarriesPositiveCacheUsage reports whether a message_delta usage
@@ -1228,33 +1211,33 @@ func normalizeAnthropicCompatiblePromptUsage(usageNode gjson.Result, usage *Clau
 		return false
 	}
 
-	cacheReadTokens := usage.CacheReadInputTokens
+	cacheReadTokens := clampNonNegativeInt(usage.CacheReadInputTokens)
 	if v := usageNode.Get("cache_read_input_tokens"); v.Exists() {
-		cacheReadTokens = int(v.Int())
+		cacheReadTokens = clampNonNegativeInt(int(v.Int()))
 	}
 	if cacheReadTokens == 0 {
 		if v := usageNode.Get("cached_tokens"); v.Exists() {
-			cacheReadTokens = int(v.Int())
+			cacheReadTokens = clampNonNegativeInt(int(v.Int()))
 		}
 	}
 	if cacheReadTokens == 0 {
 		if v := usageNode.Get("prompt_tokens_details.cached_tokens"); v.Exists() {
-			cacheReadTokens = int(v.Int())
+			cacheReadTokens = clampNonNegativeInt(int(v.Int()))
 		}
 	}
 	if cacheReadTokens == 0 && promptCacheHitTokens.Exists() {
-		cacheReadTokens = max(int(promptCacheHitTokens.Int()), 0)
+		cacheReadTokens = clampNonNegativeInt(int(promptCacheHitTokens.Int()))
 	}
 
-	cacheCreationTokens := usage.CacheCreationInputTokens
+	cacheCreationTokens := clampNonNegativeInt(usage.CacheCreationInputTokens)
 	if v := usageNode.Get("cache_creation_input_tokens"); v.Exists() {
-		cacheCreationTokens = int(v.Int())
+		cacheCreationTokens = clampNonNegativeInt(int(v.Int()))
 	}
 	if cacheCreationTokens == 0 {
-		cc5m := usageNode.Get("cache_creation.ephemeral_5m_input_tokens").Int()
-		cc1h := usageNode.Get("cache_creation.ephemeral_1h_input_tokens").Int()
+		cc5m := clampNonNegativeInt(int(usageNode.Get("cache_creation.ephemeral_5m_input_tokens").Int()))
+		cc1h := clampNonNegativeInt(int(usageNode.Get("cache_creation.ephemeral_1h_input_tokens").Int()))
 		if cc5m > 0 || cc1h > 0 {
-			cacheCreationTokens = int(cc5m + cc1h)
+			cacheCreationTokens = cc5m + cc1h
 		}
 	}
 
@@ -1266,6 +1249,20 @@ func normalizeAnthropicCompatiblePromptUsage(usageNode gjson.Result, usage *Clau
 	usage.CacheReadInputTokens = cacheReadTokens
 	usage.CacheCreationInputTokens = cacheCreationTokens
 	return true
+}
+
+func clampNonNegativeClaudeUsage(u *ClaudeUsage) {
+	if u == nil {
+		return
+	}
+	u.InputTokens = clampNonNegativeInt(u.InputTokens)
+	u.OutputTokens = clampNonNegativeInt(u.OutputTokens)
+	u.CacheCreationInputTokens = clampNonNegativeInt(u.CacheCreationInputTokens)
+	u.CacheReadInputTokens = clampNonNegativeInt(u.CacheReadInputTokens)
+	u.CacheCreation5mTokens = clampNonNegativeInt(u.CacheCreation5mTokens)
+	u.CacheCreation1hTokens = clampNonNegativeInt(u.CacheCreation1hTokens)
+	u.ImageOutputTokens = clampNonNegativeInt(u.ImageOutputTokens)
+	u.WebSearchRequests = clampNonNegativeInt(u.WebSearchRequests)
 }
 
 // anthropicServerToolWebSearchRequests 从一段 usage 节点里读取
@@ -1322,19 +1319,19 @@ func parseClaudeUsageFromResponseBody(body []byte) *ClaudeUsage {
 		return usage
 	}
 
-	usage.InputTokens = int(usageNode.Get("input_tokens").Int())
-	usage.OutputTokens = int(usageNode.Get("output_tokens").Int())
-	usage.CacheCreationInputTokens = int(usageNode.Get("cache_creation_input_tokens").Int())
-	usage.CacheReadInputTokens = int(usageNode.Get("cache_read_input_tokens").Int())
+	usage.InputTokens = clampNonNegativeInt(int(usageNode.Get("input_tokens").Int()))
+	usage.OutputTokens = clampNonNegativeInt(int(usageNode.Get("output_tokens").Int()))
+	usage.CacheCreationInputTokens = clampNonNegativeInt(int(usageNode.Get("cache_creation_input_tokens").Int()))
+	usage.CacheReadInputTokens = clampNonNegativeInt(int(usageNode.Get("cache_read_input_tokens").Int()))
 
-	cc5m := usageNode.Get("cache_creation.ephemeral_5m_input_tokens").Int()
-	cc1h := usageNode.Get("cache_creation.ephemeral_1h_input_tokens").Int()
+	cc5m := clampNonNegativeInt(int(usageNode.Get("cache_creation.ephemeral_5m_input_tokens").Int()))
+	cc1h := clampNonNegativeInt(int(usageNode.Get("cache_creation.ephemeral_1h_input_tokens").Int()))
 	if cc5m > 0 || cc1h > 0 {
-		usage.CacheCreation5mTokens = int(cc5m)
-		usage.CacheCreation1hTokens = int(cc1h)
+		usage.CacheCreation5mTokens = cc5m
+		usage.CacheCreation1hTokens = cc1h
 	}
 	if usage.CacheCreationInputTokens == 0 && (cc5m > 0 || cc1h > 0) {
-		usage.CacheCreationInputTokens = int(cc5m + cc1h)
+		usage.CacheCreationInputTokens = cc5m + cc1h
 	}
 	if usage.CacheReadInputTokens == 0 {
 		if cached := usageNode.Get("cached_tokens").Int(); cached > 0 {
@@ -1345,6 +1342,7 @@ func parseClaudeUsageFromResponseBody(body []byte) *ClaudeUsage {
 		usage.WebSearchRequests = n
 	}
 	normalizeAnthropicCompatiblePromptUsage(usageNode, usage)
+	clampNonNegativeClaudeUsage(usage)
 	return usage
 }
 
@@ -1433,7 +1431,7 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 		}
 	}
 
-	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	writeAnthropicPassthroughResponseHeadersForContext(c, c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
 	if contentType == "" {
 		contentType = "application/json"
@@ -1465,14 +1463,51 @@ func writeAnthropicPassthroughResponseHeaders(dst http.Header, src http.Header, 
 	if dst == nil || src == nil {
 		return
 	}
-	if filter != nil {
-		responseheaders.WriteFilteredHeaders(dst, src, filter)
+	responseheaders.WriteFilteredHeaders(dst, src, filter)
+}
+
+func writeAnthropicPassthroughResponseHeadersForContext(c *gin.Context, dst http.Header, src http.Header, filter *responseheaders.CompiledHeaderFilter) {
+	if dst == nil || src == nil {
 		return
 	}
-	if v := strings.TrimSpace(src.Get("Content-Type")); v != "" {
-		dst.Set("Content-Type", v)
+	writeAnthropicPassthroughResponseHeaders(dst, src, filter)
+	copyAnthropicOrganizationIDHeader(c, dst, src, filter)
+}
+
+// WriteAnthropicPassthroughErrorHeaders copies safe Anthropic upstream response
+// headers (such as request-id, x-request-id, anthropic-ratelimit-*, and—when
+// group redaction is disabled—anthropic-organization-id) onto error responses,
+// leaving Content-Type, Content-Encoding, Cache-Control, and validated Retry-After
+// under the error writer's own control.
+func (s *GatewayService) WriteAnthropicPassthroughErrorHeaders(c *gin.Context, dst http.Header, src http.Header) {
+	var filter *responseheaders.CompiledHeaderFilter
+	if s != nil {
+		filter = s.responseHeaderFilter
 	}
-	if v := strings.TrimSpace(src.Get("x-request-id")); v != "" && clientprivacy.Text(v) == v {
-		dst.Set("x-request-id", v)
+	writeAnthropicPassthroughErrorHeaders(c, dst, src, filter)
+}
+
+func writeAnthropicPassthroughErrorHeaders(c *gin.Context, dst http.Header, src http.Header, filter *responseheaders.CompiledHeaderFilter) {
+	if dst == nil || src == nil {
+		return
+	}
+	filtered := responseheaders.FilterHeaders(src, filter)
+	filtered.Del("Content-Type")
+	filtered.Del("Content-Encoding")
+	filtered.Del("Cache-Control")
+	filtered.Del("Retry-After")
+	responseheaders.WritePreparedHeaders(dst, filtered)
+	copyAnthropicOrganizationIDHeader(c, dst, src, filter)
+}
+
+func copyAnthropicOrganizationIDHeader(c *gin.Context, dst http.Header, src http.Header, filter *responseheaders.CompiledHeaderFilter) {
+	if c == nil || dst == nil || src == nil || ContextShouldRedactUpstreamErrors(c) {
+		return
+	}
+	if filter != nil && filter.IsForceRemoved("anthropic-organization-id") {
+		return
+	}
+	if v := strings.TrimSpace(src.Get("anthropic-organization-id")); v != "" && !strings.ContainsAny(v, "\r\n") && clientprivacy.Text(v) == v {
+		dst.Set("anthropic-organization-id", v)
 	}
 }

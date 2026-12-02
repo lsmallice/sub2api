@@ -23,6 +23,7 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 }
 
 func (s *OpenAIGatewayService) doOpenAIUpstreamOnce(request *http.Request, proxyURL string, account *Account) (*http.Response, error) {
+	request = applySelfOperatedAccountOutboundGuard(request, account)
 	logGrokUpstreamHTTPDump(request, proxyURL, account)
 	if s.pluginManager != nil {
 		response, handled, err := s.pluginManager.RoundTripOpenAIOAuth(request.Context(), request, proxyURL, account)
@@ -58,8 +59,11 @@ func (s *AccountTestService) doOpenAIAccountTestUpstream(
 	account *Account,
 	useTLSFallback bool,
 ) (*http.Response, error) {
-	if s.accountTestPrivateOriginAllowed(request.URL.String()) {
+	if account != nil && account.Platform == PlatformOpenAI && account.SubsiteID == nil &&
+		!HTTPUpstreamPublicHostsOnly(request.Context()) && s.accountTestPrivateOriginAllowed(request.URL.String()) {
 		request = request.WithContext(WithHTTPUpstreamRedirectsDisabled(request.Context()))
+	} else {
+		request = s.guardTestOutboundRequest(request, account)
 	}
 	if s.pluginManager != nil {
 		response, handled, err := s.pluginManager.RoundTripOpenAIOAuth(request.Context(), request, proxyURL, account)

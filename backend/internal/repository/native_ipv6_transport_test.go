@@ -79,6 +79,38 @@ func TestNativeIPv6ReqClientCannotFallback(t *testing.T) {
 	require.ErrorContains(t, err, "Ipv6 source is not ready")
 }
 
+func TestNativeIPv6UpstreamPolicyPreservesSourceForHTTPAndTLS(t *testing.T) {
+	for _, fingerprint := range []bool{false, true} {
+		for _, publicOnly := range []bool{false, true} {
+			for _, scheme := range []string{"http", "https"} {
+				name := scheme + "/standard"
+				if fingerprint {
+					name = scheme + "/fingerprint"
+				}
+				if publicOnly {
+					name += "/public-only"
+				}
+				t.Run(name, func(t *testing.T) {
+					up := NewHTTPUpstream(nil).(*httpUpstreamService)
+					proxy := "ipv6://[2001:db8:feed:301::124]"
+					var entry *upstreamClientEntry
+					var err error
+					if fingerprint {
+						entry, err = up.getClientEntryWithTLSPolicy(proxy, 1, 1, &tlsfingerprint.Profile{Name: "test"}, service.HTTPUpstreamProfileDefault, false, false, publicOnly)
+					} else {
+						entry, err = up.getClientEntryWithPolicy(proxy, 1, 1, service.HTTPUpstreamProfileDefault, false, false, "", publicOnly)
+					}
+					require.NoError(t, err)
+					t.Cleanup(entry.client.CloseIdleConnections)
+					_, err = entry.client.Get(scheme + "://[2606:4700:4700::1111]/")
+					require.ErrorContains(t, err, "Ipv6 source is not ready")
+					require.ErrorIs(t, entry.client.CheckRedirect(nil, nil), http.ErrUseLastResponse)
+				})
+			}
+		}
+	}
+}
+
 // This opt-in test needs a dedicated test prefix and NET_ADMIN, never a business
 // pool. It verifies the peer-observed source through both production transports.
 func TestNativeIPv6LinuxEgress(t *testing.T) {
