@@ -76,7 +76,9 @@ __pycache__/
 # Node.js / Vue 前端
 # ===================
 node_modules/
-frontend/node_modules/
+# No trailing slash: worktrees may link node_modules, and a symlink is not a
+# directory to git's ignore matcher.
+frontend/node_modules
 frontend/dist/
 # Nuxt/Nitro build output (`pnpm run build:ssr`)
 frontend/.output/
