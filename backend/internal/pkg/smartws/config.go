@@ -37,6 +37,7 @@ func NewBetaPoolFromEnv(dial ...DialFunc) (*Pool, error) {
 func configurePoolEnvironment(c *poolConfig, lookup func(string) (string, bool)) error {
 	next := *c
 	wait, coldWait := int(next.wait.Milliseconds()), int(next.coldWait.Milliseconds())
+	write := int(next.write.Milliseconds())
 	for _, field := range []struct {
 		name     string
 		target   *int
@@ -47,6 +48,9 @@ func configurePoolEnvironment(c *poolConfig, lookup func(string) (string, bool))
 		{"SMARTWS_MAX_CONNS_GLOBAL", &next.hardCapacity, 1, 65536},
 		{"SMARTWS_WAIT_TIMEOUT_MS", &wait, 0, 30000},
 		{"SMARTWS_COLD_WAIT_TIMEOUT_MS", &coldWait, 0, 5000},
+		// The write budget covers a governed body of up to 16 MiB, so it is
+		// independent of (and much larger than) the 5s handshake budget.
+		{"SMARTWS_WRITE_TIMEOUT_MS", &write, 1000, 600000},
 	} {
 		raw, exists := lookup(field.name)
 		if !exists {
@@ -66,6 +70,7 @@ func configurePoolEnvironment(c *poolConfig, lookup func(string) (string, bool))
 	}
 	next.wait = time.Duration(wait) * time.Millisecond
 	next.coldWait = time.Duration(coldWait) * time.Millisecond
+	next.write = time.Duration(write) * time.Millisecond
 	*c = next
 	return nil
 }

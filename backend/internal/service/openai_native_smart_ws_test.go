@@ -403,7 +403,7 @@ func TestNativeSmartWSForwardUncertainAndPartialUsage(t *testing.T) {
 func TestNativeSmartWSNoReplayEvenForInternalRetryAndClose(t *testing.T) {
 	c, req := nativeSmartWSTestRequest(t, chatgptCodexURL, `{"input":"hello"}`)
 	key, _ := c.Get("api_key")
-	a := newNativeSmartWSAttempt(key.(*APIKey), 3, nativeSmartWSTestAccount(), []byte(`{"input":"hello"}`), nil)
+	a := newNativeSmartWSAttempt(key.(*APIKey), 3, nativeSmartWSTestAccount(), nativeSmartWSRequestFields{}, nil)
 	a.dispatched()
 	c.Set(nativeSmartWSAttemptKey, a)
 	s := &OpenAIGatewayService{}
@@ -419,7 +419,7 @@ func TestNativeSmartWSObserverDoesNotMarkHeadersOrHeartbeatSuccessful(t *testing
 	c, req := nativeSmartWSTestRequest(t, chatgptCodexURL, `{"input":"hello"}`)
 	key, _ := c.Get("api_key")
 	var outcomes []NativeSmartWSOutcome
-	a := newNativeSmartWSAttempt(key.(*APIKey), 3, nativeSmartWSTestAccount(), nil, func(_ context.Context, o NativeSmartWSOutcome) { outcomes = append(outcomes, o) })
+	a := newNativeSmartWSAttempt(key.(*APIKey), 3, nativeSmartWSTestAccount(), nativeSmartWSRequestFields{}, func(_ context.Context, o NativeSmartWSOutcome) { outcomes = append(outcomes, o) })
 	c.Set(nativeSmartWSAttemptKey, a)
 	a.dispatched()
 	a.event(&OpenAIGatewayService{}, []byte(`{"type":"keepalive"}`), false)
@@ -498,5 +498,141 @@ func TestNativeSmartWSHandshakeRefusalAndMissingObserver(t *testing.T) {
 				require.False(t, outcomes[0].Success)
 			}
 		})
+	}
+}
+
+// The gateway already read the body to inspect it. The frame it prepared must
+// reach the pool unchanged, so a large request is never read and encoded twice.
+func TestNativeSmartWSPreparesFrameOnceForThePool(t *testing.T) {
+	var framesMu sync.Mutex
+	var frame []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		framesMu.Lock()
+		frame = bytes.Clone(data)
+		framesMu.Unlock()
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp_once"}}`))
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp_once","status":"completed","usage":{"input_tokens":1,"output_tokens":1}}}`))
+		_, _, _ = conn.ReadMessage()
+	}))
+	defer srv.Close()
+	s := &OpenAIGatewayService{cfg: nativeSmartWSTestConfig()}
+	nativeSmartWSTestPool(t, s, srv.URL)
+	raw := `{"model":"gpt-5","stream":true,"input":[{"role":"user","content":"hello"}]}`
+	_, req := nativeSmartWSTestRequest(t, srv.URL+"/responses", raw)
+	var reads atomic.Int32
+	inner := req.GetBody
+	req.GetBody = func() (io.ReadCloser, error) {
+		reads.Add(1)
+		return inner()
+	}
+	resp, handled, err := s.tryNativeSmartWS(req, "", nativeSmartWSTestAccount())
+	require.True(t, handled)
+	require.NoError(t, err)
+	_, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	require.EqualValues(t, 1, reads.Load(), "the pool must send the frame the gateway already prepared")
+	framesMu.Lock()
+	defer framesMu.Unlock()
+	require.Contains(t, string(frame), `"type":"response.create"`)
+	require.Contains(t, string(frame), `"input":[{"role":"user","content":"hello"}]`)
+}
+
+func TestNativeSmartWSReadTimeoutConfiguration(t *testing.T) {
+	lookup := func(values map[string]string) func(string) (string, bool) {
+		return func(key string) (string, bool) {
+			value, ok := values[key]
+			return value, ok
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		value  string
+		expect time.Duration
+		reject bool
+	}{
+		{name: "default", expect: 5 * time.Minute},
+		{name: "blank", value: " ", expect: 5 * time.Minute},
+		{name: "override", value: "120", expect: 120 * time.Second},
+		{name: "bounds", value: "3600", expect: time.Hour},
+		{name: "zero", value: "0", reject: true},
+		{name: "negative", value: "-1", reject: true},
+		{name: "above range", value: "3601", reject: true},
+		{name: "not a number", value: "abc", reject: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			values := map[string]string{}
+			if tc.value != "" {
+				values["NATIVE_SMARTWS_READ_TIMEOUT_SECONDS"] = tc.value
+			}
+			timeout, err := nativeSmartWSReadTimeoutFromEnv(lookup(values))
+			if tc.reject {
+				require.ErrorContains(t, err, "NATIVE_SMARTWS_READ_TIMEOUT_SECONDS")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.expect, timeout)
+		})
+	}
+	require.Equal(t, 5*time.Minute, (&nativeSmartWSRuntime{}).upstreamReadTimeout())
+}
+
+// The attempt reads model, stream, service_tier and reasoning.effort from the
+// request's top-level index. These values must stay identical to gjson's, for
+// both the indexed and the small-body passthrough path.
+func TestNativeSmartWSRequestFieldsMatchGJSON(t *testing.T) {
+	previous := bodyTopMinBytes.Swap(1)
+	t.Cleanup(func() { bodyTopMinBytes.Store(previous) })
+	large := strings.Repeat("x", 64<<10)
+	for _, body := range []string{
+		`{"model":"gpt-5","stream":true,"service_tier":"priority","reasoning":{"effort":"high"}}`,
+		`{"input":"` + large + `","model":"gpt-5.1","stream":false,"service_tier":"flex","reasoning":{"effort":"low"}}`,
+		`{"reasoning":{},"model":"m"}`,
+		`{"model":42,"stream":"yes","service_tier":null}`,
+		`{"model":{"nested":true},"reasoning":"text"}`,
+		`{}`,
+		`not json at all`,
+	} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		fields := nativeSmartWSRequestFieldsFrom(RequestBodyTop(c, []byte(body)))
+		require.Equal(t, gjson.Get(body, "model").String(), fields.model, body)
+		require.Equal(t, gjson.Get(body, "stream").Bool(), fields.stream, body)
+		require.Equal(t, gjson.Get(body, "service_tier").String(), fields.serviceTier, body)
+		require.Equal(t, gjson.Get(body, "reasoning.effort").String(), fields.reasoningEffort, body)
+	}
+}
+
+func TestNativeSmartWSHasSearchMatchesGJSON(t *testing.T) {
+	previous := bodyTopMinBytes.Swap(1)
+	t.Cleanup(func() { bodyTopMinBytes.Store(previous) })
+	large := strings.Repeat("x", 64<<10)
+	for _, body := range []string{
+		`{"tools":[{"type":"function"}],"input":"` + large + `","tools":[{"type":"web_search"}]}`,
+		`{"input":"` + large + `","tools":[{"type":"web_search_preview"}]}`,
+		`{"tools":[{"type":"web_search_preview_2025_03_11"}]}`,
+		`{"tools":[{"type":"function"}]}`,
+		`{"tools":"not-an-array"}`,
+		`{"tools":[]}`,
+		`{}`,
+	} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		want := false
+		for _, tool := range gjson.Get(body, "tools").Array() {
+			switch tool.Get("type").String() {
+			case "web_search", "web_search_preview", "web_search_preview_2025_03_11":
+				want = true
+			}
+		}
+		require.Equal(t, want, nativeSmartWSHasSearch(RequestBodyTop(c, []byte(body))), body)
 	}
 }

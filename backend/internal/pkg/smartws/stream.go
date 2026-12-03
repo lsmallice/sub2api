@@ -115,7 +115,15 @@ func (b *eventBody) Read(destination []byte) (int, error) {
 	b.readMu.Lock()
 	defer b.readMu.Unlock()
 	var staleFrames int
-	var timeout <-chan time.Time
+	// The read deadline bounds one wait for the next frame, not the lifetime of
+	// the whole response. A turn that keeps emitting frames may legitimately run
+	// for far longer than ReadTimeout, so the timer is re-armed before every
+	// wait instead of being created once.
+	var readTimer *time.Timer
+	if b.lease.readTimeout > 0 {
+		readTimer = time.NewTimer(b.lease.readTimeout)
+		defer readTimer.Stop()
+	}
 	for {
 		b.mu.Lock()
 		if len(b.buffer) > 0 && !b.closed {
@@ -144,10 +152,10 @@ func (b *eventBody) Read(destination []byte) (int, error) {
 			return 0, io.EOF
 		}
 		var next frame
-		if b.lease.readTimeout > 0 && timeout == nil {
-			timer := time.NewTimer(b.lease.readTimeout)
-			defer timer.Stop()
-			timeout = timer.C
+		var timeout <-chan time.Time
+		if readTimer != nil {
+			readTimer.Reset(b.lease.readTimeout)
+			timeout = readTimer.C
 		}
 		next, timedOut := b.nextFrame(timeout)
 		if timedOut {

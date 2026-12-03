@@ -2,6 +2,7 @@ package smartws
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -50,7 +51,7 @@ func TestBetaLargeBodiesRemainIntactForHTTP(t *testing.T) {
 
 func TestBetaMessagePreservesPolicyAndEncryptedHistory(t *testing.T) {
 	raw := []byte(`{"model":"gpt-5","stream":true,"service_tier":"priority","reasoning":{"effort":"high"},"tools":[{"type":"function","name":"run","parameters":{"type":"object"}}],"input":[{"type":"reasoning","encrypted_content":"opaque"},{"type":"function_call_output","call_id":"call_1","output":"<&>"}],"include":["reasoning.encrypted_content"]}`)
-	message, ok := prepareMessage(raw)
+	message, ok := PrepareMessage(raw)
 	require.True(t, ok)
 	for _, path := range []string{"model", "service_tier", "reasoning", "tools", "input", "include"} {
 		require.JSONEq(t, gjson.GetBytes(raw, path).Raw, gjson.GetBytes(message, path).Raw, path)
@@ -58,7 +59,7 @@ func TestBetaMessagePreservesPolicyAndEncryptedHistory(t *testing.T) {
 	require.Equal(t, "response.create", gjson.GetBytes(message, "type").String())
 	require.False(t, gjson.GetBytes(message, "stream").Exists())
 	for _, body := range []string{`{"model":"a","model":"b"}`, `{"previous_response_id":"resp_old"}`, `{"conversation":{"id":"old"}}`} {
-		_, eligible := prepareMessage([]byte(body))
+		_, eligible := PrepareMessage([]byte(body))
 		require.False(t, eligible)
 	}
 }
@@ -299,4 +300,75 @@ func TestBetaPoolBudgetAndCloseBeforeUse(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, handled)
 	require.Less(t, time.Since(start), time.Second)
+}
+
+// The frame is built by copying top-level member ranges, so policy checks must
+// still apply to keys and values that are spelled with JSON escapes, and kept
+// values must keep their exact bytes.
+func TestBetaMessageRewritesTopLevelMembers(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		body  string
+		ok    bool
+		check func(t *testing.T, frame []byte)
+	}{
+		{
+			name: "drops rewritten members and null continuation",
+			body: `{"model":"m","stream":false,"background":null,"previous_response_id":null,"conversation":null,"input":"x"}`,
+			ok:   true,
+			check: func(t *testing.T, frame []byte) {
+				for _, key := range []string{"stream", "background", "previous_response_id", "conversation"} {
+					require.False(t, gjson.GetBytes(frame, key).Exists(), key)
+				}
+				require.Equal(t, "m", gjson.GetBytes(frame, "model").String())
+				require.Equal(t, "x", gjson.GetBytes(frame, "input").String())
+				require.Equal(t, "response.create", gjson.GetBytes(frame, "type").String())
+			},
+		},
+		{
+			name: "escaped keys are still policy keys",
+			body: `{"model":"m","stream":true,"input":"x"}`,
+			ok:   true,
+			check: func(t *testing.T, frame []byte) {
+				require.False(t, gjson.GetBytes(frame, "stream").Exists())
+				require.Equal(t, "m", gjson.GetBytes(frame, "model").String())
+			},
+		},
+		{
+			name: "kept values keep their bytes",
+			body: `{"input": [1, 2,  3],"model":"m"}`,
+			ok:   true,
+			check: func(t *testing.T, frame []byte) {
+				require.Contains(t, string(frame), `"input":[1, 2,  3]`)
+			},
+		},
+		{
+			name: "empty object",
+			body: `{}`,
+			ok:   true,
+			check: func(t *testing.T, frame []byte) {
+				require.Equal(t, `{"type":"response.create"}`, string(frame))
+			},
+		},
+		{name: "rejects array", body: `[1]`},
+		{name: "rejects null", body: `null`},
+		{name: "rejects background true", body: `{"background":true}`},
+		{name: "rejects stream number", body: `{"stream":1}`},
+		{name: "rejects metadata continuation", body: `{"metadata":{"conversation":{"id":"x"}}}`},
+		{name: "rejects escaped type", body: `{"type":"x"}`},
+		{name: "rejects escaped duplicate", body: `{"a":1,"a":2}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frame, ok := PrepareMessage([]byte(tc.body))
+			require.Equal(t, tc.ok, ok)
+			if !ok {
+				require.Nil(t, frame)
+				return
+			}
+			require.True(t, json.Valid(frame), string(frame))
+			if tc.check != nil {
+				tc.check(t, frame)
+			}
+		})
+	}
 }

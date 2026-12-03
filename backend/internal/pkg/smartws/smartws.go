@@ -58,7 +58,7 @@ func isTransportFailure(err error) bool {
 // Keep King's 16 MiB request ceiling. Check both original body and encoded
 // wire message; this local bound is not an upstream capacity guarantee.
 const maxRequestBytes = 16 << 20
-const maxFrameBytes = 8 << 20
+const maxFrameBytes = 16 << 20
 const maxNegativeEntries = 256
 
 // Options is supplied by the trusted gateway after account policy and URL validation.
@@ -87,7 +87,7 @@ type poolConfig struct {
 	perAccount, hardCapacity                    int
 	wait, coldWait                              time.Duration
 	maxWaiters, accountWaiters, maxWaitingBytes int
-	idle, lifetime, handshake                   time.Duration
+	idle, lifetime, handshake, write            time.Duration
 	allowed                                     func(*url.URL) bool
 	dialer                                      *websocket.Dialer
 	dial                                        DialFunc
@@ -154,7 +154,7 @@ func NewPool(dial ...DialFunc) *Pool {
 func defaultPoolConfig(dial ...DialFunc) poolConfig {
 	c := poolConfig{capacity: 128, perKey: 64, adaptive: true, perAccount: 256, hardCapacity: 4096,
 		wait: 2500 * time.Millisecond, maxWaiters: 256, accountWaiters: 32, maxWaitingBytes: 64 << 20, idle: 300 * time.Second,
-		lifetime: 20 * time.Minute, handshake: 5 * time.Second, allowed: productionTarget,
+		lifetime: 20 * time.Minute, handshake: 5 * time.Second, write: 60 * time.Second, allowed: productionTarget,
 		dialer: &websocket.Dialer{HandshakeTimeout: 5 * time.Second, EnableCompression: false,
 			ReadBufferSize: 16 << 10, WriteBufferSize: 16 << 10,
 			NetDialContext: newUpstreamDialer(5 * time.Second).DialContext}}
@@ -194,8 +194,10 @@ func (p *Pool) Stats() map[string]any {
 		"idle": idle, "waiting": p.waiting, "waiting_bytes": p.waitingBytes,
 		"wait_limit_ms": p.config.wait.Milliseconds(), "wait_limit": p.config.maxWaiters,
 		"cold_wait_limit_ms": p.config.coldWait.Milliseconds(),
+		"write_timeout_ms":   p.config.write.Milliseconds(),
 		"wait_account_limit": p.config.accountWaiters, "wait_bytes_limit": p.config.maxWaitingBytes,
-		"request_limit_bytes": maxRequestBytes, "idle_timeout_seconds": p.config.idle.Seconds(),
+		"request_limit_bytes": maxRequestBytes, "frame_limit_bytes": maxFrameBytes,
+		"idle_timeout_seconds":        p.config.idle.Seconds(),
 		"connection_lifetime_seconds": p.config.lifetime.Seconds()}
 	result["dial_concurrency_per_capability"] = p.config.dialConcurrent
 	result["dial_rate_per_second"] = p.config.dialRate
@@ -455,36 +457,34 @@ func (p *Pool) TryWithOptions(req *http.Request, proxyURL, scope string, opts Op
 		p.count("request_too_large")
 		return nil, false, nil
 	}
-	copyBody, err := req.GetBody()
-	if err != nil {
-		return nil, false, nil
-	}
-	data, readErr := io.ReadAll(io.LimitReader(copyBody, maxRequestBytes+1))
-	_ = copyBody.Close()
-	if len(data) > maxRequestBytes {
-		fallback.Reason = "request_too_large"
-		p.count("request_too_large")
-		return nil, false, nil
-	}
-	if readErr != nil {
-		p.count("ineligible")
-		return nil, false, nil
-	}
-	message, ok := prepareMessage(data)
-	if !ok {
-		p.count("ineligible")
-		return nil, false, nil
-	}
+	var message []byte
 	if len(opts.WireMessage) > 0 {
+		// PrepareMessage already validated and encoded this frame. Reading the
+		// body back here would copy and decode a 16 MiB request a second time,
+		// so the pool trusts the gateway's prepared frame and only bounds it.
 		message = opts.WireMessage
-		var envelope struct {
-			Type string `json:"type"`
+	} else {
+		copyBody, err := req.GetBody()
+		if err != nil {
+			return nil, false, nil
 		}
-		ok = validateJSON(message) == nil && json.Unmarshal(message, &envelope) == nil && envelope.Type == "response.create"
-	}
-	if !ok {
-		p.count("ineligible")
-		return nil, false, nil
+		data, readErr := io.ReadAll(io.LimitReader(copyBody, maxRequestBytes+1))
+		_ = copyBody.Close()
+		if len(data) > maxRequestBytes {
+			fallback.Reason = "request_too_large"
+			p.count("request_too_large")
+			return nil, false, nil
+		}
+		if readErr != nil {
+			p.count("ineligible")
+			return nil, false, nil
+		}
+		var ok bool
+		message, ok = PrepareMessage(data)
+		if !ok {
+			p.count("ineligible")
+			return nil, false, nil
+		}
 	}
 	if len(message) > maxRequestBytes {
 		fallback.Reason = "request_too_large"
@@ -667,7 +667,10 @@ func (p *Pool) TryWithOptions(req *http.Request, proxyURL, scope string, opts Op
 		p.release(c, l, false, "")
 		return nil, true, err
 	}
-	deadline := time.Now().Add(p.config.handshake)
+	// The handshake budget bounds connection setup, not a governed body that can
+	// legitimately reach 16 MiB. A separate write budget keeps a healthy upload
+	// from failing on any link slower than roughly 3 MB/s.
+	deadline := time.Now().Add(p.config.write)
 	if requested, exists := req.Context().Deadline(); exists && requested.Before(deadline) {
 		deadline = requested
 	}
@@ -703,6 +706,10 @@ func (p *Pool) TryWithOptions(req *http.Request, proxyURL, scope string, opts Op
 func validateJSON(data []byte) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
+	// Duplicate-key tracking reuses one set per nesting level. At most one
+	// object per depth is open at a time, so clearing on entry is enough; a
+	// fresh map per object dominated the allocation profile of a large request.
+	sets := make([]map[string]bool, 0, 8)
 	var walk func(int) error
 	walk = func(depth int) error {
 		if depth > 128 {
@@ -715,7 +722,11 @@ func validateJSON(data []byte) error {
 		if delim, ok := token.(json.Delim); ok {
 			switch delim {
 			case '{':
-				seen := make(map[string]bool)
+				for len(sets) <= depth {
+					sets = append(sets, make(map[string]bool, 8))
+				}
+				seen := sets[depth]
+				clear(seen)
 				for decoder.More() {
 					key, err := decoder.Token()
 					if err != nil {
@@ -759,53 +770,247 @@ func validateJSON(data []byte) error {
 	}
 	return nil
 }
-func prepareMessage(data []byte) ([]byte, bool) {
+
+// PrepareMessage validates a client Responses request and returns the single
+// `response.create` frame sent upstream. Callers that already hold the body
+// should prepare it once and pass Options.WireMessage, so the pool never reads
+// and decodes the same request a second time.
+func PrepareMessage(data []byte) ([]byte, bool) {
 	if validateJSON(data) != nil {
 		return nil, false
 	}
-	var object map[string]json.RawMessage
-	if json.Unmarshal(data, &object) != nil || object == nil {
+	members, ok := topLevelMembers(data)
+	if !ok {
 		return nil, false
 	}
-	if value := string(bytes.TrimSpace(object["stream"])); value != "" && value != "true" && value != "false" {
-		return nil, false
-	}
-	if value, exists := object["background"]; exists {
-		v := string(bytes.TrimSpace(value))
-		if v != "false" && v != "null" {
-			return nil, false
-		}
-	}
-	for _, key := range []string{"previous_response_id", "conversation"} {
-		if value, exists := object[key]; exists {
-			if string(bytes.TrimSpace(value)) != "null" {
+	kept := make([]topMemberSpan, 0, len(members))
+	for _, member := range members {
+		switch member.key {
+		case "stream":
+			if value := bytes.TrimSpace(member.value); !bytes.Equal(value, trueLiteral) && !bytes.Equal(value, falseLiteral) {
+				return nil, false
+			}
+		case "background":
+			if value := bytes.TrimSpace(member.value); !bytes.Equal(value, falseLiteral) && !bytes.Equal(value, nullLiteral) {
+				return nil, false
+			}
+		case "previous_response_id", "conversation":
+			if !bytes.Equal(bytes.TrimSpace(member.value), nullLiteral) {
 				return nil, false
 			}
 			// Explicit null carries no server-side continuation; full input is intact.
-			delete(object, key)
+		case "type", "stream_id":
+			return nil, false
+		case "metadata":
+			var metadata map[string]json.RawMessage
+			if json.Unmarshal(member.value, &metadata) == nil {
+				if _, exists := metadata["previous_response_id"]; exists {
+					return nil, false
+				}
+				if _, exists := metadata["conversation"]; exists {
+					return nil, false
+				}
+			}
+			kept = append(kept, member)
+		default:
+			kept = append(kept, member)
 		}
 	}
-	for _, key := range []string{"type", "stream_id"} {
-		if _, exists := object[key]; exists {
+	// A WebSocket frame is JSON, never embedded HTML. Values are copied verbatim,
+	// so <, > and & are never re-escaped and every kept value keeps its exact
+	// bytes. This is the single copy of the request: the members above were
+	// located by scanning, not decoded into a map and re-encoded.
+	frame := make([]byte, 0, len(data)+32)
+	frame = append(frame, '{')
+	for i, member := range kept {
+		if i > 0 {
+			frame = append(frame, ',')
+		}
+		frame = append(frame, member.rawKey...)
+		frame = append(frame, ':')
+		frame = append(frame, member.value...)
+	}
+	if len(kept) > 0 {
+		frame = append(frame, ',')
+	}
+	frame = append(frame, `"type":"response.create"`...)
+	frame = append(frame, '}')
+	return frame, true
+}
+
+var (
+	trueLiteral  = []byte("true")
+	falseLiteral = []byte("false")
+	nullLiteral  = []byte("null")
+)
+
+// topMemberSpan is one top-level member of a JSON object, expressed as byte
+// ranges into the original body. Nothing is decoded or copied.
+type topMemberSpan struct {
+	key    string // unescaped, for policy checks
+	rawKey []byte // original key token, including quotes
+	value  []byte // original value bytes
+}
+
+// topLevelMembers splits a validated JSON object into its top-level members.
+// validateJSON already proved the document is one well-formed value with no
+// duplicate keys, so this only has to track strings and nesting; every failure
+// path below is defensive.
+func topLevelMembers(data []byte) ([]topMemberSpan, bool) {
+	i := skipJSONSpace(data, 0)
+	if i >= len(data) || data[i] != '{' {
+		return nil, false
+	}
+	i++
+	members := make([]topMemberSpan, 0, 16)
+	for {
+		i = skipJSONSpace(data, i)
+		if i >= len(data) {
 			return nil, false
 		}
+		if data[i] == '}' {
+			i++
+			break
+		}
+		if data[i] != '"' {
+			return nil, false
+		}
+		keyEnd, ok := scanJSONString(data, i)
+		if !ok {
+			return nil, false
+		}
+		rawKey := data[i:keyEnd]
+		var key string
+		if json.Unmarshal(rawKey, &key) != nil {
+			return nil, false
+		}
+		i = skipJSONSpace(data, keyEnd)
+		if i >= len(data) || data[i] != ':' {
+			return nil, false
+		}
+		i = skipJSONSpace(data, i+1)
+		valueEnd, ok := skipJSONValue(data, i, 0)
+		if !ok {
+			return nil, false
+		}
+		members = append(members, topMemberSpan{key: key, rawKey: rawKey, value: data[i:valueEnd]})
+		i = skipJSONSpace(data, valueEnd)
+		if i < len(data) && data[i] == ',' {
+			i++
+			continue
+		}
+		if i < len(data) && data[i] == '}' {
+			i++
+			break
+		}
+		return nil, false
 	}
-	var metadata map[string]json.RawMessage
-	if value, exists := object["metadata"]; exists && json.Unmarshal(value, &metadata) == nil {
-		for _, key := range []string{"previous_response_id", "conversation"} {
-			if _, exists := metadata[key]; exists {
-				return nil, false
-			}
+	if skipJSONSpace(data, i) != len(data) {
+		return nil, false
+	}
+	return members, true
+}
+
+func isJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+func skipJSONSpace(data []byte, i int) int {
+	for i < len(data) && isJSONSpace(data[i]) {
+		i++
+	}
+	return i
+}
+
+// scanJSONString returns the offset just past the closing quote.
+func scanJSONString(data []byte, i int) (int, bool) {
+	for i++; i < len(data); i++ {
+		switch data[i] {
+		case '\\':
+			i++
+		case '"':
+			return i + 1, true
 		}
 	}
-	delete(object, "stream")
-	delete(object, "background")
-	object["type"] = json.RawMessage("\"response.create\"")
-	// A WebSocket frame is JSON, never embedded HTML. Escaping <, >, &
-	// would expand ordinary tool/document content up to sixfold for no benefit.
-	var encoded bytes.Buffer
-	encoder := json.NewEncoder(&encoded)
-	encoder.SetEscapeHTML(false)
-	err := encoder.Encode(object)
-	return bytes.TrimSuffix(encoded.Bytes(), []byte{"\n"[0]}), err == nil
+	return 0, false
+}
+
+// skipJSONValue returns the offset just past one value.
+func skipJSONValue(data []byte, i, depth int) (int, bool) {
+	if depth > 128 {
+		return 0, false
+	}
+	i = skipJSONSpace(data, i)
+	if i >= len(data) {
+		return 0, false
+	}
+	switch data[i] {
+	case '"':
+		return scanJSONString(data, i)
+	case '{':
+		i++
+		for {
+			i = skipJSONSpace(data, i)
+			if i >= len(data) {
+				return 0, false
+			}
+			if data[i] == '}' {
+				return i + 1, true
+			}
+			keyEnd, ok := scanJSONString(data, i)
+			if !ok {
+				return 0, false
+			}
+			i = skipJSONSpace(data, keyEnd)
+			if i >= len(data) || data[i] != ':' {
+				return 0, false
+			}
+			valueEnd, ok := skipJSONValue(data, i+1, depth+1)
+			if !ok {
+				return 0, false
+			}
+			i = skipJSONSpace(data, valueEnd)
+			if i < len(data) && data[i] == ',' {
+				i++
+				continue
+			}
+			if i < len(data) && data[i] == '}' {
+				return i + 1, true
+			}
+			return 0, false
+		}
+	case '[':
+		i++
+		for {
+			i = skipJSONSpace(data, i)
+			if i >= len(data) {
+				return 0, false
+			}
+			if data[i] == ']' {
+				return i + 1, true
+			}
+			valueEnd, ok := skipJSONValue(data, i, depth+1)
+			if !ok {
+				return 0, false
+			}
+			i = skipJSONSpace(data, valueEnd)
+			if i < len(data) && data[i] == ',' {
+				i++
+				continue
+			}
+			if i < len(data) && data[i] == ']' {
+				return i + 1, true
+			}
+			return 0, false
+		}
+	default:
+		start := i
+		for i < len(data) && !isJSONSpace(data[i]) && data[i] != ',' && data[i] != '}' && data[i] != ']' {
+			i++
+		}
+		if i == start {
+			return 0, false
+		}
+		return i, true
+	}
 }

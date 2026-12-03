@@ -15,6 +15,7 @@ func registerBetaOperationsRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		r.POST("/accounts/:id/recover", v.Recover)
 	}
 	if v := h.Admin.NativeSmartWS; v != nil {
+		admin.GET("/gateway/native-smartws", v.Status)
 		admin.GET("/account-operations/transport", v.Status)
 	}
 	if v := h.Admin.AccountSupplier; v != nil {

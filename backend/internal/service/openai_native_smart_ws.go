@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,14 +24,21 @@ import (
 
 const nativeSmartWSRequestLimit = 16 << 20
 
+// defaultNativeSmartWSReadTimeout bounds one wait for the next upstream frame.
+// A turn may emit frames for far longer than this as long as no single gap
+// exceeds it.
+const defaultNativeSmartWSReadTimeout = 5 * time.Minute
+
 type nativeSmartWSRuntime struct {
 	mu          sync.Mutex
 	initialized bool
+	requested   bool
 	closed      bool
 	enabled     bool
 	groups      map[int64]bool
 	pool        *smartws.Pool
 	observer    func(context.Context, NativeSmartWSOutcome)
+	readTimeout time.Duration
 }
 
 // SetNativeSmartWSObserver is an optional terminal-outcome integration point for
@@ -62,7 +70,16 @@ func (r *nativeSmartWSRuntime) groupAllowed(groupID int64) bool {
 	if !r.initialized {
 		r.initialized = true
 		// Two explicit gates: beta enablement and a trusted group allowlist.
-		if strings.EqualFold(strings.TrimSpace(os.Getenv("NATIVE_SMARTWS_ENABLED")), "true") {
+		r.requested = strings.EqualFold(strings.TrimSpace(os.Getenv("NATIVE_SMARTWS_ENABLED")), "true")
+		r.readTimeout = defaultNativeSmartWSReadTimeout
+		if r.requested {
+			if timeout, err := nativeSmartWSReadTimeoutFromEnv(os.LookupEnv); err != nil {
+				// A bad timeout must not take the transport down: the documented
+				// default stays in force and the warning names the variable.
+				slog.Warn("native_smart_ws.invalid_read_timeout", "error", err)
+			} else {
+				r.readTimeout = timeout
+			}
 			groups, err := nativeSmartWSGroups(os.Getenv("NATIVE_SMARTWS_GROUP_IDS"))
 			if err != nil {
 				slog.Warn("native_smart_ws.disabled_invalid_config", "error", err)
@@ -72,6 +89,32 @@ func (r *nativeSmartWSRuntime) groupAllowed(groupID int64) bool {
 		}
 	}
 	return r.enabled && r.groups[groupID]
+}
+
+// nativeSmartWSReadTimeoutFromEnv keeps the upstream frame-gap bound tunable
+// without widening the shared OpenAIWS settings surface that also governs the
+// native WSv2 transport.
+func nativeSmartWSReadTimeoutFromEnv(lookup func(string) (string, bool)) (time.Duration, error) {
+	raw, exists := lookup("NATIVE_SMARTWS_READ_TIMEOUT_SECONDS")
+	if !exists || strings.TrimSpace(raw) == "" {
+		return defaultNativeSmartWSReadTimeout, nil
+	}
+	seconds, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || seconds < 1 || seconds > 3600 {
+		return 0, errors.New("NATIVE_SMARTWS_READ_TIMEOUT_SECONDS must be an integer between 1 and 3600")
+	}
+	return time.Duration(seconds) * time.Second, nil
+}
+
+// upstreamReadTimeout tolerates a zero value so hand-built runtimes (tests) and
+// a stats read before the first request still get the documented default.
+func (r *nativeSmartWSRuntime) upstreamReadTimeout() time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.readTimeout > 0 {
+		return r.readTimeout
+	}
+	return defaultNativeSmartWSReadTimeout
 }
 
 func (s *OpenAIGatewayService) nativeSmartWSPoolForGroup(groupID int64) (*smartws.Pool, func(context.Context, NativeSmartWSOutcome)) {
@@ -155,11 +198,61 @@ func (s *OpenAIGatewayService) NativeSmartWSStats() map[string]any {
 	r := &s.nativeSmartWS
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.pool == nil {
-		return map[string]any{"enabled": false, "closed": r.closed}
+	requested, groups := r.requested, r.groups
+	readTimeout := r.readTimeout
+	if !r.initialized {
+		requested = strings.EqualFold(strings.TrimSpace(os.Getenv("NATIVE_SMARTWS_ENABLED")), "true")
+		if requested {
+			groups, _ = nativeSmartWSGroups(os.Getenv("NATIVE_SMARTWS_GROUP_IDS"))
+			if timeout, err := nativeSmartWSReadTimeoutFromEnv(os.LookupEnv); err == nil {
+				readTimeout = timeout
+			}
+		}
 	}
-	stats := r.pool.Stats()
-	stats["enabled"] = r.enabled && !r.closed
+	if readTimeout <= 0 {
+		readTimeout = defaultNativeSmartWSReadTimeout
+	}
+	groupIDs := make([]int64, 0, len(groups))
+	for id := range groups {
+		groupIDs = append(groupIDs, id)
+	}
+	sort.Slice(groupIDs, func(i, j int) bool { return groupIDs[i] < groupIDs[j] })
+	gatewayReady, forceHTTP := false, false
+	if s.cfg != nil {
+		cfg := s.cfg.Gateway.OpenAIWS
+		forceHTTP = cfg.ForceHTTP
+		gatewayReady = cfg.Enabled && cfg.OAuthEnabled && cfg.ResponsesWebsocketsV2 && !forceHTTP
+	}
+	state := "waiting_for_request"
+	switch {
+	case r.closed:
+		state = "closed"
+	case !requested:
+		state = "disabled"
+	case len(groups) == 0:
+		state = "invalid_groups"
+	case !gatewayReady:
+		state = "blocked_by_gateway"
+	case r.initialized && !r.enabled:
+		state = "initialization_failed"
+	case r.pool != nil:
+		state = "running"
+	}
+	stats := make(map[string]any)
+	if r.pool != nil {
+		stats = r.pool.Stats()
+	}
+	stats["available"] = true
+	stats["enabled"] = r.pool != nil && r.enabled && !r.closed
+	stats["closed"] = r.closed
+	stats["state"] = state
+	stats["configured_enabled"] = requested
+	stats["group_ids"] = groupIDs
+	stats["gateway_ready"] = gatewayReady
+	stats["force_http"] = forceHTTP
+	stats["pool_initialized"] = r.pool != nil
+	stats["request_limit_bytes"] = nativeSmartWSRequestLimit
+	stats["read_timeout_seconds"] = readTimeout.Seconds()
 	return stats
 }
 
@@ -206,6 +299,9 @@ func (s *OpenAIGatewayService) tryNativeSmartWS(req *http.Request, proxyURL stri
 	if top.Get("previous_response_id").String() != "" || top.Get("conversation").Type != gjson.Null {
 		return nil, false, nil
 	}
+	// The body is already in memory: validate and encode the upstream frame once
+	// here instead of letting the pool read and decode the same request again.
+	wire, prepared := smartws.PrepareMessage(raw)
 	publicOnly := HTTPUpstreamPublicHostsOnly(req.Context()) || !s.cfg.Security.URLAllowlist.AllowPrivateHosts
 	if req.URL.User != nil || req.URL.Fragment != "" || (req.URL.Scheme != "https" && req.URL.Scheme != "http") {
 		return nil, true, urlvalidator.ErrOutboundTargetNotAllowed
@@ -221,7 +317,7 @@ func (s *OpenAIGatewayService) tryNativeSmartWS(req *http.Request, proxyURL stri
 		execution = uuid.NewString()
 	}
 	scope := fmt.Sprintf("group:%d/user:%d/key:%d/account:%d/execution:%s/public:%t", groupID, key.UserID, key.ID, account.ID, execution, publicOnly)
-	attempt := newNativeSmartWSAttempt(key, groupID, account, raw, observer)
+	attempt := newNativeSmartWSAttempt(key, groupID, account, nativeSmartWSRequestFieldsFrom(top), observer)
 	if model := c.GetString(nativeSmartWSBillingModelKey); model != "" {
 		attempt.billingModel = model
 	}
@@ -231,9 +327,9 @@ func (s *OpenAIGatewayService) tryNativeSmartWS(req *http.Request, proxyURL stri
 	c.Set(nativeSmartWSAttemptKey, attempt)
 	c.Set(nativeSmartWSObservedKey, nil)
 	opts := smartws.Options{
-		AllowTarget: true, DisableReuse: disableReuse, ReadTimeout: 5 * time.Minute,
+		AllowTarget: true, DisableReuse: disableReuse, ReadTimeout: s.nativeSmartWS.upstreamReadTimeout(),
 		MaxFrameBytes:    openAIWSMessageReadLimitBytes,
-		RequireWebSearch: nativeSmartWSHasSearch(raw),
+		RequireWebSearch: nativeSmartWSHasSearch(top),
 		OnDispatch:       attempt.dispatched,
 		OnEvent:          func(payload []byte, controlWithWork bool) { attempt.event(s, payload, controlWithWork) },
 		OnFailure:        attempt.failure,
@@ -247,6 +343,9 @@ func (s *OpenAIGatewayService) tryNativeSmartWS(req *http.Request, proxyURL stri
 			c.Set("openai_ws_transport_reason", "native_smart_ws_"+info.Reason)
 			c.Set("openai_ws_admission_wait_ms", info.Wait.Milliseconds())
 		},
+	}
+	if prepared {
+		opts.WireMessage = wire
 	}
 	if publicOnly && strings.TrimSpace(proxyURL) == "" {
 		opts.NetDialContext = urlvalidator.NewSafeDialContext(urlvalidator.OutboundPolicy{})
@@ -301,8 +400,10 @@ func nativeSmartWSEffectiveGroup(ctx context.Context, key *APIKey) int64 {
 	return 0
 }
 
-func nativeSmartWSHasSearch(raw []byte) bool {
-	for _, tool := range gjson.GetBytes(raw, "tools").Array() {
+// nativeSmartWSHasSearch answers from the request's top-level index so a large
+// body is not rescanned just to find the tools array.
+func nativeSmartWSHasSearch(top BodyTop) bool {
+	for _, tool := range top.Get("tools").Array() {
 		switch tool.Get("type").String() {
 		case "web_search", "web_search_preview", "web_search_preview_2025_03_11":
 			return true

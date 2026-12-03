@@ -256,9 +256,16 @@ func (p *Pool) acquire(ctx context.Context, key, capability, account string, reu
 		}
 		var found *connection
 		var incompatible *connection
+		// An idle socket for this account under another identity key cannot be
+		// reused; counting it turns "is the identity key too specific?" into a
+		// measurable signal instead of a guess.
+		idleOtherIdentity := false
 		keyCount := p.openingKeys[key]
 		for item := range p.connections {
 			if item.key != key {
+				if item.active == nil && item.accountKey == account {
+					idleOtherIdentity = true
+				}
 				continue
 			}
 			keyCount++
@@ -333,6 +340,11 @@ func (p *Pool) acquire(ctx context.Context, key, capability, account string, reu
 			permit, denied := p.admitDialLocked(account, now)
 			if permit != nil {
 				l.admission.Reason = "dial_admitted"
+				if idleOtherIdentity {
+					// The dial below is paid because of identity, not load: an
+					// idle socket for this account was rejected by its key.
+					p.counters["identity_miss_idle_socket"]++
+				}
 				// Do not discard reusable sockets merely because a token is unavailable.
 				// Selection, detachment and reservation occur atomically under p.mu.
 				if victim != nil {

@@ -8,11 +8,40 @@ suppliers. Never reuse a production database merely to preview the interface.
 
 | Page | Scope |
 | --- | --- |
-| `/admin/upstream-monitor?tab=suppliers` | Account suppliers, protocol presets, encrypted keys, quotes and wallet budget |
+| `/admin/upstream-monitor?tab=suppliers` | Standard supplier endpoints, encrypted keys, quotes and wallet budget |
 | `/admin/ops-automation` | Existing OAuth defaults, proxy/Ipv6 and WS account defaults |
-| `/admin/ops-automation/health` | Health observation, error rules, owned recovery and request fallback |
+| `/admin/ops-automation/health` | New-account admission, request health, credential inspection and quality checks; all expanded on one page |
+| `/admin/ops-automation/scheduling` | Concurrency/ranking policies, OAuth preference and designated API emergency takeover |
+| `/admin/ops-automation/events` | Account operations event history |
 | `/admin/account-procurement` | Procurement rules, manual purchases, forecasts, orders and budget |
 | `/admin/account-ops` | Notification channels, selectable event types and delivery records |
+| `/admin/settings?tab=gateway#settings-native-smartws` | Startup-managed native SmartWS configuration |
+| `/admin/connections?tab=smartws` | Current process native SmartWS pool diagnostics |
+
+The sole account-automation workspace has four tabs: defaults, health/inspection,
+scheduling/fallback, and events. Health has no nested tab or collapsed sections.
+Admission is a health check before first scheduling, not a template parameter.
+Legacy health and credential-inspection URLs redirect with query and hash intact.
+All routes share the page instance and preserve drafts when switching tabs.
+Each save sends only its section's edits plus the last saved values of other
+sections; it must not activate an unsaved policy from a different section.
+Credential inspection retains its independent settings and
+worker cadence: valid credentials alone do not grant complete-request health
+evidence or clear a manual or operations pause. Procurement remains separate.
+
+OAuth preference orders already-eligible candidates and never enables an API
+account. Emergency takeover controls designated API accounts by group demand.
+Health rule groups select account applicability; a resulting pause is account-wide.
+The minimum pause interval is not an automatic restoration timer: verified success
+and an explicit recovery action are required. No lifecycle policy changed in this
+navigation revision.
+
+New suppliers use the fixed [Account Supplier Protocol v1](../../frontend/public/protocols/account-supplier-v1.md).
+The supplier hosts the API; incompatible protocols belong in an external adapter.
+There is no vendor selector or editable field/path mapping in the console. Legacy
+connections cannot place new orders, but encrypted original-order snapshots retain
+their old driver so reconciliation is not interrupted. No existing connection is
+silently reinterpreted as the new protocol.
 
 Supplier and procurement mutations use the existing administrator step-up gate.
 Read-only metadata endpoints do not return secret credentials. Machine keys and
@@ -85,7 +114,17 @@ WS policies:
 ```sh
 NATIVE_SMARTWS_ENABLED=true
 NATIVE_SMARTWS_GROUP_IDS=12,34
+NATIVE_SMARTWS_READ_TIMEOUT_SECONDS=300
 ```
+
+`NATIVE_SMARTWS_READ_TIMEOUT_SECONDS` bounds one wait for the next upstream
+frame, not the lifetime of a turn: a response that keeps emitting frames runs as
+long as it needs, and only a single silent gap fails the request. It defaults to
+300 and accepts 1-3600; an invalid value logs
+`native_smart_ws.invalid_read_timeout` and keeps the default. The write budget is
+`NATIVE_SMARTWS_WRITE_TIMEOUT_MS` (default 60000, accepted range 1000-600000); it
+is deliberately separate from the 5s handshake so a governed body of up to 16 MiB
+is not aborted on a slow link.
 
 Use test group IDs from the disposable database. Force-HTTP, account WS mode and
 an active transport plugin retain their existing precedence. API-key accounts
@@ -99,7 +138,10 @@ Partial authoritative usage is retained. Proxy/Ipv6 selection remains the main
 gateway's selection; an unavailable Ipv6 source does not silently switch to IPv4.
 
 Read-only process diagnostics are available at
-`GET /api/v1/admin/account-operations/transport`. Pool capacities are process-local.
+`GET /api/v1/admin/gateway/native-smartws` (the former
+`/account-operations/transport` endpoint remains compatible). Reading diagnostics
+does not initialize the pool. The settings view is read-only: changing native WS
+startup gates still requires a deployment, not a settings save. Pool capacities are process-local.
 Review aggregate blue/green capacity before any future deployment; do not copy
 King's production pool values into this beta without capacity testing.
 
@@ -108,6 +150,18 @@ King's production pool values into this beta without capacity testing.
 The definitive implementation checklist is in
 `beta-smartws-account-operations.md`. Test commands, observed results and remaining
 limits are recorded there when the integrated beta verification completes.
+
+The account-health navigation reorganization was checked on 2026-12-03:
+
+- 63 related frontend tests passed, including legacy URL redirects, shared tab
+  drafts, credential-inspection isolation and unavailable SmartWS diagnostics.
+- `go test ./internal/service -run '^TestNativeSmartWS' -count=1`, frontend
+  type checking, affected-file ESLint and `git diff --check` passed.
+- The isolated local backend was rebuilt. Browser checks at 973px and 393px
+  confirmed tab navigation, unsaved draft retention, credential dialog controls,
+  refresh placement, gateway settings and live read-only SmartWS status.
+- No production settings or suppliers were exercised. Native SmartWS and
+  background workers remain disabled in this local acceptance process.
 The local preview fixture explicitly uses simulated data and cannot purchase
 real accounts. It is an interface review aid, not evidence of a real supplier
 transaction or production performance.

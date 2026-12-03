@@ -33,7 +33,7 @@ func TestNativeSmartWSOutcomeUsesTerminalStatusAndBoundedReason(t *testing.T) {
 			c, req := nativeSmartWSTestRequest(t, chatgptCodexURL, "")
 			key, _ := c.Get("api_key")
 			var observed []NativeSmartWSOutcome
-			a := newNativeSmartWSAttempt(key.(*APIKey), 3, nativeSmartWSTestAccount(), nil, func(_ context.Context, o NativeSmartWSOutcome) { observed = append(observed, o) })
+			a := newNativeSmartWSAttempt(key.(*APIKey), 3, nativeSmartWSTestAccount(), nativeSmartWSRequestFields{}, func(_ context.Context, o NativeSmartWSOutcome) { observed = append(observed, o) })
 			a.outcome.Status, a.outcome.HandshakeStatus = http.StatusOK, http.StatusSwitchingProtocols
 			c.Set(nativeSmartWSAttemptKey, a)
 			a.dispatched()
@@ -71,7 +71,7 @@ func TestNativeSmartWSOutcomeRequiresExplicitCompletedStatus(t *testing.T) {
 		t.Run(status, func(t *testing.T) {
 			c, _ := nativeSmartWSTestRequest(t, chatgptCodexURL, "")
 			key, _ := c.Get("api_key")
-			a := newNativeSmartWSAttempt(key.(*APIKey), 3, nativeSmartWSTestAccount(), nil, nil)
+			a := newNativeSmartWSAttempt(key.(*APIKey), 3, nativeSmartWSTestAccount(), nativeSmartWSRequestFields{}, nil)
 			a.event(&OpenAIGatewayService{}, []byte(fmt.Sprintf(`{"type":"response.done","response":{"id":"resp_unknown","status":%q}}`, status)), false)
 			require.False(t, a.outcome.Success)
 			require.False(t, a.outcome.Completed)

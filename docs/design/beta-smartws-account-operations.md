@@ -88,9 +88,17 @@ identity. Explicit proxy and native Ipv6 source selection must be reused. Native
 Ipv6 uses the existing readiness-aware dialer and must fail on an unready source;
 it must not silently use a different source or ordinary IPv4.
 
-The independent WS message ceiling remains 16 MiB. Requests of 40-45 MiB retain
-their complete HTTP body and use HTTP. Warm and cold admission waits are bounded
-separately, without delaying ready sockets or available handshake permits.
+The independent WS message ceiling remains 16 MiB, and the package default now
+matches it so an operator without an override sees the documented bound. The
+gateway validates and prepares the `response.create` frame once from the body it
+already read; the pool sends that frame and never re-reads the request body. The
+frame is assembled by copying the kept top-level member ranges, so a value is
+never decoded into a map and re-encoded: `<`, `>` and `&` keep their bytes and
+escapes are never rewritten. A 16 MiB request therefore crosses the body buffer
+twice (validate, copy) instead of three times (read, re-read, re-encode).
+Requests of 40-45 MiB retain their complete HTTP body and use HTTP. Warm and cold
+admission waits are bounded separately, without delaying ready sockets or
+available handshake permits.
 Limits are process-local; beta defaults remain conservative and blue/green
 aggregate budgets must be reviewed before any future deployment.
 
@@ -134,22 +142,33 @@ explicitly rather than keeping a known invalid OAuth credential eligible.
 Events trigger immediate reconciliation, with a bounded approximately five
 second compensation loop. No minute-scale log scan is used for custom errors.
 
-## Supplier Protocol Templates
+## Standard Supplier Contract
 
-Use one controlled HTTP driver and two immutable built-in protocol presets.
-Allow only validated paths, field mappings, units and capability settings, not
-executable scripts. A future converter service can implement the same contract.
+The operator review on 2026-12-03 supersedes the original vendor-preset design.
+New connections use one fixed `supplier-v1` contract. The main site supplies the
+specification and client; third parties implement the server. Incompatible APIs
+require an external converter. Vendor names, editable paths, field mappings and
+vendor-specific units are not part of new connection configuration.
 
-| Contract | 1208 | 558669 |
-| --- | --- | --- |
-| Base | `https://pro.llmrefund.com/api/customer/developer/v1` | `https://gptpro.558669.xyz/api/customer/developer/v1` |
-| Common endpoints | GET catalog, POST refills, GET refills/{id}, GET refills/{id}/delivery | Same |
-| Authentication | Bearer and fixed submission idempotency key | Same |
-| Identity | refund-studio/v1 me and keys | Not supported |
-| Wallet | Legacy me wallet divided by 100; catalog price already points | Catalog available/reserved already points |
-| Delivery gate | succeeded and result_ready | result_ready can coexist with queued, processing or review |
-| Real lease | Unix seconds | Unix seconds, RFC3339 or unknown |
-| Additional state | Preserve supplier status | Preserve entitlement, billing and delivery version independently |
+The normative contract and complete example payloads are in
+[`frontend/public/protocols/account-supplier-v1.md`](../../frontend/public/protocols/account-supplier-v1.md),
+also available from the supplier console's API specification link.
+
+| Contract | supplier-v1 |
+| --- | --- |
+| Base | Explicit supplier or external adapter URL; no vendor default |
+| Endpoints | GET /catalog, POST /refills, GET /refills/{id}, GET /refills/{id}/delivery |
+| Authentication | Bearer; stable submission Idempotency-Key |
+| Wallet | Catalog available/reserved in points; no implicit conversion |
+| Delivery gate | result_ready with queued, processing, review or succeeded |
+| Real lease | Unix seconds, RFC3339 or unknown; never token expiry |
+| Order identity | Full plan/quantity/price/version and independent billing/entitlement |
+| Delivery identity | Matching order_id, delivery_version and stable email |
+
+Legacy encrypted order snapshots retain their original driver to reconcile
+already-created orders. Existing channel records are not silently converted and
+cannot place new orders. The vendor compatibility code is not offered as a
+configuration choice for new integrations.
 
 Supplier credentials use the existing persistent secret encryption facility.
 URL/proxy/DNS validation must use main-site safeguards, with bounded responses,
@@ -252,6 +271,12 @@ Each process runs at most one 90-second probe at a time, checking every five
 seconds; deferred results retry after 30 seconds and crashed jobs after lease
 expiry. The shared background-jobs gate controls where this worker runs.
 
+Observation and shared maintenance are separate halves. Every replica records
+the outcomes its own gateway observed; only the gate-selected instance runs the
+fleet-wide reconcile loop and persists evidence loss. A blue/green standby
+therefore never reconciles shared state or advances the evidence generation on
+its own.
+
 The real account tester must provide a strict successful protocol terminal and
 the generated quality question must have the expected complete answer. Generic
 tester success evidence is suppressed throughout this managed probe. Partial
@@ -262,7 +287,10 @@ Completion checks those values together with lease fence, pause token, model,
 credentials, bound proxy, account state, group identity and admission phase.
 Old-epoch results cannot be relabeled as current success. Current-epoch failures
 advance the failure fence even while health still lacks a new successful
-baseline, independent of application clock skew. A valid successful commit
+baseline, independent of application clock skew. Evidence loss invalidates the
+generation for every account at once: an account with only old-generation
+evidence reports `unknown` until a complete success is observed in the current
+generation, so a dropped failure can never leave an account looking healthy. A valid successful commit
 establishes the current health/verified epochs and clears obsolete counters.
 It consumes only the admission marker, never a manual or other-owner pause.
 

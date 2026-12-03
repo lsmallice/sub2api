@@ -127,7 +127,7 @@ func TestNativeSmartWSRejectionNeedsTailProofAndExistingFailover(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			c, req := nativeSmartWSTestRequest(t, chatgptCodexURL, "")
 			key, _ := c.Get("api_key")
-			a := newNativeSmartWSAttempt(key.(*APIKey), 3, nativeSmartWSTestAccount(), nil, nil)
+			a := newNativeSmartWSAttempt(key.(*APIKey), 3, nativeSmartWSTestAccount(), nativeSmartWSRequestFields{}, nil)
 			c.Set(nativeSmartWSAttemptKey, a)
 			a.dispatched()
 			a.event(&OpenAIGatewayService{}, []byte(nativeSmartWSRejectionFixture), false)

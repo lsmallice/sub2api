@@ -66,15 +66,36 @@ type nativeSmartWSAttempt struct {
 	observer      func(context.Context, NativeSmartWSOutcome)
 }
 
-func newNativeSmartWSAttempt(key *APIKey, groupID int64, account *Account, raw []byte, observer func(context.Context, NativeSmartWSOutcome)) *nativeSmartWSAttempt {
+// nativeSmartWSRequestFields is everything the attempt needs from the request
+// body. Reading it through the request's top-level index means a large body is
+// scanned once for all of these fields instead of once per gjson lookup.
+type nativeSmartWSRequestFields struct {
+	model           string
+	stream          bool
+	serviceTier     string
+	reasoningEffort string
+}
+
+func nativeSmartWSRequestFieldsFrom(top BodyTop) nativeSmartWSRequestFields {
+	return nativeSmartWSRequestFields{
+		model:           top.Get("model").String(),
+		stream:          top.Get("stream").Bool(),
+		serviceTier:     top.Get("service_tier").String(),
+		reasoningEffort: top.Get("reasoning.effort").String(),
+	}
+}
+
+func newNativeSmartWSAttempt(key *APIKey, groupID int64, account *Account, fields nativeSmartWSRequestFields, observer func(context.Context, NativeSmartWSOutcome)) *nativeSmartWSAttempt {
 	a := &nativeSmartWSAttempt{
 		outcome: NativeSmartWSOutcome{AttemptID: uuid.NewString(), AccountID: account.ID, UserID: key.UserID, APIKeyID: key.ID, GroupID: groupID, Transport: "native_smart_ws"},
-		started: time.Now(), model: gjson.GetBytes(raw, "model").String(), billingModel: gjson.GetBytes(raw, "model").String(), stream: gjson.GetBytes(raw, "stream").Bool(), observer: observer,
+		started: time.Now(), model: fields.model, billingModel: fields.model, stream: fields.stream, observer: observer,
 	}
-	if tier := gjson.GetBytes(raw, "service_tier").String(); tier != "" {
+	if fields.serviceTier != "" {
+		tier := fields.serviceTier
 		a.serviceTier = &tier
 	}
-	if effort := gjson.GetBytes(raw, "reasoning.effort").String(); effort != "" {
+	if fields.reasoningEffort != "" {
+		effort := fields.reasoningEffort
 		a.reasoning = &effort
 	}
 	return a
