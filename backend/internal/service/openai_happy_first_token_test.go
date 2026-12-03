@@ -19,6 +19,28 @@ func TestOpenAIHappyFirstTokenFrames(t *testing.T) {
 		string(openAIHappyFirstTokenFrame(true)))
 }
 
+func TestOpenAIHappyFirstTokenFramesAreShared(t *testing.T) {
+	// The frame is constant per mode and written verbatim, so returning a
+	// shared backing array removes one allocation from every streaming request.
+	first := openAIHappyFirstTokenFrame(false)
+	second := openAIHappyFirstTokenFrame(false)
+	require.Same(t, &first[0], &second[0], "the same mode must not allocate a new frame")
+
+	deltaFirst := openAIHappyFirstTokenFrame(true)
+	deltaSecond := openAIHappyFirstTokenFrame(true)
+	require.Same(t, &deltaFirst[0], &deltaSecond[0])
+	require.NotSame(t, &first[0], &deltaFirst[0], "the two modes keep distinct frames")
+}
+
+func BenchmarkOpenAIHappyFirstTokenFrame(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if len(openAIHappyFirstTokenFrame(i%2 == 0)) == 0 {
+			b.Fatal("empty frame")
+		}
+	}
+}
+
 func TestOpenAIHappyFirstTokenDeadlineIsPerRequest(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())

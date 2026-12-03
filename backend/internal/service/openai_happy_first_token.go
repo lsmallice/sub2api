@@ -23,11 +23,23 @@ const (
 // 重试会再次进入流式路径，但延迟只在首次决定，重试不得重新掷骰子。
 const openAIHappyFirstTokenDeadlineKey = "openai_happy_first_token_deadline"
 
+// Shared, read-only frames. The prelude is written verbatim on every request,
+// so re-copying the constant into a fresh []byte only produced one allocation
+// per streaming request. A single package-level backing array is safe because
+// nothing mutates it: gin's ResponseWriter copies the bytes into its own
+// buffer.
+var (
+	openAIHappyFirstTokenFrameBytes      = []byte(openAIHappyFirstTokenEvent)
+	openAIHappyFirstTokenDeltaFrameBytes = []byte(openAIHappyFirstTokenDeltaEvent)
+)
+
+// openAIHappyFirstTokenFrame returns a shared frame slice. Callers must not
+// mutate the returned bytes.
 func openAIHappyFirstTokenFrame(deltaMode bool) []byte {
 	if deltaMode {
-		return []byte(openAIHappyFirstTokenDeltaEvent)
+		return openAIHappyFirstTokenDeltaFrameBytes
 	}
-	return []byte(openAIHappyFirstTokenEvent)
+	return openAIHappyFirstTokenFrameBytes
 }
 
 // openAIHappyFirstTokenDeadline 返回本请求的前置通知发送时刻。min/max 为
