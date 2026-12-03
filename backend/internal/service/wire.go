@@ -1382,6 +1382,7 @@ func ProvideSubsiteService(
 		// Wire back-reference without creating a Wire dependency cycle so
 		// group visibility/overlays respect subsite distribution & pricing.
 		apiKeyService.SetSubsiteService(svc)
+		svc.SetAuthCacheInvalidator(apiKeyService)
 	}
 	startBackgroundJob(svc.StartInvalidationSubscriber)
 	return svc
@@ -1602,6 +1603,7 @@ func ProvideAdminService(
 	compositeResolver *CompositeRouteResolver,
 	channelCacheInvalidator ChannelCacheInvalidator,
 	subsiteService *SubsiteService,
+	teamRepo TeamRepository,
 ) AdminService {
 	svc := NewAdminService(
 		cfg,
@@ -1632,6 +1634,11 @@ func ProvideAdminService(
 		SetSubsiteService(*SubsiteService)
 	}); ok {
 		setter.SetSubsiteService(subsiteService)
+	}
+	if setter, ok := svc.(interface {
+		SetTeamRepository(TeamRepository)
+	}); ok {
+		setter.SetTeamRepository(teamRepo)
 	}
 	return svc
 }
