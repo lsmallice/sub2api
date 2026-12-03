@@ -13,10 +13,12 @@ func ProvideAccountOperationsService(repo AccountOperationsRepository, settings 
 		gateway.SetNativeSmartWSObserver(svc.ObserveNativeSmartWSOutcome)
 	}
 	// Gateways observe their own requests even when shared maintenance is hosted
-	// elsewhere. Durable database coordination deduplicates transitions.
+	// elsewhere, so a blue/green standby never reconciles the fleet or advances
+	// the evidence generation on its own. Durable leases deduplicate the rest.
 	if !CryptoAdminTestMode() {
 		svc.StartGateway()
 	}
+	startBackgroundJob(svc.StartMaintenance)
 	return svc
 }
 

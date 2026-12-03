@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -65,13 +67,25 @@ func TestAccountOperationsDefaultOffAndClassification(t *testing.T) {
 
 type operationsEpochRepository struct {
 	AccountOperationsRepository
-	config AccountOperationsConfig
-	onLoss func()
-	seen   []AccountOperationsOutcome
+	config     AccountOperationsConfig
+	onLoss     func()
+	seen       []AccountOperationsOutcome
+	seenMu     sync.Mutex
+	reconciled atomic.Int64
+}
+
+func (r *operationsEpochRepository) seenSnapshot() []AccountOperationsOutcome {
+	r.seenMu.Lock()
+	defer r.seenMu.Unlock()
+	return append([]AccountOperationsOutcome(nil), r.seen...)
 }
 
 func (r *operationsEpochRepository) GetConfig(context.Context) (AccountOperationsConfig, error) {
 	return r.config, nil
+}
+func (r *operationsEpochRepository) Reconcile(context.Context) error {
+	r.reconciled.Add(1)
+	return nil
 }
 func (r *operationsEpochRepository) MarkDegraded(context.Context) error {
 	r.config.EvidenceEpoch++
@@ -81,7 +95,9 @@ func (r *operationsEpochRepository) MarkDegraded(context.Context) error {
 	return nil
 }
 func (r *operationsEpochRepository) RecordOutcome(_ context.Context, e AccountOperationsOutcome) error {
+	r.seenMu.Lock()
 	r.seen = append(r.seen, e)
+	r.seenMu.Unlock()
 	return nil
 }
 
@@ -341,4 +357,38 @@ func TestAccountOperationsCustomMatchersAndExclusions(t *testing.T) {
 	}
 	c.Rules[0].HTTPStatuses = nil
 	require.ErrorIs(t, ValidateAccountOperationsConfig(c), ErrAccountOperationsInvalid)
+}
+
+func TestAccountOperationsGatewaySkipsSharedMaintenance(t *testing.T) {
+	r := &operationsEpochRepository{config: DefaultAccountOperationsConfig()}
+	r.config.ObservationEnabled = true
+
+	gateway := NewAccountOperationsService(r, nil, nil, nil)
+	gateway.maintenanceInterval = 5 * time.Millisecond
+	gateway.StartGateway()
+	time.Sleep(50 * time.Millisecond)
+	gateway.Stop()
+	require.Zero(t, r.reconciled.Load(), "a gateway-only process must not reconcile the shared fleet state")
+
+	owner := NewAccountOperationsService(r, nil, nil, nil)
+	owner.maintenanceInterval = 5 * time.Millisecond
+	owner.StartMaintenance()
+	require.Eventually(t, func() bool { return r.reconciled.Load() > 0 }, time.Second, 5*time.Millisecond)
+	owner.Stop()
+}
+
+func TestAccountOperationsStartRunsObserverAndMaintenance(t *testing.T) {
+	r := &operationsEpochRepository{config: DefaultAccountOperationsConfig()}
+	r.config.ObservationEnabled = true
+	s := NewAccountOperationsService(r, nil, nil, nil)
+	s.maintenanceInterval = 5 * time.Millisecond
+	s.Start()
+	require.Eventually(t, func() bool { return r.reconciled.Load() > 0 }, time.Second, 5*time.Millisecond)
+	epoch := int64(0)
+	s.ObserveOutcome(AccountOperationsOutcome{AccountID: 7, AttemptID: "combined", Terminal: true, Success: true, EvidenceEpoch: &epoch})
+	require.Eventually(t, func() bool {
+		seen := r.seenSnapshot()
+		return len(seen) == 1 && seen[0].AccountID == 7
+	}, time.Second, 5*time.Millisecond)
+	s.Stop()
 }

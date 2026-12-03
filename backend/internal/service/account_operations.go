@@ -17,23 +17,27 @@ import (
 // AccountOperationsService has no procurement or notification dependency.
 // Start on each gateway/worker process; SQL serializes shared transitions.
 type AccountOperationsService struct {
-	repo               AccountOperationsRepository
-	settings           SettingRepository
-	groups             GroupRepository
-	proxies            ProxyRepository
-	admission          *AccountOperationsAdmissionWorker
-	outcomes           chan AccountOperationsOutcome
-	degraded           atomic.Bool
-	degradedPersisting atomic.Bool
-	enabled            atomic.Bool
-	evidenceEpoch      atomic.Int64
-	mu                 sync.Mutex
-	cancel             context.CancelFunc
-	wg                 sync.WaitGroup
+	repo                AccountOperationsRepository
+	settings            SettingRepository
+	groups              GroupRepository
+	proxies             ProxyRepository
+	admission           *AccountOperationsAdmissionWorker
+	outcomes            chan AccountOperationsOutcome
+	degraded            atomic.Bool
+	degradedPersisting  atomic.Bool
+	enabled             atomic.Bool
+	evidenceEpoch       atomic.Int64
+	mu                  sync.Mutex
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	wg                  sync.WaitGroup
+	gatewayStarted      bool
+	maintenanceStarted  bool
+	maintenanceInterval time.Duration
 }
 
 func NewAccountOperationsService(repo AccountOperationsRepository, settings SettingRepository, groups GroupRepository, proxies ProxyRepository) *AccountOperationsService {
-	return &AccountOperationsService{repo: repo, settings: settings, groups: groups, proxies: proxies, outcomes: make(chan AccountOperationsOutcome, 1024)}
+	return &AccountOperationsService{repo: repo, settings: settings, groups: groups, proxies: proxies, outcomes: make(chan AccountOperationsOutcome, 1024), maintenanceInterval: 5 * time.Second}
 }
 
 func (s *AccountOperationsService) GetConfig(ctx context.Context) (AccountOperationsConfig, error) {
@@ -106,7 +110,6 @@ func (s *AccountOperationsService) RecordOutcome(ctx context.Context, e AccountO
 	return s.repo.RecordOutcome(ctx, e)
 }
 
-func (s *AccountOperationsService) StartGateway()            { s.Start() }
 func (s *AccountOperationsService) ObservationEnabled() bool { return s != nil && s.enabled.Load() }
 
 type accountOperationsEvidenceEpochKey struct{}
@@ -164,79 +167,144 @@ func (s *AccountOperationsService) persistDegraded(ctx context.Context) error {
 	// next pass; never erase a newer loss while acknowledging the old epoch.
 	return nil
 }
+
+// Start runs the per-process observer and the shared maintenance loop.
 func (s *AccountOperationsService) Start() {
-	if s == nil || s.repo == nil {
+	s.StartGateway()
+	s.StartMaintenance()
+}
+
+// StartGateway records only outcomes observed by this process. Shared
+// maintenance is hosted by whichever instance the background-jobs gate selects,
+// so a blue/green standby never reconciles the fleet or advances the evidence
+// generation on its own.
+func (s *AccountOperationsService) StartGateway() {
+	ctx, ok := s.begin(false)
+	if !ok {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.cancel != nil {
-		return
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	s.cancel = cancel
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.refreshConfig(ctx)
-		ticker := time.NewTicker(5 * time.Second)
-		defer ticker.Stop()
-		process := func(e AccountOperationsOutcome) {
-			q, done := context.WithTimeout(context.Background(), 3*time.Second)
-			defer done()
-			if s.degraded.Load() {
-				if s.persistDegraded(q) != nil {
+		s.observe(ctx)
+	}()
+}
+
+// StartMaintenance hosts the fleet-wide reconcile loop. The background-jobs
+// gate controls this half only; observation must run on every replica.
+func (s *AccountOperationsService) StartMaintenance() {
+	ctx, ok := s.begin(true)
+	if !ok {
+		return
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.maintain(ctx)
+	}()
+}
+
+// begin creates the shared lifecycle context once and reports whether this half
+// still needs starting.
+func (s *AccountOperationsService) begin(maintenance bool) (context.Context, bool) {
+	if s == nil || s.repo == nil {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cancel == nil {
+		s.ctx, s.cancel = context.WithCancel(context.Background())
+	}
+	started := &s.gatewayStarted
+	if maintenance {
+		started = &s.maintenanceStarted
+	}
+	if *started {
+		return nil, false
+	}
+	*started = true
+	return s.ctx, true
+}
+
+// persistLoss acknowledges pending losses. Evidence is only ever lost on the
+// observer path, so the observer must persist it even when maintenance is
+// hosted elsewhere.
+func (s *AccountOperationsService) persistLoss() {
+	if !s.degraded.Load() {
+		return
+	}
+	q, done := context.WithTimeout(context.Background(), 3*time.Second)
+	defer done()
+	_ = s.persistDegraded(q)
+}
+
+func (s *AccountOperationsService) observe(ctx context.Context) {
+	s.refreshConfig(ctx)
+	process := func(e AccountOperationsOutcome) {
+		q, done := context.WithTimeout(context.Background(), 3*time.Second)
+		defer done()
+		if s.degraded.Load() {
+			if s.persistDegraded(q) != nil {
+				return
+			}
+		}
+		if s.RecordOutcome(q, e) != nil {
+			s.degraded.Store(true)
+			_ = s.persistDegraded(q)
+		}
+	}
+	for {
+		select {
+		case e := <-s.outcomes:
+			process(e)
+		case <-ctx.Done():
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				if time.Now().After(deadline) {
+					if len(s.outcomes) > 0 {
+						s.degraded.Store(true)
+					}
+					s.persistLoss()
+					return
+				}
+				select {
+				case e := <-s.outcomes:
+					process(e)
+				default:
+					s.persistLoss()
 					return
 				}
 			}
-			if s.RecordOutcome(q, e) != nil {
+		}
+	}
+}
+
+func (s *AccountOperationsService) maintain(ctx context.Context) {
+	s.refreshConfig(ctx)
+	interval := s.maintenanceInterval
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			q, done := context.WithTimeout(ctx, 4*time.Second)
+			s.refreshConfig(q)
+			if s.degraded.Load() {
+				_ = s.persistDegraded(q)
+			}
+			if s.repo.Reconcile(q) != nil {
 				s.degraded.Store(true)
 			}
+			done()
+		case <-ctx.Done():
+			return
 		}
-		for {
-			select {
-			case e := <-s.outcomes:
-				process(e)
-			case <-ticker.C:
-				q, done := context.WithTimeout(ctx, 4*time.Second)
-				s.refreshConfig(q)
-				if s.degraded.Load() {
-					_ = s.persistDegraded(q)
-				}
-				if s.repo.Reconcile(q) != nil {
-					s.degraded.Store(true)
-				}
-				done()
-			case <-ctx.Done():
-				deadline := time.Now().Add(5 * time.Second)
-				for {
-					if time.Now().After(deadline) {
-						if len(s.outcomes) > 0 {
-							s.degraded.Store(true)
-						}
-						if s.degraded.Load() {
-							q, done := context.WithTimeout(context.Background(), 3*time.Second)
-							_ = s.repo.MarkDegraded(q)
-							done()
-						}
-						return
-					}
-					select {
-					case e := <-s.outcomes:
-						process(e)
-					default:
-						if s.degraded.Load() {
-							q, done := context.WithTimeout(context.Background(), 3*time.Second)
-							_ = s.repo.MarkDegraded(q)
-							done()
-						}
-						return
-					}
-				}
-			}
-		}
-	}()
+	}
 }
+
 func (s *AccountOperationsService) Stop() {
 	if s == nil {
 		return
