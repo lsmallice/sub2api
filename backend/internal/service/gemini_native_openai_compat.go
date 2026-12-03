@@ -155,7 +155,11 @@ func (s *GeminiMessagesCompatService) forwardGeminiNativeViaOpenAICompat(
 			chatBody = nil
 		})
 		TriggerRequestBodyRelease(ctx, c, account)
-		result, outputTokens, hasFinalOutput, err := s.pipeOpenAIStreamAsGemini(ctx, c, resp.Body, mappedModel, protocol, start, countHostedSearch, skipSearchFnNames)
+		keepaliveInterval := time.Duration(0)
+		if isGeminiBridgeUpstreamSSEResponse(resp) {
+			keepaliveInterval = s.streamKeepaliveInterval()
+		}
+		result, outputTokens, hasFinalOutput, err := s.pipeOpenAIStreamAsGemini(ctx, c, resp.Body, mappedModel, protocol, start, countHostedSearch, skipSearchFnNames, keepaliveInterval)
 		popRelease()
 		result.RequestID = resp.Header.Get("x-request-id")
 		result.UpstreamHeaders = resp.Header
@@ -1372,6 +1376,21 @@ type geminiStreamToolCallAccumulator struct {
 	args strings.Builder
 }
 
+func (s *GeminiMessagesCompatService) streamKeepaliveInterval() time.Duration {
+	if s == nil || s.cfg == nil || s.cfg.Gateway.StreamKeepaliveInterval <= 0 {
+		return 0
+	}
+	return time.Duration(s.cfg.Gateway.StreamKeepaliveInterval) * time.Second
+}
+
+func isGeminiBridgeUpstreamSSEResponse(resp *http.Response) bool {
+	if resp == nil || resp.StatusCode != http.StatusOK {
+		return false
+	}
+	ct := strings.TrimSpace(resp.Header.Get("Content-Type"))
+	return ct == "" || strings.Contains(strings.ToLower(ct), "text/event-stream")
+}
+
 func (s *GeminiMessagesCompatService) pipeOpenAIStreamAsGemini(
 	ctx context.Context,
 	c *gin.Context,
@@ -1380,6 +1399,7 @@ func (s *GeminiMessagesCompatService) pipeOpenAIStreamAsGemini(
 	start time.Time,
 	countHostedSearch bool,
 	skipSearchFnNames map[string]struct{},
+	keepaliveInterval time.Duration,
 ) (*ForwardResult, int, bool, error) {
 	result := &ForwardResult{Model: model, UpstreamModel: model, Stream: true}
 	var meter geminiOutputMeter
@@ -1387,6 +1407,8 @@ func (s *GeminiMessagesCompatService) pipeOpenAIStreamAsGemini(
 	streamBalanceGuard, _ := BalancePreauthorizationGuardFromContext(ctx)
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
+	c.Header("Connection", "keep-alive")
+	c.Header("X-Accel-Buffering", "no")
 	c.Status(http.StatusOK)
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
@@ -1407,6 +1429,7 @@ func (s *GeminiMessagesCompatService) pipeOpenAIStreamAsGemini(
 	explicitIndexToSlot := make(map[int]int)
 	idToSlot := make(map[string]int)
 	lastUnindexedSlot := -1
+	lastClientWriteAt := time.Now()
 	recordFirstToken := func() {
 		if result.FirstTokenMs == nil {
 			ms := int(time.Since(start).Milliseconds())
@@ -1427,6 +1450,24 @@ func (s *GeminiMessagesCompatService) pipeOpenAIStreamAsGemini(
 			return err
 		}
 		c.Writer.Flush()
+		lastClientWriteAt = time.Now()
+		return nil
+	}
+	writeKeepalive := func() error {
+		if result.ClientDisconnect {
+			return io.ErrClosedPipe
+		}
+		if err := ctx.Err(); err != nil {
+			result.ClientDisconnect = true
+			return err
+		}
+		MarkResponseCommitted(c)
+		if _, err := fmt.Fprint(c.Writer, ":\n\n"); err != nil {
+			result.ClientDisconnect = true
+			return err
+		}
+		c.Writer.Flush()
+		lastClientWriteAt = time.Now()
 		return nil
 	}
 	consume := func(frame openAICompatSSEFrame, ok bool) {
@@ -1666,12 +1707,76 @@ func (s *GeminiMessagesCompatService) pipeOpenAIStreamAsGemini(
 			result.NonBillableUpstreamError = false
 		}
 	}
-	for !terminal && !result.ClientDisconnect && ctx.Err() == nil && scanner.Scan() {
-		consume(parser.AddLine(scanner.Text()))
+	var scanErr error
+	if keepaliveInterval <= 0 {
+		for !terminal && !result.ClientDisconnect && ctx.Err() == nil && scanner.Scan() {
+			consume(parser.AddLine(scanner.Text()))
+		}
+		scanErr = scanner.Err()
+	} else {
+		type scanEvent struct {
+			line string
+			err  error
+		}
+		events := make(chan scanEvent, 16)
+		done := make(chan struct{})
+		sendEvent := func(ev scanEvent) bool {
+			select {
+			case events <- ev:
+				return true
+			case <-done:
+				return false
+			}
+		}
+		go func() {
+			defer close(events)
+			for scanner.Scan() {
+				if !sendEvent(scanEvent{line: scanner.Text()}) {
+					return
+				}
+			}
+			if err := scanner.Err(); err != nil {
+				_ = sendEvent(scanEvent{err: err})
+			}
+		}()
+		defer close(done)
+
+		keepaliveTimer := time.NewTimer(keepaliveInterval)
+		defer keepaliveTimer.Stop()
+
+	scanLoop:
+		for !terminal && !result.ClientDisconnect && ctx.Err() == nil {
+			select {
+			case ev, ok := <-events:
+				if !ok {
+					break scanLoop
+				}
+				if ev.err != nil {
+					scanErr = ev.err
+					break scanLoop
+				}
+				consume(parser.AddLine(ev.line))
+			case <-keepaliveTimer.C:
+				elapsed := time.Since(lastClientWriteAt)
+				if elapsed < keepaliveInterval {
+					keepaliveTimer.Reset(keepaliveInterval - elapsed)
+					continue
+				}
+				if err := writeKeepalive(); err != nil {
+					streamErr = err
+					break scanLoop
+				}
+				keepaliveTimer.Reset(keepaliveInterval)
+			case <-ctx.Done():
+				result.ClientDisconnect = true
+				streamErr = ctx.Err()
+				break scanLoop
+			}
+		}
 	}
 	consume(parser.Finish())
 	if streamErr == nil {
-		streamErr = scanner.Err()
+		streamErr = scanErr
 	}
 	if ctx.Err() != nil {
 		result.ClientDisconnect = true
