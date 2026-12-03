@@ -212,6 +212,7 @@ docs/*
 !docs/regional-gateway-routing.md
 !docs/copilot-sdk-codex.md
 !docs/gateway-base-url.md
+!docs/happy-first-token-compat.md
 .codex/
 frontend/coverage/
 aicodex
