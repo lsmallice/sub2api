@@ -157,7 +157,8 @@ func defaultPoolConfig(dial ...DialFunc) poolConfig {
 		lifetime: 20 * time.Minute, handshake: 5 * time.Second, write: 60 * time.Second, allowed: productionTarget,
 		dialer: &websocket.Dialer{HandshakeTimeout: 5 * time.Second, EnableCompression: false,
 			ReadBufferSize: 16 << 10, WriteBufferSize: 16 << 10,
-			NetDialContext: newUpstreamDialer(5 * time.Second).DialContext}}
+			TLSClientConfig: newPoolTLSConfig(),
+			NetDialContext:  newUpstreamDialer(5 * time.Second).DialContext}}
 	if len(dial) > 0 {
 		c.dial = dial[0]
 	}
@@ -647,6 +648,7 @@ func (p *Pool) TryWithOptions(req *http.Request, proxyURL, scope string, opts Op
 		responseHeaders = handshakeResponseHeaders(resp)
 		ws.SetReadLimit(frameLimit)
 		c = &connection{pool: p, ws: ws, key: key, capabilityKey: capabilityKey, accountKey: accountKey, reusable: reusable, webSearch: opts.RequireWebSearch, created: time.Now(), used: time.Now(), active: l}
+		resumed := tlsSessionResumed(ws)
 		p.mu.Lock()
 		p.finishDialLocked(permit, "success", time.Now())
 		p.finishOpeningLocked(key, accountKey)
@@ -660,6 +662,9 @@ func (p *Pool) TryWithOptions(req *http.Request, proxyURL, scope string, opts Op
 		p.accounts[accountKey].sockets++
 		p.active++
 		p.counters["opened"]++
+		if resumed {
+			p.counters["tls_resumed"]++
+		}
 		p.mu.Unlock()
 		go c.readLoop()
 	}

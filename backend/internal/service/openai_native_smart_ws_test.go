@@ -67,15 +67,15 @@ func nativeSmartWSTestPool(t *testing.T, s *OpenAIGatewayService, target string)
 }
 
 func TestNativeSmartWSDisabledAndPolicyCompatibility(t *testing.T) {
-	for _, mode := range []string{"default_off", "group_missing", "group_excluded", "global_http", "account_http", "account_off", "oauth_off", "mode_off", "mode_http_bridge", "v1_only", "api_key", "downstream_ws", "untrusted", "continuation", "compact", "no_guard"} {
+	for _, mode := range []string{"explicit_off", "group_missing", "group_excluded", "global_http", "account_http", "account_off", "oauth_off", "mode_off", "mode_http_bridge", "v1_only", "api_key", "downstream_ws", "untrusted", "continuation", "compact", "no_guard"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv("NATIVE_SMARTWS_ENABLED", "true")
 			t.Setenv("NATIVE_SMARTWS_GROUP_IDS", "3")
 			cfg, account := nativeSmartWSTestConfig(), nativeSmartWSTestAccount()
 			c, req := nativeSmartWSTestRequest(t, chatgptCodexURL, `{"model":"gpt-5","input":"hello"}`)
 			switch mode {
-			case "default_off":
-				t.Setenv("NATIVE_SMARTWS_ENABLED", "")
+			case "explicit_off":
+				t.Setenv("NATIVE_SMARTWS_ENABLED", "false")
 			case "group_missing":
 				t.Setenv("NATIVE_SMARTWS_GROUP_IDS", "")
 			case "group_excluded":
@@ -163,15 +163,15 @@ func TestNativeSmartWSLargeHTTPPayloadAndPluginPrecedence(t *testing.T) {
 }
 
 func TestNativeSmartWSForwardCandidateClearsMarkersBeforeDisabledGate(t *testing.T) {
-	for _, mode := range []string{"default_off", "api_key", "group_excluded", "invalid_group", "force_http"} {
+	for _, mode := range []string{"explicit_off", "api_key", "group_excluded", "invalid_group", "force_http"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv("NATIVE_SMARTWS_ENABLED", "true")
 			t.Setenv("NATIVE_SMARTWS_GROUP_IDS", "3")
 			account := nativeSmartWSTestAccount()
 			c, req := nativeSmartWSTestRequest(t, chatgptCodexURL, "")
 			switch mode {
-			case "default_off":
-				t.Setenv("NATIVE_SMARTWS_ENABLED", "")
+			case "explicit_off":
+				t.Setenv("NATIVE_SMARTWS_ENABLED", "false")
 			case "api_key":
 				account.Type = AccountTypeAPIKey
 			case "group_excluded":

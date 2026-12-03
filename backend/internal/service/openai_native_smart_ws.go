@@ -62,6 +62,23 @@ func nativeSmartWSGroups(raw string) (map[int64]bool, error) {
 	return groups, nil
 }
 
+// nativeSmartWSRequestedFromEnv treats an unset flag as enabled. The trusted
+// group allowlist is the gate that decides which traffic uses the transport,
+// so a deployment that lists no groups stays inert either way. Set the flag to
+// false to keep the transport off even when groups are listed.
+func nativeSmartWSRequestedFromEnv(lookup func(string) (string, bool)) bool {
+	raw, ok := lookup("NATIVE_SMARTWS_ENABLED")
+	if !ok || strings.TrimSpace(raw) == "" {
+		return true
+	}
+	enabled, err := strconv.ParseBool(strings.TrimSpace(raw))
+	if err != nil {
+		slog.Warn("native_smart_ws.invalid_enabled", "value", raw)
+		return true
+	}
+	return enabled
+}
+
 // Called with r.mu held. Configuration checks never start pool goroutines.
 func (r *nativeSmartWSRuntime) groupAllowed(groupID int64) bool {
 	if r.closed {
@@ -69,8 +86,9 @@ func (r *nativeSmartWSRuntime) groupAllowed(groupID int64) bool {
 	}
 	if !r.initialized {
 		r.initialized = true
-		// Two explicit gates: beta enablement and a trusted group allowlist.
-		r.requested = strings.EqualFold(strings.TrimSpace(os.Getenv("NATIVE_SMARTWS_ENABLED")), "true")
+		// The enable flag defaults on; the trusted group allowlist still decides
+		// which traffic may use the transport.
+		r.requested = nativeSmartWSRequestedFromEnv(os.LookupEnv)
 		r.readTimeout = defaultNativeSmartWSReadTimeout
 		if r.requested {
 			if timeout, err := nativeSmartWSReadTimeoutFromEnv(os.LookupEnv); err != nil {
@@ -201,7 +219,7 @@ func (s *OpenAIGatewayService) NativeSmartWSStats() map[string]any {
 	requested, groups := r.requested, r.groups
 	readTimeout := r.readTimeout
 	if !r.initialized {
-		requested = strings.EqualFold(strings.TrimSpace(os.Getenv("NATIVE_SMARTWS_ENABLED")), "true")
+		requested = nativeSmartWSRequestedFromEnv(os.LookupEnv)
 		if requested {
 			groups, _ = nativeSmartWSGroups(os.Getenv("NATIVE_SMARTWS_GROUP_IDS"))
 			if timeout, err := nativeSmartWSReadTimeoutFromEnv(os.LookupEnv); err == nil {

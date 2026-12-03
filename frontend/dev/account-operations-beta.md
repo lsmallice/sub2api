@@ -37,7 +37,9 @@ development does not load the synthetic preview fixtures.
 
 The health page exposes SmartWS diagnostics only. Process settings such as
 `NATIVE_SMARTWS_ENABLED` and `NATIVE_SMARTWS_GROUP_IDS` are configured outside the
-UI. The diagnostics read does not activate the transport pool.
+UI. The enable flag defaults on, so only `NATIVE_SMARTWS_GROUP_IDS` is required to
+activate the transport; set the flag to `false` to keep it off on a host that also
+lists groups. The diagnostics read does not activate the transport pool.
 
 ## Review Boundaries
 

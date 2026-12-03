@@ -80,7 +80,7 @@ func TestNativeSmartWSOutcomeRequiresExplicitCompletedStatus(t *testing.T) {
 }
 
 func BenchmarkNativeSmartWSForwardDisabled(b *testing.B) {
-	b.Setenv("NATIVE_SMARTWS_ENABLED", "")
+	b.Setenv("NATIVE_SMARTWS_ENABLED", "false")
 	for _, size := range []int{1 << 10, 45 << 20} {
 		b.Run(fmt.Sprint(size), func(b *testing.B) {
 			body := []byte(`{"input":"` + strings.Repeat("x", size) + `","model":"gpt-5"}`)

@@ -9,12 +9,14 @@ import (
 func TestNativeSmartWSStatsDoesNotInitializeRuntime(t *testing.T) {
 	for _, tc := range []struct {
 		name, enabled, groups, state string
+		requested                    bool
 		forceHTTP                    bool
 	}{
-		{name: "disabled", state: "disabled"},
-		{name: "configured", enabled: "true", groups: "9,3,9", state: "waiting_for_request"},
-		{name: "invalid groups", enabled: "true", groups: "3,invalid", state: "invalid_groups"},
-		{name: "force http", enabled: "true", groups: "3", state: "blocked_by_gateway", forceHTTP: true},
+		{name: "explicit off", enabled: "false", state: "disabled"},
+		{name: "default enabled", groups: "9,3", state: "waiting_for_request", requested: true},
+		{name: "configured", enabled: "true", groups: "9,3,9", state: "waiting_for_request", requested: true},
+		{name: "invalid groups", enabled: "true", groups: "3,invalid", state: "invalid_groups", requested: true},
+		{name: "force http", enabled: "true", groups: "3", state: "blocked_by_gateway", requested: true, forceHTTP: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("NATIVE_SMARTWS_ENABLED", tc.enabled)
@@ -24,7 +26,7 @@ func TestNativeSmartWSStatsDoesNotInitializeRuntime(t *testing.T) {
 			s := &OpenAIGatewayService{cfg: cfg}
 			stats := s.NativeSmartWSStats()
 			require.Equal(t, tc.state, stats["state"])
-			require.Equal(t, tc.enabled == "true", stats["configured_enabled"])
+			require.Equal(t, tc.requested, stats["configured_enabled"])
 			require.Equal(t, false, stats["enabled"])
 			require.Equal(t, false, stats["pool_initialized"])
 			require.Equal(t, nativeSmartWSRequestLimit, stats["request_limit_bytes"])
