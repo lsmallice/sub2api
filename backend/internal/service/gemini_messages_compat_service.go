@@ -2597,7 +2597,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 		if tracker.failed || geminiClientGone(c) {
 			return goneResult()
 		}
-		line, readErr := reader.ReadString('\n')
+		line, readErr := readSSELineStringLimited(reader, sseScannerTokenMax)
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			if tracker.failed || geminiClientGone(c) {
 				return goneResult()
@@ -2988,7 +2988,7 @@ func collectGeminiSSEObservedWithContext(ctx context.Context, body io.Reader, is
 	sawFinishReason := false
 
 	for {
-		line, readErr := reader.ReadString('\n')
+		line, readErr := readSSELineStringLimited(reader, sseScannerTokenMax)
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			// Drop a truncated line, but retain errors and usage from complete events.
 			return nil, usage, stats, readErr
@@ -3328,7 +3328,11 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 		return nil, errors.New("streaming not supported")
 	}
 
-	reader := bufio.NewReader(newUpstreamErrorFrameReader(resp.Body, resolveUpstreamResponseReadLimit(s.cfg)))
+	readLimit := resolveUpstreamResponseReadLimit(s.cfg)
+	if readLimit <= 0 || readLimit > int64(sseScannerTokenMax) {
+		readLimit = int64(sseScannerTokenMax)
+	}
+	reader := bufio.NewReader(newUpstreamErrorFrameReader(resp.Body, readLimit))
 	usage := &ClaudeUsage{}
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
@@ -3378,7 +3382,7 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 		if clientGone || geminiClientGone(c) {
 			return goneResult()
 		}
-		line, err := reader.ReadString('\n')
+		line, err := readSSELineStringLimited(reader, sseScannerTokenMax)
 		if err != nil && !errors.Is(err, io.EOF) && (clientGone || geminiClientGone(c)) {
 			// A line cut short by the disconnect is dropped: a truncated usageMetadata
 			// would parse into a smaller number than the upstream reported.
