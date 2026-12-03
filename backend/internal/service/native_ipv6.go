@@ -194,49 +194,88 @@ func defaultAccountProxy(ctx context.Context, c *NativeIPv6Controller, platform,
 }
 
 func prepareNativeIPv6Proxy(ctx context.Context, repo ProxyRepository, platform, accountType string, id *int64, mode string) (*int64, error) {
+	selected, _, err := prepareNativeIPv6ProxySelection(ctx, repo, platform, accountType, id, mode)
+	return selected, err
+}
+
+// prepareNativeIPv6ProxySelection also reports whether the returned row was
+// allocated by this call. A pre-existing selection - an operator-chosen proxy,
+// a configured default template, or a proxied default that already exists - must
+// never be released when the operation that requested it fails. Only a fresh
+// allocation belongs to the caller.
+func prepareNativeIPv6ProxySelection(ctx context.Context, repo ProxyRepository, platform, accountType string, id *int64, mode string) (*int64, bool, error) {
 	c := nativeIPv6For(repo)
 	if id == nil && mode != "direct" && mode != "ipv6" {
 		var err error
 		id, err = defaultAccountProxy(ctx, c, platform, accountType)
 		if err != nil {
-			return nil, fmt.Errorf("read proxy defaults: %w", err)
+			return nil, false, fmt.Errorf("read proxy defaults: %w", err)
 		}
 	}
 	if id != nil && *id > 0 {
 		if repo == nil {
-			return nil, errors.New("bound proxy repository is unavailable")
+			return nil, false, errors.New("bound proxy repository is unavailable")
 		}
 		p, err := repo.GetByID(ctx, *id)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if p == nil {
-			return nil, ErrProxyNotFound
+			return nil, false, ErrProxyNotFound
 		}
 		if p.Protocol == nativeipv6.Scheme {
 			if !p.IsActive() || c == nil || c.manager == nil {
-				return nil, infraerrors.BadRequest("IPV6_UNAVAILABLE", "Ipv6 source is unavailable")
+				return nil, false, infraerrors.BadRequest("IPV6_UNAVAILABLE", "Ipv6 source is unavailable")
 			}
 			if err = c.manager.Ensure(ctx, p.Host); err != nil {
-				return nil, err
+				return nil, false, err
 			}
 		}
-		return id, nil
+		return id, false, nil
 	}
 	if mode == "direct" || id != nil && *id == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	if id != nil && *id < AutoIPv6ProxyID {
-		return nil, infraerrors.BadRequest("INVALID_PROXY", "Invalid proxy selection")
+		return nil, false, infraerrors.BadRequest("INVALID_PROXY", "Invalid proxy selection")
 	}
 	if mode != "ipv6" && (id == nil || *id != AutoIPv6ProxyID) {
-		return id, nil
+		return id, false, nil
 	}
 	p, err := c.Allocate(ctx, "account:"+uuid.NewString())
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return &p.ID, nil
+	return &p.ID, true, nil
+}
+
+// releaseNativeIPv6Proxy returns an automatic allocation that never became an
+// account. The proxy row is deleted first: if that fails the lease is kept, so
+// the pool can never hand the same address to a live row. An allocation that
+// already has accounts bound is left alone.
+func releaseNativeIPv6Proxy(ctx context.Context, repo ProxyRepository, id int64) error {
+	c := nativeIPv6For(repo)
+	if c == nil || c.manager == nil || repo == nil || id <= 0 {
+		return nil
+	}
+	p, err := repo.GetByID(ctx, id)
+	if err != nil || p == nil {
+		return err
+	}
+	if p.Protocol != nativeipv6.Scheme {
+		return nil
+	}
+	count, err := repo.CountAccountsByProxyID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if count > 0 {
+		return nil
+	}
+	if err := repo.Delete(ctx, id); err != nil {
+		return err
+	}
+	return c.manager.Release(ctx, p.Host)
 }
 
 // Reserve once before authorization/import and return the selection to account creation.

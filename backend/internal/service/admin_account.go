@@ -570,12 +570,32 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	}
 	// Never persist ephemeral SSO/password secrets after OAuth conversion.
 	input.Credentials = SanitizeStoredCredentials(input.Platform, input.Credentials)
+	// An automatic Ipv6 allocation takes one address from a fixed pool before the
+	// account is validated. If any later step rejects the account, the address
+	// and its proxy row would leak with no reference to them, so only an
+	// allocation created by this call is returned. A pre-existing row - an
+	// operator-selected proxy or a configured default template - must never be
+	// deleted just because one account failed to validate.
+	releaseProxy := func() {}
 	if nativeIPv6For(s.proxyRepo) != nil || input.ProxyMode == "ipv6" || input.ProxyID != nil && *input.ProxyID < 0 {
-		input.ProxyID, err = prepareNativeIPv6Proxy(ctx, s.proxyRepo, input.Platform, input.Type, input.ProxyID, input.ProxyMode)
+		var allocated bool
+		input.ProxyID, allocated, err = prepareNativeIPv6ProxySelection(ctx, s.proxyRepo, input.Platform, input.Type, input.ProxyID, input.ProxyMode)
 		if err != nil {
 			return nil, err
 		}
+		if allocated && input.ProxyID != nil && *input.ProxyID > 0 {
+			proxyID := *input.ProxyID
+			releaseProxy = func() {
+				_ = releaseNativeIPv6Proxy(context.WithoutCancel(ctx), s.proxyRepo, proxyID)
+			}
+		}
 	}
+	accountCreated := false
+	defer func() {
+		if !accountCreated {
+			releaseProxy()
+		}
+	}()
 
 	account, err := buildAccountForCreate(input, accountExtra)
 	if err != nil {
@@ -593,6 +613,7 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	if err := s.accountRepo.Create(ctx, account); err != nil {
 		return nil, err
 	}
+	accountCreated = true
 
 	// 绑定分组
 	if len(groupIDs) > 0 {

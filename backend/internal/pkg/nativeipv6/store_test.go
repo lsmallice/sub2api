@@ -205,3 +205,23 @@ func TestNativeIPv6NoDirectFallback(t *testing.T) {
 		require.Error(t, err)
 	}
 }
+
+func TestNativeIPv6ReleaseReturnsAbandonedAllocation(t *testing.T) {
+	m, network, cfg := testManager(t)
+	lease, err := m.Allocate(context.Background(), "abandoned-operation")
+	require.NoError(t, err)
+	require.True(t, lease.Ready)
+	require.NoError(t, m.Release(context.Background(), lease.Address))
+	// Releasing twice stays a no-op so a retry after a crash cannot corrupt the
+	// lease table.
+	require.NoError(t, m.Release(context.Background(), lease.Address))
+	require.NoError(t, m.Release(context.Background(), "2001:db8:feed:100::ffff"))
+
+	restarted, err := Open(cfg, network)
+	require.NoError(t, err)
+	// The freed operation no longer resolves to the old lease, and the slot is
+	// usable again with a fresh address: addresses are never handed out twice.
+	reused, err := restarted.Allocate(context.Background(), "abandoned-operation")
+	require.NoError(t, err)
+	require.NotEqual(t, lease.Address, reused.Address)
+}

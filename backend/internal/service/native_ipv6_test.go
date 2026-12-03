@@ -55,3 +55,32 @@ func TestNativeIPv6CannotImportArbitrarySource(t *testing.T) {
 	err := repo.Create(context.Background(), &Proxy{Protocol: "ipv6", Host: "2001:db8::1"})
 	require.ErrorContains(t, err, "allocated by this server")
 }
+
+// A failed account create only returns a proxy row this call created. An
+// explicit selection or a configured default template is shared state: deleting
+// it because one account failed to validate would remove an operator-managed
+// row (and its address) from every other account that resolves to it.
+func TestNativeIPv6SelectionOnlyReportsNewAllocations(t *testing.T) {
+	id := int64(9)
+	repo := &nativeProxyTestRepo{proxy: &Proxy{ID: id, Protocol: "http", Status: StatusActive}}
+	for _, mode := range []string{"", "fixed", "ipv6"} {
+		selected, allocated, err := prepareNativeIPv6ProxySelection(context.Background(), repo, PlatformOpenAI, AccountTypeOAuth, &id, mode)
+		require.NoError(t, err, mode)
+		require.Equal(t, id, *selected, mode)
+		require.False(t, allocated, mode)
+	}
+	zero := int64(0)
+	selected, allocated, err := prepareNativeIPv6ProxySelection(context.Background(), repo, PlatformOpenAI, AccountTypeOAuth, &zero, "")
+	require.NoError(t, err)
+	require.Nil(t, selected)
+	require.False(t, allocated)
+	selected, allocated, err = prepareNativeIPv6ProxySelection(context.Background(), repo, PlatformOpenAI, AccountTypeOAuth, nil, "direct")
+	require.NoError(t, err)
+	require.Nil(t, selected)
+	require.False(t, allocated)
+	// No configured default and no manager: nothing was allocated either.
+	selected, allocated, err = prepareNativeIPv6ProxySelection(context.Background(), repo, PlatformOpenAI, AccountTypeOAuth, nil, "")
+	require.NoError(t, err)
+	require.Nil(t, selected)
+	require.False(t, allocated)
+}

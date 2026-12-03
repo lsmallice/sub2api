@@ -284,6 +284,21 @@ func (m *Manager) Allocate(ctx context.Context, operation string) (Lease, error)
 	return lease, nil
 }
 
+// Release frees an allocation that never became an account. Addresses are
+// issued monotonically and are never handed out twice, so this returns a slot in
+// the fixed pool rather than the address itself; the interface keeps the
+// address configured, which is harmless. Releasing twice is a no-op so a retry
+// after a crash cannot corrupt the lease table.
+func (m *Manager) Release(ctx context.Context, address string) error {
+	return m.locked(ctx, func(s *diskState) error {
+		if _, ok := s.Leases[address]; !ok {
+			return nil
+		}
+		delete(s.Leases, address)
+		return atomicJSON(m.cfg.StateDir, "state.json", s)
+	})
+}
+
 func (m *Manager) Ensure(ctx context.Context, address string) error {
 	err := m.locked(ctx, func(s *diskState) error {
 		lease, ok := s.Leases[address]
