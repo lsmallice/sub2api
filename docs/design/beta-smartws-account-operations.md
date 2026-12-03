@@ -29,8 +29,9 @@ Account suppliers appear under upstream management, separately from resold
 Sub2API/NewAPI sites. Automated refill has its own rules, manual purchase, orders
 and budgets page.
 
-Procurement failover (1208 -> 558669) and request fallback (OAuth -> an explicit
-API-key account) have separate configuration, state, ownership and audit events.
+Procurement failover (primary -> backup supplier channel) and request fallback
+(OAuth -> an explicit API-key account) have separate configuration, state,
+ownership and audit events.
 
 ```mermaid
 flowchart LR
@@ -145,10 +146,11 @@ second compensation loop. No minute-scale log scan is used for custom errors.
 ## Standard Supplier Contract
 
 The operator review on 2026-12-03 supersedes the original vendor-preset design.
-New connections use one fixed `supplier-v1` contract. The main site supplies the
-specification and client; third parties implement the server. Incompatible APIs
-require an external converter. Vendor names, editable paths, field mappings and
-vendor-specific units are not part of new connection configuration.
+Every connection uses one fixed `supplier-v1` contract. The main site supplies
+the specification and client; third parties implement the server. Incompatible
+APIs require an external converter. Vendor names, editable paths, field
+mappings, vendor-specific units and adapters for earlier vendor protocols are
+not part of connection configuration or of this repository.
 
 The normative contract and complete example payloads are in
 [`frontend/public/protocols/account-supplier-v1.md`](../../frontend/public/protocols/account-supplier-v1.md),
@@ -312,7 +314,7 @@ databases are not the acceptance result below.
 | Admission worker and actual account-test/SSE chain | Correct answer, wrong complete answer, partial answer and cancellation passed with only fake upstream responses |
 | Admission repository concurrency | Epoch and failure fences, two claimers, expired lease, manual changes, proxy edit/expiry contention and protected commit window passed against PostgreSQL, including race checks |
 | Operations and delivery lifecycle | Default off, custom rules, ownership, encrypted fallback model selection, resource-free preparation and stable delivery allocation passed |
-| Supplier/procurement | Both presets, budgets, lost replies, binding/crash recovery, quote changes, disabled purchasing, delayed/versioned delivery and unblock passed with mocks and PostgreSQL |
+| Supplier/procurement | Supplier-v1 contract, budgets, lost replies, binding/crash recovery, quote changes, disabled purchasing, delayed/versioned delivery and unblock passed with mocks and PostgreSQL |
 | SmartWS | Pool and service race tests passed; large-body HTTP, safe rejection, uncertain dispatch, partial usage, tenant identity, tier/tool compatibility and Ipv6 readiness covered |
 | Linux transport | SmartWS suite executed in Linux Docker, including socket settings for direct and supported proxy paths |
 | Hijacked WS drain | Socket and final bookkeeping drain, deadline cancellation and new-upgrade rejection passed under race detection |

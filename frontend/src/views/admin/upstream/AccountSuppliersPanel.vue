@@ -11,12 +11,11 @@
     <div class="divide-y divide-default border-y border-default">
       <article v-for="supplier in visible" :key="supplier.id" class="grid min-w-0 gap-3 py-4 sm:grid-cols-[1fr_auto]">
         <div class="min-w-0 space-y-2">
-          <div class="flex flex-wrap items-center gap-2"><h4 class="font-medium">{{ supplier.name }}</h4><UBadge color="neutral" variant="subtle">{{ standard(supplier) ? text('统一协议 v1', 'Standard v1') : text('旧连接 · 仅原订单', 'Legacy · existing orders only') }}</UBadge><UBadge :color="supplier.enabled ? 'success' : 'neutral'" variant="subtle">{{ supplier.enabled ? text('已启用', 'Enabled') : text('未启用', 'Disabled') }}</UBadge></div>
+          <div class="flex flex-wrap items-center gap-2"><h4 class="font-medium">{{ supplier.name }}</h4><UBadge color="neutral" variant="subtle">{{ text('统一协议 v1', 'Standard v1') }}</UBadge><UBadge :color="supplier.enabled ? 'success' : 'neutral'" variant="subtle">{{ supplier.enabled ? text('已启用', 'Enabled') : text('未启用', 'Disabled') }}</UBadge></div>
           <p class="break-all text-xs text-muted">{{ supplier.base_url }}</p>
           <div class="flex flex-wrap gap-x-5 gap-y-1 text-sm"><span>{{ supplier.has_key ? text('密钥已加密保存', 'Encrypted key stored') : text('未设置密钥', 'No key configured') }}</span><span>{{ supplier.has_proxy ? text('已配置代理', 'Proxy configured') : text('直连', 'Direct connection') }}</span><span>{{ text('预算上限', 'Budget limit') }} {{ supplier.budget_limit }} {{ text('积分', 'points') }}</span></div>
         </div>
-        <div v-if="standard(supplier)" class="flex flex-wrap items-start gap-2"><UButton icon="i-lucide-list" color="neutral" variant="outline" :disabled="busy" :label="text('套餐与报价', 'Catalog & quotes')" @click="showCatalog(supplier)" /><UTooltip :text="text('编辑供应商', 'Edit supplier')"><UButton icon="i-lucide-pencil" color="neutral" variant="ghost" :disabled="busy" :aria-label="text('编辑供应商', 'Edit supplier')" @click="edit(supplier)" /></UTooltip></div>
-        <div v-else class="flex flex-wrap items-start gap-2"><p class="max-w-sm text-sm text-muted">{{ text('原订单继续查询。新采购请添加符合统一协议的供应商或外部转换服务地址。', 'Existing orders keep polling. Add a standard supplier endpoint or external adapter for new purchases.') }}</p><UButton v-if="supplier.enabled" icon="i-lucide-power" color="neutral" variant="outline" :disabled="busy" :label="text('停用旧连接', 'Disable legacy connection')" @click="disableLegacy(supplier)" /></div>
+        <div class="flex flex-wrap items-start gap-2"><UButton icon="i-lucide-list" color="neutral" variant="outline" :disabled="busy" :label="text('套餐与报价', 'Catalog & quotes')" @click="showCatalog(supplier)" /><UTooltip :text="text('编辑供应商', 'Edit supplier')"><UButton icon="i-lucide-pencil" color="neutral" variant="ghost" :disabled="busy" :aria-label="text('编辑供应商', 'Edit supplier')" @click="edit(supplier)" /></UTooltip></div>
       </article>
       <p v-if="!loading && !visible.length" class="py-6 text-sm text-muted">{{ text('暂无匹配的供应商', 'No matching suppliers') }}</p>
     </div>
@@ -72,7 +71,6 @@ const search = ref(''), page = ref(1), pageSize = 20, loading = ref(false), busy
 const catalogSupplier = ref<api.AccountSupplier | null>(null), catalog = ref<api.SupplierCatalog | null>(null), catalogError = ref(''), catalogLoading = ref(false)
 const filtered = computed(() => rows.value.filter(r => `${r.name} ${r.base_url}`.toLowerCase().includes(search.value.toLowerCase())))
 const visible = computed(() => filtered.value.slice((page.value - 1) * pageSize, page.value * pageSize))
-const standard = (supplier: api.AccountSupplier) => supplier.protocol.version === 'supplier-v1'
 let alive = true, sequence = 0, catalogSequence = 0
 const message = (e: unknown) => extractApiErrorMessage(e, text('供应商操作失败', 'Supplier operation failed'))
 function edit(row?: api.AccountSupplier) {
@@ -97,17 +95,6 @@ async function save() {
     if (!input.proxy_url) delete input.proxy_url
     await stepUp.run(() => editingId.value ? api.updateSupplier(editingId.value, input) : api.createSupplier(input))
     if (alive) { draft.value = null; notice.value = text('供应商已保存', 'Supplier saved'); await load() }
-  } catch (e) { if (alive && !isStepUpCancelled(e)) error.value = message(e) }
-  finally { if (alive) busy.value = false }
-}
-async function disableLegacy(row: api.AccountSupplier) {
-  if (!allowed.value || busy.value) return
-  busy.value = true; error.value = notice.value = ''
-  try {
-    // Legacy rows accept exactly one change: switching them off. Sending the
-    // stored values back unchanged proves the request touches nothing else.
-    await stepUp.run(() => api.updateSupplier(row.id, { revision: row.revision, name: row.name, enabled: false, base_url: row.base_url, clear_proxy: false, max_concurrency: row.max_concurrency, budget_limit: row.budget_limit }))
-    if (alive) { notice.value = text('旧连接已停用', 'Legacy connection disabled'); await load() }
   } catch (e) { if (alive && !isStepUpCancelled(e)) error.value = message(e) }
   finally { if (alive) busy.value = false }
 }

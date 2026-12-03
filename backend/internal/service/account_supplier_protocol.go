@@ -30,82 +30,18 @@ func AccountSupplierStandardProtocol() AccountSupplierProtocol {
 }
 
 var supplierIdentifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$`)
-var supplierFieldPath = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*){0,7}$`)
 var supplierState = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
 func AccountSupplierPresets() []AccountSupplierProtocol {
 	return []AccountSupplierProtocol{AccountSupplierStandardProtocol()}
 }
 
-// Legacy protocols are retained only for immutable, already-created orders.
-func legacyAccountSupplierProtocols() []AccountSupplierProtocol {
-	common := AccountSupplierProtocol{CatalogPath: "/catalog", SubmitPath: "/refills", StatusPath: "/refills/{id}", DeliveryPath: "/refills/{id}/delivery"}
-	a, b := common, common
-	a.Preset, a.Version = "1208", "1208-v1"
-	a.IdentityPath, a.KeysPath = "/api/customer/refund-studio/v1/me", "/api/customer/refund-studio/v1/keys"
-	b.Preset, b.Version = "558669", "558669-v1"
-	return []AccountSupplierProtocol{a, b}
-}
-
-func supplierPreset(name string) (AccountSupplierProtocol, string, error) {
-	if name == "standard" {
-		return AccountSupplierStandardProtocol(), "", nil
-	}
-	for _, p := range legacyAccountSupplierProtocols() {
-		if p.Preset == name {
-			base := "https://pro.llmrefund.com/api/customer/developer/v1"
-			if name == "558669" {
-				base = "https://gptpro.558669.xyz/api/customer/developer/v1"
-			}
-			return p, base, nil
-		}
-	}
-	return AccountSupplierProtocol{}, "", procurementInvalid("unsupported supplier preset")
-}
-
+// These paths are never configurable. A stored connection that does not carry
+// the exact supplier-v1 document - including one written by an earlier beta
+// release - is rejected before any request is made.
 func validateSupplierProtocol(p AccountSupplierProtocol) error {
-	if p.Preset == "standard" {
-		if !reflect.DeepEqual(p, AccountSupplierStandardProtocol()) {
-			return procurementInvalid("supplier-v1 uses fixed endpoints and fields; use an external adapter for other protocols")
-		}
-		return nil
-	}
-	base, _, err := supplierPreset(p.Preset)
-	if err != nil || p.Version != base.Version {
-		return procurementInvalid("unknown protocol version")
-	}
-	for _, item := range []struct {
-		value string
-		order bool
-	}{{p.CatalogPath, false}, {p.SubmitPath, false}, {p.StatusPath, true}, {p.DeliveryPath, true}, {p.IdentityPath, false}, {p.KeysPath, false}} {
-		if item.value == "" && !item.order {
-			continue
-		}
-		path := strings.ReplaceAll(item.value, "{id}", "order-id")
-		if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || len(path) > 300 || strings.ContainsAny(path, "%?#\\\r\n{}") || strings.Contains(path, "..") || strings.Contains(path, ":") {
-			return procurementInvalid("invalid supplier endpoint path")
-		}
-		if item.order && strings.Count(item.value, "{id}") != 1 {
-			return procurementInvalid("supplier order path must contain one {id}")
-		}
-	}
-	if p.CatalogPath == "" || p.SubmitPath == "" || (p.Preset == "558669" && (p.IdentityPath != "" || p.KeysPath != "")) || (p.Preset == "1208" && (p.IdentityPath == "" || p.KeysPath == "")) {
-		return procurementInvalid("unsupported supplier capability")
-	}
-	for _, group := range []struct {
-		fields  map[string]string
-		allowed string
-	}{
-		{p.CatalogFields, "available reserved items"},
-		{p.QuoteFields, "service plan price price_version enabled terms reason"},
-		{p.JobFields, "id status service plan format quantity price price_version result_ready entitlement_status billing_status delivery_version email expires_at"},
-		{p.DeliveryFields, "type version accounts"},
-	} {
-		for field, path := range group.fields {
-			if !strings.Contains(" "+group.allowed+" ", " "+field+" ") || !supplierFieldPath.MatchString(path) || len(path) > 128 {
-				return procurementInvalid("unsupported supplier field mapping")
-			}
-		}
+	if !reflect.DeepEqual(p, AccountSupplierStandardProtocol()) {
+		return procurementInvalid("supplier connections require the supplier-v1 contract; adapt other vendor protocols outside this service")
 	}
 	return nil
 }
@@ -160,15 +96,8 @@ func supplierRetryAfter(raw string) time.Duration {
 	return 0
 }
 
-func (d *accountSupplierHTTPDriver) request(ctx context.Context, method, path, key, body string, identity bool) (json.RawMessage, error) {
+func (d *accountSupplierHTTPDriver) request(ctx context.Context, method, path, key, body string) (json.RawMessage, error) {
 	base := strings.TrimRight(d.channel.BaseURL, "/")
-	if identity {
-		u, err := url.Parse(base)
-		if err != nil {
-			return nil, &SupplierProtocolError{Code: "invalid_target"}
-		}
-		base = u.Scheme + "://" + u.Host
-	}
 	target, err := ValidateOperatorOutboundURL(d.cfg, "supplier", base+path)
 	if err != nil {
 		return nil, &SupplierProtocolError{Code: "target_rejected"}
@@ -197,9 +126,7 @@ func (d *accountSupplierHTTPDriver) request(ctx context.Context, method, path, k
 	req.Header.Set("Authorization", "Bearer "+d.token)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "Sub2API-Procurement-Beta/1")
-	if d.channel.Protocol.Version == AccountSupplierStandardVersion {
-		req.Header.Set("X-Account-Supplier-Protocol", "1")
-	}
+	req.Header.Set("X-Account-Supplier-Protocol", "1")
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Idempotency-Key", key)
@@ -226,30 +153,6 @@ func (d *accountSupplierHTTPDriver) request(ctx context.Context, method, path, k
 	return data, nil
 }
 
-func supplierRemap(raw json.RawMessage, fields map[string]string) (json.RawMessage, error) {
-	var object map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &object); err != nil || object == nil {
-		return nil, &SupplierProtocolError{Code: "invalid_response"}
-	}
-	for key, path := range fields {
-		value := raw
-		for _, part := range strings.Split(path, ".") {
-			var node map[string]json.RawMessage
-			if json.Unmarshal(value, &node) != nil {
-				value = nil
-				break
-			}
-			value = node[part]
-		}
-		if value == nil {
-			delete(object, key)
-		} else {
-			object[key] = value
-		}
-	}
-	return json.Marshal(object)
-}
-
 func supplierAmountValid(amount decimal.Decimal) bool {
 	// Bound the exponent before comparison/rescaling: a tiny JSON value such
 	// as 1e100000000 must not trigger an unbounded big.Int allocation.
@@ -258,11 +161,7 @@ func supplierAmountValid(amount decimal.Decimal) bool {
 
 func (d *accountSupplierHTTPDriver) Catalog(ctx context.Context) (*SupplierCatalog, error) {
 	started := time.Now().UTC()
-	raw, err := d.request(ctx, http.MethodGet, d.channel.Protocol.CatalogPath, "", "", false)
-	if err != nil {
-		return nil, err
-	}
-	raw, err = supplierRemap(raw, d.channel.Protocol.CatalogFields)
+	raw, err := d.request(ctx, http.MethodGet, d.channel.Protocol.CatalogPath, "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -277,16 +176,12 @@ func (d *accountSupplierHTTPDriver) Catalog(ctx context.Context) (*SupplierCatal
 	catalog := &SupplierCatalog{Available: *doc.Available, Reserved: *doc.Reserved, FetchedAt: started, Items: make([]SupplierQuote, 0, len(doc.Items))}
 	seen := map[string]bool{}
 	for _, item := range doc.Items {
-		item, err = supplierRemap(item, d.channel.Protocol.QuoteFields)
-		if err != nil {
-			return nil, err
-		}
 		var q SupplierQuote
 		var presence struct {
 			Price   *decimal.Decimal `json:"price"`
 			Enabled *bool            `json:"enabled"`
 		}
-		if json.Unmarshal(item, &q) != nil || json.Unmarshal(item, &presence) != nil || presence.Price == nil || presence.Enabled == nil || !supplierIdentifier.MatchString(q.Plan) || !supplierAmountValid(q.Price) || q.PriceVersion <= 0 || len(q.Terms) > 16384 || len(q.Reason) > 4096 || seen[q.Service+":"+q.Plan] || d.channel.Protocol.Version == AccountSupplierStandardVersion && q.Service != "refill" {
+		if json.Unmarshal(item, &q) != nil || json.Unmarshal(item, &presence) != nil || presence.Price == nil || presence.Enabled == nil || !supplierIdentifier.MatchString(q.Plan) || !supplierAmountValid(q.Price) || q.PriceVersion <= 0 || len(q.Terms) > 16384 || len(q.Reason) > 4096 || seen[q.Service+":"+q.Plan] || q.Service != "refill" {
 			return nil, &SupplierProtocolError{Code: "invalid_quote"}
 		}
 		seen[q.Service+":"+q.Plan] = true
@@ -299,14 +194,14 @@ func (d *accountSupplierHTTPDriver) Catalog(ctx context.Context) (*SupplierCatal
 	return catalog, nil
 }
 
-func supplierLease(raw json.RawMessage, rfc3339 bool) (*time.Time, error) {
+func supplierLease(raw json.RawMessage) (*time.Time, error) {
 	if len(raw) == 0 || string(raw) == "null" || string(raw) == `""` {
 		return nil, nil
 	}
 	var seconds int64
 	if err := json.Unmarshal(raw, &seconds); err != nil {
 		var text string
-		if !rfc3339 || json.Unmarshal(raw, &text) != nil {
+		if json.Unmarshal(raw, &text) != nil {
 			return nil, errors.New("invalid lease")
 		}
 		value, err := time.Parse(time.RFC3339Nano, text)
@@ -323,26 +218,11 @@ func supplierLease(raw json.RawMessage, rfc3339 bool) (*time.Time, error) {
 }
 
 func (d *accountSupplierHTTPDriver) decodeJob(raw json.RawMessage) (*SupplierJob, error) {
-	var envelope map[string]json.RawMessage
-	if json.Unmarshal(raw, &envelope) != nil {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || fields == nil {
 		return nil, &SupplierProtocolError{Code: "invalid_job"}
 	}
-	if wrapped, ok := envelope["job"]; ok {
-		if d.channel.Protocol.Version == AccountSupplierStandardVersion {
-			return nil, &SupplierProtocolError{Code: "invalid_job"}
-		}
-		if len(wrapped) == 0 || string(wrapped) == "null" {
-			return nil, &SupplierProtocolError{Code: "invalid_job"}
-		}
-		raw = wrapped
-	}
-	raw, err := supplierRemap(raw, d.channel.Protocol.JobFields)
-	if err != nil {
-		return nil, err
-	}
-	var fields map[string]json.RawMessage
-	_ = json.Unmarshal(raw, &fields)
-	lease, err := supplierLease(fields["expires_at"], d.channel.Protocol.Preset != "1208")
+	lease, err := supplierLease(fields["expires_at"])
 	if err != nil {
 		return nil, &SupplierProtocolError{Code: "invalid_lease"}
 	}
@@ -359,12 +239,10 @@ func (d *accountSupplierHTTPDriver) decodeJob(raw json.RawMessage) (*SupplierJob
 		return nil, &SupplierProtocolError{Code: "invalid_job"}
 	}
 	job.ExpiresAt = lease
-	if d.channel.Protocol.Version == AccountSupplierStandardVersion {
-		var ready *bool
-		_ = json.Unmarshal(fields["result_ready"], &ready)
-		if ready == nil || !validStandardSupplierJob(&job) {
-			return nil, &SupplierProtocolError{Code: "invalid_job"}
-		}
+	var ready *bool
+	_ = json.Unmarshal(fields["result_ready"], &ready)
+	if ready == nil || !validStandardSupplierJob(&job) {
+		return nil, &SupplierProtocolError{Code: "invalid_job"}
 	}
 	return &job, nil
 }
@@ -398,7 +276,7 @@ func (d *accountSupplierHTTPDriver) Submit(ctx context.Context, body, key string
 	if len(body) > 16384 || !json.Valid([]byte(body)) || !supplierIdentifier.MatchString(key) {
 		return nil, &SupplierProtocolError{Code: "invalid_submission"}
 	}
-	raw, err := d.request(ctx, http.MethodPost, d.channel.Protocol.SubmitPath, key, body, false)
+	raw, err := d.request(ctx, http.MethodPost, d.channel.Protocol.SubmitPath, key, body)
 	if err != nil {
 		return nil, err
 	}
@@ -409,7 +287,7 @@ func (d *accountSupplierHTTPDriver) Status(ctx context.Context, id string) (*Sup
 	if !supplierIdentifier.MatchString(id) {
 		return nil, &SupplierProtocolError{Code: "invalid_order_id"}
 	}
-	raw, err := d.request(ctx, http.MethodGet, strings.Replace(d.channel.Protocol.StatusPath, "{id}", id, 1), "", "", false)
+	raw, err := d.request(ctx, http.MethodGet, strings.Replace(d.channel.Protocol.StatusPath, "{id}", id, 1), "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -420,11 +298,7 @@ func (d *accountSupplierHTTPDriver) Delivery(ctx context.Context, id string) (*S
 	if !supplierIdentifier.MatchString(id) {
 		return nil, &SupplierProtocolError{Code: "invalid_order_id"}
 	}
-	raw, err := d.request(ctx, http.MethodGet, strings.Replace(d.channel.Protocol.DeliveryPath, "{id}", id, 1), "", "", false)
-	if err != nil {
-		return nil, err
-	}
-	raw, err = supplierRemap(raw, d.channel.Protocol.DeliveryFields)
+	raw, err := d.request(ctx, http.MethodGet, strings.Replace(d.channel.Protocol.DeliveryPath, "{id}", id, 1), "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -442,10 +316,13 @@ func (d *accountSupplierHTTPDriver) Delivery(ctx context.Context, id string) (*S
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
-	if decoder.Decode(&doc) != nil || (doc.Type != "" && doc.Type != "sub2api-data") || (doc.Version != 0 && doc.Version != 1) || len(doc.Accounts) != 1 || doc.Accounts[0].Platform != PlatformOpenAI || doc.Accounts[0].Type != AccountTypeOAuth {
+	if decoder.Decode(&doc) != nil || len(doc.Accounts) != 1 || doc.Accounts[0].Platform != PlatformOpenAI || doc.Accounts[0].Type != AccountTypeOAuth {
 		return nil, &SupplierProtocolError{Code: "invalid_delivery"}
 	}
-	if d.channel.Protocol.Version == AccountSupplierStandardVersion && (doc.Type != "sub2api-data" || doc.Version != 1 || doc.OrderID != id || doc.DeliveryVersion < 1) {
+	// The delivery document is only usable for the order and version the status
+	// document just reported, so a stale or cross-wired delivery can never be
+	// admitted under another task's identity.
+	if doc.Type != "sub2api-data" || doc.Version != 1 || doc.OrderID != id || doc.DeliveryVersion < 1 {
 		return nil, &SupplierProtocolError{Code: "delivery_order_mismatch"}
 	}
 	a := doc.Accounts[0]
@@ -455,7 +332,7 @@ func (d *accountSupplierHTTPDriver) Delivery(ctx context.Context, id string) (*S
 	if access == "" || len(access) > 65536 || len(email) > 320 || !strings.Contains(email, "@") || strings.ContainsAny(email, "\r\n\x00 ") {
 		return nil, &SupplierProtocolError{Code: "invalid_delivery_identity"}
 	}
-	lease, err := supplierLease(a.ExpiresAt, d.channel.Protocol.Preset != "1208")
+	lease, err := supplierLease(a.ExpiresAt)
 	if err != nil {
 		return nil, &SupplierProtocolError{Code: "invalid_lease"}
 	}
@@ -475,54 +352,9 @@ func (d *accountSupplierHTTPDriver) Delivery(ctx context.Context, id string) (*S
 }
 
 func (d *accountSupplierHTTPDriver) Identity(ctx context.Context) (*SupplierIdentity, error) {
-	if d.channel.Protocol.Preset != "1208" {
-		catalog, err := d.Catalog(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return &SupplierIdentity{Available: catalog.Available, Held: catalog.Reserved, Balance: catalog.Available.Add(catalog.Reserved)}, nil
-	}
-	raw, err := d.request(ctx, http.MethodGet, d.channel.Protocol.IdentityPath, "", "", true)
+	catalog, err := d.Catalog(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var wallet struct {
-		ID        string           `json:"id"`
-		Available *decimal.Decimal `json:"available"`
-		Held      *decimal.Decimal `json:"held"`
-		Balance   *decimal.Decimal `json:"balance"`
-	}
-	if json.Unmarshal(raw, &wallet) != nil || wallet.Available == nil || wallet.Held == nil || wallet.Balance == nil || !supplierAmountValid(*wallet.Available) || !supplierAmountValid(*wallet.Held) || !supplierAmountValid(*wallet.Balance) {
-		return nil, &SupplierProtocolError{Code: "invalid_wallet"}
-	}
-	unit := decimal.NewFromInt(100)
-	identity := &SupplierIdentity{Supported: true, CustomerID: wallet.ID, Available: wallet.Available.Div(unit), Held: wallet.Held.Div(unit), Balance: wallet.Balance.Div(unit)}
-	for page := 1; page <= 5; page++ {
-		raw, err = d.request(ctx, http.MethodGet, d.channel.Protocol.KeysPath+fmt.Sprintf("?page=%d&page_size=100", page), "", "", true)
-		if err != nil {
-			return nil, err
-		}
-		var keys struct {
-			Items []struct {
-				Prefix    string     `json:"prefix"`
-				Scope     string     `json:"scope"`
-				Revoked   bool       `json:"revoked"`
-				ExpiresAt *time.Time `json:"expires_at"`
-			} `json:"items"`
-			Total int `json:"total"`
-		}
-		if json.Unmarshal(raw, &keys) != nil || len(keys.Items) > 100 {
-			return nil, &SupplierProtocolError{Code: "invalid_identity"}
-		}
-		for _, key := range keys.Items {
-			if key.Prefix != "" && strings.HasPrefix(d.token, key.Prefix) && !key.Revoked {
-				identity.KeyScope, identity.ExpiresAt = key.Scope, key.ExpiresAt
-				return identity, nil
-			}
-		}
-		if page*100 >= keys.Total {
-			break
-		}
-	}
-	return identity, nil
+	return &SupplierIdentity{Available: catalog.Available, Held: catalog.Reserved, Balance: catalog.Available.Add(catalog.Reserved)}, nil
 }

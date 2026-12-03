@@ -135,12 +135,12 @@ func (s *AccountProcurementService) SaveRule(ctx context.Context, rule AccountPr
 	if err != nil {
 		return nil, err
 	}
-	// A legacy connection cannot place new orders, so an enabled rule bound to
-	// one would fail on every purchase. Reject it here while the operator is
-	// still looking at the rule; a disabled rule may still reference it so the
-	// rule can be switched off before the channel is replaced.
+	// An enabled rule can only buy through a supplier-v1 connection. Reject the
+	// rule while the operator is still looking at it; a disabled rule may still
+	// reference an older row so it can be switched off before the channel is
+	// replaced.
 	if rule.Enabled && channel.Protocol.Version != AccountSupplierStandardVersion {
-		return nil, procurementInvalid("primary supplier must implement supplier-v1; legacy connections cannot place new orders")
+		return nil, procurementInvalid("primary supplier must implement supplier-v1")
 	}
 	if rule.ProcurementFailover {
 		if rule.BackupChannelID == rule.ChannelID || rule.BackupChannelID <= 0 || !supplierIdentifier.MatchString(rule.BackupPlan) {
@@ -151,7 +151,7 @@ func (s *AccountProcurementService) SaveRule(ctx context.Context, rule AccountPr
 			return nil, err
 		}
 		if rule.Enabled && backup.Protocol.Version != AccountSupplierStandardVersion {
-			return nil, procurementInvalid("backup supplier must implement supplier-v1; legacy connections cannot place new orders")
+			return nil, procurementInvalid("backup supplier must implement supplier-v1")
 		}
 	}
 	if s.operations == nil {

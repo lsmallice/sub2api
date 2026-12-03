@@ -7,21 +7,15 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-// New channels use fixed supplier-v1. Mapping fields exist only to decode
-// connection snapshots belonging to orders created by earlier beta versions.
+// The supplier contract is fixed: every connection speaks supplier-v1 at the
+// endpoints below. There are no per-connection paths or field mappings.
 type AccountSupplierProtocol struct {
-	Preset         string            `json:"preset"`
-	Version        string            `json:"version"`
-	CatalogPath    string            `json:"catalog_path"`
-	SubmitPath     string            `json:"submit_path"`
-	StatusPath     string            `json:"status_path"`
-	DeliveryPath   string            `json:"delivery_path"`
-	IdentityPath   string            `json:"identity_path,omitempty"`
-	KeysPath       string            `json:"keys_path,omitempty"`
-	CatalogFields  map[string]string `json:"catalog_fields,omitempty"`
-	QuoteFields    map[string]string `json:"quote_fields,omitempty"`
-	JobFields      map[string]string `json:"job_fields,omitempty"`
-	DeliveryFields map[string]string `json:"delivery_fields,omitempty"`
+	Preset       string `json:"preset"`
+	Version      string `json:"version"`
+	CatalogPath  string `json:"catalog_path"`
+	SubmitPath   string `json:"submit_path"`
+	StatusPath   string `json:"status_path"`
+	DeliveryPath string `json:"delivery_path"`
 }
 
 type AccountSupplier struct {

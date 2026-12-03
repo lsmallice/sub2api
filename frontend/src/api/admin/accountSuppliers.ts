@@ -8,12 +8,6 @@ export interface SupplierProtocol {
   submit_path: string
   status_path: string
   delivery_path: string
-  identity_path?: string
-  keys_path?: string
-  catalog_fields?: Record<string, string>
-  quote_fields?: Record<string, string>
-  job_fields?: Record<string, string>
-  delivery_fields?: Record<string, string>
 }
 
 export interface AccountSupplier {

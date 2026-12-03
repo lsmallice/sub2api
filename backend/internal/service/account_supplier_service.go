@@ -72,6 +72,13 @@ func (s *AccountSupplierService) Save(ctx context.Context, id int64, in AccountS
 		if channel.Revision != in.Revision {
 			return nil, ErrProcurementConflict
 		}
+		// Saving defaults the protocol to supplier-v1, and the request carries no
+		// protocol of its own, so an older row would be silently relabelled while
+		// still pointing at a vendor that never spoke v1. Refuse instead: the
+		// operator has to create a v1 connection.
+		if channel.Protocol.Version != AccountSupplierStandardVersion {
+			return nil, procurementInvalid("stored supplier connection does not implement supplier-v1; create a new connection")
+		}
 	}
 	protocol := AccountSupplierStandardProtocol()
 	if in.Preset != "" && in.Preset != protocol.Preset {
@@ -79,23 +86,6 @@ func (s *AccountSupplierService) Save(ctx context.Context, id int64, in AccountS
 	}
 	if in.Protocol != nil {
 		protocol = *in.Protocol
-	}
-	if protocol.Preset != "standard" {
-		return nil, procurementInvalid("new supplier connections require supplier-v1")
-	}
-	if id > 0 && channel.Protocol.Version != AccountSupplierStandardVersion {
-		// A legacy connection cannot place new orders, but the operator must
-		// still be able to stop one whose key leaked or whose vendor went dark.
-		// Only that single field may change; everything else stays frozen so the
-		// original orders keep polling the target they were submitted against.
-		if !legacySupplierDisableOnly(channel, in) {
-			return nil, procurementInvalid("legacy supplier connections can only be disabled; create a new supplier-v1 connection for changes")
-		}
-		channel.Enabled, channel.HasKey, channel.HasProxy = false, channel.KeyCipher != "", channel.ProxyCipher != ""
-		if err := s.repo.Save(ctx, channel); err != nil {
-			return nil, err
-		}
-		return channel, nil
 	}
 	if err := validateSupplierProtocol(protocol); err != nil {
 		return nil, err
@@ -156,26 +146,6 @@ func (s *AccountSupplierService) Save(ctx context.Context, id int64, in AccountS
 	return channel, nil
 }
 
-// legacySupplierDisableOnly reports whether an update against a pre-v1
-// connection asks for nothing but switching it off. Omitted values are read as
-// "unchanged", so a disable request cannot smuggle in a new target,
-// credential, proxy or budget for orders that were submitted elsewhere.
-func legacySupplierDisableOnly(channel *AccountSupplier, in AccountSupplierInput) bool {
-	if in.Enabled || in.APIKey != "" || in.ProxyURL != "" || in.ClearProxy || in.Protocol != nil || in.Preset != "" {
-		return false
-	}
-	if base := strings.TrimRight(strings.TrimSpace(in.BaseURL), "/"); base != "" && base != channel.BaseURL {
-		return false
-	}
-	if name := strings.TrimSpace(in.Name); name != "" && name != channel.Name {
-		return false
-	}
-	if in.MaxConcurrency != 0 && in.MaxConcurrency != channel.MaxConcurrency {
-		return false
-	}
-	return in.BudgetLimit.IsZero() || in.BudgetLimit.Equal(channel.BudgetLimit)
-}
-
 func validSupplierToken(token string) bool {
 	if len(token) < 8 || len(token) > 4096 {
 		return false
@@ -190,7 +160,7 @@ func validSupplierToken(token string) bool {
 
 func (s *AccountSupplierService) driver(channel AccountSupplier) (AccountSupplierDriver, error) {
 	if channel.Protocol.Version != AccountSupplierStandardVersion {
-		return nil, procurementInvalid("legacy supplier connection only supports original orders; use a supplier-v1 endpoint for new purchases")
+		return nil, procurementInvalid("supplier connection does not implement supplier-v1")
 	}
 	return s.connectionDriver(channel)
 }

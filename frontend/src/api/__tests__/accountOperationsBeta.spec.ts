@@ -19,7 +19,7 @@ describe('beta account domain API contracts', () => {
   it('keeps supplier secrets write-only and catalog reads silent', async () => {
     await suppliers.getCatalog(4)
     expect(apiClient.get).toHaveBeenCalledWith('/admin/account-suppliers/4/catalog', { silentStepUp: true })
-    const input: suppliers.AccountSupplierInput = { revision: 1, name: 'mock', enabled: false, base_url: 'https://supplier.example.test', preset: '558669', api_key: 'test-only', clear_proxy: false, max_concurrency: 1, budget_limit: '0' }
+    const input: suppliers.AccountSupplierInput = { revision: 1, name: 'mock', enabled: false, base_url: 'https://supplier.example.test', api_key: 'test-only', clear_proxy: false, max_concurrency: 1, budget_limit: '0' }
     await suppliers.updateSupplier(4, input)
     expect(apiClient.put).toHaveBeenCalledWith('/admin/account-suppliers/4', input)
   })

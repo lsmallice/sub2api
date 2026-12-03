@@ -19,7 +19,7 @@ func standardSupplierJob() map[string]any {
 
 func TestAccountSupplierStandardContract(t *testing.T) {
 	var bodies, keys []string
-	driver := supplierTestDriver(t, "standard", func(w http.ResponseWriter, r *http.Request) {
+	driver := supplierTestDriver(t, func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "1", r.Header.Get("X-Account-Supplier-Protocol"))
 		require.Equal(t, "Bearer fixture-secret-key", r.Header.Get("Authorization"))
 		switch r.URL.Path {
@@ -57,7 +57,7 @@ func TestAccountSupplierStandardContract(t *testing.T) {
 	order := &AccountProcurementOrder{TemplateVersion: AccountSupplierStandardVersion, Plan: "pro", Price: decimal.RequireFromString("12.5"), QuoteVersion: 7, SupplierStatus: job.Status, ResultReady: job.ResultReady}
 	require.NoError(t, validateProcurementJob(job, order))
 	require.True(t, procurementDeliveryReady(order))
-	require.Equal(t, "spent", procurementBillingState(job, order))
+	require.Equal(t, "spent", procurementBillingState(job))
 	delivery, err := driver.Delivery(context.Background(), job.ID)
 	require.NoError(t, err)
 	require.Equal(t, job.ID, delivery.OrderID)
@@ -70,7 +70,7 @@ func TestAccountSupplierStandardContract(t *testing.T) {
 }
 
 func TestAccountSupplierStandardRejectsAmbiguousFields(t *testing.T) {
-	driver := supplierTestDriver(t, "standard", func(http.ResponseWriter, *http.Request) { t.Fatal("decode must not make network calls") })
+	driver := supplierTestDriver(t, func(http.ResponseWriter, *http.Request) { t.Fatal("decode must not make network calls") })
 	for _, field := range []string{"service", "plan", "format", "quantity", "price", "price_version", "result_ready", "billing_status", "entitlement_status", "delivery_version", "email"} {
 		t.Run(field, func(t *testing.T) {
 			value := standardSupplierJob()
@@ -91,7 +91,7 @@ func TestAccountSupplierStandardRejectsAmbiguousFields(t *testing.T) {
 	_, err := driver.decodeJob(wrapped)
 	require.Error(t, err)
 	for _, id := range []string{"other-order", ""} {
-		d := supplierTestDriver(t, "standard", func(w http.ResponseWriter, r *http.Request) {
+		d := supplierTestDriver(t, func(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, `{"order_id":%q,"delivery_version":2,"type":"sub2api-data","version":1,"accounts":[{"platform":"openai","type":"oauth","credentials":{"email":"user@example.test","access_token":"fixture"}}]}`, id)
 		})
 		_, err := d.Delivery(context.Background(), "task-1")
@@ -135,14 +135,6 @@ func TestAccountSupplierStandardOnlyForNewConnections(t *testing.T) {
 		copy.Preset = vendor
 		_, err = s.Save(context.Background(), 0, copy)
 		require.Error(t, err)
-		legacy, _, _ := supplierPreset(vendor)
-		channel.Protocol = legacy
-		_, err = s.driver(*channel)
-		require.Error(t, err, "new orders must not use legacy driver")
-		snapshot, err := s.connectionSnapshot(*channel)
-		require.NoError(t, err)
-		_, err = s.orderDriver(&AccountProcurementOrder{ChannelID: channel.ID, TemplateVersion: legacy.Version, ChannelSnapshotCipher: snapshot})
-		require.NoError(t, err, "original orders retain their immutable protocol")
 	}
 	copy := in
 	copy.BaseURL = ""
@@ -151,50 +143,28 @@ func TestAccountSupplierStandardOnlyForNewConnections(t *testing.T) {
 	p := AccountSupplierStandardProtocol()
 	p.CatalogPath = "/custom"
 	require.Error(t, validateSupplierProtocol(p))
-	p = AccountSupplierStandardProtocol()
-	p.CatalogFields = map[string]string{"available": "wallet.balance"}
-	require.Error(t, validateSupplierProtocol(p))
+	channel.Protocol.Preset = "558669"
+	channel.Protocol.Version = "558669-v1"
+	_, err = s.driver(*channel)
+	require.Error(t, err, "a pre-v1 connection may not place orders")
+	snapshot, err := s.connectionSnapshot(*channel)
+	require.NoError(t, err)
+	_, err = s.orderDriver(&AccountProcurementOrder{ChannelID: channel.ID, TemplateVersion: "558669-v1", ChannelSnapshotCipher: snapshot})
+	require.Error(t, err, "no order may use a non-v1 connection")
 }
 
-func TestAccountSupplierLegacyConnectionCanOnlyBeDisabled(t *testing.T) {
-	legacy, _, _ := supplierPreset("558669")
-	stored := &AccountSupplier{ID: 7, Revision: 3, Name: "legacy vendor", BaseURL: "https://legacy.example.test", Protocol: legacy, Enabled: true, MaxConcurrency: 1, BudgetLimit: decimal.NewFromInt(100), WalletKey: "wallet", HasKey: true, KeyCipher: "fixture:legacy-key"}
+func TestAccountSupplierRejectsStoredPreV1Connection(t *testing.T) {
+	legacy := AccountSupplierProtocol{Preset: "558669", Version: "558669-v1", CatalogPath: "/catalog", SubmitPath: "/refills", StatusPath: "/refills/{id}", DeliveryPath: "/refills/{id}/delivery"}
+	stored := &AccountSupplier{ID: 7, Revision: 3, Name: "legacy vendor", BaseURL: "https://legacy.example.test", Protocol: legacy, Enabled: false, MaxConcurrency: 1, BudgetLimit: decimal.NewFromInt(100), WalletKey: "wallet", HasKey: true, KeyCipher: "fixture:legacy-key"}
 	repo := &standardSupplierRepo{stored: stored}
 	cfg := &config.Config{}
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 	cfg.Security.URLAllowlist.UpstreamChannelAllowPrivateHosts = true
 	s := NewAccountSupplierService(repo, standardSupplierCipher{}, cfg)
-	disable := AccountSupplierInput{Revision: 3, Name: "legacy vendor", BaseURL: "https://legacy.example.test", MaxConcurrency: 1, BudgetLimit: decimal.NewFromInt(100)}
-	channel, err := s.Save(context.Background(), 7, disable)
-	require.NoError(t, err, "an operator must be able to stop a legacy channel")
-	require.False(t, channel.Enabled)
-	require.Equal(t, legacy.Version, channel.Protocol.Version, "the legacy protocol stays frozen for original orders")
-	require.Equal(t, "https://legacy.example.test", channel.BaseURL)
-	require.Equal(t, "fixture:legacy-key", channel.KeyCipher, "a disable must not touch the stored credential")
-
-	for name, mutate := range map[string]func(*AccountSupplierInput){
-		"enable":      func(in *AccountSupplierInput) { in.Enabled = true },
-		"new target":  func(in *AccountSupplierInput) { in.BaseURL = "https://attacker.example.test" },
-		"new key":     func(in *AccountSupplierInput) { in.APIKey = "rotated-fixture-key" },
-		"new proxy":   func(in *AccountSupplierInput) { in.ProxyURL = "http://127.0.0.1:3128" },
-		"clear proxy": func(in *AccountSupplierInput) { in.ClearProxy = true },
-		"new budget":  func(in *AccountSupplierInput) { in.BudgetLimit = decimal.NewFromInt(1000) },
-		"concurrency": func(in *AccountSupplierInput) { in.MaxConcurrency = 3 },
-		"rename":      func(in *AccountSupplierInput) { in.Name = "renamed" },
-		"standard proto": func(in *AccountSupplierInput) {
-			protocol := AccountSupplierStandardProtocol()
-			in.Protocol = &protocol
-		},
-		"vendor preset": func(in *AccountSupplierInput) { in.Preset = "1208" },
-	} {
-		current := *stored
-		repo.stored = &current
-		in := disable
-		in.Revision = current.Revision
-		mutate(&in)
-		_, err := s.Save(context.Background(), 7, in)
-		require.Error(t, err, name)
-		require.True(t, repo.stored.Enabled, name+": a rejected update must not disable the channel")
-		require.Equal(t, "https://legacy.example.test", repo.stored.BaseURL, name)
-	}
+	in := AccountSupplierInput{Revision: 3, Name: "legacy vendor", BaseURL: "https://legacy.example.test", MaxConcurrency: 1, BudgetLimit: decimal.NewFromInt(100)}
+	_, err := s.Save(context.Background(), 7, in)
+	require.Error(t, err, "a save must not relabel an older row as supplier-v1")
+	require.Equal(t, "558669-v1", repo.stored.Protocol.Version)
+	require.Equal(t, "https://legacy.example.test", repo.stored.BaseURL)
+	require.Equal(t, "fixture:legacy-key", repo.stored.KeyCipher)
 }

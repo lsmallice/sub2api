@@ -196,7 +196,7 @@ func (f *betaOperationsFixture) overrides() json.RawMessage {
 
 func (f *betaOperationsFixture) channel(mock *betaSupplierHTTP) *service.AccountSupplier {
 	f.t.Helper()
-	channel, err := f.suppliers.Save(f.ctx, 0, service.AccountSupplierInput{Name: f.prefix + "-" + mock.preset, Enabled: true, BaseURL: mock.server.URL, Preset: mock.preset, APIKey: betaSupplierSecret, MaxConcurrency: 1, BudgetLimit: decimal.NewFromInt(100)})
+	channel, err := f.suppliers.Save(f.ctx, 0, service.AccountSupplierInput{Name: f.prefix + "-supplier", Enabled: true, BaseURL: mock.server.URL, APIKey: betaSupplierSecret, MaxConcurrency: 1, BudgetLimit: decimal.NewFromInt(100)})
 	require.NoError(f.t, err)
 	f.channelIDs = append(f.channelIDs, channel.ID)
 	f.walletKeys = append(f.walletKeys, channel.WalletKey)
@@ -286,7 +286,6 @@ const betaSupplierSecret = "fixture-beta-supplier-secret"
 type betaSupplierHTTP struct {
 	t           *testing.T
 	db          *sql.DB
-	preset      string
 	server      *httptest.Server
 	mu          sync.Mutex
 	ready       bool
@@ -305,10 +304,10 @@ type betaSupplierHTTP struct {
 
 type betaSupplierPost struct{ key, body string }
 
-func newBetaSupplierHTTP(t *testing.T, db *sql.DB, preset string) *betaSupplierHTTP {
+func newBetaSupplierHTTP(t *testing.T, db *sql.DB) *betaSupplierHTTP {
 	t.Helper()
 	lease := time.Now().UTC().Truncate(time.Second).Add(72 * time.Hour)
-	m := &betaSupplierHTTP{t: t, db: db, preset: preset, ready: true, lease: &lease, version: 1, billing: "reserved", token: "fixture-access-" + uuid.NewString(), tasks: map[string]string{}, entered: make(chan struct{}), release: make(chan struct{})}
+	m := &betaSupplierHTTP{t: t, db: db, ready: true, lease: &lease, version: 1, billing: "reserved", token: "fixture-access-" + uuid.NewString(), tasks: map[string]string{}, entered: make(chan struct{}), release: make(chan struct{})}
 	m.server = httptest.NewServer(http.HandlerFunc(m.serveHTTP))
 	t.Cleanup(func() {
 		m.releaseOne.Do(func() { close(m.release) })
@@ -336,12 +335,6 @@ func (m *betaSupplierHTTP) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		_, _ = io.WriteString(w, `{"available":100.12345678,"reserved":2.5,"items":[{"service":"refill","plan":"pro20x","price":12.12345678,"price_version":12,"enabled":true,"terms":"fixture-terms-v12"}]}`)
-		return
-	case r.URL.Path == "/api/customer/refund-studio/v1/me" && m.preset == "1208":
-		_, _ = io.WriteString(w, `{"id":"customer-fixture","available":10025,"held":1000,"balance":11025}`)
-		return
-	case r.URL.Path == "/api/customer/refund-studio/v1/keys" && m.preset == "1208":
-		_, _ = io.WriteString(w, `{"items":[{"prefix":"fixture-beta-","scope":"read_write","revoked":false}],"total":1}`)
 		return
 	case r.URL.Path == "/refills":
 		if !assert.Equal(m.t, http.MethodPost, r.Method) {
@@ -401,129 +394,117 @@ func (m *betaSupplierHTTP) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	defer m.mu.Unlock()
 	var lease any
 	if m.lease != nil {
-		lease = m.lease.Unix()
-		if m.preset == "558669" {
-			lease = m.lease.Format(time.RFC3339)
-		}
+		lease = m.lease.Format(time.RFC3339)
 	}
 	if strings.HasSuffix(r.URL.Path, "/delivery") {
 		assert.True(m.t, m.ready, "worker must honor result_ready")
-		_ = json.NewEncoder(w).Encode(map[string]any{"type": "sub2api-data", "version": 1, "proxies": []any{map[string]any{"host": "supplier.invalid"}}, "accounts": []any{map[string]any{"platform": "openai", "type": "oauth", "expires_at": lease, "concurrency": 999, "priority": 999, "proxy_id": 999, "group_ids": []int64{999}, "extra": map[string]any{"supplier_owned": true}, "credentials": map[string]any{"access_token": m.token, "refresh_token": "fixture-refresh-secret", "email": "fixture@example.test", "expires_at": int64(1999999999), "chatgpt_account_id": "upstream-account-1"}}}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"type": "sub2api-data", "version": 1, "order_id": "task-1", "delivery_version": m.version, "proxies": []any{map[string]any{"host": "supplier.invalid"}}, "accounts": []any{map[string]any{"platform": "openai", "type": "oauth", "expires_at": lease, "concurrency": 999, "priority": 999, "proxy_id": 999, "group_ids": []int64{999}, "extra": map[string]any{"supplier_owned": true}, "credentials": map[string]any{"access_token": m.token, "refresh_token": "fixture-refresh-secret", "email": "fixture@example.test", "expires_at": int64(1999999999), "chatgpt_account_id": "upstream-account-1"}}}})
 		return
 	}
 	status := "queued"
 	if m.ready {
 		status = "review"
-		if m.preset == "1208" {
-			status = "succeeded"
-		}
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{"job": map[string]any{"id": "task-1", "status": status, "service": "refill", "plan": "pro20x", "format": "sub2api", "quantity": 1, "price": json.Number("12.12345678"), "price_version": 12, "result_ready": m.ready, "delivery_version": m.version, "billing_status": m.billing, "entitlement_status": "pending", "email": "fixture@example.test", "expires_at": lease}})
+	_ = json.NewEncoder(w).Encode(map[string]any{"id": "task-1", "status": status, "service": "refill", "plan": "pro20x", "format": "sub2api", "quantity": 1, "price": json.Number("12.12345678"), "price_version": 12, "result_ready": m.ready, "delivery_version": m.version, "billing_status": m.billing, "entitlement_status": "pending", "email": "fixture@example.test", "expires_at": lease})
 }
 
 func TestBetaOperationsIntegrationSuppliersAdmissionAndFallback(t *testing.T) {
-	for _, preset := range []string{"1208", "558669"} {
-		t.Run(preset, func(t *testing.T) {
-			f := newBetaOperationsFixture(t)
-			mock := newBetaSupplierHTTP(t, f.db, preset)
-			channel := f.channel(mock)
-			identity, err := f.suppliers.Identity(f.ctx, channel.ID)
-			require.NoError(t, err)
-			if preset == "1208" {
-				require.Equal(t, "100.25", identity.Available.String())
-			} else {
-				require.Equal(t, "100.12345678", identity.Available.String())
-				require.False(t, identity.Supported)
-			}
-			cfg, err := f.operations.GetConfig(f.ctx)
-			require.NoError(t, err)
-			require.False(t, cfg.ObservationEnabled)
-			require.False(t, cfg.HealthEnabled)
-			require.False(t, cfg.RequestFallback.Enabled)
-			procurement, err := f.worker.Config(f.ctx)
-			require.NoError(t, err)
-			require.False(t, procurement.PurchasingEnabled)
-			require.False(t, procurement.AutomationEnabled)
-			input := f.purchaseInput(channel)
-			_, err = f.worker.Purchase(f.ctx, input)
-			require.ErrorIs(t, err, service.ErrProcurementDisabled)
-			f.purchasing(true)
-			order, err := f.worker.Purchase(f.ctx, input)
-			require.NoError(t, err)
-			again, err := f.worker.Purchase(f.ctx, input)
-			require.NoError(t, err)
-			require.Equal(t, order.ID, again.ID)
-			var snapshot service.AdmissionSnapshot
-			require.NoError(t, json.Unmarshal(order.AdmissionSnapshot, &snapshot))
-			require.Equal(t, 7, snapshot.Concurrency)
-			require.Equal(t, 11, snapshot.Priority)
-			require.Equal(t, []int64{f.group}, snapshot.GroupIDs)
-			require.Equal(t, &f.proxy, snapshot.ProxyID)
-			require.True(t, snapshot.RequireVerification)
-			f.defaults.Revision += "-changed"
-			f.defaults.OAuth[0].Concurrency, f.defaults.OAuth[0].Priority = 99, 98
-			f.defaults.OAuth[0].ProxyID, f.defaults.OAuth[0].WSMode = &f.otherProxy, "passthrough"
-			f.saveDefaults()
-			order = f.poll(order.ID)
-			require.Equal(t, "pending_admission", order.AdmissionStatus)
-			require.True(t, order.DemandBlocking)
-			require.Positive(t, order.AccountID)
-			a := f.account(order.AccountID)
-			require.False(t, a.IsSchedulable(), "a downloaded account stays quarantined")
-			require.Equal(t, 7, a.Concurrency)
-			require.Equal(t, 11, a.Priority)
-			require.Equal(t, &f.proxy, a.ProxyID)
-			require.Equal(t, []int64{f.group}, a.GroupIDs)
-			require.Equal(t, "off", a.Extra["openai_oauth_responses_websockets_v2_mode"])
-			require.NotContains(t, a.Extra, "supplier_owned")
-			require.Equal(t, "1999999999", a.Credentials["expires_at"], "numeric supplier token expiry survives the operations adapter")
-			require.WithinDuration(t, *mock.lease, *a.ExpiresAt, time.Microsecond)
-			require.NotEqual(t, time.Unix(1999999999, 0), *a.ExpiresAt)
-			f.purchasing(false)
-			order = f.poll(order.ID)
-			require.Equal(t, "pending_admission", order.AdmissionStatus)
-			require.True(t, order.DemandBlocking)
-			f.assertOneImport(order)
-			require.False(t, f.operations.ObservationEnabled())
-			require.NoError(t, f.operations.RecordOutcome(f.ctx, service.AccountOperationsOutcome{AttemptID: "default-off-error", AccountID: order.AccountID, Terminal: true, ErrorClass: "account_auth"}))
-			var disabledObservations int
-			require.NoError(t, f.db.QueryRow(`SELECT count(*) FROM account_operations_outcomes WHERE account_id=$1`, order.AccountID).Scan(&disabledObservations))
-			require.Zero(t, disabledObservations, "default-off operations must not record ordinary gateway outcomes")
-			f.admit(order.AccountID)
-			order = f.poll(order.ID)
-			require.Equal(t, "admitted", order.AdmissionStatus)
-			require.False(t, order.DemandBlocking)
-			require.Equal(t, "reserved", order.BudgetState, "admission does not invent a charge")
+	t.Run("supplier-v1", func(t *testing.T) {
+		f := newBetaOperationsFixture(t)
+		mock := newBetaSupplierHTTP(t, f.db)
+		channel := f.channel(mock)
+		identity, err := f.suppliers.Identity(f.ctx, channel.ID)
+		require.NoError(t, err)
+		require.Equal(t, "100.12345678", identity.Available.String())
+		require.False(t, identity.Supported)
+		cfg, err := f.operations.GetConfig(f.ctx)
+		require.NoError(t, err)
+		require.False(t, cfg.ObservationEnabled)
+		require.False(t, cfg.HealthEnabled)
+		require.False(t, cfg.RequestFallback.Enabled)
+		procurement, err := f.worker.Config(f.ctx)
+		require.NoError(t, err)
+		require.False(t, procurement.PurchasingEnabled)
+		require.False(t, procurement.AutomationEnabled)
+		input := f.purchaseInput(channel)
+		_, err = f.worker.Purchase(f.ctx, input)
+		require.ErrorIs(t, err, service.ErrProcurementDisabled)
+		f.purchasing(true)
+		order, err := f.worker.Purchase(f.ctx, input)
+		require.NoError(t, err)
+		again, err := f.worker.Purchase(f.ctx, input)
+		require.NoError(t, err)
+		require.Equal(t, order.ID, again.ID)
+		var snapshot service.AdmissionSnapshot
+		require.NoError(t, json.Unmarshal(order.AdmissionSnapshot, &snapshot))
+		require.Equal(t, 7, snapshot.Concurrency)
+		require.Equal(t, 11, snapshot.Priority)
+		require.Equal(t, []int64{f.group}, snapshot.GroupIDs)
+		require.Equal(t, &f.proxy, snapshot.ProxyID)
+		require.True(t, snapshot.RequireVerification)
+		f.defaults.Revision += "-changed"
+		f.defaults.OAuth[0].Concurrency, f.defaults.OAuth[0].Priority = 99, 98
+		f.defaults.OAuth[0].ProxyID, f.defaults.OAuth[0].WSMode = &f.otherProxy, "passthrough"
+		f.saveDefaults()
+		order = f.poll(order.ID)
+		require.Equal(t, "pending_admission", order.AdmissionStatus)
+		require.True(t, order.DemandBlocking)
+		require.Positive(t, order.AccountID)
+		a := f.account(order.AccountID)
+		require.False(t, a.IsSchedulable(), "a downloaded account stays quarantined")
+		require.Equal(t, 7, a.Concurrency)
+		require.Equal(t, 11, a.Priority)
+		require.Equal(t, &f.proxy, a.ProxyID)
+		require.Equal(t, []int64{f.group}, a.GroupIDs)
+		require.Equal(t, "off", a.Extra["openai_oauth_responses_websockets_v2_mode"])
+		require.NotContains(t, a.Extra, "supplier_owned")
+		require.Equal(t, "1999999999", a.Credentials["expires_at"], "numeric supplier token expiry survives the operations adapter")
+		require.WithinDuration(t, *mock.lease, *a.ExpiresAt, time.Microsecond)
+		require.NotEqual(t, time.Unix(1999999999, 0), *a.ExpiresAt)
+		f.purchasing(false)
+		order = f.poll(order.ID)
+		require.Equal(t, "pending_admission", order.AdmissionStatus)
+		require.True(t, order.DemandBlocking)
+		f.assertOneImport(order)
+		require.False(t, f.operations.ObservationEnabled())
+		require.NoError(t, f.operations.RecordOutcome(f.ctx, service.AccountOperationsOutcome{AttemptID: "default-off-error", AccountID: order.AccountID, Terminal: true, ErrorClass: "account_auth"}))
+		var disabledObservations int
+		require.NoError(t, f.db.QueryRow(`SELECT count(*) FROM account_operations_outcomes WHERE account_id=$1`, order.AccountID).Scan(&disabledObservations))
+		require.Zero(t, disabledObservations, "default-off operations must not record ordinary gateway outcomes")
+		f.admit(order.AccountID)
+		order = f.poll(order.ID)
+		require.Equal(t, "admitted", order.AdmissionStatus)
+		require.False(t, order.DemandBlocking)
+		require.Equal(t, "reserved", order.BudgetState, "admission does not invent a charge")
 
-			// A later credential version cannot reapply even the original template
-			// over human edits, and cannot extend the original real lease.
-			_, err = f.db.Exec(`UPDATE accounts SET concurrency=19,priority=83,proxy_id=$2,extra=extra||'{"operator_note":"retain-me","openai_oauth_responses_websockets_v2_mode":"http_bridge"}'::jsonb WHERE id=$1`, order.AccountID, f.otherProxy)
-			require.NoError(t, err)
-			mustBindAccountToGroup(t, integrationEntClient, order.AccountID, f.otherGroup, 83)
-			originalLease := *a.ExpiresAt
-			newLease := originalLease.Add(10 * 24 * time.Hour)
-			mock.mu.Lock()
-			mock.version, mock.lease, mock.billing, mock.token = 2, &newLease, "consumed", "fixture-new-access-"+uuid.NewString()
-			newToken := mock.token
-			mock.mu.Unlock()
-			order = f.poll(order.ID)
-			require.Equal(t, int64(2), order.AppliedVersion)
-			require.Equal(t, "admitted", order.AdmissionStatus)
-			require.Equal(t, "spent", order.BudgetState)
-			a = f.account(order.AccountID)
-			require.Equal(t, newToken, a.Credentials["access_token"])
-			require.Equal(t, 19, a.Concurrency)
-			require.Equal(t, 83, a.Priority)
-			require.Equal(t, &f.otherProxy, a.ProxyID)
-			require.ElementsMatch(t, []int64{f.group, f.otherGroup}, a.GroupIDs)
-			require.Equal(t, "retain-me", a.Extra["operator_note"])
-			require.Equal(t, "http_bridge", a.Extra["openai_oauth_responses_websockets_v2_mode"])
-			require.WithinDuration(t, originalLease, *a.ExpiresAt, time.Microsecond)
-			f.assertOneImport(f.poll(order.ID))
-			f.assertNoSecretProjection(channel, order, newToken)
-			f.assertHealthFallbackIndependent(order.AccountID)
-		})
-	}
+		// A later credential version cannot reapply even the original template
+		// over human edits, and cannot extend the original real lease.
+		_, err = f.db.Exec(`UPDATE accounts SET concurrency=19,priority=83,proxy_id=$2,extra=extra||'{"operator_note":"retain-me","openai_oauth_responses_websockets_v2_mode":"http_bridge"}'::jsonb WHERE id=$1`, order.AccountID, f.otherProxy)
+		require.NoError(t, err)
+		mustBindAccountToGroup(t, integrationEntClient, order.AccountID, f.otherGroup, 83)
+		originalLease := *a.ExpiresAt
+		newLease := originalLease.Add(10 * 24 * time.Hour)
+		mock.mu.Lock()
+		mock.version, mock.lease, mock.billing, mock.token = 2, &newLease, "consumed", "fixture-new-access-"+uuid.NewString()
+		newToken := mock.token
+		mock.mu.Unlock()
+		order = f.poll(order.ID)
+		require.Equal(t, int64(2), order.AppliedVersion)
+		require.Equal(t, "admitted", order.AdmissionStatus)
+		require.Equal(t, "spent", order.BudgetState)
+		a = f.account(order.AccountID)
+		require.Equal(t, newToken, a.Credentials["access_token"])
+		require.Equal(t, 19, a.Concurrency)
+		require.Equal(t, 83, a.Priority)
+		require.Equal(t, &f.otherProxy, a.ProxyID)
+		require.ElementsMatch(t, []int64{f.group, f.otherGroup}, a.GroupIDs)
+		require.Equal(t, "retain-me", a.Extra["operator_note"])
+		require.Equal(t, "http_bridge", a.Extra["openai_oauth_responses_websockets_v2_mode"])
+		require.WithinDuration(t, originalLease, *a.ExpiresAt, time.Microsecond)
+		f.assertOneImport(f.poll(order.ID))
+		f.assertNoSecretProjection(channel, order, newToken)
+		f.assertHealthFallbackIndependent(order.AccountID)
+	})
 }
 
 func (f *betaOperationsFixture) assertNoSecretProjection(channel *service.AccountSupplier, order *service.AccountProcurementOrder, token string) {
@@ -621,7 +602,7 @@ func (f *betaOperationsFixture) assertHealthFallbackIndependent(accountID int64)
 func TestBetaOperationsIntegrationUnknownLeaseAndLateDelivery(t *testing.T) {
 	f := newBetaOperationsFixture(t)
 	native := newBetaNativeResources(t, f, false)
-	mock := newBetaSupplierHTTP(t, f.db, "558669")
+	mock := newBetaSupplierHTTP(t, f.db)
 	mock.lease = nil
 	channel := f.channel(mock)
 	order := f.purchase(channel)
@@ -669,7 +650,7 @@ func TestBetaOperationsIntegrationUnknownLeaseAndLateDelivery(t *testing.T) {
 
 func TestBetaOperationsIntegrationTwoWorkersLostAcknowledgement(t *testing.T) {
 	f := newBetaOperationsFixture(t)
-	mock := newBetaSupplierHTTP(t, f.db, "558669")
+	mock := newBetaSupplierHTTP(t, f.db)
 	mock.loseAck, mock.ready = true, false
 	channel := f.channel(mock)
 	order := f.purchase(channel)
@@ -743,7 +724,7 @@ func TestBetaOperationsIntegrationTwoWorkersLostAcknowledgement(t *testing.T) {
 
 func TestBetaOperationsIntegrationAutomaticAdmission(t *testing.T) {
 	f := newBetaOperationsFixture(t)
-	mock := newBetaSupplierHTTP(t, f.db, "558669")
+	mock := newBetaSupplierHTTP(t, f.db)
 	channel := f.channel(mock)
 	order := f.purchase(channel)
 	f.defaults.Revision += "-new-model"
@@ -1228,7 +1209,7 @@ func TestBetaOperationsIntegrationAdmissionResources(t *testing.T) {
 	t.Run("rejected_budget", func(t *testing.T) {
 		f := newBetaOperationsFixture(t)
 		native := newBetaNativeResources(t, f, false)
-		mock := newBetaSupplierHTTP(t, f.db, "558669")
+		mock := newBetaSupplierHTTP(t, f.db)
 		channel := f.channel(mock)
 		f.purchasing(true)
 		_, err := f.db.Exec(`UPDATE account_procurement_wallets SET budget_limit=0 WHERE wallet_key=$1`, channel.WalletKey)
@@ -1243,7 +1224,7 @@ func TestBetaOperationsIntegrationAdmissionResources(t *testing.T) {
 	t.Run("health_recovers_during_catalog", func(t *testing.T) {
 		f := newBetaOperationsFixture(t)
 		native := newBetaNativeResources(t, f, false)
-		mock := newBetaSupplierHTTP(t, f.db, "558669")
+		mock := newBetaSupplierHTTP(t, f.db)
 		channel := f.channel(mock)
 		cfg, err := f.operations.GetConfig(f.ctx)
 		require.NoError(t, err)
@@ -1290,7 +1271,7 @@ func TestBetaOperationsIntegrationAdmissionResources(t *testing.T) {
 	t.Run("duplicate_callers_and_disabled_binding", func(t *testing.T) {
 		f := newBetaOperationsFixture(t)
 		native := newBetaNativeResources(t, f, false)
-		mock := newBetaSupplierHTTP(t, f.db, "558669")
+		mock := newBetaSupplierHTTP(t, f.db)
 		channel := f.channel(mock)
 		input := f.purchaseInput(channel)
 		f.purchasing(true)
@@ -1349,7 +1330,7 @@ func TestBetaOperationsIntegrationAdmissionResources(t *testing.T) {
 		t.Run(point, func(t *testing.T) {
 			f := newBetaOperationsFixture(t)
 			native := newBetaNativeResources(t, f, false)
-			mock := newBetaSupplierHTTP(t, f.db, "558669")
+			mock := newBetaSupplierHTTP(t, f.db)
 			channel := f.channel(mock)
 			order := f.purchase(channel)
 			f.assertAdmissionResources(0, 1)

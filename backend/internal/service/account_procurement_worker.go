@@ -11,11 +11,7 @@ func validateProcurementJob(job *SupplierJob, order *AccountProcurementOrder) er
 	if job == nil || !supplierIdentifier.MatchString(job.ID) || (order.SupplierOrderID != "" && order.SupplierOrderID != job.ID) || job.DeliveryVersion < 0 {
 		return &SupplierProtocolError{Code: "order_mismatch"}
 	}
-	strict := order.TemplateVersion == AccountSupplierStandardVersion || strings.HasPrefix(order.TemplateVersion, "558669-")
-	if (job.Service != "" && job.Service != "refill") || (job.Plan != "" && job.Plan != order.Plan) || (job.Format != "" && job.Format != "sub2api") || (job.Quantity != nil && *job.Quantity != 1) || (job.Price != nil && !job.Price.Equal(order.Price)) || (job.PriceVersion != 0 && job.PriceVersion != order.QuoteVersion) {
-		return &SupplierProtocolError{Code: "order_mismatch"}
-	}
-	if strict && (job.Service != "refill" || job.Plan != order.Plan || job.Format != "sub2api" || job.Quantity == nil || job.Price == nil || job.PriceVersion != order.QuoteVersion) {
+	if job.Service != "refill" || job.Plan != order.Plan || job.Format != "sub2api" || job.Quantity == nil || *job.Quantity != 1 || job.Price == nil || !job.Price.Equal(order.Price) || job.PriceVersion != order.QuoteVersion {
 		return &SupplierProtocolError{Code: "order_mismatch"}
 	}
 	switch job.Status {
@@ -45,15 +41,12 @@ func procurementDeliveryReady(order *AccountProcurementOrder) bool {
 	if !order.ResultReady {
 		return false
 	}
-	if strings.HasPrefix(order.TemplateVersion, "1208-") {
-		return order.SupplierStatus == "succeeded"
-	}
 	return order.SupplierStatus == "queued" || order.SupplierStatus == "processing" || order.SupplierStatus == "review" || order.SupplierStatus == "succeeded"
 }
 
 // Protocol-v1 billing mapping. Raw BillingStatus is retained independently;
 // newly introduced provider values are unknown and cannot release a hold.
-func procurementBillingState(job *SupplierJob, order *AccountProcurementOrder) string {
+func procurementBillingState(job *SupplierJob) string {
 	switch job.BillingStatus {
 	case "reserved", "held":
 		return "reserved"
@@ -61,15 +54,6 @@ func procurementBillingState(job *SupplierJob, order *AccountProcurementOrder) s
 		return "spent"
 	case "released", "refunded", "not_charged":
 		return "released"
-	case "":
-		if strings.HasPrefix(order.TemplateVersion, "1208-") {
-			if job.Status == "succeeded" {
-				return "spent"
-			}
-			if job.Status == "failed" && job.Service == "refill" && job.Plan == order.Plan && job.Format == "sub2api" && job.Quantity != nil && *job.Quantity == 1 && job.Price != nil && job.Price.Equal(order.Price) && job.PriceVersion == order.QuoteVersion {
-				return "released"
-			}
-		}
 	}
 	return "unknown"
 }
@@ -154,7 +138,7 @@ func (s *AccountProcurementService) advance(ctx context.Context, order *AccountP
 		return
 	}
 	order.SupplierStatus, order.EntitlementStatus, order.BillingStatus = job.Status, job.EntitlementStatus, job.BillingStatus
-	order.BillingState = procurementBillingState(job, order)
+	order.BillingState = procurementBillingState(job)
 	order.ResultReady, order.DeliveryVersion, order.ErrorCode = job.ResultReady, job.DeliveryVersion, ""
 	if order.LeaseExpiresAt == nil && job.ExpiresAt != nil {
 		order.LeaseExpiresAt = job.ExpiresAt
@@ -178,9 +162,6 @@ func (s *AccountProcurementService) advance(ctx context.Context, order *AccountP
 		return
 	}
 	version := job.DeliveryVersion
-	if strings.HasPrefix(order.TemplateVersion, "1208-") && version == 0 {
-		version = 1
-	}
 	if version <= 0 {
 		order.AdmissionStatus = "manual_review"
 		order.ErrorCode = "delivery_version_unknown"
@@ -202,7 +183,7 @@ func (s *AccountProcurementService) advance(ctx context.Context, order *AccountP
 		procurementWorkerError(order, err)
 		return
 	}
-	if order.TemplateVersion == AccountSupplierStandardVersion && (delivery == nil || delivery.OrderID != order.SupplierOrderID || delivery.Version != version) {
+	if delivery == nil || delivery.OrderID != order.SupplierOrderID || delivery.Version != version {
 		// A supplier whose delivery document disagrees with its own status
 		// document will not heal by retrying alone. Retrying forever would hold
 		// the wallet reservation and hide the condition from the operator, so a

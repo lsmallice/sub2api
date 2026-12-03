@@ -16,14 +16,12 @@
         <UFormField :label="text('主渠道套餐', 'Primary plan')"><div class="flex min-w-0 gap-2"><USelect v-model="draft.plan" :items="planOptions(primaryQuotes, draft.plan)" class="min-w-0 flex-1" /><UTooltip :text="text('读取主渠道报价', 'Fetch primary catalog')"><UButton icon="i-lucide-refresh-cw" color="neutral" variant="outline" :aria-label="text('读取主渠道报价', 'Fetch primary catalog')" :loading="catalogBusy" :disabled="!draft.channel_id || catalogBusy" @click="loadCatalog(false)" /></UTooltip></div></UFormField>
         <UFormField :label="text('每个账号最高价格（积分）', 'Maximum unit price (points)')"><UInput v-model="draft.max_unit_price" type="text" inputmode="decimal" pattern="[0-9]+(\.[0-9]+)?" required class="w-full" /></UFormField>
       </div>
-      <UAlert v-if="legacyChannel" role="alert" color="warning" variant="subtle" :title="text('该规则绑定的主渠道是旧连接，无法下单。请改选统一协议 v1 的供应商，或先停用该规则。', 'The primary channel is a legacy connection that cannot place orders. Choose a supplier-v1 endpoint or disable the rule.')" />
       <USwitch v-model="draft.procurement_failover" :label="text('启用采购故障转移', 'Enable procurement failover')" />
       <p class="text-sm text-muted">{{ text('仅在主渠道确定失败或缺货后，按规则使用备用供应商。与账号请求兜底独立。', 'Uses the backup supplier only after confirmed failure or unavailability. Independent of request fallback.') }}</p>
       <div v-if="draft.procurement_failover" class="grid min-w-0 gap-4 sm:grid-cols-2">
         <UFormField :label="text('备用采购渠道', 'Backup supplier')"><USelect v-model="draft.backup_channel_id" :items="supplierOptions.filter(s => s.value !== draft?.channel_id)" class="w-full" @update:model-value="backupQuotes = []; draft.backup_plan = ''" /></UFormField>
         <UFormField :label="text('备用套餐', 'Backup plan')"><div class="flex min-w-0 gap-2"><USelect v-model="draft.backup_plan" :items="planOptions(backupQuotes, draft.backup_plan)" class="min-w-0 flex-1" /><UTooltip :text="text('读取备用渠道报价', 'Fetch backup catalog')"><UButton icon="i-lucide-refresh-cw" color="neutral" variant="outline" :aria-label="text('读取备用渠道报价', 'Fetch backup catalog')" :loading="catalogBusy" :disabled="!draft.backup_channel_id || catalogBusy" @click="loadCatalog(true)" /></UTooltip></div></UFormField>
       </div>
-      <UAlert v-if="legacyBackup" role="alert" color="warning" variant="subtle" :title="text('备用渠道是旧连接，无法下单。请改选统一协议 v1 的供应商。', 'The backup channel is a legacy connection that cannot place orders. Choose a supplier-v1 endpoint.')" />
       <AdmissionFields v-model="draft.admission_overrides" :groups="groups" :proxies="proxies" :disabled="busy" />
       <USwitch v-model="draft.enabled" :label="text('启用此补号规则', 'Enable this refill rule')" />
       <UCheckbox v-if="draft.enabled" v-model="confirmed" :label="text('确认自动采购授权：新采购和自动补号总开关开启后，本规则可在预算与限价内下单。', 'Authorize automated purchases within this rule\'s budget and price cap when both global switches are enabled.')" />
@@ -54,27 +52,7 @@ const draft = ref<api.ProcurementRule | null>(null), confirmed = ref(false), bus
 const primaryQuotes = ref<suppliersApi.SupplierQuote[]>([]), backupQuotes = ref<suppliersApi.SupplierQuote[]>([])
 let alive = true
 watch(() => props.rule, value => { draft.value = value ? JSON.parse(JSON.stringify(value)) : null; confirmed.value = false; error.value = ''; primaryQuotes.value = []; backupQuotes.value = [] }, { immediate: true })
-const supplierOptions = computed(() => {
-  const options = props.suppliers.filter(s => s.protocol.version === 'supplier-v1').map(s => ({ value: s.id, label: s.name + (s.enabled ? '' : ` (${text('未启用', 'disabled')})`) }))
-  // Keep a still-selected legacy channel visible instead of rendering an empty
-  // select. It is labelled and blocked on save, but hiding it would make the
-  // rule look unbound while it still points at that channel.
-  const selected = [draft.value?.channel_id, draft.value?.backup_channel_id].filter(Boolean)
-  for (const supplier of props.suppliers) {
-    if (supplier.protocol.version !== 'supplier-v1' && selected.includes(supplier.id) && !options.some(o => o.value === supplier.id)) {
-      options.unshift({ value: supplier.id, label: `${supplier.name} (${text('旧连接 · 不能下单', 'legacy · cannot order')})` })
-    }
-  }
-  return options
-})
-const legacyChannel = computed(() => {
-  const id = draft.value?.channel_id
-  return !!id && props.suppliers.some(s => s.id === id && s.protocol.version !== 'supplier-v1')
-})
-const legacyBackup = computed(() => {
-  const id = draft.value?.backup_channel_id
-  return !!id && props.suppliers.some(s => s.id === id && s.protocol.version !== 'supplier-v1')
-})
+const supplierOptions = computed(() => props.suppliers.filter(s => s.protocol.version === 'supplier-v1').map(s => ({ value: s.id, label: s.name + (s.enabled ? '' : ` (${text('未启用', 'disabled')})`) })))
 const groupOptions = computed(() => props.groups.filter(g => g.platform === 'openai').map(g => ({ value: g.id, label: `${g.name} (#${g.id})` })))
 function planOptions(quotes: suppliersApi.SupplierQuote[], selected?: string) { const options = quotes.filter(q => q.enabled).map(q => ({ value: q.plan, label: `${q.plan} · ${q.price}` })); if (selected && !options.some(o => o.value === selected)) options.unshift({ value: selected, label: selected }); return options }
 async function loadCatalog(backup: boolean) {

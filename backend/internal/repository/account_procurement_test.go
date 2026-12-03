@@ -753,7 +753,7 @@ func TestAccountProcurementSQLCatalogUnavailableRouting(t *testing.T) {
 			backupRemote := &procurementTestSupplier{quoteVersion: 7}
 			backupServer := httptest.NewServer(backupRemote)
 			t.Cleanup(backupServer.Close)
-			backup, err := f.suppliers.Save(context.Background(), 0, service.AccountSupplierInput{Name: "558669 backup", Enabled: true, BaseURL: backupServer.URL, APIKey: "backup-fixture-key", MaxConcurrency: 1, BudgetLimit: decimal.NewFromInt(1000)})
+			backup, err := f.suppliers.Save(context.Background(), 0, service.AccountSupplierInput{Name: "backup", Enabled: true, BaseURL: backupServer.URL, APIKey: "backup-fixture-key", MaxConcurrency: 1, BudgetLimit: decimal.NewFromInt(1000)})
 			require.NoError(t, err)
 			rule := f.enableRule(t, backup.ID)
 			switch scenario {
