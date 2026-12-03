@@ -793,6 +793,9 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpA
 		// 529过载冷却配置
 		adminSettings.GET("/overload-cooldown", h.Admin.Setting.GetOverloadCooldownSettings)
 		adminSettings.PUT("/overload-cooldown", h.Admin.Setting.UpdateOverloadCooldownSettings)
+		// 「快乐首字」前置通知：按分组控制 OpenAI Responses 流的前置 gateway.status 事件
+		adminSettings.GET("/happy-first-token", h.Admin.Setting.GetHappyFirstTokenSettings)
+		adminSettings.PUT("/happy-first-token", h.Admin.Setting.UpdateHappyFirstTokenSettings)
 		// 429默认回避配置
 		adminSettings.GET("/rate-limit-429-cooldown", h.Admin.Setting.GetRateLimit429CooldownSettings)
 		adminSettings.PUT("/rate-limit-429-cooldown", h.Admin.Setting.UpdateRateLimit429CooldownSettings)

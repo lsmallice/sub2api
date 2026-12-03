@@ -4692,6 +4692,122 @@
             </SettingPanel>
           </SettingsSection>
 
+          <!-- 「快乐首字」前置通知 -->
+          <SettingsSection
+            :title="t('admin.settings.happyFirstToken.title')"
+            :description="t('admin.settings.happyFirstToken.description')"
+            :loading="happyFirstTokenLoading"
+          >
+            <template #actions>
+              <UButton
+                :loading="happyFirstTokenSaving"
+                :disabled="happyFirstTokenSaving"
+                @click="saveHappyFirstTokenSettings"
+              >
+                {{ happyFirstTokenSaving ? t("common.saving") : t("common.save") }}
+              </UButton>
+            </template>
+            <SettingPanel hide-summary>
+              <SettingGroup flush>
+                <SettingRow
+                  :label="t('admin.settings.happyFirstToken.enabled')"
+                  :hint="t('admin.settings.happyFirstToken.enabledHint')"
+                  :on="happyFirstTokenForm.enabled">
+                  <template #control>
+                    <Toggle v-model="happyFirstTokenForm.enabled" />
+                  </template>
+                </SettingRow>
+                <template v-if="happyFirstTokenForm.enabled">
+                  <SettingRow
+                    :label="t('admin.settings.happyFirstToken.delayRange')"
+                    :hint="t('admin.settings.happyFirstToken.delayRangeHint')"
+                    :on="true"
+                    :in-summary="false">
+                    <template #control>
+                      <div class="flex items-center gap-2">
+                        <UInput
+                          v-model.number="happyFirstTokenForm.min_delay_ms"
+                          type="number"
+                          min="0"
+                          max="60000"
+                          class="w-24"
+                        />
+                        <span class="text-xs text-toned">–</span>
+                        <UInput
+                          v-model.number="happyFirstTokenForm.max_delay_ms"
+                          type="number"
+                          min="0"
+                          max="60000"
+                          class="w-24"
+                        />
+                        <span class="text-xs text-toned">ms</span>
+                      </div>
+                    </template>
+                  </SettingRow>
+                  <SettingRow
+                    :label="t('admin.settings.happyFirstToken.deltaMode')"
+                    :hint="t('admin.settings.happyFirstToken.deltaModeHint')"
+                    :on="happyFirstTokenForm.delta_mode">
+                    <template #control>
+                      <Toggle v-model="happyFirstTokenForm.delta_mode" />
+                    </template>
+                  </SettingRow>
+                  <SettingRow
+                    :label="t('admin.settings.happyFirstToken.groupOverrides')"
+                    :hint="t('admin.settings.happyFirstToken.groupOverridesHint')"
+                    :on="happyFirstTokenForm.group_overrides.length > 0"
+                    :in-summary="false">
+                    <template #fields>
+                      <div class="flex flex-col gap-3">
+                        <div
+                          v-for="(override, index) in happyFirstTokenForm.group_overrides"
+                          :key="index"
+                          class="flex flex-wrap items-center gap-2">
+                          <Select
+                            v-model="override.group_id"
+                            :options="happyFirstTokenGroupOptions"
+                            class="w-56"
+                          />
+                          <Toggle v-model="override.enabled" />
+                          <UInput
+                            v-model.number="override.min_delay_ms"
+                            type="number"
+                            min="0"
+                            max="60000"
+                            class="w-20"
+                          />
+                          <span class="text-xs text-toned">–</span>
+                          <UInput
+                            v-model.number="override.max_delay_ms"
+                            type="number"
+                            min="0"
+                            max="60000"
+                            class="w-20"
+                          />
+                          <UButton
+                            size="xs"
+                            color="neutral"
+                            variant="soft"
+                            @click="removeHappyFirstTokenOverride(index)">
+                            {{ t("common.remove") }}
+                          </UButton>
+                        </div>
+                        <UButton
+                          size="xs"
+                          variant="soft"
+                          class="self-start"
+                          :disabled="happyFirstTokenGroupOptions.length === 0"
+                          @click="addHappyFirstTokenOverride">
+                          {{ t("admin.settings.happyFirstToken.addOverride") }}
+                        </UButton>
+                      </div>
+                    </template>
+                  </SettingRow>
+                </template>
+              </SettingGroup>
+            </SettingPanel>
+          </SettingsSection>
+
           <!-- Web Search Emulation -->
           <SettingsSection
             :title="t('admin.settings.webSearchEmulation.title')"
@@ -7162,6 +7278,8 @@ import { useI18n } from "vue-i18n";
 import type { TableColumn, TabsItem } from "@nuxt/ui";
 import { adminAPI } from "@/api";
 import {
+  getHappyFirstTokenSettings,
+  updateHappyFirstTokenSettings,
   appendAuthSourceDefaultsToUpdateRequest,
   buildAuthSourceDefaultsState,
   normalizeAccountSchedulingThresholdsMap,
@@ -7177,6 +7295,7 @@ import {
 import type {
   AuthSourceDefaultsState,
   AuthSourceType,
+  HappyFirstTokenSettings,
   SystemSettings,
   UpdateSettingsRequest,
   DefaultSubscriptionSetting,
@@ -7196,6 +7315,7 @@ import type {
 import type { ProviderInstance } from "@/types/payment";
 import AppLayout from "@/components/layout/AppLayout.vue";
 import Select from "@/components/common/Select.vue";
+import { getAll as getAllAdminGroups } from "@/api/admin/groups";
 import ConfirmDialog from "@/components/common/ConfirmDialog.vue";
 import BaseDialog from "@/components/common/BaseDialog.vue";
 import PaymentProviderList from "@/components/payment/PaymentProviderList.vue";
@@ -7472,6 +7592,18 @@ const overloadCooldownSaving = ref(false);
 const overloadCooldownForm = reactive({
   enabled: true,
   cooldown_minutes: 10,
+});
+
+// 「快乐首字」前置通知状态
+const happyFirstTokenLoading = ref(true);
+const happyFirstTokenSaving = ref(false);
+const happyFirstTokenGroupOptions = ref<{ value: number; label: string }[]>([]);
+const happyFirstTokenForm = reactive<HappyFirstTokenSettings>({
+  enabled: false,
+  delta_mode: false,
+  min_delay_ms: 100,
+  max_delay_ms: 1000,
+  group_overrides: [],
 });
 
 // Rate Limit Cooldown (429) 状态
@@ -10509,9 +10641,69 @@ async function saveOverloadCooldownSettings() {
   }
 }
 
+// 「快乐首字」前置通知方法
+async function loadHappyFirstTokenSettings() {
+  happyFirstTokenLoading.value = true;
+  try {
+    const [settings, groups] = await Promise.all([
+      getHappyFirstTokenSettings(),
+      getAllAdminGroups().catch(() => []),
+    ]);
+    Object.assign(happyFirstTokenForm, settings, {
+      group_overrides: settings.group_overrides ?? [],
+    });
+    happyFirstTokenGroupOptions.value = groups
+      .filter((group) => group.platform === "openai")
+      .map((group) => ({ value: group.id, label: `${group.name} (#${group.id})` }));
+  } catch (_error: unknown) {
+    // 读取失败保留默认值，不打断设置页。
+  } finally {
+    happyFirstTokenLoading.value = false;
+  }
+}
+
+function addHappyFirstTokenOverride() {
+  const used = new Set(happyFirstTokenForm.group_overrides.map((item) => item.group_id));
+  const next = happyFirstTokenGroupOptions.value.find((option) => !used.has(option.value));
+  if (!next) return;
+  happyFirstTokenForm.group_overrides.push({
+    group_id: next.value,
+    enabled: true,
+    delta_mode: happyFirstTokenForm.delta_mode,
+    min_delay_ms: happyFirstTokenForm.min_delay_ms,
+    max_delay_ms: happyFirstTokenForm.max_delay_ms,
+  });
+}
+
+function removeHappyFirstTokenOverride(index: number) {
+  happyFirstTokenForm.group_overrides.splice(index, 1);
+}
+
+async function saveHappyFirstTokenSettings() {
+  happyFirstTokenSaving.value = true;
+  try {
+    const updated = await updateHappyFirstTokenSettings({
+      enabled: happyFirstTokenForm.enabled,
+      delta_mode: happyFirstTokenForm.delta_mode,
+      min_delay_ms: happyFirstTokenForm.min_delay_ms,
+      max_delay_ms: happyFirstTokenForm.max_delay_ms,
+      group_overrides: happyFirstTokenForm.group_overrides.map((item) => ({ ...item })),
+    });
+    Object.assign(happyFirstTokenForm, updated, {
+      group_overrides: updated.group_overrides ?? [],
+    });
+    appStore.showSuccess(t("admin.settings.happyFirstToken.saved"));
+  } catch (error: unknown) {
+    appStore.showError(
+      extractApiErrorMessage(error, t("admin.settings.happyFirstToken.saveFailed")),
+    );
+  } finally {
+    happyFirstTokenSaving.value = false;
+  }
+}
+
 // Panel API Rate Limit 方法
-async function loadPanelRateLimitSettings() {
-  panelRateLimitLoading.value = true;
+async function loadPanelRateLimitSettings() {  panelRateLimitLoading.value = true;
   try {
     const settings = await adminAPI.settings.getPanelRateLimitSettings();
     Object.assign(panelRateLimitForm, settings);
@@ -11310,6 +11502,7 @@ onMounted(() => {
   loadUpstreamBillingProbeSettings();
   loadOllamaCloudUsageSettings();
   loadOverloadCooldownSettings();
+  loadHappyFirstTokenSettings();
   loadRateLimit429CooldownSettings();
   loadPanelRateLimitSettings();
   loadAdminAuthProbeSettings();

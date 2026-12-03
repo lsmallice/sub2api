@@ -1383,6 +1383,42 @@ export async function updateOverloadCooldownSettings(
   return data;
 }
 
+// ==================== Happy First Token Settings ====================
+
+/** Per-group override for the OpenAI Responses gateway.status prelude. */
+export interface HappyFirstTokenGroupOverride {
+  group_id: number;
+  enabled: boolean;
+  delta_mode?: boolean;
+  min_delay_ms: number;
+  max_delay_ms: number;
+}
+
+export interface HappyFirstTokenSettings {
+  enabled: boolean;
+  delta_mode: boolean;
+  min_delay_ms: number;
+  max_delay_ms: number;
+  group_overrides: HappyFirstTokenGroupOverride[];
+}
+
+export async function getHappyFirstTokenSettings(): Promise<HappyFirstTokenSettings> {
+  const { data } = await apiClient.get<HappyFirstTokenSettings>(
+    "/admin/settings/happy-first-token",
+  );
+  return data;
+}
+
+export async function updateHappyFirstTokenSettings(
+  settings: HappyFirstTokenSettings,
+): Promise<HappyFirstTokenSettings> {
+  const { data } = await apiClient.put<HappyFirstTokenSettings>(
+    "/admin/settings/happy-first-token",
+    settings,
+  );
+  return data;
+}
+
 // ==================== 429 Rate Limit Cooldown Settings ====================
 
 export interface RateLimit429CooldownSettings {
@@ -1725,6 +1761,8 @@ export const settingsAPI = {
   deleteAdminApiKey,
   getOverloadCooldownSettings,
   updateOverloadCooldownSettings,
+  getHappyFirstTokenSettings,
+  updateHappyFirstTokenSettings,
   getRateLimit429CooldownSettings,
   updateRateLimit429CooldownSettings,
   getRegistrationEmailBlacklist,

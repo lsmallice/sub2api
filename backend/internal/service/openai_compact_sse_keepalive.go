@@ -69,6 +69,13 @@ type openAICompactSSEKeepalive struct {
 	// OpenAICompactKeepaliveAdjustedWrittenSize。
 	accounting *openAICompactSSEKeepaliveAccounting
 	stop       chan struct{}
+
+	// preludeAt/preludeFrame 是「快乐首字」前置通知。preludeAt 是绝对发送
+	// 时刻（按请求首次计算，重试不重掷）；preludeFrame 为空表示本请求不发。
+	preludeAt    time.Time
+	preludeFrame []byte
+	// preludeSent 标记前置通知已发出或已作废。每请求最多发一次。
+	preludeSent bool
 }
 
 // StartOpenAICompactSSEKeepalive 为已标记 body-signal 客户端流式的 compact
@@ -153,8 +160,21 @@ func IsOpenAIStreamSSEKeepaliveArmed(c *gin.Context) bool {
 	return k.gateUntilUpstream && k.started
 }
 
+// StartOpenAIStreamSSEKeepaliveWithPrelude starts the same guarded heartbeat and
+// additionally writes one delayed gateway.status prelude ("快乐首字") once the
+// upstream has answered 200 + text/event-stream. at is the absolute send time;
+// a zero at with a non-empty frame means "send immediately". The prelude is
+// dropped when real upstream output starts first.
+func StartOpenAIStreamSSEKeepaliveWithPrelude(c *gin.Context, interval time.Duration, frame []byte, at time.Time) func() {
+	return startOpenAISSEKeepaliveWithPrelude(c, interval, true, frame, at)
+}
+
 func startOpenAISSEKeepalive(c *gin.Context, interval time.Duration, enabled bool) func() {
-	if c == nil || c.Writer == nil || interval <= 0 || !enabled {
+	return startOpenAISSEKeepaliveWithPrelude(c, interval, enabled, nil, time.Time{})
+}
+
+func startOpenAISSEKeepaliveWithPrelude(c *gin.Context, interval time.Duration, enabled bool, preludeFrame []byte, preludeAt time.Time) func() {
+	if c == nil || c.Writer == nil || !enabled || (interval <= 0 && len(preludeFrame) == 0) {
 		return func() {}
 	}
 	if value, exists := c.Get(openAICompactSSEKeepaliveKey); exists {
@@ -164,9 +184,11 @@ func startOpenAISSEKeepalive(c *gin.Context, interval time.Duration, enabled boo
 	}
 	originalWriter := c.Writer
 	k := &openAICompactSSEKeepalive{
-		writer:     originalWriter,
-		accounting: openAICompactSSEKeepaliveAccountingFor(c),
-		stop:       make(chan struct{}),
+		writer:       originalWriter,
+		accounting:   openAICompactSSEKeepaliveAccountingFor(c),
+		stop:         make(chan struct{}),
+		preludeAt:    preludeAt,
+		preludeFrame: preludeFrame,
 	}
 	c.Set(openAICompactSSEKeepaliveKey, k)
 	wrappedWriter := &openAICompactKeepaliveWriter{ResponseWriter: originalWriter, k: k}
@@ -176,23 +198,7 @@ func startOpenAISSEKeepalive(c *gin.Context, interval time.Duration, enabled boo
 	if c.Request != nil {
 		reqDone = c.Request.Context().Done()
 	}
-	go func() {
-		timer := time.NewTimer(interval)
-		defer timer.Stop()
-		for {
-			select {
-			case <-k.stop:
-				return
-			case <-reqDone:
-				return
-			case <-timer.C:
-			}
-			if !k.beat() {
-				return
-			}
-			timer.Reset(interval)
-		}
-	}()
+	go k.runKeepaliveLoop(interval, reqDone)
 	return func() {
 		k.Stop()
 		// Do not leave a pooled middleware writer reachable through the compact
@@ -201,6 +207,132 @@ func startOpenAISSEKeepalive(c *gin.Context, interval time.Duration, enabled boo
 			c.Writer = originalWriter
 		}
 	}
+}
+
+// runKeepaliveLoop drives the optional prelude timer and the periodic comment
+// heartbeat. Both share one goroutine so writes stay ordered by k.mu and the
+// loop exits as soon as the request ends.
+func (k *openAICompactSSEKeepalive) runKeepaliveLoop(interval time.Duration, reqDone <-chan struct{}) {
+	var heartbeatCh <-chan time.Time
+	var heartbeatTimer *time.Timer
+	if interval > 0 {
+		heartbeatTimer = time.NewTimer(interval)
+		defer heartbeatTimer.Stop()
+		heartbeatCh = heartbeatTimer.C
+	}
+	var preludeCh <-chan time.Time
+	var preludeTimer *time.Timer
+	// Read under the same mutex that ArmOpenAIStreamSSEPrelude and writePrelude
+	// use: the passthrough arms an already-running manager, so this initial
+	// snapshot can run concurrently with that write.
+	k.mu.Lock()
+	preludeFrame, preludeAt := k.preludeFrame, k.preludeAt
+	k.mu.Unlock()
+	if len(preludeFrame) > 0 {
+		if delay := time.Until(preludeAt); delay > 0 {
+			preludeTimer = time.NewTimer(delay)
+			defer preludeTimer.Stop()
+			preludeCh = preludeTimer.C
+		} else if !k.writePrelude() {
+			return
+		}
+	}
+	if heartbeatCh == nil && preludeCh == nil {
+		return
+	}
+	for {
+		select {
+		case <-k.stop:
+			return
+		case <-reqDone:
+			return
+		case <-preludeCh:
+			preludeCh = nil
+			if !k.writePrelude() {
+				return
+			}
+		case <-heartbeatCh:
+			if !k.beat() {
+				return
+			}
+			heartbeatTimer.Reset(interval)
+		}
+	}
+}
+
+// ArmOpenAIStreamSSEPrelude attaches a delayed prelude to the request's existing
+// keepalive manager. The handler installs that manager before upstream headers
+// for every streaming request, so the passthrough cannot create a second one;
+// arming the existing manager is what makes the prelude work on that path.
+// Returns true when the request already has a manager (armed, already settled,
+// or stopped), so the caller must not start another one.
+func ArmOpenAIStreamSSEPrelude(c *gin.Context, frame []byte, at time.Time) bool {
+	if c == nil || len(frame) == 0 {
+		return false
+	}
+	value, ok := c.Get(openAICompactSSEKeepaliveKey)
+	if !ok {
+		return false
+	}
+	k, ok := value.(*openAICompactSSEKeepalive)
+	if !ok || k == nil {
+		return false
+	}
+
+	k.mu.Lock()
+	if k.stopped || k.preludeSent || len(k.preludeFrame) > 0 {
+		k.mu.Unlock()
+		return true
+	}
+	k.preludeFrame = frame
+	k.preludeAt = at
+	k.mu.Unlock()
+
+	var reqDone <-chan struct{}
+	if c.Request != nil {
+		reqDone = c.Request.Context().Done()
+	}
+	go func() {
+		if delay := time.Until(at); delay > 0 {
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-k.stop:
+				return
+			case <-reqDone:
+				return
+			case <-timer.C:
+			}
+		}
+		k.writePrelude()
+	}()
+	return true
+}
+
+// writePrelude 发出「快乐首字」前置通知。返回 false 表示流已结束、goroutine
+// 应退出。真实输出先到、上游尚未就绪或已经发过时都只作废本次通知，不阻塞。
+func (k *openAICompactSSEKeepalive) writePrelude() bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.stopped {
+		return false
+	}
+	if k.preludeSent {
+		return true
+	}
+	k.preludeSent = true
+	if len(k.preludeFrame) == 0 || (k.gateUntilUpstream && !k.upstreamReady) {
+		return true
+	}
+	k.ensureStartedLocked()
+	n, err := k.writer.Write(k.preludeFrame)
+	k.accounting.add(n)
+	if err != nil {
+		k.markStoppedLocked()
+		return false
+	}
+	k.writer.Flush()
+	return true
 }
 
 // beat 在锁内提交（首次）响应头并写出一条 SSE 注释行；返回 false 表示心跳已
@@ -218,15 +350,7 @@ func (k *openAICompactSSEKeepalive) beat() bool {
 	if k.gateUntilUpstream && !k.upstreamReady {
 		return true
 	}
-	if !k.started {
-		header := k.writer.Header()
-		header.Set("Content-Type", "text/event-stream")
-		header.Set("Cache-Control", "no-cache")
-		header.Set("Connection", "keep-alive")
-		header.Set("X-Accel-Buffering", "no")
-		k.writer.WriteHeader(http.StatusOK)
-		k.started = true
-	}
+	k.ensureStartedLocked()
 	n, err := k.writer.Write([]byte(": keepalive\n\n"))
 	k.accounting.add(n)
 	if err != nil {
@@ -235,6 +359,21 @@ func (k *openAICompactSSEKeepalive) beat() bool {
 	}
 	k.writer.Flush()
 	return true
+}
+
+// ensureStartedLocked commits the downstream SSE headers exactly once. Header
+// mutations must be followed by the first write for gin to emit them.
+func (k *openAICompactSSEKeepalive) ensureStartedLocked() {
+	if k.started {
+		return
+	}
+	header := k.writer.Header()
+	header.Set("Content-Type", "text/event-stream")
+	header.Set("Cache-Control", "no-cache")
+	header.Set("Connection", "keep-alive")
+	header.Set("X-Accel-Buffering", "no")
+	k.writer.WriteHeader(http.StatusOK)
+	k.started = true
 }
 
 // WriteOpenAIStreamSSEHeartbeat writes a handler-owned SSE heartbeat through
@@ -271,15 +410,7 @@ func WriteOpenAIStreamSSEHeartbeat(c *gin.Context, payload []byte) (written int,
 	if k.gateUntilUpstream && !k.upstreamReady {
 		return 0, nil, true
 	}
-	if !k.started {
-		header := k.writer.Header()
-		header.Set("Content-Type", "text/event-stream")
-		header.Set("Cache-Control", "no-cache")
-		header.Set("Connection", "keep-alive")
-		header.Set("X-Accel-Buffering", "no")
-		k.writer.WriteHeader(http.StatusOK)
-		k.started = true
-	}
+	k.ensureStartedLocked()
 	written, err = k.writer.Write(payload)
 	if err != nil {
 		k.markStoppedLocked()

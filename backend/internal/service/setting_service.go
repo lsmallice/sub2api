@@ -238,6 +238,12 @@ type SettingService struct {
 	registrationEmailBlacklistCache atomic.Value
 	registrationEmailBlacklistSF    singleflight.Group
 
+	// happyFirstTokenCache backs the OpenAI Responses SSE prelude ("快乐首字").
+	// The prelude hook runs once per stream, so a 30s cached read is enough to
+	// keep the settings table off the streaming path.
+	happyFirstTokenMu    sync.Mutex
+	happyFirstTokenCache atomic.Value // *cachedHappyFirstTokenSettings
+
 	// openAIQuotaAutoPauseSettingsCache holds the most recently observed quota auto-pause
 	// settings. GetOpenAIQuotaAutoPauseSettings reads this atomic.Value on the request hot
 	// path without ever blocking on the DB; when the cached entry expires, a background

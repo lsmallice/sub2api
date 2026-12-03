@@ -35,6 +35,29 @@ Scope: OpenAI OAuth HTTP Responses streaming only. Chat Completions,
 non-streaming requests, the native WebSocket transport and compressed requests
 do not receive the prelude.
 
+## Implementation in this build
+
+- Setting key: `happy_first_token_settings` (JSON). The admin API is
+  `GET`/`PUT /api/v1/admin/settings/happy-first-token`; the panel section is
+  "快乐首字" on the Gateway tab.
+- Defaults: disabled, `min_delay_ms=100`, `max_delay_ms=1000`, default event
+  shape (`gateway.status`). `delta_mode` switches to `gateway.status.delta`.
+- Per-group overrides keyed by the API-key group. An override replaces the
+  global values completely; a nil `delta_mode` inherits the global mode.
+  Overrides are validated against existing OpenAI groups on save.
+- The deadline is chosen once per request and cached on the gin context, so an
+  account retry does not re-roll the delay. Real upstream output arriving first
+  cancels the prelude; a prelude is never inserted after the first model token.
+- The prelude is emitted only after the upstream answered `200` with
+  `text/event-stream`. Pre-stream 4xx/5xx keep their real status and body.
+- Prelude bytes are excluded from `OpenAICompactKeepaliveAdjustedWrittenSize`,
+  so pre-output failover still works after the prelude has been written.
+- This site's own `first_token_ms` keeps the existing `openai_ttft_mode`
+  caliber (`semantic` by default, `visible` optional). The prelude is a
+  downstream compatibility signal only: it is treated like an SSE comment
+  heartbeat by the in-flight usage tracker, so it neither starts our first-token
+  timer nor counts as output bytes.
+
 ## How downstreams count the first token
 
 ### sub2api lineage (this repository, Wei-Shaw upstream, king/yoshub)

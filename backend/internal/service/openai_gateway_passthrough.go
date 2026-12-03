@@ -2496,9 +2496,24 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	// compact 标记，而这里是普通 /v1/responses 透传。走到这一行时上游已回
 	// text/event-stream、SSE 响应头也已设好，处于流式上下文是确定的。
 	stopKeepalive := func() {}
+	keepaliveInterval := time.Duration(0)
 	if s.cfg != nil && s.cfg.Gateway.StreamKeepaliveInterval > 0 {
-		stopKeepalive = StartOpenAIStreamSSEKeepalive(c,
-			time.Duration(s.cfg.Gateway.StreamKeepaliveInterval)*time.Second)
+		keepaliveInterval = time.Duration(s.cfg.Gateway.StreamKeepaliveInterval) * time.Second
+	}
+	// 「快乐首字」前置通知：上游 200 + SSE 已建立后，在配置的随机延迟内先发
+	// 一条 gateway.status，让下游的首 token 计时从「上游已连通」开始。首个
+	// 真实输出会调用 stopKeepalive()，加上互斥锁的 happens-before，通知要么
+	// 先写出、要么直接作废，不会插进事件流中段。
+	if prelude := s.openAIHappyFirstTokenSettingsFor(ctx, c); prelude.Enabled &&
+		account != nil && account.Platform == PlatformOpenAI && account.IsOAuth() &&
+		!isOpenAIResponsesCompactPath(c) {
+		frame := openAIHappyFirstTokenFrame(prelude.DeltaMode)
+		deadline := openAIHappyFirstTokenDeadline(c, startTime, prelude.MinDelayMS, prelude.MaxDelayMS)
+		if !ArmOpenAIStreamSSEPrelude(c, frame, deadline) {
+			stopKeepalive = StartOpenAIStreamSSEKeepaliveWithPrelude(c, keepaliveInterval, frame, deadline)
+		}
+	} else if keepaliveInterval > 0 {
+		stopKeepalive = StartOpenAIStreamSSEKeepalive(c, keepaliveInterval)
 	}
 	// 任何返回路径都要停拍。Stop 与心跳 goroutine 之间有互斥锁，
 	// 返回后不会再有字节写出。

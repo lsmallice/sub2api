@@ -614,6 +614,21 @@ export default {
         saved: 'Ollama Cloud 用量刷新设置已保存',
         saveFailed: '保存 Ollama Cloud 用量刷新设置失败'
       },
+      happyFirstToken: {
+        title: '快乐首字',
+        description: '上游连通后先向下游发一条 gateway.status 事件，缩短下游统计的首 token；本站首字仍按既有口径记录真实值。',
+        enabled: '启用前置通知',
+        enabledHint: '仅对 OpenAI OAuth 账号的 Responses 流式请求生效；上游 4xx/5xx 不会收到该事件。',
+        delayRange: '随机等待（毫秒）',
+        delayRangeHint: '在前置通知发出前随机等待 min–max 毫秒；真实输出先到则跳过。范围 0–60000。',
+        deltaMode: '.delta 兼容模式',
+        deltaModeHint: '发送 event: gateway.status.delta 并带顶层 delta 字段，兼容按 delta 判定首 token 的下游。默认发送 gateway.status。',
+        groupOverrides: '按分组单独设置',
+        groupOverridesHint: '覆盖项完全替代全局配置；未列出的分组沿用全局设置。',
+        addOverride: '添加分组覆盖',
+        saved: '快乐首字设置已保存',
+        saveFailed: '保存快乐首字设置失败',
+      },
       gatewayForwarding: {
         title: '请求转发行为',
         description: '控制请求转发到上游 OAuth 账号时的行为',

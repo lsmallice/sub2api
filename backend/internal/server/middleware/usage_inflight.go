@@ -827,14 +827,26 @@ func (w *usageInflightWriter) Unwrap() http.ResponseWriter { return w.ResponseWr
 
 func (w *usageInflightWriter) Write(data []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(data)
-	w.state.note(n, w.Header(), isSSEKeepaliveComment(data))
+	w.state.note(n, w.Header(), isSSEKeepaliveComment(data) || isOpenAIGatewayStatusPrelude(data))
 	return n, err
 }
 
 func (w *usageInflightWriter) WriteString(data string) (int, error) {
 	n, err := w.ResponseWriter.WriteString(data)
-	w.state.note(n, w.Header(), isSSEKeepaliveComment(data))
+	w.state.note(n, w.Header(), isSSEKeepaliveComment(data) || isOpenAIGatewayStatusPrelude(data))
 	return n, err
+}
+
+// isOpenAIGatewayStatusPrelude 识别「快乐首字」前置通知。它只服务下游的首字
+// 兼容，不是模型输出：本站记账沿用真实首字口径，因此和 SSE 注释心跳一样跳过
+// 首字与输出字节统计，否则管理侧看到的首字会被前置通知提前。
+func isOpenAIGatewayStatusPrelude[T ~string | ~[]byte](data T) bool {
+	if len(data) == 0 || len(data) > 512 {
+		return false
+	}
+	s := string(data)
+	return strings.HasPrefix(s, "event: gateway.status\n") ||
+		strings.HasPrefix(s, "event: gateway.status.delta\n")
 }
 
 // isSSEKeepaliveComment 识别一次只含 SSE 注释行的短写入（": keepalive\n\n" 这类）：

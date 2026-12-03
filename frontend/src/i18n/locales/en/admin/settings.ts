@@ -621,6 +621,21 @@ export default {
         saved: 'Ollama Cloud usage refresh settings saved',
         saveFailed: 'Failed to save Ollama Cloud usage refresh settings'
       },
+      happyFirstToken: {
+        title: 'Happy first token',
+        description: 'Emit a gateway.status prelude once the upstream is connected so downstream gateways count an earlier first token. This site still records the real first token.',
+        enabled: 'Enable the prelude',
+        enabledHint: 'Only applies to OpenAI OAuth Responses streaming requests. Pre-stream 4xx/5xx responses never receive the event.',
+        delayRange: 'Random delay (ms)',
+        delayRangeHint: 'Wait a random min–max delay before writing the prelude; real output arriving first skips it. Range 0–60000.',
+        deltaMode: '.delta compatibility mode',
+        deltaModeHint: 'Send event: gateway.status.delta with a top-level delta field for downstreams that key on delta. Otherwise gateway.status is sent.',
+        groupOverrides: 'Per-group overrides',
+        groupOverridesHint: 'An override fully replaces the global values; groups without an override inherit them.',
+        addOverride: 'Add group override',
+        saved: 'Happy first token settings saved',
+        saveFailed: 'Failed to save happy first token settings',
+      },
       gatewayForwarding: {
         title: 'Request Forwarding',
         description: 'Control how requests are forwarded to upstream OAuth accounts',
