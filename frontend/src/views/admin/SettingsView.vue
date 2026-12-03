@@ -143,6 +143,9 @@
 
         <!-- Tab: Gateway -->
         <div v-show="activeTab === 'gateway'" class="flex flex-col gap-4 sm:gap-6 lg:gap-12">
+          <SettingsSection v-if="activeTab === 'gateway'" id="settings-native-smartws" title="SmartWS" icon="i-lucide-network">
+            <NativeSmartWsPanel />
+          </SettingsSection>
           <!-- Overload Cooldown (529) Settings -->
           <SettingsSection
             :title="t('admin.settings.overloadCooldown.title')"
@@ -7209,6 +7212,7 @@ import BackupSettings from "@/views/admin/BackupView.vue";
 import ThemeCustomizer from "@/components/admin/theme/ThemeCustomizer.vue";
 import AdminPageHeader from "@/components/admin/page/AdminPageHeader.vue";
 import SettingsSection from "@/views/admin/settings/SettingsSection.vue";
+import NativeSmartWsPanel from "@/views/admin/gateway/NativeSmartWsPanel.vue";
 import GitHubMark from "@/components/auth/GitHubMark.vue";
 import GoogleMark from "@/components/auth/GoogleMark.vue";
 import EmailTemplateEditor from "@/views/admin/settings/EmailTemplateEditor.vue";

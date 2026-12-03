@@ -18,7 +18,7 @@ export function accountOperationsBetaPreviewRead(path: string, query: URLSearchP
     ], fallback: [{ group_id: 1, account_id: 903, state: 'unavailable', reason: 'fallback_account_ineligible', updated_at: now }] }
     return snapshot
   }
-  const suppliers: AccountSupplier[] = ['1208', '558669'].map((preset, index) => ({ id: index + 1, revision: 1, name: `${preset} · 本地演示`, enabled: false, base_url: `https://supplier-${preset}.example.test/api/customer/developer/v1`, protocol: { preset, version: `${preset}-v1`, catalog_path: '/catalog', submit_path: '/refills', status_path: '/refills/{id}', delivery_path: '/refills/{id}/delivery' }, max_concurrency: 1, wallet_key: `demo-wallet-${index}`, budget_limit: '100', has_key: true, has_proxy: false }))
+  const suppliers: AccountSupplier[] = ['A', 'B'].map((name, index) => ({ id: index + 1, revision: 1, name: `供应商 ${name} · 本地演示`, enabled: false, base_url: `https://supplier-${name.toLowerCase()}.example.test/api/v1`, protocol: { preset: 'standard', version: 'supplier-v1', catalog_path: '/catalog', submit_path: '/refills', status_path: '/refills/{id}', delivery_path: '/refills/{id}/delivery' }, max_concurrency: 1, wallet_key: `demo-wallet-${index}`, budget_limit: '100', has_key: true, has_proxy: false }))
   if (path === '/api/v1/admin/account-suppliers') return { items: suppliers }
   if (/^\/api\/v1\/admin\/account-suppliers\/\d+\/catalog$/.test(path)) {
     const catalog: SupplierCatalog = { available: '80', reserved: '20', fetched_at: now, items: [{ service: 'refill', plan: 'demo-monthly', price: '12.50', price_version: 1, digest: 'a'.repeat(64), enabled: true, terms: '仅本地合成报价；无真实采购。真实租期在交付验证后确认。' }] }

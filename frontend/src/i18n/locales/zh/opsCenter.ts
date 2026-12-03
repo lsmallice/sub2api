@@ -10,7 +10,8 @@ export default {
     network: '管理代理出口、节点与地区路由。',
   },
   pages: {
-    accountHealth: '健康与请求兜底', accountProcurement: '自动化补号',
+    accountHealth: '健康与巡检', requestFallback: 'API 应急接管', healthEvents: '事件记录', accountProcurement: '自动化补号',
+    admission: '新号准入', quality: '质量检测', scheduling: '调度与兜底',
     credentials: '凭证巡检', excel: 'Excel 授权', comparison: '模型比价',
     connections: '连接诊断', traffic: '用户流量', captureSettings: '采集设置',
     proxies: '代理出口', proxyNodes: '代理节点', dynamicProxies: '动态代理', proxyKernel: '代理高级设置',

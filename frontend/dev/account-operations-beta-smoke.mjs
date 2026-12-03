@@ -39,7 +39,7 @@ try {
           await button.click({ trial: true })
           return bounds
         }
-        const save = page.getByRole('button', { name: '保存健康与兜底配置', exact: true })
+        const save = page.getByRole('button', { name: '保存健康配置', exact: true })
         const saveBounds = await reachable(save, 'save')
         const innerScroll = await save.evaluate(element => {
           for (let parent = element.parentElement; parent; parent = parent.parentElement) {

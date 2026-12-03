@@ -1,18 +1,19 @@
 <template>
-  <AppLayout>
+  <section class="min-w-0" :aria-label="text('凭证巡检', 'Credential inspection')">
     <div class="flex flex-col gap-4">
-      <AdminPageHeader :title="t('opsCenter.pages.credentials')" :description="text('按账号开启巡检，失效凭证按需恢复；风控验证交由人工处理。', 'Opt in per account to inspect credentials and recover expired sessions. Security verification always requires an operator.')">
-        <template #actions>
-          <UButton icon="i-lucide-refresh-cw" color="neutral" variant="outline" :label="text('刷新', 'Refresh')" :disabled="busy" @click="refresh" />
+      <div class="automation-section-heading">
+        <h3 class="text-base font-semibold">{{ text('凭证巡检', 'Credential inspection') }}</h3>
+        <div class="flex shrink-0 items-center gap-2">
+          <UTooltip :text="text('刷新', 'Refresh')"><UButton icon="i-lucide-refresh-cw" color="neutral" variant="outline" :aria-label="text('刷新', 'Refresh')" :disabled="busy" @click="refresh" /></UTooltip>
           <UButton icon="i-lucide-plus" :label="text('添加账号', 'Add account')" :disabled="busy" @click="openNew" />
-        </template>
-      </AdminPageHeader>
+        </div>
+      </div>
       <UAlert v-if="error" role="alert" color="error" variant="subtle" icon="i-lucide-circle-alert" :title="error" />
-      <PageToolbar>
-        <template #left><UInput v-model="search" icon="i-lucide-search" class="w-64 max-w-full" :placeholder="text('搜索账号名称或 ID', 'Search account name or ID')" :aria-label="text('搜索账号', 'Search accounts')" /></template>
-        <template #right><USelect v-model="stateFilter" :items="stateItems" class="min-w-36" :aria-label="text('状态', 'Status')" /></template>
-      </PageToolbar>
-      <UTable :data="visibleRows" :columns="columns" :loading="busy" :ui="tableUi">
+      <div class="flex flex-wrap items-center gap-3">
+        <UInput v-model="search" icon="i-lucide-search" class="w-full sm:w-64" :placeholder="text('搜索账号名称或 ID', 'Search account name or ID')" :aria-label="text('搜索账号', 'Search accounts')" />
+        <USelect v-model="stateFilter" :items="stateItems" class="w-full sm:w-40" :aria-label="text('状态', 'Status')" />
+      </div>
+      <UTable v-if="visibleRows.length || busy" :data="visibleRows" :columns="columns" :loading="busy" :ui="tableUi">
         <template #account-cell="{ row }">
           <p class="font-medium text-highlighted">{{ row.original.account_name }}</p>
           <p class="text-xs tabular-nums text-muted">#{{ row.original.account_id }}</p>
@@ -32,16 +33,14 @@
             </UDropdownMenu>
           </div>
         </template>
-        <template #empty>
-          <div v-if="!busy" class="space-y-1">
-            <p class="font-medium text-highlighted">{{ rows.length ? text('没有匹配的账号', 'No matching accounts') : text('还没有开启凭证巡检', 'No accounts are being inspected') }}</p>
-            <p v-if="!rows.length">{{ text('添加账号后默认保持关闭，保存并开启才会运行。', 'New inspection settings are disabled by default. Save and enable them when ready.') }}</p>
-          </div>
-        </template>
       </UTable>
+      <div v-else class="space-y-2 border-y border-default px-3 py-10 text-center text-sm text-muted" role="status">
+        <p class="font-medium text-highlighted">{{ rows.length ? text('没有匹配的账号', 'No matching accounts') : text('还没有开启凭证巡检', 'No accounts are being inspected') }}</p>
+        <p v-if="!rows.length">{{ text('添加账号后默认保持关闭，保存并开启才会运行。', 'New inspection settings are disabled by default. Save and enable them when ready.') }}</p>
+      </div>
       <div class="flex flex-wrap items-center justify-between gap-3 border-t border-default pt-4 text-sm text-muted">
         <span class="tabular-nums">{{ text(`${visibleRows.length} / ${rows.length} 个账号`, `${visibleRows.length} of ${rows.length} accounts`) }}</span>
-        <span class="sm:text-right">{{ text('保留手工停调及已有错误状态。需要恢复这类账号时，先检查原停调原因；本功能不会直接重新开启。', 'Manual scheduling choices and existing error states are preserved. Review their original cause before restoring an account; this feature never overrides them.') }}</span>
+        <span class="automation-help">{{ text('人工停调与已有错误状态不会自动解除。', 'Manual pauses and existing error states are never automatically cleared.') }}</span>
       </div>
     </div>
     <BaseDialog :show="dialog" :title="text('凭证巡检设置', 'Credential inspection settings')" @close="closeDialog">
@@ -79,21 +78,18 @@
     </BaseDialog>
     <ConfirmDialog :show="!!confirmLogin" :title="text('确认重新登录', 'Confirm re-login')" :message="text('将向已配置的登录服务发送此账号的已保存登录凭据。只有当前凭证明确失效时才会执行。', 'Saved login credentials will be sent to your configured login service. This only runs if the current credential is explicitly invalid.')" @cancel="confirmLogin = undefined" @confirm="relogin" />
     <TotpStepUpDialog :controller="stepUp" />
-  </AppLayout>
+  </section>
 </template>
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { DropdownMenuItem, TableColumn } from '@nuxt/ui'
-import AppLayout from '@/components/layout/AppLayout.vue'
-import AdminPageHeader from '@/components/admin/page/AdminPageHeader.vue'
-import PageToolbar from '@/components/layout/PageToolbar.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
 import { useStepUp } from '@/composables/useStepUp'
 import { credentialGuardAPI, type CredentialGuardRecord, type CredentialGuardInput } from '@/api/admin/credentialGuard'
-const { t, locale } = useI18n()
+const { locale } = useI18n()
 const text = (zh: string, en: string) => locale.value.startsWith('zh') ? zh : en
 const stepUp = useStepUp()
 const rows = ref<CredentialGuardRecord[]>([])
@@ -128,7 +124,7 @@ const columns = computed<TableColumn<CredentialGuardRecord>[]>(() => [
   { id: 'failures', header: text('重登失败', 'Login failures'), meta: { class: { th: 'w-32', td: 'w-32' } } },
   { id: 'actions', header: () => text('操作', 'Actions'), meta: { class: { th: 'w-36 text-right', td: 'w-36' } } },
 ])
-const tableUi = { base: 'table-fixed border-separate border-spacing-0', thead: '[&>tr]:bg-elevated/50 [&>tr]:after:content-none', tbody: '[&>tr]:last:[&>td]:border-b-0', th: 'py-2 first:rounded-l-lg last:rounded-r-lg border-y border-default first:border-l last:border-r', td: 'border-b border-default', separator: 'h-0' }
+const tableUi = { root: 'max-w-full overflow-x-auto', base: 'w-full min-w-[720px] table-fixed border-separate border-spacing-0', thead: '[&>tr]:bg-elevated/50 [&>tr]:after:content-none', tbody: '[&>tr]:last:[&>td]:border-b-0', th: 'py-2 first:rounded-l-lg last:rounded-r-lg border-y border-default first:border-l last:border-r', td: 'border-b border-default', separator: 'h-0' }
 function statusColor(row: CredentialGuardRecord) { const group = stateGroup(row); return group === 'blocked' ? 'error' as const : group === 'healthy' ? 'success' as const : group === 'invalid' || group === 'transient' ? 'warning' as const : 'neutral' as const }
 const canRelogin = (row: CredentialGuardRecord) => !!(row.secrets_configured && row.config.relogin_endpoint)
 function rowMenu(row: CredentialGuardRecord): DropdownMenuItem[] { return [{ label: text('重新登录', 'Re-login'), icon: 'i-lucide-log-in', disabled: busy.value || row.blocked, onSelect: () => { confirmLogin.value = row } }] }

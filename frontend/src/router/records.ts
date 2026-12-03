@@ -6,6 +6,7 @@ const mihomoView = () => import('@/views/admin/MihomoView.vue')
 const requestCaptureView = () => import('@/views/admin/RequestCaptureView.vue')
 const cryptoView = () => import('@/views/admin/CryptoView.vue')
 const riskControlView = () => import('@/views/admin/RiskControlView.vue')
+const accountAutomationView = () => import('@/views/admin/OpsAutomationView.vue')
 // Old one-page URLs with ?tab=<id> land on the matching sub-page.
 const tabRedirect = (targets: Record<string, string>) => (to: { query: Record<string, unknown> }) => {
   const name = targets[String(to.query.tab ?? '')]
@@ -21,11 +22,20 @@ export const routes: RouteRecordRaw[] = [
   {path:'/security',name:'SecurityRecords',component:()=>import('@/views/user/SecurityRecordsView.vue'),meta:{requiresAuth:true,title:'安全记录'}},
   {path:'/admin/serverless',name:'AdminServerless',component:()=>import('@/views/admin/ServerlessView.vue'),meta:{requiresAuth:true,requiresAdmin:true,title:'地区路由'}},
   {path:'/admin/excel-grants',name:'AdminExcelGrants',component:()=>import('@/views/admin/ExcelGrantsView.vue'),meta:{requiresAuth:true,requiresAdmin:true,title:'Excel 协议授权'}},
-  {path:'/admin/ops-automation',name:'AdminOpsAutomation',component:()=>import('@/views/admin/OpsAutomationView.vue'),meta:{requiresAuth:true,requiresAdmin:true,title:'账号自动化'}},
-  {path:'/admin/ops-automation/health',name:'AdminAccountOperationsHealth',component:()=>import('@/views/admin/AccountOperationsHealthView.vue'),meta:{requiresAuth:true,requiresAdmin:true,title:'账号健康与请求兜底',titleKey:'opsCenter.pages.accountHealth'}},
+  {path:'/admin/ops-automation',name:'AdminOpsAutomation',component:accountAutomationView,props:{section:'defaults'},meta:{requiresAuth:true,requiresAdmin:true,title:'账号自动化',pageKey:'ops-automation'}},
+  {path:'/admin/ops-automation/admission',name:'AdminAccountAdmission',component:accountAutomationView,props:{section:'admission'},meta:{requiresAuth:true,requiresAdmin:true,title:'新号准入',pageKey:'ops-automation'}},
+  {path:'/admin/ops-automation/health',name:'AdminAccountOperationsHealth',component:accountAutomationView,props:{section:'rules'},meta:{requiresAuth:true,requiresAdmin:true,title:'健康与巡检',pageKey:'ops-automation'}},
+  {path:'/admin/ops-automation/credentials',name:'AdminCredentialGuard',component:accountAutomationView,props:{section:'credentials'},meta:{requiresAuth:true,requiresAdmin:true,title:'凭证巡检',pageKey:'ops-automation'}},
+  {path:'/admin/ops-automation/quality',name:'AdminAccountQuality',component:accountAutomationView,props:{section:'quality'},meta:{requiresAuth:true,requiresAdmin:true,title:'质量检测',pageKey:'ops-automation'}},
+  {path:'/admin/ops-automation/scheduling',name:'AdminAccountRequestFallback',component:accountAutomationView,props:{section:'scheduling'},meta:{requiresAuth:true,requiresAdmin:true,title:'调度与兜底',pageKey:'ops-automation'}},
+  {path:'/admin/ops-automation/events',name:'AdminAccountHealthEvents',component:accountAutomationView,props:{section:'events'},meta:{requiresAuth:true,requiresAdmin:true,title:'事件记录',pageKey:'ops-automation'}},
+  {path:'/admin/account-health',redirect:to=>({path:'/admin/ops-automation/health',query:to.query,hash:to.hash})},
+  {path:'/admin/account-health/credentials',redirect:to=>({path:'/admin/ops-automation/credentials',query:to.query,hash:to.hash})},
+  {path:'/admin/account-health/fallback',redirect:to=>({path:'/admin/ops-automation/scheduling',query:to.query,hash:to.hash})},
+  {path:'/admin/account-health/events',redirect:to=>({path:'/admin/ops-automation/events',query:to.query,hash:to.hash})},
   {path:'/admin/account-procurement',name:'AdminAccountProcurement',component:()=>import('@/views/admin/AccountProcurementView.vue'),meta:{requiresAuth:true,requiresAdmin:true,title:'自动化补号',titleKey:'opsCenter.pages.accountProcurement'}},
   {path:'/admin/deployments',name:'AdminDeployments',component:()=>import('@/views/admin/DeploymentsView.vue'),meta:{requiresAuth:true,requiresAdmin:true,title:'发布管理'}},
-  {path:'/admin/credential-guard',name:'AdminCredentialGuard',component:()=>import('@/views/admin/CredentialGuardView.vue'),meta:{requiresAuth:true,requiresAdmin:true,title:'凭证巡检'}},
+  {path:'/admin/credential-guard',redirect:to=>({path:'/admin/ops-automation/credentials',query:to.query,hash:to.hash})},
   // Account notifications: overview plus sub-pages. The four routes share one view, so switching keeps the loaded data.
   // Old links with ?tab=records / ?tab=settings land on the matching sub-page.
   {path:'/admin/account-ops',name:'AdminAccountOps',component:()=>import('@/views/admin/AccountOpsView.vue'),props:{section:'overview'},meta:{requiresAuth:true,requiresAdmin:true,title:'账号通知'},beforeEnter:(to)=>to.query.tab==='records'?{path:'/admin/account-ops/records',replace:true}:to.query.tab==='settings'?{path:'/admin/account-ops/rules',replace:true}:true},

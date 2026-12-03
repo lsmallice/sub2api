@@ -13,6 +13,7 @@
     "PUT /admin/account-ops/webhooks/${encodeURIComponent(id)} :: src/api/admin/accountOps.ts#saveAccountOpsWebhook",
     "POST /admin/account-ops/admin-defaults/${channel}/test :: src/api/admin/accountOps.ts#testAccountOpsAdminChannel",
     "POST /admin/account-ops/webhooks/${encodeURIComponent(id)}/test :: src/api/admin/accountOps.ts#testAccountOpsWebhook",
+    "POST /admin/account-suppliers :: src/api/admin/accountSuppliers.ts#createSupplier",
     "POST /admin/accounts/${id}/apply-oauth-credentials :: src/api/admin/accounts.ts#applyOAuthCredentials",
     "POST /admin/accounts/batch-clear-error :: src/api/admin/accounts.ts#batchClearError",
     "POST /admin/accounts/batch-delete :: src/api/admin/accounts.ts#batchDelete",

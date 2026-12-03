@@ -61,10 +61,10 @@ function readPending(): PendingPurchase | null {
   try { const parsed = JSON.parse(sessionStorage.getItem(storageKey) || 'null') as PendingPurchase | null; return parsed?.input?.request_id && parsed.input.quote_digest && parsed.input.channel_id ? parsed : null } catch { return null }
 }
 const pending = ref<PendingPurchase | null>(readPending())
-const supplierOptions = computed(() => props.suppliers.filter(s => s.has_key).map(s => ({ value: s.id, label: `${s.name} (${s.protocol.version})${s.enabled ? '' : ` · ${text('未启用', 'disabled')}`}` })))
+const supplierOptions = computed(() => props.suppliers.filter(s => s.has_key && s.protocol.version === 'supplier-v1').map(s => ({ value: s.id, label: `${s.name}${s.enabled ? '' : ` · ${text('未启用', 'disabled')}`}` })))
 const planOptions = computed(() => catalog.value?.items.filter(q => q.enabled && q.service === 'refill').map(q => ({ value: q.plan, label: `${q.plan} · ${q.price} ${text('积分', 'points')}` })) ?? [])
 const quote = computed(() => catalog.value?.items.find(q => q.plan === plan.value && q.enabled && q.service === 'refill'))
-const canSubmit = computed(() => allowed.value && props.enabled && confirmed.value && !busy.value && !quoteLoading.value && (!!pending.value || (!!quote.value?.digest && !!props.suppliers.find(s => s.id === channelId.value && s.enabled && s.has_key))))
+const canSubmit = computed(() => allowed.value && props.enabled && confirmed.value && !busy.value && !quoteLoading.value && (!!pending.value || (!!quote.value?.digest && !!props.suppliers.find(s => s.id === channelId.value && s.enabled && s.has_key && s.protocol.version === 'supplier-v1'))))
 let alive = true, sequence = 0
 function resetQuote() { sequence++; catalog.value = null; plan.value = ''; confirmed.value = false; error.value = ''; quoteLoading.value = false }
 watch(admission, () => { if (!pending.value) confirmed.value = false }, { deep: true })

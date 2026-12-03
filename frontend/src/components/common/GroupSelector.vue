@@ -1,6 +1,6 @@
 <template>
   <div>
-    <UFormField :label="t('admin.users.groups')" :hint="t('common.selectedCount', { count: (modelValue ?? []).length })">
+    <UFormField :label="label === null ? undefined : label ?? t('admin.users.groups')" :hint="label === null ? undefined : t('common.selectedCount', { count: (modelValue ?? []).length })">
       <USelectMenu
         :model-value="selectedVisibleIds"
         :items="items"
@@ -9,6 +9,7 @@
         :search-input="isSearchable ? { placeholder: t('common.searchPlaceholder'), icon: 'i-lucide-search' } : false"
         :filter-fields="['label', 'searchText']"
         :placeholder="t('common.selectedCount', { count: 0 })"
+        :aria-label="label ?? t('admin.users.groups')"
         class="w-full"
         :ui="{ base: 'min-h-10 rounded-xl py-1', content: 'z-50 min-w-72' }"
         data-test="group-selector"
@@ -75,6 +76,7 @@ interface Props {
   platform?: GroupPlatform // Optional platform filter
   mixedScheduling?: boolean // For antigravity accounts: allow anthropic/gemini groups
   searchable?: boolean | 'auto'
+  label?: string | null
 }
 
 const props = withDefaults(defineProps<Props>(), {

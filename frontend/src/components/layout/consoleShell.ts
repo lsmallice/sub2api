@@ -27,6 +27,8 @@ export function isConsoleLayoutRoute(
  * handled by the view itself, so key on the matched route pattern rather than
  * fullPath: only a different page (not a query/filter change) should remount.
  */
-export function consolePageKey(route: { matched?: Array<{ path?: string }>; path?: string }): string {
+export function consolePageKey(route: { meta?: RouteMeta; matched?: Array<{ path?: string }>; path?: string }): string {
+  // Sibling tabs can explicitly share a view and its unsaved draft.
+  if (typeof route.meta?.pageKey === 'string' && route.meta.pageKey) return route.meta.pageKey
   return route.matched?.[0]?.path || route.path || '/'
 }

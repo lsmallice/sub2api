@@ -75,12 +75,12 @@ try {
     await page.getByLabel('HTTP 状态码（逗号分隔）', { exact: true }).first().fill('401, 429')
   }
   const healthWrite = responseFor(healthPath, 'PUT')
-  await page.getByRole('button', { name: '保存健康与兜底配置', exact: true }).click()
+  await page.getByRole('button', { name: '保存健康配置', exact: true }).click()
   const saved = await data(healthWrite)
   assert.equal(saved.freshness_seconds, freshness)
   assert.equal(saved.health_enabled, false)
   assert.equal(saved.request_fallback.enabled, false)
-  await page.getByRole('button', { name: '保存健康与兜底配置', exact: true }).click({ trial: true })
+  await page.getByRole('button', { name: '保存健康配置', exact: true }).click({ trial: true })
   const loaded = await reloadRead(healthPath)
   assert.equal(loaded.freshness_seconds, freshness)
   assert.equal(await page.getByLabel('健康证据有效期（秒）', { exact: true }).inputValue(), String(freshness))
@@ -93,14 +93,14 @@ try {
     await screenshot('health-matchers')
   }
   await assertOff(page)
-  await page.getByRole('button', { name: '保存健康与兜底配置', exact: true }).scrollIntoViewIfNeeded()
+  await page.getByRole('button', { name: '保存健康配置', exact: true }).scrollIntoViewIfNeeded()
   await screenshot('health-saved')
   results.push({ check: stage, revision: loaded.revision, freshness, customMatchers })
 
   stage = 'disabled supplier save and reload'
   const supplierPath = '/admin/account-suppliers'
   const supplierList = await visit('/admin/upstream-monitor?tab=suppliers', supplierPath)
-  const supplier = supplierList.items.find(item => !item.enabled && new URL(item.base_url).hostname === 'example.com')
+  const supplier = supplierList.items.find(item => !item.enabled && item.protocol.version === 'supplier-v1' && new URL(item.base_url).hostname === 'example.com')
   assert.ok(supplier, 'Seed a disabled supplier at example.com in the isolated database')
   await page.locator('article').filter({ hasText: supplier.name }).first().getByRole('button', { name: '编辑供应商', exact: true }).click()
   let dialog = page.getByRole('dialog')

@@ -611,6 +611,9 @@ function mountView(extra: { plugins?: unknown[]; attachTo?: HTMLElement } = {}) 
       plugins: (plugins.some(isRouterPlugin) ? plugins : [specRouter(), ...plugins]) as never[],
       stubs: {
         teleport: true,
+        // @nuxt/ui tooltips require a TooltipProvider that only UApp supplies.
+        UTooltip: { template: "<span><slot /></span>" },
+        Tooltip: { template: "<span><slot /></span>" },
         ThemeCustomizer: true,
         AppLayout: AppLayoutStub,
         Select: SelectStub,
@@ -651,6 +654,9 @@ function mountProviderView(
       plugins: [specRouter()],
       stubs: {
         teleport: true,
+        // @nuxt/ui tooltips require a TooltipProvider that only UApp supplies.
+        UTooltip: { template: "<span><slot /></span>" },
+        Tooltip: { template: "<span><slot /></span>" },
         ThemeCustomizer: true,
         AppLayout: AppLayoutStub,
         Select: SelectStub,

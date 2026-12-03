@@ -1,9 +1,7 @@
 <template>
   <AppLayout>
     <div class="mx-auto min-w-0 max-w-6xl space-y-5">
-      <AdminPageHeader :title="text('自动化补号', 'Automated account refill')">
-        <template #actions><UButton icon="i-lucide-refresh-cw" color="neutral" variant="outline" :disabled="busy || !allowed" :label="text('刷新', 'Refresh')" @click="load" /></template>
-      </AdminPageHeader>
+      <AdminPageHeader :title="text('自动化补号', 'Automated account refill')" />
       <UAlert v-if="!allowed" role="alert" color="warning" :title="text('需要主管理员权限', 'Primary administrator access required')" />
       <template v-else>
         <UAlert v-if="error" role="alert" color="error" variant="subtle" :title="error" />
@@ -15,7 +13,14 @@
           <UCheckbox v-if="needsEnableConfirmation" v-model="enableConfirmed" :label="text('确认开启采购授权；已启用的补号规则可在预算内发起付费订单。', 'Authorize purchasing; enabled refill rules may submit paid orders within budget.')" />
         </form>
         <USkeleton v-else-if="loading" class="h-24 w-full" />
-        <nav class="flex flex-wrap gap-1 border-b border-default pb-2" :aria-label="text('补号工作区', 'Refill workspace')"><UButton v-for="item in tabs" :key="item.value" color="neutral" :variant="tab === item.value ? 'soft' : 'ghost'" :aria-current="tab === item.value ? 'page' : undefined" :label="item.label" @click="setTab(item.value)" /></nav>
+        <div class="flex min-w-0 items-center gap-2 border-b border-default pb-2">
+          <nav class="flex min-w-0 flex-1 gap-1 overflow-x-auto" :aria-label="text('补号工作区', 'Refill workspace')">
+            <UButton v-for="item in tabs" :key="item.value" class="shrink-0 whitespace-nowrap" color="neutral" :variant="tab === item.value ? 'soft' : 'ghost'" :aria-current="tab === item.value ? 'page' : undefined" :label="item.label" @click="setTab(item.value)" />
+          </nav>
+          <UTooltip :text="text('刷新', 'Refresh')">
+            <UButton icon="i-lucide-refresh-cw" class="shrink-0" color="neutral" variant="outline" :disabled="busy || !allowed" :aria-label="text('刷新', 'Refresh')" @click="load" />
+          </UTooltip>
+        </div>
         <section v-if="tab === 'rules'" class="space-y-4" :aria-label="text('补号规则', 'Refill rules')">
           <div class="flex flex-wrap items-center justify-between gap-3"><h3 class="text-base font-semibold">{{ text('补号规则', 'Refill rules') }}</h3><UButton icon="i-lucide-plus" :disabled="!configLoaded" :label="text('添加规则', 'Add rule')" @click="newRule" /></div>
           <div class="divide-y divide-default border-y border-default">

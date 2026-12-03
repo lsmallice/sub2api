@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, config as testConfig, type VueWrapper } from '@vue/test-utils'
 import { reactive } from 'vue'
-import AccountOperationsHealthView from '../AccountOperationsHealthView.vue'
+import AccountOperationsHealthView from '../account-operations/AccountHealthPanel.vue'
 import ProcurementPurchasePanel from '../account-operations/ProcurementPurchasePanel.vue'
 import ProcurementOrdersPanel from '../account-operations/ProcurementOrdersPanel.vue'
 import AccountSuppliersPanel from '../upstream/AccountSuppliersPanel.vue'
@@ -25,13 +25,14 @@ vi.mock('@/composables/useStepUp', () => ({ useStepUp: () => ({ run: shared.run,
 vi.mock('@/api/admin/groups', () => ({ getAll: vi.fn().mockResolvedValue([]) }))
 vi.mock('@/api/admin/proxies', () => ({ getAll: vi.fn().mockResolvedValue([]) }))
 vi.mock('@/api/admin/accounts', () => ({ list: vi.fn().mockResolvedValue({ items: [] }) }))
-vi.mock('@/api/admin/accountOperations', () => ({ getConfig: vi.fn(), saveConfig: vi.fn(), getSnapshot: vi.fn(), getEvents: vi.fn(), recoverAccount: vi.fn(), getTransport: vi.fn() }))
+vi.mock('@/api/admin/accountOperations', () => ({ getConfig: vi.fn(), saveConfig: vi.fn(), getSnapshot: vi.fn(), getEvents: vi.fn(), recoverAccount: vi.fn() }))
+vi.mock('@/api/admin/credentialGuard', () => ({ credentialGuardAPI: { list: vi.fn().mockResolvedValue({ items: [] }) } }))
 vi.mock('@/api/admin/accountSuppliers', () => ({ listSuppliers: vi.fn(), createSupplier: vi.fn(), updateSupplier: vi.fn(), getCatalog: vi.fn() }))
 vi.mock('@/api/admin/accountProcurement', () => ({ getConfig: vi.fn(), saveConfig: vi.fn(), getRules: vi.fn(), getForecasts: vi.fn(), getOrders: vi.fn(), getBudgets: vi.fn(), purchase: vi.fn(), unblockOrder: vi.fn(), saveRule: vi.fn() }))
 
 const healthConfig = (): operations.AccountOperationsConfig => ({ revision: 4, observation_enabled: false, health_enabled: false, freshness_seconds: 300, rules: [], request_fallback: { enabled: false, targets: [] } })
 const healthRule = (): operations.AccountHealthRule => ({ id: 'rule-1', mode: 'consecutive', threshold: 3, window_seconds: 300, cooldown_seconds: 300, group_ids: [1], error_classes: [] })
-const supplier = (): suppliers.AccountSupplier => ({ id: 7, revision: 2, name: '测试供应商', enabled: true, base_url: 'https://supplier.example.test', protocol: { preset: '558669', version: '558669-v1', catalog_path: '/catalog', submit_path: '/refills', status_path: '/refills/{id}', delivery_path: '/refills/{id}/delivery' }, max_concurrency: 1, wallet_key: 'test-wallet', budget_limit: '100', has_key: true, has_proxy: true })
+const supplier = (): suppliers.AccountSupplier => ({ id: 7, revision: 2, name: '测试供应商', enabled: true, base_url: 'https://supplier.example.test', protocol: { preset: 'standard', version: 'supplier-v1', catalog_path: '/catalog', submit_path: '/refills', status_path: '/refills/{id}', delivery_path: '/refills/{id}/delivery' }, max_concurrency: 1, wallet_key: 'test-wallet', budget_limit: '100', has_key: true, has_proxy: true })
 const catalog = (): suppliers.SupplierCatalog => ({ available: '80', reserved: '20', fetched_at: new Date().toISOString(), items: [{ service: 'refill', plan: 'monthly', price: '12.50', price_version: 5, digest: 'c'.repeat(64), terms: '测试条款：真实租期以交付为准', enabled: true }] })
 const order = (): procurement.ProcurementOrder => ({ id: 'test-order', request_id: 'test-request', manual: true, channel_id: 7, channel_name: '测试供应商', template_version: '558669-v1', wallet_key: 'test-wallet', plan: 'monthly', price: '12.50', quote_version: 5, terms: '测试条款', idempotency_key: 'stable', submission_body: '{}', admission_snapshot: { platform: 'openai' }, supplier_order_id: 'supplier-order', supplier_status: 'review', entitlement_status: 'pending', billing_status: 'held', download_status: 'downloaded', admission_status: 'manual_review', delivery_version: 2, applied_version: 0, lease_expires_at: null, result_ready: true, budget_state: 'reserved', demand_blocking: true, unblocked_at: null, submission_started_at: null, attempts: 1, error_code: '', next_poll_at: new Date().toISOString(), poll_stopped: false, created_at: new Date().toISOString(), updated_at: new Date().toISOString() })
 function button(w: VueWrapper, label: string) { const found = w.findAll('button').find(b => b.text() === label); if (!found) throw new Error(`Button not found: ${label}`); return found }
@@ -45,7 +46,6 @@ beforeEach(() => {
   vi.mocked(operations.getConfig).mockResolvedValue(healthConfig())
   vi.mocked(operations.saveConfig).mockImplementation(async value => ({ ...value, revision: value.revision + 1 }))
   vi.mocked(operations.getSnapshot).mockResolvedValue({ revision: 4, known: true, degraded: false, observed_at: new Date().toISOString(), fresh_until: new Date(Date.now() + 60000).toISOString(), accounts: [], fallback: [] })
-  vi.mocked(operations.getTransport).mockResolvedValue({ enabled: false, closed: false })
   vi.mocked(operations.getEvents).mockResolvedValue({ items: [], has_more: false })
   vi.mocked(suppliers.listSuppliers).mockResolvedValue({ items: [supplier()] })
   vi.mocked(suppliers.getCatalog).mockResolvedValue(catalog())
@@ -64,7 +64,7 @@ afterEach(() => { vi.useRealTimers() })
 describe('account health UI', () => {
   it('keeps health and request fallback off and reloads saved configuration', async () => {
     const w = mount(AccountOperationsHealthView); await flushPromises()
-    expect(w.findAll('[role="switch"]')).toHaveLength(3)
+    expect(w.findAll('[role="switch"]')).toHaveLength(2)
     for (const toggle of w.findAll('[role="switch"]')) expect(toggle.attributes('aria-checked')).toBe('false')
     expect(operations.saveConfig).not.toHaveBeenCalled()
     await w.get('input[type="number"]').setValue('600')
@@ -72,7 +72,28 @@ describe('account health UI', () => {
     await w.get('form').trigger('submit'); await flushPromises()
     expect(operations.saveConfig).toHaveBeenCalledWith({ ...healthConfig(), freshness_seconds: 600 })
     expect((w.get('input[type="number"]').element as HTMLInputElement).value).toBe('600')
-    expect(operations.getConfig).toHaveBeenCalledTimes(2)
+    expect(operations.getConfig).toHaveBeenCalledTimes(1)
+    w.unmount()
+  })
+  it('retains health drafts but never includes them when saving takeover settings', async () => {
+    const w = mount(AccountOperationsHealthView); await flushPromises()
+    await w.get('input[type="number"]').setValue('630')
+    expect(w.text()).not.toContain('SmartWS')
+    await w.setProps({ section: 'fallback' }); await flushPromises()
+    expect(w.findAll('[role="switch"]')).toHaveLength(1)
+    expect(w.get('[role="switch"]').attributes('aria-checked')).toBe('false')
+    await w.setProps({ section: 'events' }); await flushPromises()
+    expect(w.text()).toContain('暂无运营事件')
+    expect(w.find('form').exists()).toBe(false)
+    await w.setProps({ section: 'rules' }); await flushPromises()
+    expect((w.get('input[type="number"]').element as HTMLInputElement).value).toBe('630')
+    expect(operations.getConfig).toHaveBeenCalledTimes(1)
+    expect(operations.saveConfig).not.toHaveBeenCalled()
+    await w.setProps({ section: 'fallback' }); await w.get('form').trigger('submit'); await flushPromises()
+    expect(operations.saveConfig).toHaveBeenCalledWith(healthConfig())
+    await w.setProps({ section: 'rules' }); await flushPromises()
+    expect((w.get('input[type="number"]').element as HTMLInputElement).value).toBe('630')
+    expect(w.text()).toContain('不会到点自动恢复')
     w.unmount()
   })
   it('never renders stale health as zero or enables recovery from unknown evidence', async () => {
@@ -172,6 +193,16 @@ describe('account health UI', () => {
 })
 
 describe('procurement UI confirmation and uncertain outcomes', () => {
+  it('creates standard suppliers without vendor presets, implicit URLs or field mappings', async () => {
+    const w = mount(AccountSuppliersPanel); await flushPromises()
+    await button(w, '添加供应商').trigger('click')
+    expect(w.text()).toContain('账号供应商统一协议 v1')
+    expect(w.text()).not.toContain('协议预设')
+    expect(w.text()).not.toContain('协议路径与字段映射')
+    expect((w.get('input[type="url"]').element as HTMLInputElement).value).toBe('')
+    expect(suppliers.createSupplier).not.toHaveBeenCalled()
+    w.unmount()
+  })
   it('discloses the shared-origin budget limitation across different customer keys', async () => {
     const w = mount(AccountProcurementView); await flushPromises()
     await button(w, '预算').trigger('click')

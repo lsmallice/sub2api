@@ -12,6 +12,7 @@ import en from '@/i18n/locales/en'
 import zh from '@/i18n/locales/zh'
 import { applyFeatureFlags, getOperationsPages, operationsAreas, useOperationsNavigation } from '@/components/admin/operations/opsNavigation'
 import OperationsAreaNav from '../OperationsAreaNav.vue'
+import { consolePageKey } from '../consoleShell'
 
 beforeEach(() => {
   localStorage.clear()
@@ -28,7 +29,7 @@ describe('shared operations navigation', () => {
       expect(record?.path, page.name).toBe(page.path)
       expect(record?.meta?.titleKey).toBe(page.labelKey)
     }
-    expect(getOperationsPages(operationsAreas)).toHaveLength(26)
+    expect(getOperationsPages(operationsAreas)).toHaveLength(30)
   })
 
   it('keeps old bookmarked routes reachable with their query and hash intact', async () => {
@@ -47,6 +48,20 @@ describe('shared operations navigation', () => {
       for (const key of [...getOperationsPages(operationsAreas).map(page => page.labelKey), ...operationsAreas.flatMap(area => [area.labelKey, area.descriptionKey])]) {
         expect(i18n.global.te(key, locale), key).toBe(true)
       }
+    }
+  })
+
+  it('redirects legacy health bookmarks and shares one automation workspace page key', async () => {
+    const router = createRouter({ history: createMemoryHistory(), routes: routes.map(record => ({ ...record, component: { template: '<div />' } })) })
+    for (const [legacy, destination] of [['/admin/account-health', '/admin/ops-automation/health'], ['/admin/credential-guard', '/admin/ops-automation/credentials'], ['/admin/account-health/credentials', '/admin/ops-automation/credentials'], ['/admin/account-health/fallback', '/admin/ops-automation/scheduling'], ['/admin/account-health/events', '/admin/ops-automation/events']]) {
+      await router.push({ path: legacy, query: { account_id: '9' }, hash: '#saved' })
+      expect(router.currentRoute.value.path).toBe(destination)
+      expect(router.currentRoute.value.query).toEqual({ account_id: '9' })
+      expect(router.currentRoute.value.hash).toBe('#saved')
+    }
+    for (const path of ['/admin/ops-automation', '/admin/ops-automation/admission', '/admin/ops-automation/health', '/admin/ops-automation/credentials', '/admin/ops-automation/quality', '/admin/ops-automation/scheduling', '/admin/ops-automation/events']) {
+      await router.push(path)
+      expect(consolePageKey(router.currentRoute.value)).toBe('ops-automation')
     }
   })
 
@@ -97,9 +112,9 @@ describe('area tabs', () => {
     const { wrapper, router } = await render('/admin/account-ops/channels?account_id=9')
     expect(wrapper.get('[aria-current="page"]').text()).toBe('Account notifications')
     expect(wrapper.findAll('.operations-area-nav a').map(node => node.text())).toContain('Upstream assets & sites')
-    await wrapper.get('a[href="/admin/credential-guard"]').trigger('click')
-    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/admin/credential-guard'))
-    expect(wrapper.get('[aria-current="page"]').text()).toBe('Credential inspection')
+    await wrapper.get('a[href="/admin/ops-automation"]').trigger('click')
+    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/admin/ops-automation'))
+    expect(wrapper.get('[aria-current="page"]').text()).toBe('Account automation')
     wrapper.unmount()
   })
 
@@ -114,6 +129,9 @@ describe('area tabs', () => {
   it.each([
     ['/admin/upstream-monitor', 'accounts', '/admin/upstream-monitor'],
     ['/admin/account-ops/channels', 'accounts', '/admin/account-ops'],
+    ['/admin/ops-automation/credentials', 'accounts', '/admin/ops-automation'],
+    ['/admin/ops-automation/scheduling', 'accounts', '/admin/ops-automation'],
+    ['/admin/ops-automation/events', 'accounts', '/admin/ops-automation'],
     ['/admin/channels/pricing', 'channels', '/admin/channels/pricing'],
     ['/admin/channels/monitor', 'channels', '/admin/channels/monitor'],
     ['/admin/model-comparison', 'channels', '/admin/model-comparison'],

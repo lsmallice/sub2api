@@ -35,8 +35,6 @@ export interface AccountSupplierInput {
   name: string
   enabled: boolean
   base_url: string
-  preset: string
-  protocol?: SupplierProtocol
   api_key?: string
   proxy_url?: string
   clear_proxy: boolean

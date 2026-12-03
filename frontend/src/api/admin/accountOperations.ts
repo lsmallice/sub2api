@@ -89,5 +89,4 @@ export const getEvents = async (before?: number, limit = 20) => {
   const { data } = await apiClient.get<AccountOperationsEvent[]>(`${base}/events`, { ...SILENT_STEP_UP, params: { before_id: before, limit } })
   return { items: data ?? [], has_more: (data?.length ?? 0) === limit }
 }
-export const getTransport = async () => (await apiClient.get<{ enabled: boolean; closed?: boolean }>(`${base}/transport`, SILENT_STEP_UP)).data
 export const recoverAccount = async (id: number, pauseToken: string) => (await apiClient.post(`${base}/accounts/${id}/recover`, { pause_token: pauseToken, confirm: true })).data
