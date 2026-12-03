@@ -150,20 +150,21 @@ func (o *procurementTestOperations) AdmitProcurementDelivery(_ context.Context, 
 }
 
 type procurementTestSupplier struct {
-	mu                    sync.Mutex
-	status, billing       string
-	version, quoteVersion int64
-	ready, lostFirst      bool
-	lease                 *time.Time
-	posts                 int
-	keys, bodies          []string
-	verify                func(*http.Request)
-	catalogDisabled       bool
-	catalogHTTPStatus     int
-	catalogPrice          string
-	catalogDelay          time.Duration
-	catalogRequests       int
-	onCatalog             func()
+	mu                      sync.Mutex
+	status, billing         string
+	version, quoteVersion   int64
+	deliveryVersionOverride int64
+	ready, lostFirst        bool
+	lease                   *time.Time
+	posts                   int
+	keys, bodies            []string
+	verify                  func(*http.Request)
+	catalogDisabled         bool
+	catalogHTTPStatus       int
+	catalogPrice            string
+	catalogDelay            time.Duration
+	catalogRequests         int
+	onCatalog               func()
 }
 
 func (p *procurementTestSupplier) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -210,15 +211,19 @@ func (p *procurementTestSupplier) ServeHTTP(w http.ResponseWriter, r *http.Reque
 			}
 			return
 		}
-		p.writeJob(w, true)
+		p.writeJob(w, false)
 	case r.URL.Path == "/refills/task-1":
 		p.writeJob(w, false)
 	case r.URL.Path == "/refills/task-1/delivery":
+		version := p.version
+		if p.deliveryVersionOverride > 0 {
+			version = p.deliveryVersionOverride
+		}
 		var lease any
 		if p.lease != nil {
 			lease = p.lease.Unix()
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"type": "sub2api-data", "version": 1, "accounts": []any{map[string]any{"platform": "openai", "type": "oauth", "expires_at": lease, "credentials": map[string]any{"email": "fixture@example.test", "access_token": fmt.Sprintf("fixture-token-v%d", p.version), "expires_at": 1999999999}}}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"order_id": "task-1", "delivery_version": version, "type": "sub2api-data", "version": 1, "accounts": []any{map[string]any{"platform": "openai", "type": "oauth", "expires_at": lease, "credentials": map[string]any{"email": "fixture@example.test", "access_token": fmt.Sprintf("fixture-token-v%d", p.version), "expires_at": 1999999999}}}})
 	default:
 		w.WriteHeader(404)
 	}
@@ -247,7 +252,7 @@ type procurementFixture struct {
 	quote     service.SupplierQuote
 }
 
-func newProcurementFixture(t *testing.T, preset string) *procurementFixture {
+func newProcurementFixture(t *testing.T) *procurementFixture {
 	t.Helper()
 	db := procurementTestDB(t)
 	remote := &procurementTestSupplier{status: "processing", billing: "reserved", version: 1, quoteVersion: 7}
@@ -257,7 +262,7 @@ func newProcurementFixture(t *testing.T, preset string) *procurementFixture {
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 	cfg.Security.URLAllowlist.UpstreamChannelAllowPrivateHosts = true
 	suppliers := service.NewAccountSupplierService(NewAccountSupplierRepository(db), procurementTestEncryptor{}, cfg)
-	channel, err := suppliers.Save(context.Background(), 0, service.AccountSupplierInput{Name: "fixture", Enabled: true, BaseURL: server.URL, Preset: preset, APIKey: "fixture-secret-key", MaxConcurrency: 1, BudgetLimit: decimal.NewFromInt(1000)})
+	channel, err := suppliers.Save(context.Background(), 0, service.AccountSupplierInput{Name: "fixture", Enabled: true, BaseURL: server.URL, APIKey: "fixture-secret-key", MaxConcurrency: 1, BudgetLimit: decimal.NewFromInt(1000)})
 	require.NoError(t, err)
 	repo := NewAccountProcurementRepository(db)
 	ops := &procurementTestOperations{state: "admitted", accountID: 81, deliveries: map[string]service.ProcurementAdmission{}, bindings: map[string]json.RawMessage{}}
@@ -288,7 +293,7 @@ func (f *procurementFixture) run(t *testing.T, id string) *service.AccountProcur
 }
 
 func TestAccountProcurementSQLLostAcknowledgementDisabledAndLateDelivery(t *testing.T) {
-	f := newProcurementFixture(t, "558669")
+	f := newProcurementFixture(t)
 	f.remote.lostFirst = true
 	f.remote.ready = true
 	f.remote.status = "review"
@@ -367,7 +372,7 @@ func TestAccountProcurementSQLLostAcknowledgementDisabledAndLateDelivery(t *test
 }
 
 func TestAccountProcurementSQLPendingAdmissionAndVersionEvidence(t *testing.T) {
-	f := newProcurementFixture(t, "558669")
+	f := newProcurementFixture(t)
 	f.remote.ready = true
 	f.remote.status = "processing"
 	f.remote.version = 0
@@ -375,7 +380,7 @@ func TestAccountProcurementSQLPendingAdmissionAndVersionEvidence(t *testing.T) {
 	f.remote.lease = &lease
 	order := f.purchase(t)
 	order = f.run(t, order.ID)
-	require.Equal(t, "delivery_version_unknown", order.ErrorCode)
+	require.Equal(t, "invalid_job", order.ErrorCode)
 	require.Zero(t, f.ops.calls)
 	f.remote.version = 1
 	f.ops.state = "pending_admission"
@@ -390,8 +395,69 @@ func TestAccountProcurementSQLPendingAdmissionAndVersionEvidence(t *testing.T) {
 	require.Equal(t, 2, f.ops.calls)
 }
 
-func TestAccountProcurementSQLQuoteChangeAndLegacy1208Gate(t *testing.T) {
-	f := newProcurementFixture(t, "1208")
+func TestAccountProcurementSQLStandardDeliveryVersionRace(t *testing.T) {
+	f := newProcurementFixture(t)
+	f.remote.ready, f.remote.status = true, "review"
+	lease := time.Now().Add(48 * time.Hour)
+	f.remote.lease = &lease
+	f.remote.deliveryVersionOverride = 2
+	order := f.purchase(t)
+	order = f.run(t, order.ID)
+	require.Equal(t, "delivery_version_mismatch", order.ErrorCode)
+	require.Zero(t, f.ops.calls)
+	require.True(t, order.DemandBlocking)
+	f.remote.version = 2
+	order = f.run(t, order.ID)
+	require.Equal(t, "admitted", order.AdmissionStatus)
+	require.EqualValues(t, 2, order.AppliedVersion)
+	require.Equal(t, 1, f.remote.posts, "version race must poll the original order")
+}
+
+func TestAccountProcurementSQLPersistentDeliveryVersionMismatchEscalates(t *testing.T) {
+	f := newProcurementFixture(t)
+	f.remote.ready, f.remote.status = true, "review"
+	lease := time.Now().Add(48 * time.Hour)
+	f.remote.lease = &lease
+	// The status document stays at version 1 while delivery already serves
+	// version 2. Nothing the worker does can make these two agree, so the
+	// order must not retry forever with its wallet reservation held.
+	f.remote.deliveryVersionOverride = 2
+	order := f.purchase(t)
+	var last *service.AccountProcurementOrder
+	for i := 0; i < 20; i++ {
+		last = f.run(t, order.ID)
+		if last.AdmissionStatus == "manual_review" {
+			break
+		}
+	}
+	require.Equal(t, "manual_review", last.AdmissionStatus)
+	require.Equal(t, "delivery_version_mismatch", last.ErrorCode)
+	require.Zero(t, f.ops.calls, "a persistent mismatch must never admit")
+	require.Equal(t, "reserved", last.BudgetState, "escalation retains the reservation for reconciliation")
+	require.Equal(t, 1, f.remote.posts, "escalation must never submit a replacement purchase")
+}
+
+func TestAccountProcurementSQLDeliveryMismatchRecoversBeforeEscalation(t *testing.T) {
+	f := newProcurementFixture(t)
+	f.remote.ready, f.remote.status = true, "review"
+	lease := time.Now().Add(48 * time.Hour)
+	f.remote.lease = &lease
+	f.remote.deliveryVersionOverride = 2
+	order := f.purchase(t)
+	for i := 0; i < 5; i++ {
+		order = f.run(t, order.ID)
+		require.Equal(t, "delivery_version_mismatch", order.ErrorCode)
+	}
+	// The supplier catches up before the escalation threshold: the counter has
+	// to reset, otherwise a slow supplier accumulates toward manual review.
+	f.remote.version = 2
+	order = f.run(t, order.ID)
+	require.Equal(t, "admitted", order.AdmissionStatus)
+	require.Zero(t, order.DeliveryMismatchPolls)
+}
+
+func TestAccountProcurementSQLQuoteChangeAndStandardVersionGate(t *testing.T) {
+	f := newProcurementFixture(t)
 	f.remote.quoteVersion++
 	_, err := f.engine.Purchase(context.Background(), f.purchaseInput())
 	require.ErrorIs(t, err, service.ErrProcurementConflict)
@@ -407,7 +473,8 @@ func TestAccountProcurementSQLQuoteChangeAndLegacy1208Gate(t *testing.T) {
 	require.Zero(t, f.ops.calls)
 	require.Equal(t, "pending", order.DownloadStatus)
 	f.remote.status = "succeeded"
-	f.remote.billing = ""
+	f.remote.billing = "consumed"
+	f.remote.version = 1
 	order = f.run(t, order.ID)
 	require.Equal(t, "admitted", order.AdmissionStatus)
 	require.EqualValues(t, 1, order.AppliedVersion)
@@ -417,7 +484,7 @@ func TestAccountProcurementSQLQuoteChangeAndLegacy1208Gate(t *testing.T) {
 func TestAccountProcurementSQLUnknownBillingNeverReleases(t *testing.T) {
 	for _, billing := range []string{"future_status", "", "reserved", "consumed", "released"} {
 		t.Run(billing, func(t *testing.T) {
-			f := newProcurementFixture(t, "558669")
+			f := newProcurementFixture(t)
 			f.remote.status = "failed"
 			f.remote.billing = billing
 			order := f.purchase(t)
@@ -436,7 +503,7 @@ func TestAccountProcurementSQLUnknownBillingNeverReleases(t *testing.T) {
 }
 
 func TestAccountProcurementSQLSharedReservationAndWorkerFencing(t *testing.T) {
-	f := newProcurementFixture(t, "558669")
+	f := newProcurementFixture(t)
 	_, err := f.db.Exec(`UPDATE account_procurement_wallets SET budget_limit=20`)
 	require.NoError(t, err)
 	var wg sync.WaitGroup
@@ -484,8 +551,8 @@ func TestAccountProcurementSQLSharedReservationAndWorkerFencing(t *testing.T) {
 }
 
 func TestAccountProcurementSQLRulesFailoverAndPureValidation(t *testing.T) {
-	f := newProcurementFixture(t, "558669")
-	backup, err := f.suppliers.Save(context.Background(), 0, service.AccountSupplierInput{Name: "backup alias", Enabled: true, BaseURL: f.channel.BaseURL, Preset: "558669", APIKey: "another-fixture-key", MaxConcurrency: 1, BudgetLimit: decimal.NewFromInt(1000)})
+	f := newProcurementFixture(t)
+	backup, err := f.suppliers.Save(context.Background(), 0, service.AccountSupplierInput{Name: "backup alias", Enabled: true, BaseURL: f.channel.BaseURL, APIKey: "another-fixture-key", MaxConcurrency: 1, BudgetLimit: decimal.NewFromInt(1000)})
 	require.NoError(t, err)
 	require.Equal(t, f.channel.WalletKey, backup.WalletKey, "aliases and API keys at the same origin share the conservative wallet budget")
 	rule, err := f.engine.SaveRule(context.Background(), service.AccountProcurementRule{Name: "one future account", Enabled: true, GroupID: 1, ReserveTarget: 1, ForecastHours: 24, MaxInFlight: 2, UnblockAfterMinutes: 1, ChannelID: f.channel.ID, BackupChannelID: backup.ID, ProcurementFailover: true, Plan: "pro", BackupPlan: "pro", MaxUnitPrice: decimal.NewFromInt(20), AdmissionOverrides: json.RawMessage(`{}`)})
@@ -537,7 +604,7 @@ func TestAccountProcurementSQLRulesFailoverAndPureValidation(t *testing.T) {
 }
 
 func TestAccountProcurementSQLRequestDedupAndStablePagination(t *testing.T) {
-	f := newProcurementFixture(t, "558669")
+	f := newProcurementFixture(t)
 	in := f.purchaseInput()
 	ready := make(chan struct{}, 2)
 	release := make(chan struct{})
@@ -587,7 +654,7 @@ func TestAccountProcurementSQLRequestDedupAndStablePagination(t *testing.T) {
 }
 
 func TestAccountProcurementSQLUnblockTimeoutOnUncertainOrder(t *testing.T) {
-	f := newProcurementFixture(t, "558669")
+	f := newProcurementFixture(t)
 	rule, err := f.engine.SaveRule(context.Background(), service.AccountProcurementRule{Name: "timeout", Enabled: true, GroupID: 1, ReserveTarget: 1, ForecastHours: 24, MaxInFlight: 1, UnblockAfterMinutes: 1, ChannelID: f.channel.ID, Plan: "pro", MaxUnitPrice: decimal.NewFromInt(20), AdmissionOverrides: json.RawMessage(`{}`)})
 	require.NoError(t, err)
 	cfg, err := f.engine.Config(context.Background())
@@ -621,7 +688,7 @@ func TestAccountProcurementSQLUnblockTimeoutOnUncertainOrder(t *testing.T) {
 }
 
 func TestAccountProcurementSQLRequestIntentConflict(t *testing.T) {
-	f := newProcurementFixture(t, "558669")
+	f := newProcurementFixture(t)
 	in := f.purchaseInput()
 	in.AdmissionOverrides = json.RawMessage(`{"group_ids":[1],"priority":3,"extra":{"a":1,"b":2}}`)
 	first, err := f.engine.Purchase(context.Background(), in)
@@ -682,11 +749,11 @@ func (f *procurementFixture) enableRule(t *testing.T, backupID int64) *service.A
 func TestAccountProcurementSQLCatalogUnavailableRouting(t *testing.T) {
 	for _, scenario := range []string{"disabled", "http_503", "price_conflict"} {
 		t.Run(scenario, func(t *testing.T) {
-			f := newProcurementFixture(t, "1208")
+			f := newProcurementFixture(t)
 			backupRemote := &procurementTestSupplier{quoteVersion: 7}
 			backupServer := httptest.NewServer(backupRemote)
 			t.Cleanup(backupServer.Close)
-			backup, err := f.suppliers.Save(context.Background(), 0, service.AccountSupplierInput{Name: "558669 backup", Enabled: true, BaseURL: backupServer.URL, Preset: "558669", APIKey: "backup-fixture-key", MaxConcurrency: 1, BudgetLimit: decimal.NewFromInt(1000)})
+			backup, err := f.suppliers.Save(context.Background(), 0, service.AccountSupplierInput{Name: "558669 backup", Enabled: true, BaseURL: backupServer.URL, APIKey: "backup-fixture-key", MaxConcurrency: 1, BudgetLimit: decimal.NewFromInt(1000)})
 			require.NoError(t, err)
 			rule := f.enableRule(t, backup.ID)
 			switch scenario {
@@ -733,7 +800,7 @@ func TestAccountProcurementSQLCatalogUnavailableRouting(t *testing.T) {
 }
 
 func TestAccountProcurementSQLRefreshAfterSlowCatalog(t *testing.T) {
-	f := newProcurementFixture(t, "558669")
+	f := newProcurementFixture(t)
 	rule := f.enableRule(t, 0)
 	var first, fresh *service.ProcurementHealthSnapshot
 	reads := 0
@@ -762,7 +829,7 @@ func TestAccountProcurementSQLRefreshAfterSlowCatalog(t *testing.T) {
 }
 
 func TestAccountProcurementSQLRefreshSeesPendingOrder(t *testing.T) {
-	f := newProcurementFixture(t, "558669")
+	f := newProcurementFixture(t)
 	seed := f.purchase(t)
 	rule := f.enableRule(t, 0)
 	// Model a second worker reserving the rule while the first is waiting for
@@ -802,7 +869,7 @@ func TestAccountProcurementSQLRefreshSeesPendingOrder(t *testing.T) {
 func TestAccountProcurementSQLRefreshRecomputesHealth(t *testing.T) {
 	for _, state := range []string{"healthy_reserve", "unknown"} {
 		t.Run(state, func(t *testing.T) {
-			f := newProcurementFixture(t, "558669")
+			f := newProcurementFixture(t)
 			rule := f.enableRule(t, 0)
 			reads := 0
 			f.ops.snapshotFn = func() *service.ProcurementHealthSnapshot {
@@ -833,7 +900,7 @@ func TestAccountProcurementSQLRefreshRecomputesHealth(t *testing.T) {
 }
 
 func TestAccountProcurementSQLBindingLostAckAndPurchasingOff(t *testing.T) {
-	f := newProcurementFixture(t, "558669")
+	f := newProcurementFixture(t)
 	order := f.purchase(t)
 	require.Empty(t, f.ops.bindings)
 	require.Equal(t, "pending", order.AdmissionBindingState)
@@ -882,7 +949,7 @@ func TestAccountProcurementSQLBindingLostAckAndPurchasingOff(t *testing.T) {
 }
 
 func TestAccountProcurementSQLBindingCrashFencing(t *testing.T) {
-	f := newProcurementFixture(t, "558669")
+	f := newProcurementFixture(t)
 	order := f.purchase(t)
 	first, err := f.repo.ClaimOrder(context.Background(), "binding-worker-a", 90*time.Second)
 	require.NoError(t, err)
@@ -911,7 +978,7 @@ func TestAccountProcurementSQLBindingCrashFencing(t *testing.T) {
 }
 
 func TestAccountProcurementSQLBindingFailureHasNoDispatch(t *testing.T) {
-	f := newProcurementFixture(t, "558669")
+	f := newProcurementFixture(t)
 	f.ops.bindFailures = 1
 	order := f.purchase(t)
 	order = f.run(t, order.ID)
@@ -929,7 +996,7 @@ func TestAccountProcurementSQLBindingFailureHasNoDispatch(t *testing.T) {
 }
 
 func TestAccountProcurementSQLPurchasingDisabledDuringBinding(t *testing.T) {
-	f := newProcurementFixture(t, "558669")
+	f := newProcurementFixture(t)
 	order := f.purchase(t)
 	f.ops.onBind = func(ctx context.Context, _ string, _ json.RawMessage) error {
 		cfg, err := f.engine.Config(ctx)
@@ -954,7 +1021,7 @@ func TestAccountProcurementSQLPurchasingDisabledDuringBinding(t *testing.T) {
 func TestAccountProcurementSQLRejectedPreparationDoesNotBind(t *testing.T) {
 	for _, change := range []string{"budget", "channel_revision", "rule_revision"} {
 		t.Run(change, func(t *testing.T) {
-			f := newProcurementFixture(t, "558669")
+			f := newProcurementFixture(t)
 			rule := f.enableRule(t, 0)
 			f.ops.onResolve = func() {
 				var err error
@@ -996,7 +1063,7 @@ func TestAccountProcurementSQLPendingAdmissionReasons(t *testing.T) {
 		{"allocator failed at https://secret-token.example", 0, "operations_admission_pending"},
 	} {
 		t.Run(fmt.Sprintf("%s-%d", tc.want, tc.accountID), func(t *testing.T) {
-			f := newProcurementFixture(t, "558669")
+			f := newProcurementFixture(t)
 			lease := time.Now().Add(48 * time.Hour)
 			f.remote.lease, f.remote.ready = &lease, true
 			f.ops.state, f.ops.reason, f.ops.accountID = "pending_admission", tc.reason, tc.accountID
@@ -1015,4 +1082,26 @@ func TestAccountProcurementSQLPendingAdmissionReasons(t *testing.T) {
 			require.Equal(t, 1, f.remote.posts)
 		})
 	}
+}
+
+func TestAccountProcurementSQLLegacyChannelRuleGate(t *testing.T) {
+	f := newProcurementFixture(t)
+	// A legacy connection only exists from before the supplier-v1 migration, so
+	// it is inserted directly rather than through Save.
+	_, err := f.db.Exec(`INSERT INTO account_procurement_wallets(wallet_key,budget_limit) VALUES('legacy-wallet',100)`)
+	require.NoError(t, err)
+	var legacyID int64
+	err = f.db.QueryRow(`INSERT INTO account_suppliers(config,key_cipher,proxy_cipher,wallet_key,enabled,max_concurrency) VALUES($1,$2,'',$3,true,1) RETURNING id`,
+		`{"name":"legacy vendor","enabled":true,"base_url":"https://legacy.example.test","protocol":{"preset":"558669","version":"558669-v1"},"max_concurrency":1,"budget_limit":"100"}`,
+		"fixture:legacy-key", "legacy-wallet").Scan(&legacyID)
+	require.NoError(t, err)
+	rule := func(enabled bool) service.AccountProcurementRule {
+		return service.AccountProcurementRule{Name: "legacy rule", Enabled: enabled, GroupID: 1, ReserveTarget: 1, ForecastHours: 24, MaxInFlight: 1, UnblockAfterMinutes: 1, ChannelID: legacyID, Plan: "pro", MaxUnitPrice: decimal.NewFromInt(20), AdmissionOverrides: json.RawMessage(`{}`)}
+	}
+	_, err = f.engine.SaveRule(context.Background(), rule(true))
+	require.Error(t, err, "an enabled rule on a legacy channel would fail on every purchase")
+	require.Contains(t, err.Error(), "supplier-v1")
+	saved, err := f.engine.SaveRule(context.Background(), rule(false))
+	require.NoError(t, err, "a disabled rule stays editable so the operator can turn it off")
+	require.False(t, saved.Enabled)
 }

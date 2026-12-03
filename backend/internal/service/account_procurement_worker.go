@@ -11,7 +11,7 @@ func validateProcurementJob(job *SupplierJob, order *AccountProcurementOrder) er
 	if job == nil || !supplierIdentifier.MatchString(job.ID) || (order.SupplierOrderID != "" && order.SupplierOrderID != job.ID) || job.DeliveryVersion < 0 {
 		return &SupplierProtocolError{Code: "order_mismatch"}
 	}
-	strict := strings.HasPrefix(order.TemplateVersion, "558669-")
+	strict := order.TemplateVersion == AccountSupplierStandardVersion || strings.HasPrefix(order.TemplateVersion, "558669-")
 	if (job.Service != "" && job.Service != "refill") || (job.Plan != "" && job.Plan != order.Plan) || (job.Format != "" && job.Format != "sub2api") || (job.Quantity != nil && *job.Quantity != 1) || (job.Price != nil && !job.Price.Equal(order.Price)) || (job.PriceVersion != 0 && job.PriceVersion != order.QuoteVersion) {
 		return &SupplierProtocolError{Code: "order_mismatch"}
 	}
@@ -25,6 +25,21 @@ func validateProcurementJob(job *SupplierJob, order *AccountProcurementOrder) er
 	}
 	return nil
 }
+
+// procurementDeliveryMismatchLimit bounds how long a supplier may serve a
+// delivery document that disagrees with its own status document. At the 20s
+// poll floor fifteen consecutive mismatches is roughly five minutes, which
+// still tolerates a supplier publishing status and delivery out of step while
+// keeping a stuck order visible to the operator instead of silently reserving
+// budget forever.
+const procurementDeliveryMismatchLimit = 15
+
+// procurementAdmittedPollInterval is the steady-state cadence for an order
+// whose current delivery version has already been applied. It only has to be
+// fast enough to notice a supplier re-issuing credentials, which is a rare,
+// non-urgent event; the order keeps its reservation and lease bookkeeping while
+// it waits.
+const procurementAdmittedPollInterval = 30 * time.Minute
 
 func procurementDeliveryReady(order *AccountProcurementOrder) bool {
 	if !order.ResultReady {
@@ -173,7 +188,12 @@ func (s *AccountProcurementService) advance(ctx context.Context, order *AccountP
 		return
 	}
 	if order.AccountID > 0 && order.AdmissionStatus == "admitted" && version <= order.AppliedVersion {
-		order.NextPollAt = time.Now().UTC().Add(2 * time.Minute)
+		// Nothing is outstanding for this version. Polling stays enabled because
+		// the contract allows a later delivery_version to refresh the same
+		// account, but it must not keep costing a full status call, two exclusive
+		// row locks and a JSONB rewrite every two minutes for the life of the
+		// fleet. Admitted orders therefore settle onto a slow cadence.
+		order.NextPollAt = time.Now().UTC().Add(procurementAdmittedPollInterval)
 		return
 	}
 	delivery, err := driver.Delivery(ctx, order.SupplierOrderID)
@@ -182,6 +202,23 @@ func (s *AccountProcurementService) advance(ctx context.Context, order *AccountP
 		procurementWorkerError(order, err)
 		return
 	}
+	if order.TemplateVersion == AccountSupplierStandardVersion && (delivery == nil || delivery.OrderID != order.SupplierOrderID || delivery.Version != version) {
+		// A supplier whose delivery document disagrees with its own status
+		// document will not heal by retrying alone. Retrying forever would hold
+		// the wallet reservation and hide the condition from the operator, so a
+		// bounded run of mismatches escalates to manual review. The reservation
+		// is deliberately retained: only reconciliation proves the money is free.
+		order.DeliveryMismatchPolls++
+		order.DownloadStatus = "retry"
+		if order.DeliveryMismatchPolls >= procurementDeliveryMismatchLimit {
+			order.AdmissionStatus, order.ErrorCode = "manual_review", "delivery_version_mismatch"
+			order.NextPollAt = time.Now().UTC().Add(2 * time.Minute)
+			return
+		}
+		procurementWorkerError(order, &SupplierProtocolError{Code: "delivery_version_mismatch"})
+		return
+	}
+	order.DeliveryMismatchPolls = 0
 	order.DownloadStatus = "downloaded"
 	if delivery == nil || delivery.Identity == "" || (order.Identity != "" && order.Identity != delivery.Identity) || (job.Email != "" && !strings.EqualFold(strings.TrimSpace(job.Email), delivery.Identity)) {
 		order.AdmissionStatus, order.ErrorCode = "manual_review", "delivery_identity_mismatch"

@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -22,12 +23,22 @@ import (
 )
 
 const supplierResponseLimit = 2 << 20
+const AccountSupplierStandardVersion = "supplier-v1"
+
+func AccountSupplierStandardProtocol() AccountSupplierProtocol {
+	return AccountSupplierProtocol{Preset: "standard", Version: AccountSupplierStandardVersion, CatalogPath: "/catalog", SubmitPath: "/refills", StatusPath: "/refills/{id}", DeliveryPath: "/refills/{id}/delivery"}
+}
 
 var supplierIdentifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$`)
 var supplierFieldPath = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*){0,7}$`)
 var supplierState = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
 func AccountSupplierPresets() []AccountSupplierProtocol {
+	return []AccountSupplierProtocol{AccountSupplierStandardProtocol()}
+}
+
+// Legacy protocols are retained only for immutable, already-created orders.
+func legacyAccountSupplierProtocols() []AccountSupplierProtocol {
 	common := AccountSupplierProtocol{CatalogPath: "/catalog", SubmitPath: "/refills", StatusPath: "/refills/{id}", DeliveryPath: "/refills/{id}/delivery"}
 	a, b := common, common
 	a.Preset, a.Version = "1208", "1208-v1"
@@ -37,7 +48,10 @@ func AccountSupplierPresets() []AccountSupplierProtocol {
 }
 
 func supplierPreset(name string) (AccountSupplierProtocol, string, error) {
-	for _, p := range AccountSupplierPresets() {
+	if name == "standard" {
+		return AccountSupplierStandardProtocol(), "", nil
+	}
+	for _, p := range legacyAccountSupplierProtocols() {
 		if p.Preset == name {
 			base := "https://pro.llmrefund.com/api/customer/developer/v1"
 			if name == "558669" {
@@ -50,6 +64,12 @@ func supplierPreset(name string) (AccountSupplierProtocol, string, error) {
 }
 
 func validateSupplierProtocol(p AccountSupplierProtocol) error {
+	if p.Preset == "standard" {
+		if !reflect.DeepEqual(p, AccountSupplierStandardProtocol()) {
+			return procurementInvalid("supplier-v1 uses fixed endpoints and fields; use an external adapter for other protocols")
+		}
+		return nil
+	}
 	base, _, err := supplierPreset(p.Preset)
 	if err != nil || p.Version != base.Version {
 		return procurementInvalid("unknown protocol version")
@@ -177,6 +197,9 @@ func (d *accountSupplierHTTPDriver) request(ctx context.Context, method, path, k
 	req.Header.Set("Authorization", "Bearer "+d.token)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "Sub2API-Procurement-Beta/1")
+	if d.channel.Protocol.Version == AccountSupplierStandardVersion {
+		req.Header.Set("X-Account-Supplier-Protocol", "1")
+	}
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Idempotency-Key", key)
@@ -263,7 +286,7 @@ func (d *accountSupplierHTTPDriver) Catalog(ctx context.Context) (*SupplierCatal
 			Price   *decimal.Decimal `json:"price"`
 			Enabled *bool            `json:"enabled"`
 		}
-		if json.Unmarshal(item, &q) != nil || json.Unmarshal(item, &presence) != nil || presence.Price == nil || presence.Enabled == nil || !supplierIdentifier.MatchString(q.Plan) || !supplierAmountValid(q.Price) || q.PriceVersion <= 0 || len(q.Terms) > 16384 || len(q.Reason) > 4096 || seen[q.Service+":"+q.Plan] {
+		if json.Unmarshal(item, &q) != nil || json.Unmarshal(item, &presence) != nil || presence.Price == nil || presence.Enabled == nil || !supplierIdentifier.MatchString(q.Plan) || !supplierAmountValid(q.Price) || q.PriceVersion <= 0 || len(q.Terms) > 16384 || len(q.Reason) > 4096 || seen[q.Service+":"+q.Plan] || d.channel.Protocol.Version == AccountSupplierStandardVersion && q.Service != "refill" {
 			return nil, &SupplierProtocolError{Code: "invalid_quote"}
 		}
 		seen[q.Service+":"+q.Plan] = true
@@ -305,6 +328,9 @@ func (d *accountSupplierHTTPDriver) decodeJob(raw json.RawMessage) (*SupplierJob
 		return nil, &SupplierProtocolError{Code: "invalid_job"}
 	}
 	if wrapped, ok := envelope["job"]; ok {
+		if d.channel.Protocol.Version == AccountSupplierStandardVersion {
+			return nil, &SupplierProtocolError{Code: "invalid_job"}
+		}
 		if len(wrapped) == 0 || string(wrapped) == "null" {
 			return nil, &SupplierProtocolError{Code: "invalid_job"}
 		}
@@ -316,7 +342,7 @@ func (d *accountSupplierHTTPDriver) decodeJob(raw json.RawMessage) (*SupplierJob
 	}
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(raw, &fields)
-	lease, err := supplierLease(fields["expires_at"], d.channel.Protocol.Preset == "558669")
+	lease, err := supplierLease(fields["expires_at"], d.channel.Protocol.Preset != "1208")
 	if err != nil {
 		return nil, &SupplierProtocolError{Code: "invalid_lease"}
 	}
@@ -333,7 +359,39 @@ func (d *accountSupplierHTTPDriver) decodeJob(raw json.RawMessage) (*SupplierJob
 		return nil, &SupplierProtocolError{Code: "invalid_job"}
 	}
 	job.ExpiresAt = lease
+	if d.channel.Protocol.Version == AccountSupplierStandardVersion {
+		var ready *bool
+		_ = json.Unmarshal(fields["result_ready"], &ready)
+		if ready == nil || !validStandardSupplierJob(&job) {
+			return nil, &SupplierProtocolError{Code: "invalid_job"}
+		}
+	}
 	return &job, nil
+}
+
+func validStandardSupplierJob(job *SupplierJob) bool {
+	if job.Service != "refill" || !supplierIdentifier.MatchString(job.Plan) || job.Format != "sub2api" || job.Quantity == nil || *job.Quantity != 1 || job.Price == nil || job.PriceVersion <= 0 || !supplierAmountValid(*job.Price) {
+		return false
+	}
+	switch job.Status {
+	case "queued", "processing", "review", "succeeded", "failed", "unavailable":
+	default:
+		return false
+	}
+	switch job.EntitlementStatus {
+	case "pending", "confirmed", "rejected":
+	default:
+		return false
+	}
+	switch job.BillingStatus {
+	case "reserved", "consumed", "released":
+	default:
+		return false
+	}
+	if job.ResultReady && (job.DeliveryVersion < 1 || job.Status == "failed" || job.Status == "unavailable" || !strings.Contains(job.Email, "@") || strings.ContainsAny(job.Email, "\r\n\x00 ")) {
+		return false
+	}
+	return true
 }
 
 func (d *accountSupplierHTTPDriver) Submit(ctx context.Context, body, key string) (*SupplierJob, error) {
@@ -371,9 +429,11 @@ func (d *accountSupplierHTTPDriver) Delivery(ctx context.Context, id string) (*S
 		return nil, err
 	}
 	var doc struct {
-		Type     string `json:"type"`
-		Version  int    `json:"version"`
-		Accounts []struct {
+		OrderID         string `json:"order_id"`
+		DeliveryVersion int64  `json:"delivery_version"`
+		Type            string `json:"type"`
+		Version         int    `json:"version"`
+		Accounts        []struct {
 			Platform    string          `json:"platform"`
 			Type        string          `json:"type"`
 			Credentials map[string]any  `json:"credentials"`
@@ -385,6 +445,9 @@ func (d *accountSupplierHTTPDriver) Delivery(ctx context.Context, id string) (*S
 	if decoder.Decode(&doc) != nil || (doc.Type != "" && doc.Type != "sub2api-data") || (doc.Version != 0 && doc.Version != 1) || len(doc.Accounts) != 1 || doc.Accounts[0].Platform != PlatformOpenAI || doc.Accounts[0].Type != AccountTypeOAuth {
 		return nil, &SupplierProtocolError{Code: "invalid_delivery"}
 	}
+	if d.channel.Protocol.Version == AccountSupplierStandardVersion && (doc.Type != "sub2api-data" || doc.Version != 1 || doc.OrderID != id || doc.DeliveryVersion < 1) {
+		return nil, &SupplierProtocolError{Code: "delivery_order_mismatch"}
+	}
 	a := doc.Accounts[0]
 	access, _ := a.Credentials["access_token"].(string)
 	email, _ := a.Credentials["email"].(string)
@@ -392,7 +455,7 @@ func (d *accountSupplierHTTPDriver) Delivery(ctx context.Context, id string) (*S
 	if access == "" || len(access) > 65536 || len(email) > 320 || !strings.Contains(email, "@") || strings.ContainsAny(email, "\r\n\x00 ") {
 		return nil, &SupplierProtocolError{Code: "invalid_delivery_identity"}
 	}
-	lease, err := supplierLease(a.ExpiresAt, d.channel.Protocol.Preset == "558669")
+	lease, err := supplierLease(a.ExpiresAt, d.channel.Protocol.Preset != "1208")
 	if err != nil {
 		return nil, &SupplierProtocolError{Code: "invalid_lease"}
 	}
@@ -408,11 +471,11 @@ func (d *accountSupplierHTTPDriver) Delivery(ctx context.Context, id string) (*S
 			}
 		}
 	}
-	return &SupplierDelivery{Identity: email, Credentials: credentials, LeaseExpiresAt: lease}, nil
+	return &SupplierDelivery{Identity: email, Credentials: credentials, LeaseExpiresAt: lease, OrderID: doc.OrderID, Version: doc.DeliveryVersion}, nil
 }
 
 func (d *accountSupplierHTTPDriver) Identity(ctx context.Context) (*SupplierIdentity, error) {
-	if d.channel.Protocol.Preset == "558669" {
+	if d.channel.Protocol.Preset != "1208" {
 		catalog, err := d.Catalog(ctx)
 		if err != nil {
 			return nil, err

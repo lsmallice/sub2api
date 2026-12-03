@@ -7,8 +7,8 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-// Mappings are simple dot-separated object paths, not JSONPath expressions or
-// scripts. Only documented canonical fields can be mapped.
+// New channels use fixed supplier-v1. Mapping fields exist only to decode
+// connection snapshots belonging to orders created by earlier beta versions.
 type AccountSupplierProtocol struct {
 	Preset         string            `json:"preset"`
 	Version        string            `json:"version"`
@@ -100,6 +100,8 @@ type SupplierJob struct {
 }
 
 type SupplierDelivery struct {
+	OrderID        string
+	Version        int64
 	Identity       string
 	Credentials    map[string]any
 	LeaseExpiresAt *time.Time

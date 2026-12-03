@@ -141,23 +141,27 @@ type AccountProcurementOrder struct {
 	AdmissionStatus       string          `json:"admission_status"`
 	DeliveryVersion       int64           `json:"delivery_version"`
 	AppliedVersion        int64           `json:"applied_version"`
-	Identity              string          `json:"identity,omitempty"`
-	LeaseExpiresAt        *time.Time      `json:"lease_expires_at"`
-	AccountID             int64           `json:"account_id,omitempty"`
-	ResultReady           bool            `json:"result_ready"`
-	BudgetState           string          `json:"budget_state"` // reserved, spent, released
-	DemandBlocking        bool            `json:"demand_blocking"`
-	UnblockedAt           *time.Time      `json:"unblocked_at"`
-	SubmissionStartedAt   *time.Time      `json:"submission_started_at"`
-	Attempts              int             `json:"attempts"`
-	ErrorCode             string          `json:"error_code"`
-	NextPollAt            time.Time       `json:"next_poll_at"`
-	PollStopped           bool            `json:"poll_stopped"`
-	CreatedAt             time.Time       `json:"created_at"`
-	UpdatedAt             time.Time       `json:"updated_at"`
-	LeaseOwner            string          `json:"-"`
-	LeaseFence            int64           `json:"-"`
-	LeaseUntil            *time.Time      `json:"-"`
+	// DeliveryMismatchPolls counts consecutive polls where the supplier's
+	// delivery document disagreed with its own status document. It is only
+	// used to bound an unhealing mismatch; a matching poll resets it.
+	DeliveryMismatchPolls int        `json:"delivery_mismatch_polls,omitempty"`
+	Identity              string     `json:"identity,omitempty"`
+	LeaseExpiresAt        *time.Time `json:"lease_expires_at"`
+	AccountID             int64      `json:"account_id,omitempty"`
+	ResultReady           bool       `json:"result_ready"`
+	BudgetState           string     `json:"budget_state"` // reserved, spent, released
+	DemandBlocking        bool       `json:"demand_blocking"`
+	UnblockedAt           *time.Time `json:"unblocked_at"`
+	SubmissionStartedAt   *time.Time `json:"submission_started_at"`
+	Attempts              int        `json:"attempts"`
+	ErrorCode             string     `json:"error_code"`
+	NextPollAt            time.Time  `json:"next_poll_at"`
+	PollStopped           bool       `json:"poll_stopped"`
+	CreatedAt             time.Time  `json:"created_at"`
+	UpdatedAt             time.Time  `json:"updated_at"`
+	LeaseOwner            string     `json:"-"`
+	LeaseFence            int64      `json:"-"`
+	LeaseUntil            *time.Time `json:"-"`
 }
 
 type AccountProcurementBudget struct {

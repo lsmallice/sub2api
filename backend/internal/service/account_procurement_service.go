@@ -131,15 +131,27 @@ func (s *AccountProcurementService) SaveRule(ctx context.Context, rule AccountPr
 		overrides["group_ids"], _ = json.Marshal([]int64{rule.GroupID})
 		rule.AdmissionOverrides, _ = json.Marshal(overrides)
 	}
-	if _, err := s.suppliers.Get(ctx, rule.ChannelID); err != nil {
+	channel, err := s.suppliers.Get(ctx, rule.ChannelID)
+	if err != nil {
 		return nil, err
+	}
+	// A legacy connection cannot place new orders, so an enabled rule bound to
+	// one would fail on every purchase. Reject it here while the operator is
+	// still looking at the rule; a disabled rule may still reference it so the
+	// rule can be switched off before the channel is replaced.
+	if rule.Enabled && channel.Protocol.Version != AccountSupplierStandardVersion {
+		return nil, procurementInvalid("primary supplier must implement supplier-v1; legacy connections cannot place new orders")
 	}
 	if rule.ProcurementFailover {
 		if rule.BackupChannelID == rule.ChannelID || rule.BackupChannelID <= 0 || !supplierIdentifier.MatchString(rule.BackupPlan) {
 			return nil, procurementInvalid("backup supplier and plan required")
 		}
-		if _, err := s.suppliers.Get(ctx, rule.BackupChannelID); err != nil {
+		backup, err := s.suppliers.Get(ctx, rule.BackupChannelID)
+		if err != nil {
 			return nil, err
+		}
+		if rule.Enabled && backup.Protocol.Version != AccountSupplierStandardVersion {
+			return nil, procurementInvalid("backup supplier must implement supplier-v1; legacy connections cannot place new orders")
 		}
 	}
 	if s.operations == nil {

@@ -118,7 +118,7 @@ func procurementProgress(order *service.AccountProcurementOrder) ([]byte, error)
 	return json.Marshal(map[string]any{
 		"supplier_status": order.SupplierStatus, "entitlement_status": order.EntitlementStatus, "billing_status": order.BillingStatus, "billing_state": order.BillingState,
 		"download_status": order.DownloadStatus, "admission_status": order.AdmissionStatus, "delivery_version": order.DeliveryVersion,
-		"applied_version": order.AppliedVersion, "identity": order.Identity, "lease_expires_at": order.LeaseExpiresAt,
+		"applied_version": order.AppliedVersion, "delivery_mismatch_polls": order.DeliveryMismatchPolls, "identity": order.Identity, "lease_expires_at": order.LeaseExpiresAt,
 		"account_id": order.AccountID, "result_ready": order.ResultReady, "error_code": order.ErrorCode,
 	})
 }
