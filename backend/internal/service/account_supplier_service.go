@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -103,7 +104,7 @@ func (s *AccountSupplierService) Save(ctx context.Context, id int64, in AccountS
 		return nil, procurementInvalid("supplier target rejected by URL policy")
 	}
 	name := strings.TrimSpace(in.Name)
-	if name == "" || len(name) > 120 || !supplierAmountValid(in.BudgetLimit) || in.MaxConcurrency < 0 || in.MaxConcurrency > 4 {
+	if name == "" || len(name) > 120 || !supplierAmountValid(in.BudgetLimit) || in.MaxConcurrency < 0 || in.MaxConcurrency > 4 || in.DefaultLeaseMinutes < 0 || in.DefaultLeaseMinutes > 43200 {
 		return nil, procurementInvalid("invalid name, budget or concurrency (1-4)")
 	}
 	if in.APIKey != "" {
@@ -133,6 +134,7 @@ func (s *AccountSupplierService) Save(ctx context.Context, id int64, in AccountS
 	}
 	channel.ID, channel.Name, channel.Enabled, channel.BaseURL = id, name, in.Enabled, strings.TrimRight(base, "/")
 	channel.Protocol, channel.MaxConcurrency, channel.BudgetLimit = protocol, max(in.MaxConcurrency, 1), in.BudgetLimit
+	channel.DefaultLeaseMinutes = in.DefaultLeaseMinutes
 	// A supplier origin shares a conservative wallet ceiling across aliases and
 	// rules, including aliases using different API keys. An alias cannot evade it.
 	u, _ = url.Parse(base)
@@ -229,4 +231,26 @@ func (s *AccountSupplierService) orderDriver(order *AccountProcurementOrder) (Ac
 	}
 	snapshot.Channel.KeyCipher, snapshot.Channel.ProxyCipher = snapshot.KeyCipher, snapshot.ProxyCipher
 	return s.connectionDriver(snapshot.Channel)
+}
+
+// orderDefaultLease returns the supplier's configured account lifetime from the
+// order's frozen connection. It is consulted only when neither the task status
+// nor the delivery document reports an expiry; zero keeps the delivery in
+// manual review rather than guessing a lifetime.
+func (s *AccountSupplierService) orderDefaultLease(order *AccountProcurementOrder) time.Duration {
+	if s.encryptor == nil || order == nil {
+		return 0
+	}
+	raw, err := s.encryptor.Decrypt(order.ChannelSnapshotCipher)
+	if err != nil {
+		return 0
+	}
+	var snapshot supplierOrderConnection
+	if json.Unmarshal([]byte(raw), &snapshot) != nil || snapshot.Channel.ID != order.ChannelID {
+		return 0
+	}
+	if snapshot.Channel.DefaultLeaseMinutes <= 0 || snapshot.Channel.DefaultLeaseMinutes > 43200 {
+		return 0
+	}
+	return time.Duration(snapshot.Channel.DefaultLeaseMinutes) * time.Minute
 }

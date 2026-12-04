@@ -71,18 +71,18 @@ func (r *accountProcurementRepository) SaveRule(ctx context.Context, rule *servi
 	return err
 }
 
-const procurementOrderColumns = `id,request_id,snapshot,connection_cipher,progress,supplier_order_id,budget_state,demand_blocking,unblocked_at,submission_started_at,attempts,next_poll_at,poll_stopped,lease_owner,lease_fence,lease_until,created_at,updated_at,admission_bound_at`
+const procurementOrderColumns = `id,request_id,snapshot,connection_cipher,progress,supplier_order_id,budget_state,demand_blocking,unblocked_at,submission_started_at,attempts,next_poll_at,poll_stopped,lease_owner,lease_fence,lease_until,created_at,updated_at,admission_bound_at,trigger`
 
 func scanProcurementOrder(row interface{ Scan(...any) error }) (*service.AccountProcurementOrder, error) {
 	var out service.AccountProcurementOrder
 	var snapshot, progress []byte
-	var id, requestID, cipher, supplierID, budget, owner string
+	var id, requestID, cipher, supplierID, budget, owner, trigger string
 	var blocking, stopped bool
 	var unblocked, submitted, leased, bound sql.NullTime
 	var attempts int
 	var fence int64
 	var next, created, updated time.Time
-	err := row.Scan(&id, &requestID, &snapshot, &cipher, &progress, &supplierID, &budget, &blocking, &unblocked, &submitted, &attempts, &next, &stopped, &owner, &fence, &leased, &created, &updated, &bound)
+	err := row.Scan(&id, &requestID, &snapshot, &cipher, &progress, &supplierID, &budget, &blocking, &unblocked, &submitted, &attempts, &next, &stopped, &owner, &fence, &leased, &created, &updated, &bound, &trigger)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, service.ErrProcurementNotFound
 	}
@@ -98,6 +98,7 @@ func scanProcurementOrder(row interface{ Scan(...any) error }) (*service.Account
 	out.ID, out.RequestID, out.ChannelSnapshotCipher, out.SupplierOrderID, out.BudgetState = id, requestID, cipher, supplierID, budget
 	out.DemandBlocking, out.PollStopped, out.LeaseOwner, out.LeaseFence = blocking, stopped, owner, fence
 	out.Attempts, out.NextPollAt, out.CreatedAt, out.UpdatedAt = attempts, next, created, updated
+	out.Trigger = trigger
 	out.AdmissionBindingState, out.AdmissionBoundAt = "pending", nil
 	if bound.Valid {
 		out.AdmissionBindingState, out.AdmissionBoundAt = "bound", &bound.Time
@@ -166,7 +167,29 @@ func (r *accountProcurementRepository) RuleState(ctx context.Context, id int64, 
 	if errors.Is(err, service.ErrProcurementNotFound) {
 		err = nil
 	}
-	return state, err
+	if err != nil {
+		return nil, err
+	}
+	var since sql.NullTime
+	if err = r.db.QueryRowContext(ctx, `SELECT capacity_high_since FROM account_procurement_rule_observations WHERE rule_id=$1`, id).Scan(&since); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	if since.Valid {
+		value := since.Time
+		state.CapacityHighSince = &value
+	}
+	return state, nil
+}
+
+// ObserveCapacity records the first moment a rule saw sustained capacity
+// pressure. The clock lives outside the rule row so a forecast pass never
+// bumps the rule revision or races a concurrent edit.
+func (r *accountProcurementRepository) ObserveCapacity(ctx context.Context, ruleID int64, since *time.Time) error {
+	if ruleID <= 0 {
+		return service.ErrProcurementNotFound
+	}
+	_, err := r.db.ExecContext(ctx, `INSERT INTO account_procurement_rule_observations(rule_id,capacity_high_since) VALUES($1,$2) ON CONFLICT(rule_id) DO UPDATE SET capacity_high_since=EXCLUDED.capacity_high_since,updated_at=NOW()`, ruleID, since)
+	return err
 }
 
 func (r *accountProcurementRepository) RecordRoutingDecision(ctx context.Context, decision service.ProcurementRoutingDecision) error {
@@ -284,7 +307,7 @@ func (r *accountProcurementRepository) ReserveOrder(ctx context.Context, order *
 	if order.ReplacementFor != "" {
 		replacement = order.ReplacementFor
 	}
-	err = tx.QueryRowContext(ctx, `INSERT INTO account_procurement_orders(id,request_id,rule_id,rule_revision,replacement_for,channel_id,wallet_key,amount,snapshot,connection_cipher) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING created_at,updated_at,next_poll_at`, order.ID, order.RequestID, ruleID, order.RuleRevision, replacement, order.ChannelID, order.WalletKey, order.Price.String(), raw, order.ChannelSnapshotCipher).Scan(&order.CreatedAt, &order.UpdatedAt, &order.NextPollAt)
+	err = tx.QueryRowContext(ctx, `INSERT INTO account_procurement_orders(id,request_id,rule_id,rule_revision,replacement_for,channel_id,wallet_key,amount,snapshot,connection_cipher,trigger) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING created_at,updated_at,next_poll_at`, order.ID, order.RequestID, ruleID, order.RuleRevision, replacement, order.ChannelID, order.WalletKey, order.Price.String(), raw, order.ChannelSnapshotCipher, order.Trigger).Scan(&order.CreatedAt, &order.UpdatedAt, &order.NextPollAt)
 	if err != nil {
 		var conflict *pq.Error
 		if errors.As(err, &conflict) && conflict.Code == "23505" {

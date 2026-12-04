@@ -3491,6 +3491,22 @@ func openAIQuotaHeadroomFactor(account *Account, now time.Time) float64 {
 	return factor
 }
 
+// OpenAIQuotaHeadroomPercent reports the remaining Codex quota as a whole
+// percentage of the primary window. The boolean is false when the snapshot is
+// missing, stale or has just reset, so callers must not read that case as
+// exhaustion. Kept separate from openAIQuotaHeadroomFactor because purchasing
+// thresholds operate on the plain remaining percentage.
+func OpenAIQuotaHeadroomPercent(extra map[string]any, now time.Time) (int, bool) {
+	if len(extra) == 0 || openAIQuotaHeadroomSnapshotStale(extra, now) {
+		return 0, false
+	}
+	primaryUsedPercent, ok := resolveAccountExtraNumber(extra, "codex_primary_used_percent", "codex_7d_used_percent")
+	if !ok || openAIQuotaWindowResetAny(extra, now, "primary", "7d") {
+		return 0, false
+	}
+	return int(math.Round((1 - clamp01(primaryUsedPercent/100)) * 100)), true
+}
+
 func openAIQuotaHeadroomSnapshotStale(extra map[string]any, now time.Time) bool {
 	updatedRaw, ok := extra["codex_usage_updated_at"]
 	if !ok {

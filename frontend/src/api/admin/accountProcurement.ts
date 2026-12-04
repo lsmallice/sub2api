@@ -12,6 +12,11 @@ export interface ProcurementRule {
   reserve_target: number
   forecast_hours: number
   max_in_flight: number
+  capacity_used_percent: number
+  capacity_observed_seconds: number
+  quota_remaining_percent: number
+  lease_remaining_minutes: number
+  max_healthy_accounts: number
   unblock_after_minutes: number
   channel_id: number
   backup_channel_id?: number
@@ -47,6 +52,7 @@ export interface ProcurementOrder {
   rule_revision?: number
   replacement_for?: string
   manual: boolean
+  trigger?: string
   channel_id: number
   channel_name: string
   template_version: string

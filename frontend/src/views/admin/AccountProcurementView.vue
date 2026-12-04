@@ -27,7 +27,7 @@
             <article v-for="rule in visibleRules" :key="rule.id" class="grid min-w-0 gap-3 py-4 sm:grid-cols-[1fr_auto]">
               <div class="min-w-0 space-y-2">
                 <div class="flex flex-wrap items-center gap-2"><h4 class="font-medium">{{ rule.name }}</h4><UBadge :color="rule.enabled ? 'success' : 'neutral'" variant="subtle">{{ rule.enabled ? text('已启用', 'Enabled') : text('未启用', 'Disabled') }}</UBadge></div>
-                <p class="text-sm">{{ text('分组', 'Group') }} #{{ rule.group_id }} · {{ text('未来', 'Next') }} {{ rule.forecast_hours }} h · {{ text('账号目标', 'Account target') }} {{ rule.reserve_target }}</p>
+                <p class="text-sm">{{ text('分组', 'Group') }} #{{ rule.group_id }} · {{ text('账号目标', 'Account target') }} {{ rule.reserve_target }} · {{ text('提前量', 'Lead') }} {{ rule.lease_remaining_minutes || 30 }} {{ text('分钟', 'min') }}</p>
                 <p class="break-words text-sm text-muted">{{ supplierName(rule.channel_id) }} · {{ rule.plan }} · {{ text('限价', 'Price cap') }} {{ rule.max_unit_price }} {{ text('积分', 'points') }}</p>
                 <p class="text-sm text-muted">{{ text('采购故障转移', 'Procurement failover') }}: {{ rule.procurement_failover ? supplierName(rule.backup_channel_id) : text('关闭', 'Off') }} · {{ text('最大在途', 'Max in flight') }} {{ rule.max_in_flight }}</p>
                 <p v-if="forecastByRule.get(rule.id)?.known" class="text-sm">{{ text('未来储备', 'Future reserve') }} {{ forecastByRule.get(rule.id)?.future_reserve }} · {{ text('在途', 'In flight') }} {{ forecastByRule.get(rule.id)?.in_flight }} · {{ text('缺口', 'Deficit') }} {{ forecastByRule.get(rule.id)?.deficit }}</p>
@@ -81,7 +81,7 @@ const parseTab = (value: unknown): Tab => ['rules', 'purchase', 'orders', 'budge
 const tab = ref<Tab>(parseTab(route.query.tab)), initialChannel = Number(route.query.channel) || 0
 watch(() => route.query.tab, value => { tab.value = parseTab(value) })
 function setTab(value: Tab) { tab.value = value; void router.replace({ query: { ...route.query, tab: value } }) }
-const tabs = computed<Array<{ value: Tab; label: string }>>(() => [{ value: 'rules', label: text('规则', 'Rules') }, { value: 'purchase', label: text('手动采购', 'Manual purchase') }, { value: 'orders', label: text('订单', 'Orders') }, { value: 'budgets', label: text('预算', 'Budgets') }])
+const tabs = computed<Array<{ value: Tab; label: string }>>(() => [{ value: 'rules', label: text('规则', 'Rules') }, { value: 'purchase', label: text('手动采购', 'Manual purchase') }, { value: 'orders', label: text('补号记录', 'Refill records') }, { value: 'budgets', label: text('预算', 'Budgets') }])
 const config = ref<api.ProcurementConfig | null>(null), savedConfig = ref<api.ProcurementConfig | null>(null), configLoaded = ref(false)
 const configDirty = computed(() => config.value?.purchasing_enabled !== savedConfig.value?.purchasing_enabled || config.value?.automation_enabled !== savedConfig.value?.automation_enabled)
 const rules = ref<api.ProcurementRule[]>([]), suppliers = ref<suppliersApi.AccountSupplier[]>([]), budgets = ref<api.ProcurementBudget[]>([])
@@ -121,7 +121,7 @@ async function saveConfig() {
   catch (e) { if (alive && !isStepUpCancelled(e)) error.value = message(e) }
   finally { if (alive) busy.value = false }
 }
-function newRule() { editing.value = { id: 0, revision: 0, name: '', enabled: false, group_id: 0, reserve_target: 3, forecast_hours: 24, max_in_flight: 1, unblock_after_minutes: 0, channel_id: 0, backup_channel_id: 0, procurement_failover: false, plan: '', backup_plan: '', max_unit_price: '0', admission_overrides: {} } }
+function newRule() { editing.value = { id: 0, revision: 0, name: '', enabled: false, group_id: 0, reserve_target: 3, forecast_hours: 24, max_in_flight: 2, capacity_used_percent: 80, capacity_observed_seconds: 120, quota_remaining_percent: 10, lease_remaining_minutes: 30, max_healthy_accounts: 0, unblock_after_minutes: 0, channel_id: 0, backup_channel_id: 0, procurement_failover: false, plan: '', backup_plan: '', max_unit_price: '0', admission_overrides: {} } }
 async function ruleSaved() { editing.value = null; notice.value = text('补号规则已保存', 'Refill rule saved'); await load() }
 function purchased() { setTab('orders'); void loadBudgets() }
 onMounted(load)

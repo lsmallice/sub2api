@@ -34,7 +34,15 @@ type ProcurementAccountCapacity struct {
 	AccountID      int64      `json:"account_id"`
 	HealthyOAuth   bool       `json:"healthy_oauth"`
 	Capacity       int        `json:"capacity"`
-	LeaseExpiresAt *time.Time `json:"lease_expires_at"`
+	// InUse is the account's current in-flight concurrency, read from the
+	// shared concurrency counters at snapshot time. Zero means idle; a missing
+	// load reading also reads as zero, so capacity ratios stay conservative.
+	InUse int `json:"in_use"`
+	// QuotaHeadroomPercent is the remaining Codex quota percentage (0-100).
+	// Nil means the quota snapshot is missing or stale; such an account is
+	// never excluded from the reserve on quota grounds.
+	QuotaHeadroomPercent *int       `json:"quota_headroom_percent"`
+	LeaseExpiresAt       *time.Time `json:"lease_expires_at"`
 }
 
 // Credentials come exclusively from the validated supplier document. Snapshot
@@ -73,6 +81,23 @@ type AccountProcurementRule struct {
 	ReserveTarget       int             `json:"reserve_target"`
 	ForecastHours       int             `json:"forecast_hours"`
 	MaxInFlight         int             `json:"max_in_flight"`
+	// CapacityUsedPercent triggers one purchase when in-flight concurrency
+	// across the group's healthy accounts reaches this percentage of their
+	// total capacity. Zero keeps the documented default.
+	CapacityUsedPercent int `json:"capacity_used_percent"`
+	// CapacityObservedSeconds requires that pressure to hold for this long
+	// before it can buy, so one burst of traffic does not trigger a purchase.
+	// Zero keeps the documented default.
+	CapacityObservedSeconds int `json:"capacity_observed_seconds"`
+	// QuotaRemainingPercent drops an account from the reserve once its Codex
+	// quota headroom falls to this percentage or below.
+	QuotaRemainingPercent int `json:"quota_remaining_percent"`
+	// LeaseRemainingMinutes drops an account from the reserve once its lease
+	// has this little time left, so a purchase lands before the lease dies.
+	LeaseRemainingMinutes int `json:"lease_remaining_minutes"`
+	// MaxHealthyAccounts caps how many healthy accounts a rule will maintain.
+	// Zero means the account-count target alone decides.
+	MaxHealthyAccounts  int             `json:"max_healthy_accounts"`
 	UnblockAfterMinutes int             `json:"unblock_after_minutes"`
 	ChannelID           int64           `json:"channel_id"`
 	BackupChannelID     int64           `json:"backup_channel_id,omitempty"`
@@ -103,6 +128,9 @@ type AccountProcurementForecast struct {
 	FutureReserve int    `json:"future_reserve"`
 	InFlight      int    `json:"in_flight"`
 	Deficit       int    `json:"deficit"`
+	// Trigger names the condition that produced the deficit when it is
+	// positive: target, lease, quota or capacity.
+	Trigger string `json:"trigger,omitempty"`
 }
 
 type AccountProcurementOrder struct {
@@ -114,6 +142,9 @@ type AccountProcurementOrder struct {
 	RuleRevision          int64           `json:"rule_revision,omitempty"`
 	ReplacementFor        string          `json:"replacement_for,omitempty"`
 	Manual                bool            `json:"manual"`
+	// Trigger records why an automated order was placed: target, lease, quota
+	// or capacity. Empty means manual or pre-attribution.
+	Trigger               string          `json:"trigger"`
 	ChannelID             int64           `json:"channel_id"`
 	ChannelRevision       int64           `json:"channel_revision"`
 	ChannelName           string          `json:"channel_name"`
@@ -184,6 +215,9 @@ type ProcurementOrderQuery struct {
 type ProcurementRuleState struct {
 	InFlight  int
 	LastOrder *AccountProcurementOrder
+	// CapacityHighSince is when this rule first observed capacity pressure at
+	// or above its threshold, cleared as soon as pressure drops below it.
+	CapacityHighSince *time.Time
 }
 
 type ProcurementRoutingDecision struct {
@@ -210,6 +244,7 @@ type AccountProcurementRepository interface {
 	Order(context.Context, string) (*AccountProcurementOrder, error)
 	OrderByRequest(context.Context, string) (*AccountProcurementOrder, error)
 	RuleState(context.Context, int64, time.Time) (*ProcurementRuleState, error)
+	ObserveCapacity(context.Context, int64, *time.Time) error
 	RecordRoutingDecision(context.Context, ProcurementRoutingDecision) error
 	ReserveOrder(context.Context, *AccountProcurementOrder, *SupplierCatalog, int) error
 	ClaimOrder(context.Context, string, time.Duration) (*AccountProcurementOrder, error)

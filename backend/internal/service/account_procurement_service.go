@@ -100,7 +100,7 @@ func procurementRequestFingerprint(in AccountProcurementPurchase) (string, error
 
 func (s *AccountProcurementService) SaveRule(ctx context.Context, rule AccountProcurementRule) (*AccountProcurementRule, error) {
 	rule.Name = strings.TrimSpace(rule.Name)
-	if rule.Name == "" || len(rule.Name) > 120 || rule.GroupID <= 0 || rule.ReserveTarget < 1 || rule.ReserveTarget > 1000 || rule.ForecastHours < 1 || rule.ForecastHours > 720 || rule.MaxInFlight < 1 || rule.MaxInFlight > 100 || rule.UnblockAfterMinutes < 0 || rule.UnblockAfterMinutes > 43200 || !supplierIdentifier.MatchString(rule.Plan) || !supplierAmountValid(rule.MaxUnitPrice) || !rule.MaxUnitPrice.IsPositive() {
+	if rule.Name == "" || len(rule.Name) > 120 || rule.GroupID <= 0 || rule.ReserveTarget < 1 || rule.ReserveTarget > 1000 || rule.ForecastHours < 1 || rule.ForecastHours > 720 || rule.MaxInFlight < 1 || rule.MaxInFlight > 100 || rule.UnblockAfterMinutes < 0 || rule.UnblockAfterMinutes > 43200 || rule.CapacityUsedPercent < 0 || rule.CapacityUsedPercent > 100 || rule.CapacityObservedSeconds < 0 || rule.CapacityObservedSeconds > 86400 || rule.QuotaRemainingPercent < 0 || rule.QuotaRemainingPercent > 100 || rule.LeaseRemainingMinutes < 0 || rule.LeaseRemainingMinutes > 43200 || rule.MaxHealthyAccounts < 0 || rule.MaxHealthyAccounts > 10000 || !supplierIdentifier.MatchString(rule.Plan) || !supplierAmountValid(rule.MaxUnitPrice) || !rule.MaxUnitPrice.IsPositive() {
 		return nil, procurementInvalid("invalid rule settings")
 	}
 	if err := validateProcurementOverrides(rule.AdmissionOverrides); err != nil {
@@ -192,6 +192,7 @@ func (s *AccountProcurementService) Purchase(ctx context.Context, in AccountProc
 }
 
 func (s *AccountProcurementService) prepare(ctx context.Context, in AccountProcurementPurchase, rule *AccountProcurementRule, maxBlocking int, observed, validUntil time.Time, replacement string) (*AccountProcurementOrder, error) {
+	var trigger string
 	cfg, err := s.repo.Config(ctx)
 	if err != nil {
 		return nil, err
@@ -261,6 +262,7 @@ func (s *AccountProcurementService) prepare(ctx context.Context, in AccountProcu
 			return nil, ErrProcurementConflict
 		}
 		observed, validUntil = fresh.ObservedAt, fresh.ValidUntil
+		trigger = forecast.Trigger
 		maxBlocking = min(rule.MaxInFlight, rule.ReserveTarget-forecast.FutureReserve)
 	}
 	body, err := json.Marshal(struct {
@@ -280,7 +282,7 @@ func (s *AccountProcurementService) prepare(ctx context.Context, in AccountProcu
 	if err != nil {
 		return nil, err
 	}
-	order := &AccountProcurementOrder{ID: id, RequestID: in.RequestID, Manual: rule == nil, ChannelID: channel.ID, ChannelRevision: channel.Revision, ChannelName: channel.Name, TemplateVersion: channel.Protocol.Version, WalletKey: channel.WalletKey, Plan: quote.Plan, Price: quote.Price, QuoteVersion: quote.PriceVersion, QuoteDigest: quote.Digest, Terms: quote.Terms, IdempotencyKey: "sub2-beta-" + id, SubmissionBody: string(body), AdmissionSnapshot: admission, HealthObservedAt: observed, ChannelSnapshotCipher: cipher, BudgetState: "reserved", DemandBlocking: true, SupplierStatus: "prepared", DownloadStatus: "pending", AdmissionStatus: "pending", ReplacementFor: replacement}
+	order := &AccountProcurementOrder{ID: id, RequestID: in.RequestID, Manual: rule == nil, Trigger: trigger, ChannelID: channel.ID, ChannelRevision: channel.Revision, ChannelName: channel.Name, TemplateVersion: channel.Protocol.Version, WalletKey: channel.WalletKey, Plan: quote.Plan, Price: quote.Price, QuoteVersion: quote.PriceVersion, QuoteDigest: quote.Digest, Terms: quote.Terms, IdempotencyKey: "sub2-beta-" + id, SubmissionBody: string(body), AdmissionSnapshot: admission, HealthObservedAt: observed, ChannelSnapshotCipher: cipher, BudgetState: "reserved", DemandBlocking: true, SupplierStatus: "prepared", DownloadStatus: "pending", AdmissionStatus: "pending", ReplacementFor: replacement}
 	order.RequestFingerprint, order.RoutingDecisionID = fingerprint, in.routingDecisionID
 	order.AdmissionBindingState = "pending"
 	if rule != nil {
@@ -293,6 +295,16 @@ func (s *AccountProcurementService) prepare(ctx context.Context, in AccountProcu
 	return order, nil
 }
 
+// Defaults for replenishment thresholds that older stored rules do not carry.
+const (
+	defaultProcurementCapacityUsedPercent   = 80
+	defaultProcurementQuotaRemainingPercent = 10
+	defaultProcurementLeaseRemaining        = 30 * time.Minute
+	// A single burst is not a capacity problem. Require the group to stay at or
+	// above the threshold for this long before the pressure can buy an account.
+	defaultProcurementCapacityObserved = 120 * time.Second
+)
+
 func forecastProcurement(rule AccountProcurementRule, snapshot *ProcurementHealthSnapshot, state *ProcurementRuleState, now time.Time) AccountProcurementForecast {
 	out := AccountProcurementForecast{RuleID: rule.ID}
 	if snapshot == nil || !snapshot.Complete || snapshot.Version == "" || snapshot.ObservedAt.IsZero() || snapshot.ObservedAt.After(now.Add(5*time.Second)) || now.Sub(snapshot.ObservedAt) > time.Minute || !snapshot.ValidUntil.After(now) {
@@ -300,27 +312,118 @@ func forecastProcurement(rule AccountProcurementRule, snapshot *ProcurementHealt
 		return out
 	}
 	out.Known, out.Snapshot = true, snapshot.Version
-	deadline := now.Add(time.Duration(rule.ForecastHours) * time.Hour)
+	// Thresholds are optional in the stored config so rules written before they
+	// existed keep the documented defaults.
+	capacityUsedPercent := rule.CapacityUsedPercent
+	if capacityUsedPercent <= 0 {
+		capacityUsedPercent = defaultProcurementCapacityUsedPercent
+	}
+	quotaRemainingPercent := rule.QuotaRemainingPercent
+	if quotaRemainingPercent <= 0 {
+		quotaRemainingPercent = defaultProcurementQuotaRemainingPercent
+	}
+	leaseRemaining := time.Duration(rule.LeaseRemainingMinutes) * time.Minute
+	if leaseRemaining <= 0 {
+		leaseRemaining = defaultProcurementLeaseRemaining
+	}
+	leaseDeadline := now.Add(leaseRemaining)
+	observedFor := time.Duration(rule.CapacityObservedSeconds) * time.Second
+	if observedFor <= 0 {
+		observedFor = defaultProcurementCapacityObserved
+	}
 	seen := map[int64]bool{}
+	healthy, capacityTotal, capacityInUse := 0, 0, 0
+	leaseExcluded, quotaExcluded := 0, 0
 	for _, account := range snapshot.Accounts {
 		if account.AccountID <= 0 || seen[account.AccountID] {
 			continue
 		}
 		seen[account.AccountID] = true
-		if account.HealthyOAuth && account.LeaseExpiresAt == nil {
+		if !account.HealthyOAuth {
+			continue
+		}
+		if account.LeaseExpiresAt == nil {
 			out.Known, out.Reason = false, "real_lease_unknown"
 			return out
 		}
-		if account.HealthyOAuth && account.Capacity > 0 && account.LeaseExpiresAt != nil && !account.LeaseExpiresAt.Before(deadline) {
-			// ReserveTarget is an account count. Busy slots do not change health.
-			out.FutureReserve++
+		healthy++
+		if account.Capacity > 0 {
+			capacityTotal += account.Capacity
+			capacityInUse += max(account.InUse, 0)
 		}
+		// ReserveTarget is a usable-account count: an account whose remaining
+		// lease falls inside the lead time, or whose quota headroom has run
+		// down, is about to stop serving and must not satisfy the target.
+		if account.Capacity <= 0 || !account.LeaseExpiresAt.After(leaseDeadline) {
+			leaseExcluded++
+			continue
+		}
+		if account.QuotaHeadroomPercent != nil && *account.QuotaHeadroomPercent <= quotaRemainingPercent {
+			quotaExcluded++
+			continue
+		}
+		out.FutureReserve++
 	}
 	if state != nil {
 		out.InFlight = state.InFlight
 	}
-	out.Deficit = min(max(rule.ReserveTarget-out.FutureReserve-out.InFlight, 0), max(rule.MaxInFlight-out.InFlight, 0))
+	deficit := max(rule.ReserveTarget-out.FutureReserve-out.InFlight, 0)
+	switch {
+	case deficit <= 0:
+	case leaseExcluded > 0:
+		out.Trigger = "lease"
+	case quotaExcluded > 0:
+		out.Trigger = "quota"
+	default:
+		out.Trigger = "target"
+	}
+	// Capacity pressure is an independent trigger: once the group's healthy
+	// accounts stay this busy for the observation window, buy one even when the
+	// account count still looks satisfied. A single burst only starts the clock.
+	// An order already in flight is expected to land as one more account's worth
+	// of capacity, so it covers the trigger; without that the rule would re-buy
+	// on every evaluation until MaxInFlight is exhausted.
+	if capacityTotal > 0 && capacityInUse*100 >= capacityUsedPercent*capacityTotal && state != nil && state.CapacityHighSince != nil && now.Sub(*state.CapacityHighSince) >= observedFor {
+		if boost := max(1-out.InFlight, 0); boost > deficit {
+			deficit = boost
+			out.Trigger = "capacity"
+		}
+	}
+	if rule.MaxHealthyAccounts > 0 {
+		deficit = min(deficit, max(rule.MaxHealthyAccounts-healthy-out.InFlight, 0))
+	}
+	out.Deficit = min(deficit, max(rule.MaxInFlight-out.InFlight, 0))
 	return out
+}
+
+// procurementCapacityObservation returns when this rule first crossed its
+// capacity threshold, or nil once pressure has cleared. The caller persists it;
+// an unchanged value is not rewritten.
+func procurementCapacityObservation(rule AccountProcurementRule, snapshot *ProcurementHealthSnapshot, state *ProcurementRuleState, now time.Time) *time.Time {
+	if snapshot == nil {
+		return nil
+	}
+	capacityUsedPercent := rule.CapacityUsedPercent
+	if capacityUsedPercent <= 0 {
+		capacityUsedPercent = defaultProcurementCapacityUsedPercent
+	}
+	seen := map[int64]bool{}
+	total, inUse := 0, 0
+	for _, account := range snapshot.Accounts {
+		if account.AccountID <= 0 || seen[account.AccountID] || !account.HealthyOAuth || account.Capacity <= 0 {
+			continue
+		}
+		seen[account.AccountID] = true
+		total += account.Capacity
+		inUse += max(account.InUse, 0)
+	}
+	if total <= 0 || inUse*100 < capacityUsedPercent*total {
+		return nil
+	}
+	if state != nil && state.CapacityHighSince != nil {
+		return state.CapacityHighSince
+	}
+	return &now
 }
 
 func (s *AccountProcurementService) Forecast(ctx context.Context, rule AccountProcurementRule) (*AccountProcurementForecast, error) {
@@ -366,7 +469,18 @@ func (s *AccountProcurementService) evaluate(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		forecast := forecastProcurement(rule, snapshot, state, time.Now())
+		now := time.Now()
+		// Advance the capacity clock before forecasting so sustained pressure is
+		// measured from the first sighting, not from this evaluation.
+		if since := procurementCapacityObservation(rule, snapshot, state, now); since != nil || state.CapacityHighSince != nil {
+			if since == nil || state.CapacityHighSince == nil || !since.Equal(*state.CapacityHighSince) {
+				if err = s.repo.ObserveCapacity(ctx, rule.ID, since); err != nil {
+					return err
+				}
+			}
+			state.CapacityHighSince = since
+		}
+		forecast := forecastProcurement(rule, snapshot, state, now)
 		if !forecast.Known || forecast.Deficit <= 0 {
 			continue
 		}

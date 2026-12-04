@@ -14,10 +14,11 @@ import (
 // updates scheduling state from a supplier/order status.
 type ProcurementOperationsAdapter struct {
 	operations *AccountOperationsService
+	loads      *ConcurrencyService
 }
 
-func NewProcurementOperationsAdapter(operations *AccountOperationsService) AccountProcurementOperations {
-	return &ProcurementOperationsAdapter{operations: operations}
+func NewProcurementOperationsAdapter(operations *AccountOperationsService, loads *ConcurrencyService) AccountProcurementOperations {
+	return &ProcurementOperationsAdapter{operations: operations, loads: loads}
 }
 
 func (a *ProcurementOperationsAdapter) ProcurementHealthSnapshot(ctx context.Context, groupID int64) (*ProcurementHealthSnapshot, error) {
@@ -28,7 +29,37 @@ func (a *ProcurementOperationsAdapter) ProcurementHealthSnapshot(ctx context.Con
 	if err != nil {
 		return nil, err
 	}
-	return procurementSnapshotFromOperations(snapshot), nil
+	result := procurementSnapshotFromOperations(snapshot)
+	a.fillLoads(ctx, result)
+	return result, nil
+}
+
+// fillLoads attaches in-flight concurrency so the forecast can compare group
+// usage against capacity. A missing reading stays zero: a cache blip must not
+// stop purchasing, and under-reporting usage only delays a purchase by one
+// evaluation instead of buying early.
+func (a *ProcurementOperationsAdapter) fillLoads(ctx context.Context, out *ProcurementHealthSnapshot) {
+	if a == nil || a.loads == nil || out == nil || len(out.Accounts) == 0 {
+		return
+	}
+	accounts := make([]AccountWithConcurrency, 0, len(out.Accounts))
+	for _, item := range out.Accounts {
+		if item.Capacity > 0 {
+			accounts = append(accounts, AccountWithConcurrency{ID: item.AccountID, MaxConcurrency: item.Capacity})
+		}
+	}
+	if len(accounts) == 0 {
+		return
+	}
+	loads, err := a.loads.GetAccountsLoadBatch(ctx, accounts)
+	if err != nil {
+		return
+	}
+	for i := range out.Accounts {
+		if load := loads[out.Accounts[i].AccountID]; load != nil {
+			out.Accounts[i].InUse = load.CurrentConcurrency
+		}
+	}
 }
 
 func procurementSnapshotFromOperations(snapshot AccountOperationsSnapshot) *ProcurementHealthSnapshot {
@@ -44,6 +75,10 @@ func procurementSnapshotFromOperations(snapshot AccountOperationsSnapshot) *Proc
 		capacity := ProcurementAccountCapacity{AccountID: account.AccountID, HealthyOAuth: account.Health == "healthy", Capacity: account.Concurrency}
 		if account.LeaseKnown {
 			capacity.LeaseExpiresAt = account.LeaseUntil
+		}
+		if account.QuotaHeadroomPercent != nil {
+			pct := *account.QuotaHeadroomPercent
+			capacity.QuotaHeadroomPercent = &pct
 		}
 		result.Accounts = append(result.Accounts, capacity)
 	}
@@ -62,6 +97,14 @@ func parseProcurementAdmissionOverrides(raw json.RawMessage) (AdmissionOverrides
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return overrides, ErrAccountOperationsInvalid
+	}
+	// Every supplier-v1 connection delivers OpenAI OAuth credentials, and the
+	// admin purchase form carries no platform field. Treat an omitted platform
+	// as openai instead of failing the admission snapshot: resolving with an
+	// empty platform always rejects, which surfaced as "operations admission
+	// settings unavailable" on every manual purchase.
+	if overrides.Platform == "" {
+		overrides.Platform = PlatformOpenAI
 	}
 	return overrides, nil
 }

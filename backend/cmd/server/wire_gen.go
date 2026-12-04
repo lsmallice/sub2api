@@ -357,7 +357,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	accountSupplierService := service.NewAccountSupplierService(accountSupplierRepository, secretEncryptor, configConfig)
 	accountSupplierHandler := admin.NewAccountSupplierHandler(accountSupplierService)
 	accountProcurementRepository := repository.NewAccountProcurementRepository(db)
-	accountProcurementOperations := service.NewProcurementOperationsAdapter(accountOperationsService)
+	accountProcurementOperations := service.NewProcurementOperationsAdapter(accountOperationsService, concurrencyService)
 	accountProcurementService := service.ProvideAccountProcurementService(accountProcurementRepository, accountSupplierService, accountProcurementOperations)
 	accountProcurementHandler := admin.NewAccountProcurementHandler(accountProcurementService)
 	nativeSmartWSHandler := admin.NewNativeSmartWSHandler(openAIGatewayService)

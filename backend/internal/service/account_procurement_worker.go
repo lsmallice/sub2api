@@ -213,7 +213,15 @@ func (s *AccountProcurementService) advance(ctx context.Context, order *AccountP
 		order.LeaseExpiresAt = delivery.LeaseExpiresAt
 	}
 	if order.LeaseExpiresAt == nil {
-		order.AdmissionStatus, order.ErrorCode = "manual_review", "real_lease_unknown"
+		// Neither the task status nor the delivery document reported an expiry.
+		// Fall back to the vendor's documented account lifetime before giving
+		// up: a vendor that never reports a lease would otherwise never deliver.
+		if lease := s.suppliers.orderDefaultLease(order); lease > 0 {
+			expires := time.Now().UTC().Add(lease)
+			order.LeaseExpiresAt = &expires
+		}
+	}
+	if order.LeaseExpiresAt == nil {
 		s.maybeUnblock(ctx, order)
 		return
 	}

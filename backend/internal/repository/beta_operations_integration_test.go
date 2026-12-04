@@ -71,7 +71,7 @@ func newBetaOperationsFixture(t *testing.T) *betaOperationsFixture {
 	f.accounts = NewAccountRepository(integrationEntClient, f.db, nil)
 	f.settings = NewSettingRepository(integrationEntClient)
 	f.operations = service.NewAccountOperationsService(NewAccountOperationsRepository(f.db, f.accounts), f.settings, NewGroupRepository(integrationEntClient, f.db), NewProxyRepository(integrationEntClient, f.db))
-	f.adapter = service.NewProcurementOperationsAdapter(f.operations)
+	f.adapter = service.NewProcurementOperationsAdapter(f.operations, nil)
 	f.orders = NewAccountProcurementRepository(f.db)
 	cfg := &config.Config{}
 	cfg.Totp.EncryptionKey = repositoryAtRestKeyHex
@@ -1178,7 +1178,7 @@ func (n *betaNativeResources) install(failProxyCreate bool) {
 		NativeIPv6() *service.NativeIPv6Controller
 	}).NativeIPv6()
 	f.operations = service.NewAccountOperationsService(NewAccountOperationsRepository(f.db, f.accounts), f.settings, NewGroupRepository(integrationEntClient, f.db), wrapped)
-	f.adapter = service.NewProcurementOperationsAdapter(f.operations)
+	f.adapter = service.NewProcurementOperationsAdapter(f.operations, nil)
 	f.worker = service.NewAccountProcurementService(f.orders, f.suppliers, f.adapter)
 }
 

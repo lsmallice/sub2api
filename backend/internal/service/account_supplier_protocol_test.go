@@ -165,7 +165,7 @@ func TestAccountProcurementForecastFreshnessAndLease(t *testing.T) {
 	now := time.Now().UTC()
 	soon := now.Add(time.Hour)
 	later := now.Add(48 * time.Hour)
-	rule := AccountProcurementRule{ID: 1, ReserveTarget: 3, ForecastHours: 24, MaxInFlight: 2}
+	rule := AccountProcurementRule{ID: 1, ReserveTarget: 3, ForecastHours: 24, MaxInFlight: 2, LeaseRemainingMinutes: 120}
 	snapshot := &ProcurementHealthSnapshot{Version: "v1", Complete: true, ObservedAt: now, ValidUntil: now.Add(time.Minute), Accounts: []ProcurementAccountCapacity{{AccountID: 1, HealthyOAuth: true, Capacity: 100, LeaseExpiresAt: &later}, {AccountID: 2, HealthyOAuth: true, Capacity: 10, LeaseExpiresAt: &soon}, {AccountID: 3, HealthyOAuth: false, Capacity: 100, LeaseExpiresAt: &later}}}
 	forecast := forecastProcurement(rule, snapshot, &ProcurementRuleState{InFlight: 1}, now)
 	require.True(t, forecast.Known)

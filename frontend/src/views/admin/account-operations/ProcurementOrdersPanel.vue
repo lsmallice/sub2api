@@ -15,7 +15,7 @@
           <div><dt class="text-xs text-muted">{{ text('下一次查询', 'Next poll') }}</dt><dd class="mt-1">{{ order.poll_stopped ? text('查询已结束', 'Polling finished') : time(order.next_poll_at) }}</dd></div>
         </dl>
         <UAlert v-if="order.unblocked_at" color="warning" variant="subtle" :title="text('已解除后续需求阻塞', 'Demand unblocked')" :description="text('原订单仍会查询并保留预占预算。原单和后续新单均可能交付和收费。', 'The original order keeps polling and retains its budget. Both this and later orders may deliver and charge.')" />
-        <div class="flex flex-wrap items-center gap-3 text-xs text-muted"><span>{{ order.manual ? text('手动采购', 'Manual purchase') : text('规则采购', 'Rule purchase') }}</span><span>{{ time(order.created_at) }}</span><span v-if="order.account_id">{{ text('关联账号', 'Linked account') }} #{{ order.account_id }}</span><span>{{ text('计费归一状态', 'Normalized billing') }}: {{ status(order.billing_state ?? 'unknown') }}</span><span v-if="order.error_code" class="break-all">{{ status(order.error_code) }}</span></div>
+        <div class="flex flex-wrap items-center gap-3 text-xs text-muted"><span>{{ order.manual ? text('手动采购', 'Manual purchase') : text('规则补号', 'Rule refill') }}</span><span v-if="order.trigger">{{ text('原因', 'Trigger') }}: {{ triggerLabel(order.trigger) }}</span><span>{{ time(order.created_at) }}</span><span v-if="order.account_id">{{ text('关联账号', 'Linked account') }} #{{ order.account_id }}</span><span>{{ text('计费归一状态', 'Normalized billing') }}: {{ status(order.billing_state ?? 'unknown') }}</span><span v-if="order.error_code" class="break-all">{{ status(order.error_code) }}</span></div>
         <div class="flex flex-wrap gap-2"><UButton icon="i-lucide-file-text" color="neutral" variant="outline" :label="text('订单详情', 'Order details')" @click="detail = order" /><UButton v-if="order.admission_status === 'pending_admission' && order.account_id" to="/admin/ops-automation/health" icon="i-lucide-shield-check" color="neutral" variant="outline" :label="text('前往账号准入验证', 'Open admission verification')" /><UButton v-if="order.demand_blocking && !order.poll_stopped" icon="i-lucide-unlock" color="warning" variant="outline" :disabled="busy" :label="text('解除需求阻塞', 'Unblock demand')" @click="unblocking = order; confirmed = false; error = ''" /></div>
       </article>
       <p v-if="!loading && !rows.length" class="py-6 text-sm text-muted">{{ text('暂无采购订单', 'No purchase orders') }}</p>
@@ -61,6 +61,15 @@ type OrderCursor = { before?: string; before_id?: string }
 const cursors = ref<OrderCursor[]>([{}]), nextBefore = ref(''), nextBeforeId = ref('')
 const unblocking = ref<api.ProcurementOrder | null>(null), detail = ref<api.ProcurementOrder | null>(null), confirmed = ref(false)
 const channelOptions = computed(() => [{ value: 0, label: text('全部供应商', 'All suppliers') }, ...props.suppliers.map(s => ({ value: s.id, label: s.name }))])
+function triggerLabel(trigger: string) {
+  switch (trigger) {
+    case 'capacity': return text('并发持续高位', 'Sustained capacity pressure')
+    case 'lease': return text('账号有效期即将结束', 'Lease ending soon')
+    case 'quota': return text('额度即将耗尽', 'Quota running low')
+    case 'target': return text('健康账号不足目标', 'Below healthy account target')
+    default: return trigger
+  }
+}
 const stateFields = computed<Array<{ key: keyof api.ProcurementOrder; label: string }>>(() => [
   { key: 'supplier_status', label: text('供应商任务', 'Supplier task') }, { key: 'entitlement_status', label: text('权益', 'Entitlement') }, { key: 'billing_status', label: text('计费', 'Billing') },
   { key: 'download_status', label: text('下载', 'Download') }, { key: 'admission_status', label: text('入库', 'Admission') },

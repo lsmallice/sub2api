@@ -26,7 +26,11 @@ type AccountSupplier struct {
 	BaseURL        string                  `json:"base_url"`
 	Protocol       AccountSupplierProtocol `json:"protocol"`
 	MaxConcurrency int                     `json:"max_concurrency"`
-	WalletKey      string                  `json:"wallet_key"`
+	// DefaultLeaseMinutes is this vendor's documented account lifetime, used
+	// only when a delivery reports neither expires_at nor lease_expires_at.
+	// Zero keeps the delivery in manual review (real_lease_unknown).
+	DefaultLeaseMinutes int             `json:"default_lease_minutes"`
+	WalletKey           string          `json:"wallet_key"`
 	BudgetLimit    decimal.Decimal         `json:"budget_limit"`
 	HasKey         bool                    `json:"has_key"`
 	HasProxy       bool                    `json:"has_proxy"`
@@ -45,7 +49,10 @@ type AccountSupplierInput struct {
 	ProxyURL       string                   `json:"proxy_url,omitempty"`
 	ClearProxy     bool                     `json:"clear_proxy"`
 	MaxConcurrency int                      `json:"max_concurrency"`
-	BudgetLimit    decimal.Decimal          `json:"budget_limit"`
+	// DefaultLeaseMinutes is the vendor's account lifetime in minutes, used
+	// when the supplier reports no expiry. Zero leaves it unconfigured.
+	DefaultLeaseMinutes int             `json:"default_lease_minutes"`
+	BudgetLimit         decimal.Decimal `json:"budget_limit"`
 }
 
 type SupplierQuote struct {

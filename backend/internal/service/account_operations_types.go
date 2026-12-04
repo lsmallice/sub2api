@@ -80,6 +80,9 @@ type AccountHealthSnapshot struct {
 	GroupIDs      []int64    `json:"group_ids"`
 	Health        string     `json:"health"` // healthy, unhealthy, paused, unknown
 	Concurrency   int        `json:"concurrency"`
+	// QuotaHeadroomPercent is the remaining Codex quota percentage when the
+	// snapshot is fresh. Nil means unknown: callers must not treat it as zero.
+	QuotaHeadroomPercent *int       `json:"quota_headroom_percent,omitempty"`
 	LeaseUntil    *time.Time `json:"lease_until"`
 	LeaseKnown    bool       `json:"lease_known"`
 	LastSuccessAt *time.Time `json:"last_success_at"`

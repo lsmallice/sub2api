@@ -143,6 +143,12 @@ func (r *accountOperationsRepository) Snapshot(ctx context.Context, groups []int
 			}
 		}
 		v.health.Health = operationsHealth(v, now, c.FreshnessSeconds, c.EvidenceEpoch)
+		// Quota headroom is advisory for admission but authoritative for the
+		// purchasing forecast, which drops nearly exhausted accounts from the
+		// reserve instead of buying replacements for them.
+		if pct, ok := service.OpenAIQuotaHeadroomPercent(v.a.Extra, now); ok {
+			v.health.QuotaHeadroomPercent = &pct
+		}
 		if v.health.Health == "unknown" {
 			out.Known = false
 			if v.evidenceEpoch != c.EvidenceEpoch {

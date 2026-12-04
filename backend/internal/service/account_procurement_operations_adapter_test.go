@@ -35,3 +35,23 @@ func TestProcurementSnapshotUsesOperationsHealthWithoutFallbackCapacity(t *testi
 		t.Fatal("degraded observations must prevent purchasing from incomplete capacity")
 	}
 }
+
+func TestParseProcurementAdmissionOverridesDefaultsPlatform(t *testing.T) {
+	// The admin purchase form sends no platform, and every supplier-v1
+	// connection delivers OpenAI OAuth, so an omitted platform must resolve as
+	// openai instead of rejecting the whole admission snapshot.
+	got, err := parseProcurementAdmissionOverrides([]byte(`{}`))
+	if err != nil {
+		t.Fatalf("empty overrides: %v", err)
+	}
+	if got.Platform != PlatformOpenAI {
+		t.Fatalf("platform = %q, want %q", got.Platform, PlatformOpenAI)
+	}
+	explicit, err := parseProcurementAdmissionOverrides([]byte(`{"platform":"anthropic"}`))
+	if err != nil {
+		t.Fatalf("explicit platform: %v", err)
+	}
+	if explicit.Platform != "anthropic" {
+		t.Fatalf("explicit platform = %q", explicit.Platform)
+	}
+}
