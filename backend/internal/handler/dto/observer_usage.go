@@ -41,6 +41,7 @@ type ObserverUsageLog struct {
 	NativeCompactionV2        bool              `json:"native_compaction_v2"`
 	DurationMs                *int              `json:"duration_ms"`
 	FirstTokenMs              *int              `json:"first_token_ms"`
+	HappyFirstTokenMs         *int              `json:"happy_first_token_ms"`
 	ImageCount                int               `json:"image_count"`
 	ImageSize                 *string           `json:"image_size"`
 	ImageInputSize            *string           `json:"image_input_size"`
@@ -79,7 +80,7 @@ func UsageLogForObserver(l AdminUsageLog) ObserverUsageLog {
 		TotalCost: l.TotalCost, ActualCost: l.ActualCost, RateMultiplier: l.RateMultiplier,
 		AccountRateMultiplier: l.AccountRateMultiplier, AccountStatsCost: l.AccountStatsCost, LongContextBillingApplied: l.LongContextBillingApplied,
 		BillingType: l.BillingType, RequestType: l.RequestType, Stream: l.Stream, OpenAIWSMode: l.OpenAIWSMode, NativeCompactionV2: l.NativeCompactionV2,
-		DurationMs: l.DurationMs, FirstTokenMs: l.FirstTokenMs,
+		DurationMs: l.DurationMs, FirstTokenMs: l.FirstTokenMs, HappyFirstTokenMs: l.HappyFirstTokenMs,
 		ImageCount: l.ImageCount, ImageSize: l.ImageSize, ImageInputSize: l.ImageInputSize, ImageOutputSize: l.ImageOutputSize,
 		ImageInputTokens: l.ImageInputTokens, ImageInputCost: l.ImageInputCost, ImageOutputTokens: l.ImageOutputTokens, ImageOutputCost: l.ImageOutputCost,
 		ImageSizeSource: l.ImageSizeSource, ImageSizeBreakdown: l.ImageSizeBreakdown, MediaType: l.MediaType,

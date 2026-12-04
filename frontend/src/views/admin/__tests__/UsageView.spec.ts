@@ -610,7 +610,7 @@ describe('admin UsageView request ID column visibility', () => {
     vi.useRealTimers()
   })
 
-  it.each(['request_id', 'response_msg_id'])('keeps %s hidden by default and allows enabling it from column settings', async (key) => {
+  it.each(['request_id', 'response_msg_id', 'real_first_token'])('keeps %s hidden by default and allows enabling it from column settings', async (key) => {
     const wrapper = mount(UsageView, {
       global: {
         stubs: {
@@ -648,7 +648,53 @@ describe('admin UsageView request ID column visibility', () => {
     )
     expect(localStorage.setItem).toHaveBeenCalledWith(
       'usage-hidden-columns-version',
-      'message-id-hidden-by-default',
+      'real-first-token-hidden-by-default',
+    )
+  })
+
+  it('hides the real first token column for users still on the previous column-settings version', async () => {
+    vi.mocked(localStorage.getItem).mockImplementation((key: string) => {
+      if (key === 'usage-hidden-columns') return JSON.stringify([])
+      if (key === 'usage-hidden-columns-version') return 'message-id-hidden-by-default'
+      return null
+    })
+    const wrapper = mount(UsageView, {
+      global: {
+        stubs: {
+          AppLayout: AppLayoutStub,
+          UsageStatsCards: true,
+          UsageFilters: UsageFiltersStub,
+          UsageTable: UsageTableStub,
+          UsageExportProgress: true,
+          UsageCleanupDialog: true,
+          UserBalanceHistoryModal: true,
+          AuditLogModal: true,
+          Pagination: true,
+          Select: true,
+          DateRangePicker: true,
+          Icon: true,
+          TokenUsageTrend: true,
+          ModelDistributionChart: true,
+          GroupDistributionChart: true,
+          EndpointDistributionChart: true,
+          UserTokenRanking: true,
+        },
+      },
+    })
+    await wrapper.vm.$nextTick()
+
+    const usageTable = wrapper.findComponent(UsageTableStub)
+    expect(usageTable.props('columns')).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ key: 'real_first_token' })]),
+    )
+    // 只补隐藏新增列，不重置用户此前显式打开的列。
+    expect(localStorage.setItem).toHaveBeenCalledWith(
+      'usage-hidden-columns',
+      JSON.stringify(['real_first_token']),
+    )
+    expect(localStorage.setItem).toHaveBeenCalledWith(
+      'usage-hidden-columns-version',
+      'real-first-token-hidden-by-default',
     )
   })
 

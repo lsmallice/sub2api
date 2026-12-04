@@ -240,6 +240,11 @@ func FirstTokenMs(v int) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldEQ(FieldFirstTokenMs, v))
 }
 
+// HappyFirstTokenMs applies equality check predicate on the "happy_first_token_ms" field. It's identical to HappyFirstTokenMsEQ.
+func HappyFirstTokenMs(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldHappyFirstTokenMs, v))
+}
+
 // UserAgent applies equality check predicate on the "user_agent" field. It's identical to UserAgentEQ.
 func UserAgent(v string) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldEQ(FieldUserAgent, v))
@@ -1963,6 +1968,56 @@ func FirstTokenMsIsNil() predicate.UsageLog {
 // FirstTokenMsNotNil applies the NotNil predicate on the "first_token_ms" field.
 func FirstTokenMsNotNil() predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldNotNull(FieldFirstTokenMs))
+}
+
+// HappyFirstTokenMsEQ applies the EQ predicate on the "happy_first_token_ms" field.
+func HappyFirstTokenMsEQ(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldHappyFirstTokenMs, v))
+}
+
+// HappyFirstTokenMsNEQ applies the NEQ predicate on the "happy_first_token_ms" field.
+func HappyFirstTokenMsNEQ(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNEQ(FieldHappyFirstTokenMs, v))
+}
+
+// HappyFirstTokenMsIn applies the In predicate on the "happy_first_token_ms" field.
+func HappyFirstTokenMsIn(vs ...int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldIn(FieldHappyFirstTokenMs, vs...))
+}
+
+// HappyFirstTokenMsNotIn applies the NotIn predicate on the "happy_first_token_ms" field.
+func HappyFirstTokenMsNotIn(vs ...int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNotIn(FieldHappyFirstTokenMs, vs...))
+}
+
+// HappyFirstTokenMsGT applies the GT predicate on the "happy_first_token_ms" field.
+func HappyFirstTokenMsGT(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGT(FieldHappyFirstTokenMs, v))
+}
+
+// HappyFirstTokenMsGTE applies the GTE predicate on the "happy_first_token_ms" field.
+func HappyFirstTokenMsGTE(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGTE(FieldHappyFirstTokenMs, v))
+}
+
+// HappyFirstTokenMsLT applies the LT predicate on the "happy_first_token_ms" field.
+func HappyFirstTokenMsLT(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLT(FieldHappyFirstTokenMs, v))
+}
+
+// HappyFirstTokenMsLTE applies the LTE predicate on the "happy_first_token_ms" field.
+func HappyFirstTokenMsLTE(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLTE(FieldHappyFirstTokenMs, v))
+}
+
+// HappyFirstTokenMsIsNil applies the IsNil predicate on the "happy_first_token_ms" field.
+func HappyFirstTokenMsIsNil() predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldIsNull(FieldHappyFirstTokenMs))
+}
+
+// HappyFirstTokenMsNotNil applies the NotNil predicate on the "happy_first_token_ms" field.
+func HappyFirstTokenMsNotNil() predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNotNull(FieldHappyFirstTokenMs))
 }
 
 // UserAgentEQ applies the EQ predicate on the "user_agent" field.

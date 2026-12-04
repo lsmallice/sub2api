@@ -518,6 +518,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			OpenAIWSMode:                  false,
 			Duration:                      time.Since(startTime),
 			FirstTokenMs:                  firstTokenMs,
+			HappyFirstTokenMs:             openAIHappyFirstTokenMsFromContext(c),
 			ClientDisconnect:              clientDisconnect,
 			NonBillableUpstreamError:      nonBillableUpstreamError,
 		}
@@ -2509,8 +2510,8 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		!isOpenAIResponsesCompactPath(c) {
 		frame := openAIHappyFirstTokenFrame(prelude.DeltaMode)
 		deadline := openAIHappyFirstTokenDeadline(c, startTime, prelude.MinDelayMS, prelude.MaxDelayMS)
-		if !ArmOpenAIStreamSSEPrelude(c, frame, deadline) {
-			stopKeepalive = StartOpenAIStreamSSEKeepaliveWithPrelude(c, keepaliveInterval, frame, deadline)
+		if !armOpenAIStreamSSEPreludeClock(c, frame, deadline, startTime, noteOpenAIHappyFirstTokenWritten(c)) {
+			stopKeepalive = startOpenAISSEKeepaliveWithPreludeClock(c, keepaliveInterval, true, frame, deadline, startTime, noteOpenAIHappyFirstTokenWritten(c))
 		}
 	} else if keepaliveInterval > 0 {
 		stopKeepalive = StartOpenAIStreamSSEKeepalive(c, keepaliveInterval)

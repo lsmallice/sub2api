@@ -74,6 +74,10 @@ type openAICompactSSEKeepalive struct {
 	// 时刻（按请求首次计算，重试不重掷）；preludeFrame 为空表示本请求不发。
 	preludeAt    time.Time
 	preludeFrame []byte
+	// preludeStart 是请求起始时刻，preludeOnWrite 在前置事件真正写出后收到
+	// 「从请求开始到写出」的毫秒数，用量记录据此记录快乐首字。
+	preludeStart   time.Time
+	preludeOnWrite func(int)
 	// preludeSent 标记前置通知已发出或已作废。每请求最多发一次。
 	preludeSent bool
 }
@@ -174,6 +178,13 @@ func startOpenAISSEKeepalive(c *gin.Context, interval time.Duration, enabled boo
 }
 
 func startOpenAISSEKeepaliveWithPrelude(c *gin.Context, interval time.Duration, enabled bool, preludeFrame []byte, preludeAt time.Time) func() {
+	return startOpenAISSEKeepaliveWithPreludeClock(c, interval, enabled, preludeFrame, preludeAt, time.Time{}, nil)
+}
+
+// startOpenAISSEKeepaliveWithPreludeClock 与前一个函数相同，但额外记录请求
+// 起始时刻与写出回调：「快乐首字」需要在真正写出前置事件时才能算数。
+// 两个字段在 goroutine 启动前写入，避免刚启动就写出的竞态。
+func startOpenAISSEKeepaliveWithPreludeClock(c *gin.Context, interval time.Duration, enabled bool, preludeFrame []byte, preludeAt, preludeStart time.Time, onWrite func(int)) func() {
 	if c == nil || c.Writer == nil || !enabled || (interval <= 0 && len(preludeFrame) == 0) {
 		return func() {}
 	}
@@ -184,11 +195,13 @@ func startOpenAISSEKeepaliveWithPrelude(c *gin.Context, interval time.Duration, 
 	}
 	originalWriter := c.Writer
 	k := &openAICompactSSEKeepalive{
-		writer:       originalWriter,
-		accounting:   openAICompactSSEKeepaliveAccountingFor(c),
-		stop:         make(chan struct{}),
-		preludeAt:    preludeAt,
-		preludeFrame: preludeFrame,
+		writer:         originalWriter,
+		accounting:     openAICompactSSEKeepaliveAccountingFor(c),
+		stop:           make(chan struct{}),
+		preludeAt:      preludeAt,
+		preludeFrame:   preludeFrame,
+		preludeStart:   preludeStart,
+		preludeOnWrite: onWrite,
 	}
 	c.Set(openAICompactSSEKeepaliveKey, k)
 	wrappedWriter := &openAICompactKeepaliveWriter{ResponseWriter: originalWriter, k: k}
@@ -267,6 +280,14 @@ func (k *openAICompactSSEKeepalive) runKeepaliveLoop(interval time.Duration, req
 // Returns true when the request already has a manager (armed, already settled,
 // or stopped), so the caller must not start another one.
 func ArmOpenAIStreamSSEPrelude(c *gin.Context, frame []byte, at time.Time) bool {
+	return armOpenAIStreamSSEPreludeClock(c, frame, at, time.Time{}, nil)
+}
+
+// armOpenAIStreamSSEPreludeClock 与 ArmOpenAIStreamSSEPrelude 相同，但额外
+// 记录请求起始时刻与写出回调：写出回调在「快乐首字」真正写出时拿到从请求
+// 开始到写出的毫秒数。字段与 preludeFrame 在同一把锁内写入，避免与写出
+// goroutine 竞态。
+func armOpenAIStreamSSEPreludeClock(c *gin.Context, frame []byte, at, start time.Time, onWrite func(int)) bool {
 	if c == nil || len(frame) == 0 {
 		return false
 	}
@@ -286,6 +307,8 @@ func ArmOpenAIStreamSSEPrelude(c *gin.Context, frame []byte, at time.Time) bool 
 	}
 	k.preludeFrame = frame
 	k.preludeAt = at
+	k.preludeStart = start
+	k.preludeOnWrite = onWrite
 	k.mu.Unlock()
 
 	var reqDone <-chan struct{}
@@ -332,6 +355,11 @@ func (k *openAICompactSSEKeepalive) writePrelude() bool {
 		return false
 	}
 	k.writer.Flush()
+	// 「快乐首字」以真正写出为准：回调在锁内、Flush 之后触发，用量落库读取
+	// 的就是下游真切收到第一个事件的时间。
+	if k.preludeOnWrite != nil && !k.preludeStart.IsZero() {
+		k.preludeOnWrite(int(time.Since(k.preludeStart).Milliseconds()))
+	}
 	return true
 }
 

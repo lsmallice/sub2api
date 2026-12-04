@@ -88,6 +88,8 @@ const (
 	FieldDurationMs = "duration_ms"
 	// FieldFirstTokenMs holds the string denoting the first_token_ms field in the database.
 	FieldFirstTokenMs = "first_token_ms"
+	// FieldHappyFirstTokenMs holds the string denoting the happy_first_token_ms field in the database.
+	FieldHappyFirstTokenMs = "happy_first_token_ms"
 	// FieldUserAgent holds the string denoting the user_agent field in the database.
 	FieldUserAgent = "user_agent"
 	// FieldIPAddress holds the string denoting the ip_address field in the database.
@@ -203,6 +205,7 @@ var Columns = []string{
 	FieldStream,
 	FieldDurationMs,
 	FieldFirstTokenMs,
+	FieldHappyFirstTokenMs,
 	FieldUserAgent,
 	FieldIPAddress,
 	FieldImageCount,
@@ -496,6 +499,11 @@ func ByDurationMs(opts ...sql.OrderTermOption) OrderOption {
 // ByFirstTokenMs orders the results by the first_token_ms field.
 func ByFirstTokenMs(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldFirstTokenMs, opts...).ToFunc()
+}
+
+// ByHappyFirstTokenMs orders the results by the happy_first_token_ms field.
+func ByHappyFirstTokenMs(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldHappyFirstTokenMs, opts...).ToFunc()
 }
 
 // ByUserAgent orders the results by the user_agent field.

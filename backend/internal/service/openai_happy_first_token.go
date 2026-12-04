@@ -23,6 +23,39 @@ const (
 // 重试会再次进入流式路径，但延迟只在首次决定，重试不得重新掷骰子。
 const openAIHappyFirstTokenDeadlineKey = "openai_happy_first_token_deadline"
 
+// openAIHappyFirstTokenMsKey 保存「快乐首字」：前置事件真正写出时，从请求
+// 开始到写出的毫秒数。用量记录把它作为默认展示的首字，真实首字
+// （first_token_ms）保留原口径供管理端对照。
+const openAIHappyFirstTokenMsKey = "openai_happy_first_token_ms"
+
+// openAIHappyFirstTokenMsFromContext 读取本请求的快乐首字。前置事件未发出
+// （真实输出先到、配置关闭或上游失败）时返回 nil。
+func openAIHappyFirstTokenMsFromContext(c *gin.Context) *int {
+	if c == nil {
+		return nil
+	}
+	value, ok := c.Get(openAIHappyFirstTokenMsKey)
+	if !ok {
+		return nil
+	}
+	ms, ok := value.(int)
+	if !ok || ms < 0 {
+		return nil
+	}
+	return &ms
+}
+
+// noteOpenAIHappyFirstTokenWritten 是写到心跳管理器上的回调：前置事件写出
+// 后记录毫秒数，供用量落库读取。
+func noteOpenAIHappyFirstTokenWritten(c *gin.Context) func(int) {
+	if c == nil {
+		return nil
+	}
+	return func(ms int) {
+		c.Set(openAIHappyFirstTokenMsKey, ms)
+	}
+}
+
 // Shared, read-only frames. The prelude is written verbatim on every request,
 // so re-copying the constant into a fresh []byte only produced one allocation
 // per streaming request. A single package-level backing array is safe because
@@ -98,12 +131,12 @@ func (s *OpenAIGatewayService) armOpenAIHappyFirstToken(c *gin.Context, settings
 	}
 	frame := openAIHappyFirstTokenFrame(settings.DeltaMode)
 	deadline := openAIHappyFirstTokenDeadline(c, startTime, settings.MinDelayMS, settings.MaxDelayMS)
-	if ArmOpenAIStreamSSEPrelude(c, frame, deadline) {
+	if armOpenAIStreamSSEPreludeClock(c, frame, deadline, startTime, noteOpenAIHappyFirstTokenWritten(c)) {
 		return
 	}
 	interval := time.Duration(0)
 	if s.cfg != nil && s.cfg.Gateway.StreamKeepaliveInterval > 0 {
 		interval = time.Duration(s.cfg.Gateway.StreamKeepaliveInterval) * time.Second
 	}
-	StartOpenAIStreamSSEKeepaliveWithPrelude(c, interval, frame, deadline)
+	startOpenAISSEKeepaliveWithPreludeClock(c, interval, true, frame, deadline, startTime, noteOpenAIHappyFirstTokenWritten(c))
 }

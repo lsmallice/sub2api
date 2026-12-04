@@ -505,6 +505,20 @@ func (_c *UsageLogCreate) SetNillableFirstTokenMs(v *int) *UsageLogCreate {
 	return _c
 }
 
+// SetHappyFirstTokenMs sets the "happy_first_token_ms" field.
+func (_c *UsageLogCreate) SetHappyFirstTokenMs(v int) *UsageLogCreate {
+	_c.mutation.SetHappyFirstTokenMs(v)
+	return _c
+}
+
+// SetNillableHappyFirstTokenMs sets the "happy_first_token_ms" field if the given value is not nil.
+func (_c *UsageLogCreate) SetNillableHappyFirstTokenMs(v *int) *UsageLogCreate {
+	if v != nil {
+		_c.SetHappyFirstTokenMs(*v)
+	}
+	return _c
+}
+
 // SetUserAgent sets the "user_agent" field.
 func (_c *UsageLogCreate) SetUserAgent(v string) *UsageLogCreate {
 	_c.mutation.SetUserAgent(v)
@@ -1148,6 +1162,10 @@ func (_c *UsageLogCreate) createSpec() (*UsageLog, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.FirstTokenMs(); ok {
 		_spec.SetField(usagelog.FieldFirstTokenMs, field.TypeInt, value)
 		_node.FirstTokenMs = &value
+	}
+	if value, ok := _c.mutation.HappyFirstTokenMs(); ok {
+		_spec.SetField(usagelog.FieldHappyFirstTokenMs, field.TypeInt, value)
+		_node.HappyFirstTokenMs = &value
 	}
 	if value, ok := _c.mutation.UserAgent(); ok {
 		_spec.SetField(usagelog.FieldUserAgent, field.TypeString, value)
@@ -1989,6 +2007,30 @@ func (u *UsageLogUpsert) AddFirstTokenMs(v int) *UsageLogUpsert {
 // ClearFirstTokenMs clears the value of the "first_token_ms" field.
 func (u *UsageLogUpsert) ClearFirstTokenMs() *UsageLogUpsert {
 	u.SetNull(usagelog.FieldFirstTokenMs)
+	return u
+}
+
+// SetHappyFirstTokenMs sets the "happy_first_token_ms" field.
+func (u *UsageLogUpsert) SetHappyFirstTokenMs(v int) *UsageLogUpsert {
+	u.Set(usagelog.FieldHappyFirstTokenMs, v)
+	return u
+}
+
+// UpdateHappyFirstTokenMs sets the "happy_first_token_ms" field to the value that was provided on create.
+func (u *UsageLogUpsert) UpdateHappyFirstTokenMs() *UsageLogUpsert {
+	u.SetExcluded(usagelog.FieldHappyFirstTokenMs)
+	return u
+}
+
+// AddHappyFirstTokenMs adds v to the "happy_first_token_ms" field.
+func (u *UsageLogUpsert) AddHappyFirstTokenMs(v int) *UsageLogUpsert {
+	u.Add(usagelog.FieldHappyFirstTokenMs, v)
+	return u
+}
+
+// ClearHappyFirstTokenMs clears the value of the "happy_first_token_ms" field.
+func (u *UsageLogUpsert) ClearHappyFirstTokenMs() *UsageLogUpsert {
+	u.SetNull(usagelog.FieldHappyFirstTokenMs)
 	return u
 }
 
@@ -3013,6 +3055,34 @@ func (u *UsageLogUpsertOne) UpdateFirstTokenMs() *UsageLogUpsertOne {
 func (u *UsageLogUpsertOne) ClearFirstTokenMs() *UsageLogUpsertOne {
 	return u.Update(func(s *UsageLogUpsert) {
 		s.ClearFirstTokenMs()
+	})
+}
+
+// SetHappyFirstTokenMs sets the "happy_first_token_ms" field.
+func (u *UsageLogUpsertOne) SetHappyFirstTokenMs(v int) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetHappyFirstTokenMs(v)
+	})
+}
+
+// AddHappyFirstTokenMs adds v to the "happy_first_token_ms" field.
+func (u *UsageLogUpsertOne) AddHappyFirstTokenMs(v int) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.AddHappyFirstTokenMs(v)
+	})
+}
+
+// UpdateHappyFirstTokenMs sets the "happy_first_token_ms" field to the value that was provided on create.
+func (u *UsageLogUpsertOne) UpdateHappyFirstTokenMs() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdateHappyFirstTokenMs()
+	})
+}
+
+// ClearHappyFirstTokenMs clears the value of the "happy_first_token_ms" field.
+func (u *UsageLogUpsertOne) ClearHappyFirstTokenMs() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.ClearHappyFirstTokenMs()
 	})
 }
 
@@ -4239,6 +4309,34 @@ func (u *UsageLogUpsertBulk) UpdateFirstTokenMs() *UsageLogUpsertBulk {
 func (u *UsageLogUpsertBulk) ClearFirstTokenMs() *UsageLogUpsertBulk {
 	return u.Update(func(s *UsageLogUpsert) {
 		s.ClearFirstTokenMs()
+	})
+}
+
+// SetHappyFirstTokenMs sets the "happy_first_token_ms" field.
+func (u *UsageLogUpsertBulk) SetHappyFirstTokenMs(v int) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetHappyFirstTokenMs(v)
+	})
+}
+
+// AddHappyFirstTokenMs adds v to the "happy_first_token_ms" field.
+func (u *UsageLogUpsertBulk) AddHappyFirstTokenMs(v int) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.AddHappyFirstTokenMs(v)
+	})
+}
+
+// UpdateHappyFirstTokenMs sets the "happy_first_token_ms" field to the value that was provided on create.
+func (u *UsageLogUpsertBulk) UpdateHappyFirstTokenMs() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdateHappyFirstTokenMs()
+	})
+}
+
+// ClearHappyFirstTokenMs clears the value of the "happy_first_token_ms" field.
+func (u *UsageLogUpsertBulk) ClearHappyFirstTokenMs() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.ClearHappyFirstTokenMs()
 	})
 }
 

@@ -793,7 +793,9 @@ type UsageLog struct {
 	// runtime as the native OpenAI remote compaction v2 wire.
 	NativeCompactionV2 bool `json:"native_compaction_v2"`
 	DurationMs         *int `json:"duration_ms"`
-	FirstTokenMs       *int `json:"first_token_ms"`
+	// FirstTokenMs 用户侧只暴露一个首字字段：新请求填「快乐首字」，历史记录
+	// 回退真实首字；管理端另有 happy_first_token_ms 对照列。
+	FirstTokenMs *int `json:"first_token_ms"`
 
 	// 图片生成字段
 	ImageCount         int            `json:"image_count"`
@@ -877,6 +879,11 @@ type AdminUsageLog struct {
 
 	// AccountID 上游调度账号 ID（仅管理员/观察者可见，普通用户接口不暴露号池结构）。
 	AccountID int64 `json:"account_id"`
+
+	// HappyFirstTokenMs 是下游第一个 SSE 事件（gateway.status 前置通知）的
+	// 写出时刻，仅管理端返回；FirstTokenMs 保持上游真实首字口径。历史记录
+	// 为 nil，管理端展示层回退 first_token_ms。
+	HappyFirstTokenMs *int `json:"happy_first_token_ms"`
 
 	// UpstreamModel is the actual model sent to the upstream provider after mapping.
 	// Omitted when no mapping was applied (requested model was used as-is).

@@ -310,7 +310,11 @@ type OpenAIForwardResult struct {
 	ResponseHeaders     http.Header
 	Duration            time.Duration
 	FirstTokenMs        *int
-	ClientDisconnect    bool
+	// HappyFirstTokenMs 是「快乐首字」：下游收到的第一个 SSE 事件
+	// （gateway.status 前置通知）的写出时刻，用于使用记录默认展示。
+	// FirstTokenMs 保持上游真实首字口径不变。
+	HappyFirstTokenMs *int
+	ClientDisconnect  bool
 	ImageCount          int
 	ImageSize           string
 	ImageInputSize      string

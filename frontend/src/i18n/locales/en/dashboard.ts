@@ -747,6 +747,7 @@ export default {
     inflightRunningHint: 'Still running. Duration and cost update when you refresh.',
     inflightElapsed: 'Elapsed',
     firstToken: 'First Token',
+    realFirstToken: 'Real First Token',
     duration: 'Duration',
     latency: 'Latency',
     latencyFirstToken: 'First',

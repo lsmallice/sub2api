@@ -23,6 +23,38 @@ func TestUsageLogFromService_OmitsFailureStatusAndPreservesCharge(t *testing.T) 
 	}
 }
 
+func TestUsageLogFromService_UserSeesHappyFirstTokenOnlyAsFirstTokenMs(t *testing.T) {
+	t.Parallel()
+
+	happy, real := 120, 900
+	log := &service.UsageLog{RequestID: "resp_happy", HappyFirstTokenMs: &happy, FirstTokenMs: &real}
+
+	userDTO := UsageLogFromService(log)
+	require.Equal(t, &happy, userDTO.FirstTokenMs, "用户侧首字展示快乐首字")
+	body, err := json.Marshal(userDTO)
+	require.NoError(t, err)
+	require.NotContains(t, string(body), "happy_first_token_ms", "用户接口不暴露快乐首字字段名")
+
+	adminDTO := UsageLogFromServiceAdmin(log)
+	require.Equal(t, &real, adminDTO.FirstTokenMs, "管理端首字保持真实口径")
+	require.Equal(t, &happy, adminDTO.HappyFirstTokenMs)
+	adminBody, err := json.Marshal(adminDTO)
+	require.NoError(t, err)
+	require.Contains(t, string(adminBody), "happy_first_token_ms")
+}
+
+func TestUsageLogFromService_HistoricalRowsFallBackToRealFirstToken(t *testing.T) {
+	t.Parallel()
+
+	real := 640
+	log := &service.UsageLog{RequestID: "resp_legacy", FirstTokenMs: &real}
+
+	require.Equal(t, &real, UsageLogFromService(log).FirstTokenMs)
+	adminDTO := UsageLogFromServiceAdmin(log)
+	require.Equal(t, &real, adminDTO.FirstTokenMs)
+	require.Nil(t, adminDTO.HappyFirstTokenMs)
+}
+
 func TestUsageLogFromService_IncludesOpenAIWSMode(t *testing.T) {
 	t.Parallel()
 

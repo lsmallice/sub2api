@@ -751,6 +751,7 @@ export default {
     inflightRunningHint: '请求还没结束。点刷新才会更新时长和费用。',
     inflightElapsed: '已运行',
     firstToken: '首 Token',
+    realFirstToken: '真实首字',
     duration: '耗时',
     latency: '延迟',
     latencyFirstToken: '首字',

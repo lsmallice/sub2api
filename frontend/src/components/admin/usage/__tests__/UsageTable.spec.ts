@@ -105,6 +105,7 @@ const DataTableStub = {
         <slot name="cell-tokens" :row="row" />
         <slot name="cell-cost" :row="row" />
         <slot name="cell-latency" :row="row" />
+        <slot name="cell-real_first_token" :row="row" />
         <slot name="cell-request_id" :row="row" />
         <slot name="cell-response_msg_id" :row="row" />
         <slot name="cell-upstream_request_id" :row="row" />
@@ -884,6 +885,53 @@ describe('admin UsageTable tooltip', () => {
     })
 
     expect(wrapper.text()).toContain('52.1 t/s')
+  })
+
+  it('shows the happy first token by default and the real one only in its own column', () => {
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [{
+          request_id: 'req-happy-first-token',
+          output_tokens: 10,
+          happy_first_token_ms: 120,
+          first_token_ms: 1800,
+          duration_ms: 9000,
+          input_tokens: 10,
+        }],
+        loading: false,
+        columns: [],
+      },
+      global: {
+        stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true },
+      },
+    })
+
+    // 首字列展示快乐首字（120ms），真实首字（1.80s）只在独立列出现。
+    const text = wrapper.text()
+    expect(text).toContain('120ms')
+    expect(text).toContain('1.80s')
+  })
+
+  it('falls back to the real first token for historical rows without a happy value', () => {
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [{
+          request_id: 'req-happy-first-token-fallback',
+          output_tokens: 10,
+          first_token_ms: 640,
+          duration_ms: 9000,
+          input_tokens: 10,
+        }],
+        loading: false,
+        columns: [],
+      },
+      global: {
+        stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true },
+      },
+    })
+
+    // 首字列与真实首字列都回退到 first_token_ms。
+    expect(wrapper.text().match(/640ms/g)?.length ?? 0).toBeGreaterThanOrEqual(2)
   })
 
   it('hides output rate when first-token and total durations round to the same value', () => {

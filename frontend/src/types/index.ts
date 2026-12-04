@@ -2190,6 +2190,8 @@ export interface AdminUsageLog extends UsageLog {
   upstream_model_mismatch?: boolean | null
   model_mapping_chain?: string | null
   upstream_request_id?: string | null
+  /** 快乐首字（仅管理端返回）：下游第一个 SSE 前置事件写出时刻；历史记录为 null，回退 first_token_ms。 */
+  happy_first_token_ms?: number | null
 
   // 账号计费倍率（仅管理员可见）
   account_rate_multiplier?: number | null

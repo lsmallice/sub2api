@@ -248,19 +248,20 @@
           </div>
         </template>
 
-        <!-- 合并首字/总耗时的健康度列：左侧色条上端随首字档、下端随总耗时档，中段(40%-60%)短渐变过渡，便于纵向扫视整体健康状况 -->
+        <!-- 合并首字/总耗时的健康度列：左侧色条上端随首字档、下端随总耗时档，中段(40%-60%)短渐变过渡，便于纵向扫视整体健康状况。
+             首字默认展示「快乐首字」（下游第一个 SSE 前置事件的写出时刻）；历史记录没有该值时回退真实首字。 -->
         <template #cell-latency="{ row }">
           <div class="flex items-stretch gap-2">
             <span
               class="w-1 shrink-0 rounded-full"
-              :class="row.first_token_ms != null
-                ? ['bg-linear-to-b/srgb from-40% to-60%', LATENCY_BAR_FROM_CLASSES[firstTokenSeverity(row.first_token_ms)], LATENCY_BAR_TO_CLASSES[durationSeverity(displayDuration(row) ?? 0)]]
+              :class="displayFirstTokenMs(row) != null
+                ? ['bg-linear-to-b/srgb from-40% to-60%', LATENCY_BAR_FROM_CLASSES[firstTokenSeverity(displayFirstTokenMs(row) ?? 0)], LATENCY_BAR_TO_CLASSES[durationSeverity(displayDuration(row) ?? 0)]]
                 : LATENCY_BAR_CLASSES[durationSeverity(displayDuration(row) ?? 0)]"
               aria-hidden="true"
             ></span>
             <div class="grid grid-cols-[max-content_max-content] items-baseline gap-x-2 gap-y-0.5 text-xs">
               <span class="text-muted">{{ t('usage.latencyFirstToken') }}</span>
-              <span v-if="row.first_token_ms != null" class="font-medium tabular-nums" :class="LATENCY_TEXT_CLASSES[firstTokenSeverity(row.first_token_ms)]">{{ formatDuration(row.first_token_ms) }}</span>
+              <span v-if="displayFirstTokenMs(row) != null" class="font-medium tabular-nums" :class="LATENCY_TEXT_CLASSES[firstTokenSeverity(displayFirstTokenMs(row) ?? 0)]">{{ formatDuration(displayFirstTokenMs(row)) }}</span>
               <span v-else class="text-muted">-</span>
               <span class="text-muted">{{ row.inflight ? t('usage.inflightElapsed') : t('usage.latencyDuration') }}</span>
               <span class="font-medium tabular-nums" :class="LATENCY_TEXT_CLASSES[durationSeverity(displayDuration(row) ?? 0)]">{{ formatDuration(displayDuration(row)) }}</span>
@@ -273,6 +274,11 @@
               </span>
             </div>
           </div>
+        </template>
+
+        <template #cell-real_first_token="{ row }">
+          <span v-if="row.first_token_ms != null" class="font-medium tabular-nums text-xs" :class="LATENCY_TEXT_CLASSES[firstTokenSeverity(row.first_token_ms)]">{{ formatDuration(row.first_token_ms) }}</span>
+          <span v-else class="text-xs text-muted">-</span>
         </template>
 
         <template #cell-created_at="{ value }">
@@ -898,6 +904,11 @@ const formatDuration = (ms: number | null | undefined): string => {
   if (totalSec < 3600) return `${Math.floor(totalSec / 60)}m ${totalSec % 60}s`
   return `${Math.floor(totalSec / 3600)}h ${Math.floor((totalSec % 3600) / 60)}m`
 }
+
+// 使用记录默认展示「快乐首字」：下游第一个 SSE 前置事件的写出时刻。
+// 历史记录没有该值时回退真实首字，两者都缺失才显示 "-"。
+const displayFirstTokenMs = (row: AdminUsageLog): number | null =>
+  row.happy_first_token_ms ?? row.first_token_ms
 
 /**
  * Average output throughput for the whole request, in output tokens/sec.

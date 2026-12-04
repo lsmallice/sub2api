@@ -48250,6 +48250,8 @@ type UsageLogMutation struct {
 	addduration_ms               *int
 	first_token_ms               *int
 	addfirst_token_ms            *int
+	happy_first_token_ms         *int
+	addhappy_first_token_ms      *int
 	user_agent                   *string
 	ip_address                   *string
 	image_count                  *int
@@ -50312,6 +50314,76 @@ func (m *UsageLogMutation) ResetFirstTokenMs() {
 	delete(m.clearedFields, usagelog.FieldFirstTokenMs)
 }
 
+// SetHappyFirstTokenMs sets the "happy_first_token_ms" field.
+func (m *UsageLogMutation) SetHappyFirstTokenMs(i int) {
+	m.happy_first_token_ms = &i
+	m.addhappy_first_token_ms = nil
+}
+
+// HappyFirstTokenMs returns the value of the "happy_first_token_ms" field in the mutation.
+func (m *UsageLogMutation) HappyFirstTokenMs() (r int, exists bool) {
+	v := m.happy_first_token_ms
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldHappyFirstTokenMs returns the old "happy_first_token_ms" field's value of the UsageLog entity.
+// If the UsageLog object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *UsageLogMutation) OldHappyFirstTokenMs(ctx context.Context) (v *int, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldHappyFirstTokenMs is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldHappyFirstTokenMs requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldHappyFirstTokenMs: %w", err)
+	}
+	return oldValue.HappyFirstTokenMs, nil
+}
+
+// AddHappyFirstTokenMs adds i to the "happy_first_token_ms" field.
+func (m *UsageLogMutation) AddHappyFirstTokenMs(i int) {
+	if m.addhappy_first_token_ms != nil {
+		*m.addhappy_first_token_ms += i
+	} else {
+		m.addhappy_first_token_ms = &i
+	}
+}
+
+// AddedHappyFirstTokenMs returns the value that was added to the "happy_first_token_ms" field in this mutation.
+func (m *UsageLogMutation) AddedHappyFirstTokenMs() (r int, exists bool) {
+	v := m.addhappy_first_token_ms
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ClearHappyFirstTokenMs clears the value of the "happy_first_token_ms" field.
+func (m *UsageLogMutation) ClearHappyFirstTokenMs() {
+	m.happy_first_token_ms = nil
+	m.addhappy_first_token_ms = nil
+	m.clearedFields[usagelog.FieldHappyFirstTokenMs] = struct{}{}
+}
+
+// HappyFirstTokenMsCleared returns if the "happy_first_token_ms" field was cleared in this mutation.
+func (m *UsageLogMutation) HappyFirstTokenMsCleared() bool {
+	_, ok := m.clearedFields[usagelog.FieldHappyFirstTokenMs]
+	return ok
+}
+
+// ResetHappyFirstTokenMs resets all changes to the "happy_first_token_ms" field.
+func (m *UsageLogMutation) ResetHappyFirstTokenMs() {
+	m.happy_first_token_ms = nil
+	m.addhappy_first_token_ms = nil
+	delete(m.clearedFields, usagelog.FieldHappyFirstTokenMs)
+}
+
 // SetUserAgent sets the "user_agent" field.
 func (m *UsageLogMutation) SetUserAgent(s string) {
 	m.user_agent = &s
@@ -51127,7 +51199,7 @@ func (m *UsageLogMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *UsageLogMutation) Fields() []string {
-	fields := make([]string, 0, 50)
+	fields := make([]string, 0, 51)
 	if m.user != nil {
 		fields = append(fields, usagelog.FieldUserID)
 	}
@@ -51238,6 +51310,9 @@ func (m *UsageLogMutation) Fields() []string {
 	}
 	if m.first_token_ms != nil {
 		fields = append(fields, usagelog.FieldFirstTokenMs)
+	}
+	if m.happy_first_token_ms != nil {
+		fields = append(fields, usagelog.FieldHappyFirstTokenMs)
 	}
 	if m.user_agent != nil {
 		fields = append(fields, usagelog.FieldUserAgent)
@@ -51360,6 +51435,8 @@ func (m *UsageLogMutation) Field(name string) (ent.Value, bool) {
 		return m.DurationMs()
 	case usagelog.FieldFirstTokenMs:
 		return m.FirstTokenMs()
+	case usagelog.FieldHappyFirstTokenMs:
+		return m.HappyFirstTokenMs()
 	case usagelog.FieldUserAgent:
 		return m.UserAgent()
 	case usagelog.FieldIPAddress:
@@ -51469,6 +51546,8 @@ func (m *UsageLogMutation) OldField(ctx context.Context, name string) (ent.Value
 		return m.OldDurationMs(ctx)
 	case usagelog.FieldFirstTokenMs:
 		return m.OldFirstTokenMs(ctx)
+	case usagelog.FieldHappyFirstTokenMs:
+		return m.OldHappyFirstTokenMs(ctx)
 	case usagelog.FieldUserAgent:
 		return m.OldUserAgent(ctx)
 	case usagelog.FieldIPAddress:
@@ -51763,6 +51842,13 @@ func (m *UsageLogMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetFirstTokenMs(v)
 		return nil
+	case usagelog.FieldHappyFirstTokenMs:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetHappyFirstTokenMs(v)
+		return nil
 	case usagelog.FieldUserAgent:
 		v, ok := value.(string)
 		if !ok {
@@ -51922,6 +52008,9 @@ func (m *UsageLogMutation) AddedFields() []string {
 	if m.addfirst_token_ms != nil {
 		fields = append(fields, usagelog.FieldFirstTokenMs)
 	}
+	if m.addhappy_first_token_ms != nil {
+		fields = append(fields, usagelog.FieldHappyFirstTokenMs)
+	}
 	if m.addimage_count != nil {
 		fields = append(fields, usagelog.FieldImageCount)
 	}
@@ -51979,6 +52068,8 @@ func (m *UsageLogMutation) AddedField(name string) (ent.Value, bool) {
 		return m.AddedDurationMs()
 	case usagelog.FieldFirstTokenMs:
 		return m.AddedFirstTokenMs()
+	case usagelog.FieldHappyFirstTokenMs:
+		return m.AddedHappyFirstTokenMs()
 	case usagelog.FieldImageCount:
 		return m.AddedImageCount()
 	case usagelog.FieldVideoCount:
@@ -52134,6 +52225,13 @@ func (m *UsageLogMutation) AddField(name string, value ent.Value) error {
 		}
 		m.AddFirstTokenMs(v)
 		return nil
+	case usagelog.FieldHappyFirstTokenMs:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddHappyFirstTokenMs(v)
+		return nil
 	case usagelog.FieldImageCount:
 		v, ok := value.(int)
 		if !ok {
@@ -52207,6 +52305,9 @@ func (m *UsageLogMutation) ClearedFields() []string {
 	}
 	if m.FieldCleared(usagelog.FieldFirstTokenMs) {
 		fields = append(fields, usagelog.FieldFirstTokenMs)
+	}
+	if m.FieldCleared(usagelog.FieldHappyFirstTokenMs) {
+		fields = append(fields, usagelog.FieldHappyFirstTokenMs)
 	}
 	if m.FieldCleared(usagelog.FieldUserAgent) {
 		fields = append(fields, usagelog.FieldUserAgent)
@@ -52293,6 +52394,9 @@ func (m *UsageLogMutation) ClearField(name string) error {
 		return nil
 	case usagelog.FieldFirstTokenMs:
 		m.ClearFirstTokenMs()
+		return nil
+	case usagelog.FieldHappyFirstTokenMs:
+		m.ClearHappyFirstTokenMs()
 		return nil
 	case usagelog.FieldUserAgent:
 		m.ClearUserAgent()
@@ -52439,6 +52543,9 @@ func (m *UsageLogMutation) ResetField(name string) error {
 		return nil
 	case usagelog.FieldFirstTokenMs:
 		m.ResetFirstTokenMs()
+		return nil
+	case usagelog.FieldHappyFirstTokenMs:
+		m.ResetHappyFirstTokenMs()
 		return nil
 	case usagelog.FieldUserAgent:
 		m.ResetUserAgent()

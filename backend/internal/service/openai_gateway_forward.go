@@ -1508,6 +1508,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				OpenAIWSMode:                  false,
 				Duration:                      time.Since(startTime),
 				FirstTokenMs:                  firstTokenMs,
+				HappyFirstTokenMs:             openAIHappyFirstTokenMsFromContext(c),
 				ClientDisconnect:              clientDisconnect,
 				NonBillableUpstreamError:      nonBillableUpstreamError,
 			}

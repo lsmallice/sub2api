@@ -19,7 +19,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
-const usageLogSelectColumns = "id, user_id, api_key_id, account_id, request_id, model, requested_model, upstream_model, upstream_response_model, upstream_model_mismatch, group_id, subscription_id, team_id, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, image_output_tokens, image_output_cost, image_input_tokens, image_input_cost, input_cost, output_cost, cache_creation_cost, cache_read_cost, total_cost, actual_cost, rate_multiplier, account_rate_multiplier, billing_type, request_type, stream, openai_ws_mode, duration_ms, first_token_ms, user_agent, ip_address, image_count, image_size, image_input_size, image_output_size, image_size_source, image_size_breakdown, video_count, video_resolution, video_duration_seconds, service_tier, reasoning_effort, requested_reasoning_effort, inbound_endpoint, upstream_endpoint, cache_ttl_overridden, long_context_billing_applied, channel_id, model_mapping_chain, billing_tier, billing_mode, account_stats_cost, response_request_id, client_request_id, response_msg_id, upstream_request_id, session_id, native_compaction_v2, service_tier_multiplier, subsite_id, subsite_funding_mode, subsite_bonus_deducted, created_at"
+const usageLogSelectColumns = "id, user_id, api_key_id, account_id, request_id, model, requested_model, upstream_model, upstream_response_model, upstream_model_mismatch, group_id, subscription_id, team_id, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, image_output_tokens, image_output_cost, image_input_tokens, image_input_cost, input_cost, output_cost, cache_creation_cost, cache_read_cost, total_cost, actual_cost, rate_multiplier, account_rate_multiplier, billing_type, request_type, stream, openai_ws_mode, duration_ms, first_token_ms, user_agent, ip_address, image_count, image_size, image_input_size, image_output_size, image_size_source, image_size_breakdown, video_count, video_resolution, video_duration_seconds, service_tier, reasoning_effort, requested_reasoning_effort, inbound_endpoint, upstream_endpoint, cache_ttl_overridden, long_context_billing_applied, channel_id, model_mapping_chain, billing_tier, billing_mode, account_stats_cost, response_request_id, client_request_id, response_msg_id, upstream_request_id, session_id, native_compaction_v2, service_tier_multiplier, subsite_id, subsite_funding_mode, subsite_bonus_deducted, created_at, happy_first_token_ms"
 
 func (r *usageLogRepository) GetByID(ctx context.Context, id int64) (log *service.UsageLog, err error) {
 	query := "SELECT " + usageLogSelectColumns + " FROM usage_logs WHERE id = $1"
@@ -936,6 +936,7 @@ func scanUsageLogWithExtra(scanner interface{ Scan(...any) error }, extraDest ..
 		subsiteFundingMode        sql.NullString
 		subsiteBonusDeducted      float64
 		createdAt                 time.Time
+		happyFirstTokenMs         sql.NullInt64
 	)
 
 	dest := make([]any, 0, 71+len(extraDest))
@@ -1011,6 +1012,7 @@ func scanUsageLogWithExtra(scanner interface{ Scan(...any) error }, extraDest ..
 		&subsiteFundingMode,
 		&subsiteBonusDeducted,
 		&createdAt,
+		&happyFirstTokenMs,
 	)
 	dest = append(dest, extraDest...)
 	if err := scanner.Scan(dest...); err != nil {
@@ -1079,6 +1081,10 @@ func scanUsageLogWithExtra(scanner interface{ Scan(...any) error }, extraDest ..
 	if firstTokenMs.Valid {
 		value := int(firstTokenMs.Int64)
 		log.FirstTokenMs = &value
+	}
+	if happyFirstTokenMs.Valid {
+		value := int(happyFirstTokenMs.Int64)
+		log.HappyFirstTokenMs = &value
 	}
 	if userAgent.Valid {
 		log.UserAgent = &userAgent.String

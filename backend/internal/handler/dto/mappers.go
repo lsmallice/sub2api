@@ -996,6 +996,12 @@ func UsageLogFromService(l *service.UsageLog) *UsageLog {
 		return nil
 	}
 	u := usageLogFromServiceUser(l)
+	// 用户侧只看到一个首字字段：优先「快乐首字」，历史记录（无该列）回退
+	// 真实首字。字段名仍是 first_token_ms，接口不暴露 happy_first_token_ms。
+	u.FirstTokenMs = l.HappyFirstTokenMs
+	if u.FirstTokenMs == nil {
+		u.FirstTokenMs = l.FirstTokenMs
+	}
 	return &u
 }
 
@@ -1035,6 +1041,7 @@ func UsageLogFromServiceAdmin(l *service.UsageLog) *AdminUsageLog {
 	return &AdminUsageLog{
 		UsageLog:                usageLog,
 		AccountID:               l.AccountID,
+		HappyFirstTokenMs:       l.HappyFirstTokenMs,
 		UpstreamModel:           l.UpstreamModel,
 		UpstreamReasoningEffort: adminUpstreamReasoningEffort(l),
 		UpstreamResponseModel:   l.UpstreamResponseModel,

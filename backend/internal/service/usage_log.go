@@ -200,8 +200,12 @@ type UsageLog struct {
 	NativeCompactionV2 bool
 	DurationMs         *int
 	FirstTokenMs       *int
-	UserAgent          *string
-	IPAddress          *string
+	// HappyFirstTokenMs 是「快乐首字」：下游收到的第一个 SSE 事件
+	// （gateway.status 前置通知）的写出时刻。FirstTokenMs 保持上游真实首字
+	// 口径；历史记录没有本字段时为 nil，展示层回退到 FirstTokenMs。
+	HappyFirstTokenMs *int
+	UserAgent         *string
+	IPAddress         *string
 	// SessionID is the explicit client-provided request correlation identifier
 	// (e.g. the session_id / X-Session-Id headers). Nil when the client sent no
 	// valid session header. It is never derived from prompt_cache_key or content.

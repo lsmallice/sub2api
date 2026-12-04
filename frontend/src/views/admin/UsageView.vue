@@ -769,7 +769,7 @@ const exportToExcel = async (format: 'xlsx' | 'csv' = 'xlsx') => {
       t('admin.usage.inputCost'), t('admin.usage.outputCost'),
       t('admin.usage.cacheReadCost'), t('admin.usage.cacheCreationCost'),
       t('usage.rate'), t('usage.accountMultiplier'), t('usage.original'), t('usage.userBilled'), t('usage.accountBilled'),
-      t('usage.firstToken'), t('usage.duration'),
+      t('usage.firstToken'), t('usage.realFirstToken'), t('usage.duration'),
       t('admin.usage.requestId'), 'X-Request-Id', 'X-Client-Request-Id', t('admin.usage.responseMsgId'), t('admin.usage.upstreamRequestId'), t('usage.userAgent'), t('admin.usage.ipAddress')
     ]
     const ws = XLSX.utils.aoa_to_sheet([headers])
@@ -792,7 +792,7 @@ const exportToExcel = async (format: 'xlsx' | 'csv' = 'xlsx') => {
         log.cache_read_cost?.toFixed(6) || '0.000000', log.cache_creation_cost?.toFixed(6) || '0.000000',
         log.rate_multiplier?.toPrecision(4) || '1.00', (log.account_rate_multiplier ?? 1).toPrecision(4),
         log.total_cost?.toFixed(6) || '0.000000', log.actual_cost?.toFixed(6) || '0.000000',
-        ((log.account_stats_cost ?? log.total_cost) * (log.account_rate_multiplier ?? 1)).toFixed(6), log.first_token_ms ?? '', log.duration_ms,
+        ((log.account_stats_cost ?? log.total_cost) * (log.account_rate_multiplier ?? 1)).toFixed(6), log.happy_first_token_ms ?? log.first_token_ms ?? '', log.first_token_ms ?? '', log.duration_ms,
         safeExportText(log.request_id), safeExportText(log.response_request_id), safeExportText(log.client_request_id), safeExportText(log.response_msg_id), safeExportText(log.upstream_request_id), safeExportText(log.user_agent), safeExportText(log.ip_address)
       ])
       if (rows.length) {
@@ -826,13 +826,17 @@ const exportToExcel = async (format: 'xlsx' | 'csv' = 'xlsx') => {
 
 // Column visibility
 const ALWAYS_VISIBLE = ['user', 'created_at']
-const DEFAULT_HIDDEN_COLUMNS = ['reasoning_effort', 'request_id', 'response_msg_id', 'upstream_request_id', 'user_agent']
+const DEFAULT_HIDDEN_COLUMNS = ['reasoning_effort', 'request_id', 'response_msg_id', 'upstream_request_id', 'user_agent', 'real_first_token']
 const HIDDEN_COLUMNS_KEY = 'usage-hidden-columns'
 const HIDDEN_COLUMNS_VERSION_KEY = 'usage-hidden-columns-version'
 // 隐藏列版本链：每级只把当级新增列加入隐藏集，不重置用户已显式打开的列。
-const HIDDEN_COLUMNS_PREV_VERSION = 'request-id-hidden-by-default'
-const HIDDEN_COLUMNS_UPSTREAM_VERSION = 'upstream-request-id-hidden-by-default'
-const HIDDEN_COLUMNS_CURRENT_VERSION = 'message-id-hidden-by-default'
+const HIDDEN_COLUMNS_VERSION_CHAIN = [
+  { version: 'request-id-hidden-by-default', adds: ['request_id'] },
+  { version: 'upstream-request-id-hidden-by-default', adds: ['upstream_request_id'] },
+  { version: 'message-id-hidden-by-default', adds: ['response_msg_id'] },
+  { version: 'real-first-token-hidden-by-default', adds: ['real_first_token'] },
+] as const
+const HIDDEN_COLUMNS_CURRENT_VERSION = HIDDEN_COLUMNS_VERSION_CHAIN[HIDDEN_COLUMNS_VERSION_CHAIN.length - 1].version
 
 const observerHiddenColumns = new Set(['endpoint', 'request_id', 'response_msg_id', 'upstream_request_id', 'user_agent', 'ip_address'])
 const allColumns = computed(() => [
@@ -848,6 +852,7 @@ const allColumns = computed(() => [
   { key: 'tokens', label: t('usage.tokens'), sortable: false },
   { key: 'cost', label: t('usage.cost'), sortable: false },
   { key: 'latency', label: t('usage.latency'), sortable: false },
+  { key: 'real_first_token', label: t('usage.realFirstToken'), sortable: false },
   { key: 'created_at', label: t('usage.time'), sortable: true },
   { key: 'request_id', label: t('admin.usage.requestId'), sortable: false },
   { key: 'response_msg_id', label: t('admin.usage.responseMsgId'), sortable: false },
@@ -950,13 +955,10 @@ const loadSavedColumns = () => {
       })
       const savedVersion = localStorage.getItem(HIDDEN_COLUMNS_VERSION_KEY)
       if (savedVersion !== HIDDEN_COLUMNS_CURRENT_VERSION) {
-        if (savedVersion !== HIDDEN_COLUMNS_UPSTREAM_VERSION) {
-          if (savedVersion !== HIDDEN_COLUMNS_PREV_VERSION) {
-            hiddenColumns.add('request_id')
-          }
-          hiddenColumns.add('upstream_request_id')
-        }
-        hiddenColumns.add('response_msg_id')
+        const savedIndex = HIDDEN_COLUMNS_VERSION_CHAIN.findIndex((step) => step.version === savedVersion)
+        HIDDEN_COLUMNS_VERSION_CHAIN.forEach((step, index) => {
+          if (index > savedIndex) step.adds.forEach((key) => hiddenColumns.add(key))
+        })
         localStorage.setItem(HIDDEN_COLUMNS_KEY, JSON.stringify([...hiddenColumns]))
         localStorage.setItem(HIDDEN_COLUMNS_VERSION_KEY, HIDDEN_COLUMNS_CURRENT_VERSION)
       }
