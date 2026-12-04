@@ -763,6 +763,9 @@ export interface AdminGroup extends Group {
   model_allowlist?: ModelAllowlist
   codex_models_manifest_config?: CodexModelsManifestConfig
 
+  // 分组级 SmartWS 原生 WebSocket 传输开关（仅管理员可见/可改）
+  smart_ws_enabled: boolean
+
   // 分组排序
   sort_order: number
 }
@@ -1128,6 +1131,8 @@ export interface CreateGroupRequest {
   profit_min_margin?: number
   profit_safety_buffer?: number
   claude_code_only?: boolean
+  // 分组级 SmartWS 原生 WebSocket 传输开关；不传时更新保持原值
+  smart_ws_enabled?: boolean
   save_response_msg_id?: boolean
   redact_upstream_errors?: boolean
   fallback_group_id?: number | null
@@ -1211,6 +1216,8 @@ export interface UpdateGroupRequest {
   profit_min_margin?: number
   profit_safety_buffer?: number
   claude_code_only?: boolean
+  // 分组级 SmartWS 原生 WebSocket 传输开关；不传时更新保持原值
+  smart_ws_enabled?: boolean
   save_response_msg_id?: boolean
   redact_upstream_errors?: boolean
   fallback_group_id?: number | null

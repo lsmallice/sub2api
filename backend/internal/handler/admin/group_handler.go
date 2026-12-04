@@ -247,6 +247,7 @@ type CreateGroupRequest struct {
 	AudioTtsPricePerMillionChars    *float64 `json:"audio_tts_price_per_million_chars"`
 	AudioSttPricePerHour            *float64 `json:"audio_stt_price_per_hour"`
 	ClaudeCodeOnly                  bool     `json:"claude_code_only"`
+	SmartWSEnabled                  bool     `json:"smart_ws_enabled"`
 	FallbackGroupID                 *int64   `json:"fallback_group_id"`
 	FallbackGroupIDOnInvalidRequest *int64   `json:"fallback_group_id_on_invalid_request"`
 	// 模型路由配置（仅 anthropic 平台使用）
@@ -336,6 +337,7 @@ type UpdateGroupRequest struct {
 	AudioTtsPricePerMillionChars    optionalLimitField            `json:"audio_tts_price_per_million_chars"`
 	AudioSttPricePerHour            optionalLimitField            `json:"audio_stt_price_per_hour"`
 	ClaudeCodeOnly                  *bool                         `json:"claude_code_only"`
+	SmartWSEnabled                  *bool                         `json:"smart_ws_enabled"`
 	FallbackGroupID                 *int64                        `json:"fallback_group_id"`
 	FallbackGroupIDOnInvalidRequest *int64                        `json:"fallback_group_id_on_invalid_request"`
 	// 模型路由配置（仅 anthropic 平台使用）
@@ -781,6 +783,7 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		AudioTTSPricePerMillionChars:    req.AudioTtsPricePerMillionChars,
 		AudioSTTPricePerHour:            req.AudioSttPricePerHour,
 		ClaudeCodeOnly:                  req.ClaudeCodeOnly,
+		SmartWSEnabled:                  req.SmartWSEnabled,
 		FallbackGroupID:                 req.FallbackGroupID,
 		FallbackGroupIDOnInvalidRequest: req.FallbackGroupIDOnInvalidRequest,
 		ModelRouting:                    req.ModelRouting,
@@ -954,6 +957,7 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		AudioTTSPricePerMillionChars:    req.AudioTtsPricePerMillionChars.value,
 		AudioSTTPricePerHour:            req.AudioSttPricePerHour.value,
 		ClaudeCodeOnly:                  req.ClaudeCodeOnly,
+		SmartWSEnabled:                  req.SmartWSEnabled,
 		FallbackGroupID:                 req.FallbackGroupID,
 		FallbackGroupIDOnInvalidRequest: req.FallbackGroupIDOnInvalidRequest,
 		ModelRouting:                    req.ModelRouting,

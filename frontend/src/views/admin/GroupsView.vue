@@ -1576,6 +1576,25 @@
                 :free-fast="createForm.free_openai_fast"
               />
             </div>
+            <!-- SmartWS 原生 WebSocket 传输开关（仅 openai 平台） -->
+            <div v-if="createForm.platform === 'openai'">
+              <UFormField
+                :description="createForm.smart_ws_enabled
+                  ? t('admin.groups.smartWs.enabled')
+                  : t('admin.groups.smartWs.disabled')"
+                class="flex items-center justify-between gap-4"
+                :ui="{ container: 'mt-0 shrink-0' }"
+              >
+                <template #label>
+                  <span class="inline-flex items-center gap-1">{{ t("admin.groups.smartWs.title") }} <GroupFieldHelp :label="t('admin.groups.smartWs.title')" :text="t('admin.groups.smartWs.tooltip')" /></span>
+                </template>
+                <Toggle
+                  data-testid="create-smart-ws"
+                  :aria-label="t('admin.groups.smartWs.label')"
+                  v-model="createForm.smart_ws_enabled"
+                />
+              </UFormField>
+            </div>
             <!-- Claude Code 客户端限制（仅 anthropic 平台） -->
             <div v-if="createForm.platform === 'anthropic'">
               <UFormField :description="createForm.claude_code_only
@@ -3085,6 +3104,25 @@
                 :free-fast="editForm.free_openai_fast"
               />
             </div>
+            <!-- SmartWS 原生 WebSocket 传输开关（仅 openai 平台） -->
+            <div v-if="editForm.platform === 'openai'">
+              <UFormField
+                :description="editForm.smart_ws_enabled
+                  ? t('admin.groups.smartWs.enabled')
+                  : t('admin.groups.smartWs.disabled')"
+                class="flex items-center justify-between gap-4"
+                :ui="{ container: 'mt-0 shrink-0' }"
+              >
+                <template #label>
+                  <span class="inline-flex items-center gap-1">{{ t("admin.groups.smartWs.title") }} <GroupFieldHelp :label="t('admin.groups.smartWs.title')" :text="t('admin.groups.smartWs.tooltip')" /></span>
+                </template>
+                <Toggle
+                  data-testid="edit-smart-ws"
+                  :aria-label="t('admin.groups.smartWs.label')"
+                  v-model="editForm.smart_ws_enabled"
+                />
+              </UFormField>
+            </div>
             <!-- Claude Code 客户端限制（仅 anthropic 平台） -->
             <div v-if="editForm.platform === 'anthropic'">
               <UFormField :description="editForm.claude_code_only
@@ -4558,6 +4596,7 @@ const createForm = reactive({
   long_context_pricing_enabled: true,
   force_openai_fast: false,
   free_openai_fast: false,
+  smart_ws_enabled: false,
   // Fast / UltraFast 档位倍率输入框的值：空字符串 = 官方默认（提交时发 0）
   openai_fast_multiplier: "" as string | number,
   openai_ultrafast_multiplier: "" as string | number,
@@ -5071,6 +5110,7 @@ const editForm = reactive({
   long_context_pricing_enabled: true,
   force_openai_fast: false,
   free_openai_fast: false,
+  smart_ws_enabled: false,
   openai_fast_multiplier: "" as string | number,
   openai_ultrafast_multiplier: "" as string | number,
   model_pricing: [] as PricingFormEntry[],
@@ -5645,6 +5685,7 @@ const closeCreateModal = () => {
   createForm.long_context_pricing_enabled = true;
   createForm.force_openai_fast = false;
   createForm.free_openai_fast = false;
+  createForm.smart_ws_enabled = false;
   createForm.openai_fast_multiplier = "";
   createForm.openai_ultrafast_multiplier = "";
   createForm.model_pricing = [];
@@ -6014,6 +6055,7 @@ const handleEdit = async (group: AdminGroup) => {
     group.long_context_pricing_enabled ?? true;
   editForm.force_openai_fast = group.force_openai_fast ?? false;
   editForm.free_openai_fast = group.free_openai_fast ?? false;
+  editForm.smart_ws_enabled = group.smart_ws_enabled ?? false;
   editForm.openai_fast_multiplier = openAITierMultiplierToForm(
     group.openai_fast_multiplier,
   );
@@ -6187,6 +6229,7 @@ const closeEditModal = () => {
   editForm.long_context_pricing_enabled = true;
   editForm.force_openai_fast = false;
   editForm.free_openai_fast = false;
+  editForm.smart_ws_enabled = false;
   editForm.openai_fast_multiplier = "";
   editForm.openai_ultrafast_multiplier = "";
   editForm.model_pricing = [];

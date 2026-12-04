@@ -1384,6 +1384,14 @@ export default {
         fallbackHint: '非 Claude Code 请求将使用此分组，留空则直接拒绝',
         noFallback: '不降级（直接拒绝）'
       },
+      smartWs: {
+        title: 'SmartWS 原生 WebSocket',
+        tooltip:
+          '开启后，此 OpenAI 分组的 Responses 请求优先走 SmartWS 原生 WebSocket（首字更快、可复用连接）；握手失败或链路不可用时自动回落到 HTTP。关闭表示该分组只走 HTTP。',
+        label: '允许使用 SmartWS 传输',
+        enabled: '已开启：该分组优先走 SmartWS 原生 WebSocket',
+        disabled: '已关闭：该分组只走 HTTP'
+      },
       saveResponseMsgId: {
         title: '保存响应消息 ID (msg_id)',
         tooltip:

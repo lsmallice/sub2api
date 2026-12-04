@@ -44,7 +44,7 @@ func TestNativeSmartWSStatsUsesInitializedConfigAndReportsDrain(t *testing.T) {
 	t.Setenv("NATIVE_SMARTWS_ENABLED", "true")
 	t.Setenv("NATIVE_SMARTWS_GROUP_IDS", "3")
 	s := &OpenAIGatewayService{cfg: nativeSmartWSTestConfig()}
-	pool, _ := s.nativeSmartWSPoolForGroup(3)
+	pool, _ := s.nativeSmartWSPoolForGroup(3, false)
 	require.NotNil(t, pool)
 	t.Cleanup(s.closeNativeSmartWSPool)
 	t.Setenv("NATIVE_SMARTWS_ENABLED", "false")

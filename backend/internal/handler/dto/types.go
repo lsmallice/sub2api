@@ -271,6 +271,9 @@ type AdminGroup struct {
 	// 密钥本身永不返回，只暴露是否已配置。
 	SearchProviderBaseURL   *string `json:"search_provider_base_url"`
 	SearchProviderAPIKeySet bool    `json:"search_provider_api_key_set"`
+	// SmartWSEnabled 是分组级 SmartWS 原生 WebSocket 传输开关。它属于部署/路由策略，
+	// 只在管理端可见，不下发到普通用户分组目录。
+	SmartWSEnabled bool `json:"smart_ws_enabled"`
 	// ForceOpenAIFast 是管理端请求策略，用户侧分组 DTO 无需暴露。
 	ForceOpenAIFast bool `json:"force_openai_fast"`
 	// FreeOpenAIFast 是管理端计费策略，用户侧分组 DTO 无需暴露。

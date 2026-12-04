@@ -872,6 +872,20 @@ func (_c *GroupCreate) SetNillableAllowLive(v *bool) *GroupCreate {
 	return _c
 }
 
+// SetSmartWsEnabled sets the "smart_ws_enabled" field.
+func (_c *GroupCreate) SetSmartWsEnabled(v bool) *GroupCreate {
+	_c.mutation.SetSmartWsEnabled(v)
+	return _c
+}
+
+// SetNillableSmartWsEnabled sets the "smart_ws_enabled" field if the given value is not nil.
+func (_c *GroupCreate) SetNillableSmartWsEnabled(v *bool) *GroupCreate {
+	if v != nil {
+		_c.SetSmartWsEnabled(*v)
+	}
+	return _c
+}
+
 // SetForceOpenaiFast sets the "force_openai_fast" field.
 func (_c *GroupCreate) SetForceOpenaiFast(v bool) *GroupCreate {
 	_c.mutation.SetForceOpenaiFast(v)
@@ -1431,6 +1445,10 @@ func (_c *GroupCreate) defaults() error {
 		v := group.DefaultAllowLive
 		_c.mutation.SetAllowLive(v)
 	}
+	if _, ok := _c.mutation.SmartWsEnabled(); !ok {
+		v := group.DefaultSmartWsEnabled
+		_c.mutation.SetSmartWsEnabled(v)
+	}
 	if _, ok := _c.mutation.ForceOpenaiFast(); !ok {
 		v := group.DefaultForceOpenaiFast
 		_c.mutation.SetForceOpenaiFast(v)
@@ -1682,6 +1700,9 @@ func (_c *GroupCreate) check() error {
 	}
 	if _, ok := _c.mutation.AllowLive(); !ok {
 		return &ValidationError{Name: "allow_live", err: errors.New(`ent: missing required field "Group.allow_live"`)}
+	}
+	if _, ok := _c.mutation.SmartWsEnabled(); !ok {
+		return &ValidationError{Name: "smart_ws_enabled", err: errors.New(`ent: missing required field "Group.smart_ws_enabled"`)}
 	}
 	if _, ok := _c.mutation.ForceOpenaiFast(); !ok {
 		return &ValidationError{Name: "force_openai_fast", err: errors.New(`ent: missing required field "Group.force_openai_fast"`)}
@@ -2029,6 +2050,10 @@ func (_c *GroupCreate) createSpec() (*Group, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.AllowLive(); ok {
 		_spec.SetField(group.FieldAllowLive, field.TypeBool, value)
 		_node.AllowLive = value
+	}
+	if value, ok := _c.mutation.SmartWsEnabled(); ok {
+		_spec.SetField(group.FieldSmartWsEnabled, field.TypeBool, value)
+		_node.SmartWsEnabled = value
 	}
 	if value, ok := _c.mutation.ForceOpenaiFast(); ok {
 		_spec.SetField(group.FieldForceOpenaiFast, field.TypeBool, value)
@@ -3323,6 +3348,18 @@ func (u *GroupUpsert) SetAllowLive(v bool) *GroupUpsert {
 // UpdateAllowLive sets the "allow_live" field to the value that was provided on create.
 func (u *GroupUpsert) UpdateAllowLive() *GroupUpsert {
 	u.SetExcluded(group.FieldAllowLive)
+	return u
+}
+
+// SetSmartWsEnabled sets the "smart_ws_enabled" field.
+func (u *GroupUpsert) SetSmartWsEnabled(v bool) *GroupUpsert {
+	u.Set(group.FieldSmartWsEnabled, v)
+	return u
+}
+
+// UpdateSmartWsEnabled sets the "smart_ws_enabled" field to the value that was provided on create.
+func (u *GroupUpsert) UpdateSmartWsEnabled() *GroupUpsert {
+	u.SetExcluded(group.FieldSmartWsEnabled)
 	return u
 }
 
@@ -4927,6 +4964,20 @@ func (u *GroupUpsertOne) SetAllowLive(v bool) *GroupUpsertOne {
 func (u *GroupUpsertOne) UpdateAllowLive() *GroupUpsertOne {
 	return u.Update(func(s *GroupUpsert) {
 		s.UpdateAllowLive()
+	})
+}
+
+// SetSmartWsEnabled sets the "smart_ws_enabled" field.
+func (u *GroupUpsertOne) SetSmartWsEnabled(v bool) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetSmartWsEnabled(v)
+	})
+}
+
+// UpdateSmartWsEnabled sets the "smart_ws_enabled" field to the value that was provided on create.
+func (u *GroupUpsertOne) UpdateSmartWsEnabled() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateSmartWsEnabled()
 	})
 }
 
@@ -6751,6 +6802,20 @@ func (u *GroupUpsertBulk) SetAllowLive(v bool) *GroupUpsertBulk {
 func (u *GroupUpsertBulk) UpdateAllowLive() *GroupUpsertBulk {
 	return u.Update(func(s *GroupUpsert) {
 		s.UpdateAllowLive()
+	})
+}
+
+// SetSmartWsEnabled sets the "smart_ws_enabled" field.
+func (u *GroupUpsertBulk) SetSmartWsEnabled(v bool) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetSmartWsEnabled(v)
+	})
+}
+
+// UpdateSmartWsEnabled sets the "smart_ws_enabled" field to the value that was provided on create.
+func (u *GroupUpsertBulk) UpdateSmartWsEnabled() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateSmartWsEnabled()
 	})
 }
 

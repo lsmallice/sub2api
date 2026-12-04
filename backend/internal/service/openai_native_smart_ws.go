@@ -36,6 +36,7 @@ type nativeSmartWSRuntime struct {
 	closed      bool
 	enabled     bool
 	groups      map[int64]bool
+	groupsValid bool
 	pool        *smartws.Pool
 	observer    func(context.Context, NativeSmartWSOutcome)
 	readTimeout time.Duration
@@ -50,8 +51,14 @@ func (s *OpenAIGatewayService) SetNativeSmartWSObserver(observer func(context.Co
 	s.nativeSmartWS.observer = observer
 }
 
+// nativeSmartWSGroups parses the deployment-level allowlist. An empty value is
+// valid: groups can now authorize themselves through their own switch, so a
+// deployment that lists no IDs is not a configuration error.
 func nativeSmartWSGroups(raw string) (map[int64]bool, error) {
 	groups := make(map[int64]bool)
+	if strings.TrimSpace(raw) == "" {
+		return groups, nil
+	}
 	for _, value := range strings.Split(raw, ",") {
 		id, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
 		if err != nil || id <= 0 {
@@ -80,7 +87,10 @@ func nativeSmartWSRequestedFromEnv(lookup func(string) (string, bool)) bool {
 }
 
 // Called with r.mu held. Configuration checks never start pool goroutines.
-func (r *nativeSmartWSRuntime) groupAllowed(groupID int64) bool {
+// The group's own switch wins; NATIVE_SMARTWS_GROUP_IDS stays as the
+// deployment-level fallback so installations that predate the switch keep
+// working. NATIVE_SMARTWS_ENABLED=false still turns the transport off globally.
+func (r *nativeSmartWSRuntime) groupAllowed(groupID int64, groupEnabled bool) bool {
 	if r.closed {
 		return false
 	}
@@ -102,11 +112,11 @@ func (r *nativeSmartWSRuntime) groupAllowed(groupID int64) bool {
 			if err != nil {
 				slog.Warn("native_smart_ws.disabled_invalid_config", "error", err)
 			} else {
-				r.enabled, r.groups = true, groups
+				r.enabled, r.groups, r.groupsValid = true, groups, true
 			}
 		}
 	}
-	return r.enabled && r.groups[groupID]
+	return r.enabled && (groupEnabled || r.groups[groupID])
 }
 
 // nativeSmartWSReadTimeoutFromEnv keeps the upstream frame-gap bound tunable
@@ -135,11 +145,11 @@ func (r *nativeSmartWSRuntime) upstreamReadTimeout() time.Duration {
 	return defaultNativeSmartWSReadTimeout
 }
 
-func (s *OpenAIGatewayService) nativeSmartWSPoolForGroup(groupID int64) (*smartws.Pool, func(context.Context, NativeSmartWSOutcome)) {
+func (s *OpenAIGatewayService) nativeSmartWSPoolForGroup(groupID int64, groupEnabled bool) (*smartws.Pool, func(context.Context, NativeSmartWSOutcome)) {
 	r := &s.nativeSmartWS
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !r.groupAllowed(groupID) {
+	if !r.groupAllowed(groupID, groupEnabled) {
 		return nil, nil
 	}
 	if r.pool == nil {
@@ -172,13 +182,13 @@ func (s *OpenAIGatewayService) nativeSmartWSCandidate(ctx context.Context, c *gi
 	if !ok || key == nil || key.ID <= 0 || key.UserID <= 0 {
 		return nil, 0, false
 	}
-	groupID := nativeSmartWSEffectiveGroup(ctx, key)
+	groupID, groupEnabled := nativeSmartWSEffectiveGroupAndSwitch(ctx, key)
 	if groupID <= 0 {
 		return nil, 0, false
 	}
 	r := &s.nativeSmartWS
 	r.mu.Lock()
-	allowed := r.groupAllowed(groupID)
+	allowed := r.groupAllowed(groupID, groupEnabled)
 	r.mu.Unlock()
 	return key, groupID, allowed
 }
@@ -216,12 +226,17 @@ func (s *OpenAIGatewayService) NativeSmartWSStats() map[string]any {
 	r := &s.nativeSmartWS
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	requested, groups := r.requested, r.groups
+	requested, groups, groupsValid := r.requested, r.groups, r.groupsValid
 	readTimeout := r.readTimeout
 	if !r.initialized {
 		requested = nativeSmartWSRequestedFromEnv(os.LookupEnv)
+		groupsValid = true
 		if requested {
-			groups, _ = nativeSmartWSGroups(os.Getenv("NATIVE_SMARTWS_GROUP_IDS"))
+			var err error
+			groups, err = nativeSmartWSGroups(os.Getenv("NATIVE_SMARTWS_GROUP_IDS"))
+			if err != nil {
+				groupsValid = false
+			}
 			if timeout, err := nativeSmartWSReadTimeoutFromEnv(os.LookupEnv); err == nil {
 				readTimeout = timeout
 			}
@@ -247,7 +262,7 @@ func (s *OpenAIGatewayService) NativeSmartWSStats() map[string]any {
 		state = "closed"
 	case !requested:
 		state = "disabled"
-	case len(groups) == 0:
+	case !groupsValid:
 		state = "invalid_groups"
 	case !gatewayReady:
 		state = "blocked_by_gateway"
@@ -298,7 +313,7 @@ func (s *OpenAIGatewayService) tryNativeSmartWS(req *http.Request, proxyURL stri
 	if !eligible {
 		return nil, false, nil
 	}
-	pool, observer := s.nativeSmartWSPoolForGroup(groupID)
+	pool, observer := s.nativeSmartWSPoolForGroup(groupID, nativeSmartWSGroupSwitch(req.Context()))
 	if pool == nil {
 		return nil, false, nil
 	}
@@ -404,18 +419,36 @@ func (s *OpenAIGatewayService) tryNativeSmartWS(req *http.Request, proxyURL stri
 }
 
 func nativeSmartWSEffectiveGroup(ctx context.Context, key *APIKey) int64 {
+	id, _ := nativeSmartWSEffectiveGroupAndSwitch(ctx, key)
+	return id
+}
+
+// nativeSmartWSGroupSwitch reports the serving group's own switch, ignoring the
+// key's original group: a request that has no group object in context is not
+// authorized by the switch, only by the deployment allowlist.
+func nativeSmartWSGroupSwitch(ctx context.Context) bool {
+	if group, ok := ctx.Value(ctxkey.Group).(*Group); ok && group != nil {
+		return group.SmartWSEnabled
+	}
+	return false
+}
+
+// nativeSmartWSEffectiveGroupAndSwitch returns the group that will serve this
+// request together with its SmartWS switch. A key loaded without a group object
+// reports switched-off, so only the deployment allowlist can enable it.
+func nativeSmartWSEffectiveGroupAndSwitch(ctx context.Context, key *APIKey) (int64, bool) {
 	if value := ctx.Value(ctxkey.Group); value != nil {
 		if group, ok := value.(*Group); ok && group != nil {
-			return group.ID
+			return group.ID, group.SmartWSEnabled
 		}
 		// A present but invalid final routing context cannot fall back to the
 		// key's original group and accidentally authorize another group.
-		return 0
+		return 0, false
 	}
 	if key.GroupID != nil {
-		return *key.GroupID
+		return *key.GroupID, false
 	}
-	return 0
+	return 0, false
 }
 
 // nativeSmartWSHasSearch answers from the request's top-level index so a large

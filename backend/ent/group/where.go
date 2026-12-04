@@ -350,6 +350,11 @@ func AllowLive(v bool) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldAllowLive, v))
 }
 
+// SmartWsEnabled applies equality check predicate on the "smart_ws_enabled" field. It's identical to SmartWsEnabledEQ.
+func SmartWsEnabled(v bool) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldSmartWsEnabled, v))
+}
+
 // ForceOpenaiFast applies equality check predicate on the "force_openai_fast" field. It's identical to ForceOpenaiFastEQ.
 func ForceOpenaiFast(v bool) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldForceOpenaiFast, v))
@@ -2828,6 +2833,16 @@ func AllowLiveEQ(v bool) predicate.Group {
 // AllowLiveNEQ applies the NEQ predicate on the "allow_live" field.
 func AllowLiveNEQ(v bool) predicate.Group {
 	return predicate.Group(sql.FieldNEQ(FieldAllowLive, v))
+}
+
+// SmartWsEnabledEQ applies the EQ predicate on the "smart_ws_enabled" field.
+func SmartWsEnabledEQ(v bool) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldSmartWsEnabled, v))
+}
+
+// SmartWsEnabledNEQ applies the NEQ predicate on the "smart_ws_enabled" field.
+func SmartWsEnabledNEQ(v bool) predicate.Group {
+	return predicate.Group(sql.FieldNEQ(FieldSmartWsEnabled, v))
 }
 
 // ForceOpenaiFastEQ applies the EQ predicate on the "force_openai_fast" field.

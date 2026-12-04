@@ -270,6 +270,7 @@ func GroupFromServiceAdmin(g *service.Group) *AdminGroup {
 		SearchProviderAPIKeySet:         g.SearchProviderAPIKey != nil && *g.SearchProviderAPIKey != "",
 		ForceOpenAIFast:                 g.ForceOpenAIFast,
 		FreeOpenAIFast:                  g.FreeOpenAIFast,
+		SmartWSEnabled:                  g.SmartWSEnabled,
 		OpenAIFastMultiplier:            g.OpenAIFastMultiplier,
 		OpenAIUltrafastMultiplier:       g.OpenAIUltrafastMultiplier,
 		ProfitControlEnabled:            g.ProfitControlEnabled,

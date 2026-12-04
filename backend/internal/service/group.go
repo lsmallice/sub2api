@@ -98,6 +98,10 @@ type Group struct {
 
 	// Claude Code 客户端限制
 	ClaudeCodeOnly  bool
+	// SmartWSEnabled routes this group's OpenAI Responses traffic over the
+	// native WebSocket transport. The deployment env allowlist stays as a
+	// fallback so existing installations keep working.
+	SmartWSEnabled  bool
 	FallbackGroupID *int64
 	// 无效请求兜底分组（仅 anthropic 平台使用）
 	FallbackGroupIDOnInvalidRequest *int64

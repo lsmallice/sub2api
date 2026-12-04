@@ -23442,6 +23442,7 @@ type GroupMutation struct {
 	save_response_msg_id                    *bool
 	redact_upstream_errors                  *bool
 	allow_live                              *bool
+	smart_ws_enabled                        *bool
 	force_openai_fast                       *bool
 	free_openai_fast                        *bool
 	openai_fast_multiplier                  *float64
@@ -26822,6 +26823,42 @@ func (m *GroupMutation) ResetAllowLive() {
 	m.allow_live = nil
 }
 
+// SetSmartWsEnabled sets the "smart_ws_enabled" field.
+func (m *GroupMutation) SetSmartWsEnabled(b bool) {
+	m.smart_ws_enabled = &b
+}
+
+// SmartWsEnabled returns the value of the "smart_ws_enabled" field in the mutation.
+func (m *GroupMutation) SmartWsEnabled() (r bool, exists bool) {
+	v := m.smart_ws_enabled
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldSmartWsEnabled returns the old "smart_ws_enabled" field's value of the Group entity.
+// If the Group object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *GroupMutation) OldSmartWsEnabled(ctx context.Context) (v bool, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldSmartWsEnabled is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldSmartWsEnabled requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldSmartWsEnabled: %w", err)
+	}
+	return oldValue.SmartWsEnabled, nil
+}
+
+// ResetSmartWsEnabled resets all changes to the "smart_ws_enabled" field.
+func (m *GroupMutation) ResetSmartWsEnabled() {
+	m.smart_ws_enabled = nil
+}
+
 // SetForceOpenaiFast sets the "force_openai_fast" field.
 func (m *GroupMutation) SetForceOpenaiFast(b bool) {
 	m.force_openai_fast = &b
@@ -28160,7 +28197,7 @@ func (m *GroupMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *GroupMutation) Fields() []string {
-	fields := make([]string, 0, 84)
+	fields := make([]string, 0, 85)
 	if m.created_at != nil {
 		fields = append(fields, group.FieldCreatedAt)
 	}
@@ -28349,6 +28386,9 @@ func (m *GroupMutation) Fields() []string {
 	}
 	if m.allow_live != nil {
 		fields = append(fields, group.FieldAllowLive)
+	}
+	if m.smart_ws_enabled != nil {
+		fields = append(fields, group.FieldSmartWsEnabled)
 	}
 	if m.force_openai_fast != nil {
 		fields = append(fields, group.FieldForceOpenaiFast)
@@ -28547,6 +28587,8 @@ func (m *GroupMutation) Field(name string) (ent.Value, bool) {
 		return m.RedactUpstreamErrors()
 	case group.FieldAllowLive:
 		return m.AllowLive()
+	case group.FieldSmartWsEnabled:
+		return m.SmartWsEnabled()
 	case group.FieldForceOpenaiFast:
 		return m.ForceOpenaiFast()
 	case group.FieldFreeOpenaiFast:
@@ -28724,6 +28766,8 @@ func (m *GroupMutation) OldField(ctx context.Context, name string) (ent.Value, e
 		return m.OldRedactUpstreamErrors(ctx)
 	case group.FieldAllowLive:
 		return m.OldAllowLive(ctx)
+	case group.FieldSmartWsEnabled:
+		return m.OldSmartWsEnabled(ctx)
 	case group.FieldForceOpenaiFast:
 		return m.OldForceOpenaiFast(ctx)
 	case group.FieldFreeOpenaiFast:
@@ -29215,6 +29259,13 @@ func (m *GroupMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetAllowLive(v)
+		return nil
+	case group.FieldSmartWsEnabled:
+		v, ok := value.(bool)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetSmartWsEnabled(v)
 		return nil
 	case group.FieldForceOpenaiFast:
 		v, ok := value.(bool)
@@ -30218,6 +30269,9 @@ func (m *GroupMutation) ResetField(name string) error {
 		return nil
 	case group.FieldAllowLive:
 		m.ResetAllowLive()
+		return nil
+	case group.FieldSmartWsEnabled:
+		m.ResetSmartWsEnabled()
 		return nil
 	case group.FieldForceOpenaiFast:
 		m.ResetForceOpenaiFast()

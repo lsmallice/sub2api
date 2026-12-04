@@ -410,7 +410,7 @@ func TestNativeSmartWSNoReplayEvenForInternalRetryAndClose(t *testing.T) {
 	_, err := s.doOpenAIUpstreamOnce(req, "", nativeSmartWSTestAccount())
 	require.Error(t, err, "retry must stop before plugin, WS or HTTP")
 	s.CloseOpenAIWSPool()
-	pool, _ := s.nativeSmartWSPoolForGroup(3)
+	pool, _ := s.nativeSmartWSPoolForGroup(3, false)
 	require.Nil(t, pool)
 	require.True(t, s.NativeSmartWSStats()["closed"].(bool))
 }

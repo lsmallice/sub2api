@@ -10,11 +10,11 @@
     <UAlert v-if="error" color="warning" variant="subtle" role="alert" :title="error" />
     <dl class="grid min-w-0 gap-x-6 gap-y-4 text-sm sm:grid-cols-2">
       <div><dt class="text-muted">{{ text('原生 WS 优先', 'Native WS preference') }}</dt><dd class="mt-1 font-medium">{{ flag(status?.configured_enabled) }}</dd></div>
-      <div><dt class="text-muted">{{ text('允许的分组', 'Allowed groups') }}</dt><dd class="mt-1 break-words font-medium">{{ status?.group_ids?.length ? status.group_ids.map(id => '#' + id).join(', ') : '—' }}</dd></div>
+      <div><dt class="text-muted">{{ text('部署允许的分组（兜底）', 'Deployment allowlist (fallback)') }}</dt><dd class="mt-1 break-words font-medium">{{ status?.group_ids?.length ? status.group_ids.map(id => '#' + id).join(', ') : '—' }}</dd></div>
       <div><dt class="text-muted">{{ text('全局 WS 条件', 'Global WS eligibility') }}</dt><dd class="mt-1 font-medium">{{ status?.gateway_ready === undefined ? '—' : status.gateway_ready ? text('已满足', 'Ready') : status.force_http ? text('强制 HTTP', 'HTTP forced') : text('未满足', 'Not ready') }}</dd></div>
       <div><dt class="text-muted">{{ text('连接池', 'Connection pool') }}</dt><dd class="mt-1 font-medium">{{ status?.closed ? text('已关闭', 'Closed') : status?.pool_initialized === undefined ? '—' : status.pool_initialized ? text('已初始化', 'Initialized') : text('尚未初始化', 'Not initialized') }}</dd></div>
     </dl>
-    <p class="text-sm text-muted">{{ text('由部署启动参数管理，变更需随实例发布生效。账号模式、分组范围和强制 HTTP 设置共同决定请求协议。', 'Managed by deployment startup parameters. Changes take effect with an instance rollout. Account modes, allowed groups and force-HTTP settings also determine the request protocol.') }}</p>
+    <p class="text-sm text-muted">{{ text('开关现在按分组生效：在分组编辑里打开 SmartWS 传输即可，无需改动部署参数。全局开关与上面的部署兜底分组仍由启动参数管理，变更需随实例发布生效。账号模式、分组开关和强制 HTTP 设置共同决定请求协议。', 'The switch is now per group: enable SmartWS transport in the group editor, no deployment change needed. The global switch and the deployment fallback list above are still managed by startup parameters and take effect with an instance rollout. Account modes, group switches and force-HTTP settings also determine the request protocol.') }}</p>
     <template v-if="detailed">
       <dl class="grid grid-cols-2 gap-x-5 gap-y-5 border-t border-default pt-4 sm:grid-cols-3 lg:grid-cols-4">
         <div v-for="metric in metrics" :key="metric.key" class="min-w-0"><dt class="text-xs text-muted">{{ metric.label }}</dt><dd class="mt-1 break-words text-xl font-semibold tabular-nums">{{ metricValue(metric.key, metric.counter) }}</dd></div>

@@ -1386,6 +1386,14 @@ export default {
         fallbackHint: 'Non-Claude Code requests will use this group. Leave empty to reject directly.',
         noFallback: 'No Fallback (Reject)'
       },
+      smartWs: {
+        title: 'SmartWS Native WebSocket',
+        tooltip:
+          'When enabled, Responses requests in this OpenAI group prefer the SmartWS native WebSocket (faster first token, connection reuse), and fall back to HTTP automatically when the handshake or link is unavailable. Disabled means this group uses HTTP only.',
+        label: 'Allow SmartWS transport',
+        enabled: 'Enabled: this group prefers SmartWS native WebSocket',
+        disabled: 'Disabled: this group uses HTTP only'
+      },
       saveResponseMsgId: {
         title: 'Save Response Message ID (msg_id)',
         tooltip: 'When enabled, extracts and saves the Claude response body id (e.g. msg_...) so users and admins can inspect and search it in usage logs. X-Request-Id and X-Client-Request-Id response headers are always saved regardless of this setting.',

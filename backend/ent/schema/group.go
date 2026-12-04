@@ -302,6 +302,12 @@ func (Group) Fields() []ent.Field {
 		field.Bool("allow_live").
 			Default(false).
 			Comment("是否允许此 OpenAI 分组访问 Live 接口"),
+		// SmartWS transport switch. The gateway only routes this group's OpenAI
+		// Responses traffic over the native WebSocket transport when it is on;
+		// NATIVE_SMARTWS_GROUP_IDS stays as a deployment-level fallback.
+		field.Bool("smart_ws_enabled").
+			Default(false).
+			Comment("是否允许此 OpenAI 分组使用 SmartWS 原生 WebSocket 传输"),
 		field.Bool("force_openai_fast").
 			Default(false).
 			Comment("是否强制此 OpenAI/Composite 分组请求使用 service_tier=priority"),
