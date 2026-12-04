@@ -309,6 +309,10 @@ func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*se
 					group.FieldSaveResponseMsgID,
 					group.FieldRedactUpstreamErrors,
 					group.FieldAllowLive,
+					// 分组级 SmartWS 开关：网关热路径经认证快照读取该分组对象的
+					// SmartWSEnabled，漏选这一列会让快照里恒为 false，开关永远
+					// 不生效（有集成测试对账兜底）。
+					group.FieldSmartWsEnabled,
 					group.FieldForceOpenaiFast,
 					group.FieldFreeOpenaiFast,
 					group.FieldOpenaiFastMultiplier,
