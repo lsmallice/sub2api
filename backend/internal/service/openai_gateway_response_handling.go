@@ -411,6 +411,15 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		c.Header("X-Accel-Buffering", "no")
 	}
 
+	// 「快乐首字」前置通知（非透传路径）：上游 200 + SSE 已建立后，在首个真实
+	// 输出前先发一条 gateway.status，让下游的首 token 计时从「上游已连通」开始。
+	// 前置事件会提交响应头，所以暂存的上游头必须先落到客户端头集合里；首个
+	// 真实输出写入会停掉心跳管理器，未发出的前置通知随之作废。
+	if prelude, ok := s.openAIHappyFirstTokenPlan(ctx, c, account); ok {
+		applyAttemptResponseHeaders()
+		s.armOpenAIHappyFirstToken(c, prelude, startTime)
+	}
+
 	w := c.Writer
 	flusher, ok := w.(http.Flusher)
 	if !ok {

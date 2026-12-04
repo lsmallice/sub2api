@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -168,4 +169,66 @@ func TestArmPreludeIsIdempotent(t *testing.T) {
 	body := rec.Body.String()
 	require.Contains(t, body, openAIHappyFirstTokenEvent)
 	require.NotContains(t, body, openAIHappyFirstTokenDeltaEvent, "the second arm must not replace or duplicate the prelude")
+}
+
+func newHappyFirstTokenResponseContext(t *testing.T) (*gin.Context, *httptest.ResponseRecorder) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	return c, rec
+}
+
+func TestOpenAIHappyFirstTokenPlanSkipsCompactAndForeignPlatforms(t *testing.T) {
+	svc := newCompactBridgeTestService()
+	openai := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	anthropic := &Account{ID: 2, Platform: PlatformAnthropic}
+
+	normal, _ := newHappyFirstTokenResponseContext(t)
+	_, ok := svc.openAIHappyFirstTokenPlan(context.Background(), normal, anthropic)
+	require.False(t, ok, "the prelude only speaks the OpenAI Responses dialect")
+
+	compact, _ := newHappyFirstTokenResponseContext(t)
+	compact.Request = httptest.NewRequest(http.MethodPost, "/v1/responses/compact", nil)
+	_, ok = svc.openAIHappyFirstTokenPlan(context.Background(), compact, openai)
+	require.False(t, ok, "compact responses keep their own bridge")
+
+	_, ok = svc.openAIHappyFirstTokenPlan(context.Background(), normal, nil)
+	require.False(t, ok)
+}
+
+func TestArmOpenAIHappyFirstTokenWritesPrelude(t *testing.T) {
+	svc := newCompactBridgeTestService()
+	c, rec := newHappyFirstTokenResponseContext(t)
+	stop := StartOpenAIStreamSSEKeepalive(c, 0)
+	defer stop()
+	svc.armOpenAIHappyFirstToken(c, HappyFirstTokenSettings{Enabled: true}, time.Now())
+	time.Sleep(60 * time.Millisecond)
+
+	body := rec.Body.String()
+	require.Contains(t, body, openAIHappyFirstTokenEvent)
+	require.Equal(t, -1, OpenAICompactKeepaliveAdjustedWrittenSize(c),
+		"the prelude is downstream compatibility, not semantic output")
+}
+
+func TestArmOpenAIHappyFirstTokenDroppedByRealOutput(t *testing.T) {
+	svc := newCompactBridgeTestService()
+	c, rec := newHappyFirstTokenResponseContext(t)
+	svc.armOpenAIHappyFirstToken(c, HappyFirstTokenSettings{Enabled: true, MinDelayMS: 150, MaxDelayMS: 150}, time.Now())
+	_, err := c.Writer.WriteString("data: first\n\n")
+	require.NoError(t, err)
+	time.Sleep(220 * time.Millisecond)
+
+	require.NotContains(t, rec.Body.String(), "gateway.status", "real output must drop the pending prelude")
+}
+
+func TestArmOpenAIHappyFirstTokenIgnoresDisabledSettings(t *testing.T) {
+	svc := newCompactBridgeTestService()
+	c, rec := newHappyFirstTokenResponseContext(t)
+	svc.armOpenAIHappyFirstToken(c, HappyFirstTokenSettings{}, time.Now())
+	time.Sleep(40 * time.Millisecond)
+
+	require.Zero(t, rec.Body.Len())
+	require.Equal(t, -1, OpenAICompactKeepaliveAdjustedWrittenSize(c), "no manager means nothing was written")
 }

@@ -153,8 +153,13 @@ type APIKeyAuthGroupSnapshot struct {
 	SaveResponseMsgID              bool  `json:"save_response_msg_id"`
 	// RedactUpstreamErrors 分组级上游报错脱敏开关。用指针兼容灰度期旧版进程写入的
 	// 共享 Redis 快照：nil 时按平台默认值解析（仅 OpenAI 默认开启），不升快照版本号。
-	RedactUpstreamErrors        *bool                             `json:"redact_upstream_errors,omitempty"`
-	AllowLive                   bool                              `json:"allow_live"`
+	RedactUpstreamErrors *bool `json:"redact_upstream_errors,omitempty"`
+	AllowLive            bool  `json:"allow_live"`
+	// SmartWSEnabled 分组级 SmartWS 原生 WebSocket 传输开关。网关热路径从
+	// ctxkey.Group（也就是本快照物化出来的对象）读取它，漏掉就等于开关永远
+	// 关闭。用指针区分"旧版进程写的快照没有该字段"：nil 在 applyAuthCacheEntry
+	// 里判为失效并回源，避免把数据库已打开的分组当成关闭。
+	SmartWSEnabled              *bool                             `json:"smart_ws_enabled,omitempty"`
 	ForceOpenAIFast             bool                              `json:"force_openai_fast"`
 	FreeOpenAIFast              bool                              `json:"free_openai_fast"`
 	OpenAIFastMultiplier        *float64                          `json:"openai_fast_multiplier,omitempty"`

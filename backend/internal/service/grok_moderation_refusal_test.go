@@ -200,10 +200,12 @@ func TestGrokModerationRefusalPriceSurvivesSnapshotAndCopy(t *testing.T) {
 	require.False(t, used, "legacy Grok snapshots without grok_moderation_refusal_config_loaded must reload from DB")
 
 	// Non-Grok snapshots without grok_moderation_refusal_config_loaded remain valid.
-	var legacyOpenAI APIKeyAuthGroupSnapshot
-	require.NoError(t, json.Unmarshal([]byte(`{"id":1,"platform":"openai"}`), &legacyOpenAI))
+	// (OpenAI snapshots are covered by the SmartWS switch guard instead, which
+	// evicts entries written before that field existed.)
+	var legacyAnthropic APIKeyAuthGroupSnapshot
+	require.NoError(t, json.Unmarshal([]byte(`{"id":1,"platform":"anthropic"}`), &legacyAnthropic))
 	loadedOpenAI, used, err := svc.applyAuthCacheEntry("local-auth-fixture", &APIKeyAuthCacheEntry{
-		Snapshot: &APIKeyAuthSnapshot{Version: apiKeyAuthSnapshotVersion, TeamIdentityLoaded: true, Group: &legacyOpenAI},
+		Snapshot: &APIKeyAuthSnapshot{Version: apiKeyAuthSnapshotVersion, TeamIdentityLoaded: true, Group: &legacyAnthropic},
 	})
 	require.NoError(t, err)
 	require.True(t, used)

@@ -563,6 +563,14 @@ func (s *APIKeyService) applyAuthCacheEntry(key string, entry *APIKeyAuthCacheEn
 		entry.Snapshot.User.SubsiteID != nil && *entry.Snapshot.User.SubsiteID > 0 {
 		return nil, false, nil
 	}
+	// Rollout guard: the per-group SmartWS switch is read from the group object on
+	// the hot path. Snapshots written by a binary that predates the switch carry no
+	// smart_ws_enabled field, and a plain bool would decode as "off" — a group the
+	// database has enabled would never reach the transport until the entry expires.
+	// Evict so the next request reloads the group from PostgreSQL instead.
+	if group := entry.Snapshot.Group; group != nil && group.Platform == PlatformOpenAI && group.SmartWSEnabled == nil {
+		return nil, false, nil
+	}
 	if !entry.Snapshot.TeamIdentityLoaded {
 		return nil, false, nil
 	}
@@ -693,6 +701,7 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 			SaveResponseMsgID:                 apiKey.Group.SaveResponseMsgID,
 			RedactUpstreamErrors:              boolPtr(apiKey.Group.RedactUpstreamErrors),
 			AllowLive:                         apiKey.Group.AllowLive,
+			SmartWSEnabled:                    boolPtr(apiKey.Group.SmartWSEnabled),
 			ForceOpenAIFast:                   apiKey.Group.ForceOpenAIFast,
 			FreeOpenAIFast:                    apiKey.Group.FreeOpenAIFast,
 			OpenAIFastMultiplier:              cloneGroupValuePointer(apiKey.Group.OpenAIFastMultiplier),
@@ -847,6 +856,7 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			SupportedModelScopes:            snapshot.Group.SupportedModelScopes,
 			AllowMessagesDispatch:           snapshot.Group.AllowMessagesDispatch,
 			CrossProtocolConversionEnabled:  snapshotCrossProtocolEnabled(snapshot.Group.CrossProtocolConversionEnabled),
+			SmartWSEnabled:                  snapshot.Group.SmartWSEnabled != nil && *snapshot.Group.SmartWSEnabled,
 			ReturnRequestedModel:            snapshot.Group.ReturnRequestedModel,
 			SaveResponseMsgID:               snapshot.Group.SaveResponseMsgID,
 			RedactUpstreamErrors:            snapshotRedactUpstreamErrors(snapshot.Group.Platform, snapshot.Group.RedactUpstreamErrors),
