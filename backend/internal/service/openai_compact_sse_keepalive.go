@@ -80,6 +80,15 @@ type openAICompactSSEKeepalive struct {
 	preludeOnWrite func(int)
 	// preludeSent 标记前置通知已发出或已作废。每请求最多发一次。
 	preludeSent bool
+	// preludeCancel 在真实输出开始或请求终止时关闭，唤醒挂起的前置通知
+	// goroutine；preludeCancelled 是同一事实的加锁版本，供写出侧判定。
+	// 前置通知不能跟随心跳的 stop 通道：handler 一设置响应头心跳就会停，
+	// 而前置通知要在那之后才写出（见 TestArmOpenAIStreamSSEPrelude_…）。
+	preludeCancel    chan struct{}
+	preludeCancelled bool
+	// outputStarted 表示 handler 已经写出真实响应字节；前置通知必须在此之前
+	// 写出，之后一律作废。仅写侧方法置位，Header 访问不置位。
+	outputStarted bool
 }
 
 // StartOpenAICompactSSEKeepalive 为已标记 body-signal 客户端流式的 compact
@@ -212,6 +221,9 @@ func startOpenAISSEKeepaliveWithPreludeClock(c *gin.Context, interval time.Durat
 		reqDone = c.Request.Context().Done()
 	}
 	go k.runKeepaliveLoop(interval, reqDone)
+	if len(preludeFrame) > 0 {
+		k.startPreludeClock(c)
+	}
 	return func() {
 		k.Stop()
 		// Do not leave a pooled middleware writer reachable through the compact
@@ -222,9 +234,10 @@ func startOpenAISSEKeepaliveWithPreludeClock(c *gin.Context, interval time.Durat
 	}
 }
 
-// runKeepaliveLoop drives the optional prelude timer and the periodic comment
-// heartbeat. Both share one goroutine so writes stay ordered by k.mu and the
-// loop exits as soon as the request ends.
+// runKeepaliveLoop drives the periodic comment heartbeat.  The optional
+// prelude has its own goroutine (startPreludeClock): the handler stops the
+// heartbeat as soon as it starts setting response headers, while the prelude
+// must survive that and still fire on schedule.
 func (k *openAICompactSSEKeepalive) runKeepaliveLoop(interval time.Duration, reqDone <-chan struct{}) {
 	var heartbeatCh <-chan time.Time
 	var heartbeatTimer *time.Timer
@@ -233,24 +246,7 @@ func (k *openAICompactSSEKeepalive) runKeepaliveLoop(interval time.Duration, req
 		defer heartbeatTimer.Stop()
 		heartbeatCh = heartbeatTimer.C
 	}
-	var preludeCh <-chan time.Time
-	var preludeTimer *time.Timer
-	// Read under the same mutex that ArmOpenAIStreamSSEPrelude and writePrelude
-	// use: the passthrough arms an already-running manager, so this initial
-	// snapshot can run concurrently with that write.
-	k.mu.Lock()
-	preludeFrame, preludeAt := k.preludeFrame, k.preludeAt
-	k.mu.Unlock()
-	if len(preludeFrame) > 0 {
-		if delay := time.Until(preludeAt); delay > 0 {
-			preludeTimer = time.NewTimer(delay)
-			defer preludeTimer.Stop()
-			preludeCh = preludeTimer.C
-		} else if !k.writePrelude() {
-			return
-		}
-	}
-	if heartbeatCh == nil && preludeCh == nil {
+	if heartbeatCh == nil {
 		return
 	}
 	for {
@@ -259,11 +255,6 @@ func (k *openAICompactSSEKeepalive) runKeepaliveLoop(interval time.Duration, req
 			return
 		case <-reqDone:
 			return
-		case <-preludeCh:
-			preludeCh = nil
-			if !k.writePrelude() {
-				return
-			}
 		case <-heartbeatCh:
 			if !k.beat() {
 				return
@@ -301,7 +292,7 @@ func armOpenAIStreamSSEPreludeClock(c *gin.Context, frame []byte, at, start time
 	}
 
 	k.mu.Lock()
-	if k.stopped || k.preludeSent || len(k.preludeFrame) > 0 {
+	if k.preludeSent || k.preludeCancelled || k.outputStarted || len(k.preludeFrame) > 0 {
 		k.mu.Unlock()
 		return true
 	}
@@ -310,9 +301,29 @@ func armOpenAIStreamSSEPreludeClock(c *gin.Context, frame []byte, at, start time
 	k.preludeStart = start
 	k.preludeOnWrite = onWrite
 	k.mu.Unlock()
+	k.startPreludeClock(c)
+	return true
+}
+
+// startPreludeClock 在独立的 goroutine 里等待前置通知的绝对时刻后写出。
+// 前置通知不能挂在心跳循环上：handler 开始设置响应头时心跳必须停（否则会
+// 抢在 handler 之前提交 200），但前置通知此时还没到点，必须继续等待。
+// 取消只来自真实输出、请求结束和显式作废，与心跳的 stop 通道无关。
+func (k *openAICompactSSEKeepalive) startPreludeClock(c *gin.Context) {
+	k.mu.Lock()
+	if k.preludeCancelled || k.preludeSent || len(k.preludeFrame) == 0 {
+		k.mu.Unlock()
+		return
+	}
+	if k.preludeCancel == nil {
+		k.preludeCancel = make(chan struct{})
+	}
+	cancel := k.preludeCancel
+	at := k.preludeAt
+	k.mu.Unlock()
 
 	var reqDone <-chan struct{}
-	if c.Request != nil {
+	if c != nil && c.Request != nil {
 		reqDone = c.Request.Context().Done()
 	}
 	go func() {
@@ -320,7 +331,7 @@ func armOpenAIStreamSSEPreludeClock(c *gin.Context, frame []byte, at, start time
 			timer := time.NewTimer(delay)
 			defer timer.Stop()
 			select {
-			case <-k.stop:
+			case <-cancel:
 				return
 			case <-reqDone:
 				return
@@ -329,30 +340,29 @@ func armOpenAIStreamSSEPreludeClock(c *gin.Context, frame []byte, at, start time
 		}
 		k.writePrelude()
 	}()
-	return true
 }
 
-// writePrelude 发出「快乐首字」前置通知。返回 false 表示流已结束、goroutine
-// 应退出。真实输出先到、上游尚未就绪或已经发过时都只作废本次通知，不阻塞。
-func (k *openAICompactSSEKeepalive) writePrelude() bool {
+// writePrelude 发出「快乐首字」前置通知。真实输出先到、上游尚未就绪、已作废
+// 或已经发过时都只作废本次通知，不阻塞。
+func (k *openAICompactSSEKeepalive) writePrelude() {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.stopped {
-		return false
+	if k.preludeCancelled || k.outputStarted {
+		return
 	}
 	if k.preludeSent {
-		return true
+		return
 	}
 	k.preludeSent = true
 	if len(k.preludeFrame) == 0 || (k.gateUntilUpstream && !k.upstreamReady) {
-		return true
+		return
 	}
 	k.ensureStartedLocked()
 	n, err := k.writer.Write(k.preludeFrame)
 	k.accounting.add(n)
 	if err != nil {
 		k.markStoppedLocked()
-		return false
+		return
 	}
 	k.writer.Flush()
 	// 「快乐首字」以真正写出为准：回调在锁内、Flush 之后触发，用量落库读取
@@ -360,7 +370,6 @@ func (k *openAICompactSSEKeepalive) writePrelude() bool {
 	if k.preludeOnWrite != nil && !k.preludeStart.IsZero() {
 		k.preludeOnWrite(int(time.Since(k.preludeStart).Milliseconds()))
 	}
-	return true
 }
 
 // beat 在锁内提交（首次）响应头并写出一条 SSE 注释行；返回 false 表示心跳已
@@ -448,14 +457,54 @@ func WriteOpenAIStreamSSEHeartbeat(c *gin.Context, payload []byte) (written int,
 	return written, nil, true
 }
 
-// Stop 停止心跳；幂等，可与写回路径并发调用。
+// Stop 终止本请求的心跳与未发出的前置通知；幂等，可与写回路径并发调用。
+// 这里不能用 stoppedAtomic 提前返回：handler 设置响应头时心跳已经停过一次，
+// 此时仍必须把挂起的前置通知一并取消。
 func (k *openAICompactSSEKeepalive) Stop() {
-	if k == nil || k.stoppedAtomic.Load() {
+	if k == nil {
+		return
+	}
+	k.mu.Lock()
+	k.cancelPreludeLocked()
+	k.markStoppedLocked()
+	k.mu.Unlock()
+}
+
+// stopHeartbeat 只停心跳，保留未发出的前置通知。handler 访问响应头时走这里：
+// 心跳不能抢在 handler 之前提交 200，但前置通知还没到点，必须继续等待。
+func (k *openAICompactSSEKeepalive) stopHeartbeat() {
+	if k == nil {
 		return
 	}
 	k.mu.Lock()
 	k.markStoppedLocked()
 	k.mu.Unlock()
+}
+
+// markOutputStarted 记录 handler 已经写出真实响应字节：心跳停拍，挂起的前置
+// 通知作废（真实首字先到就不需要伪造前置事件）。
+func (k *openAICompactSSEKeepalive) markOutputStarted() {
+	if k == nil {
+		return
+	}
+	k.mu.Lock()
+	k.outputStarted = true
+	k.cancelPreludeLocked()
+	k.markStoppedLocked()
+	k.mu.Unlock()
+}
+
+// cancelPreludeLocked 作废未发出的前置通知（幂等，必须在 k.mu 下调用）。
+func (k *openAICompactSSEKeepalive) cancelPreludeLocked() {
+	k.preludeCancelled = true
+	if k.preludeCancel == nil {
+		return
+	}
+	select {
+	case <-k.preludeCancel:
+	default:
+		close(k.preludeCancel)
+	}
 }
 
 func (k *openAICompactSSEKeepalive) markStoppedLocked() {
@@ -486,8 +535,8 @@ func StopOpenAICompactSSEKeepaliveCommitted(c *gin.Context) bool {
 		return false
 	}
 	k.mu.Lock()
+	k.cancelPreludeLocked()
 	k.markStoppedLocked()
-	// 当前实例未心跳时，前一次尝试（或外层）的心跳器可能已把响应头提交为 200。
 	committed := k.started || k.accounting.load() > 0
 	k.mu.Unlock()
 	return committed
@@ -552,17 +601,26 @@ type openAICompactKeepaliveWriter struct {
 	k *openAICompactSSEKeepalive
 }
 
-// suspend 停拍心跳；幂等。任何响应构造（含 Header 访问——写响应必先操作
-// 响应头）都视为请求侧接管 ResponseWriter。
-func (w *openAICompactKeepaliveWriter) suspend() {
+// suspendHeader 停拍心跳但保留未发出的前置通知。handler 访问响应头意味着它
+// 马上要构造响应，心跳不能再抢着提交 200；但前置通知还没到点，且它由自己的
+// goroutine 写出，因此只停心跳。
+func (w *openAICompactKeepaliveWriter) suspendHeader() {
 	if w.k == nil {
 		return
 	}
-	w.k.Stop()
+	w.k.stopHeartbeat()
+}
+
+// suspendOutput 停拍心跳并作废未发出的前置通知：handler 已经写出真实字节。
+func (w *openAICompactKeepaliveWriter) suspendOutput() {
+	if w.k == nil {
+		return
+	}
+	w.k.markOutputStarted()
 }
 
 func (w *openAICompactKeepaliveWriter) Header() http.Header {
-	w.suspend()
+	w.suspendHeader()
 	if w.ResponseWriter == nil {
 		return http.Header{}
 	}
@@ -570,7 +628,7 @@ func (w *openAICompactKeepaliveWriter) Header() http.Header {
 }
 
 func (w *openAICompactKeepaliveWriter) Write(data []byte) (int, error) {
-	w.suspend()
+	w.suspendOutput()
 	if w.ResponseWriter == nil {
 		return 0, nil
 	}
@@ -578,7 +636,7 @@ func (w *openAICompactKeepaliveWriter) Write(data []byte) (int, error) {
 }
 
 func (w *openAICompactKeepaliveWriter) WriteString(s string) (int, error) {
-	w.suspend()
+	w.suspendOutput()
 	if w.ResponseWriter == nil {
 		return 0, nil
 	}
@@ -586,7 +644,7 @@ func (w *openAICompactKeepaliveWriter) WriteString(s string) (int, error) {
 }
 
 func (w *openAICompactKeepaliveWriter) WriteHeader(code int) {
-	w.suspend()
+	w.suspendOutput()
 	if w.ResponseWriter == nil {
 		return
 	}
@@ -594,7 +652,7 @@ func (w *openAICompactKeepaliveWriter) WriteHeader(code int) {
 }
 
 func (w *openAICompactKeepaliveWriter) WriteHeaderNow() {
-	w.suspend()
+	w.suspendOutput()
 	if w.ResponseWriter == nil {
 		return
 	}
@@ -602,7 +660,7 @@ func (w *openAICompactKeepaliveWriter) WriteHeaderNow() {
 }
 
 func (w *openAICompactKeepaliveWriter) Flush() {
-	w.suspend()
+	w.suspendOutput()
 	if w.ResponseWriter == nil {
 		return
 	}

@@ -461,12 +461,12 @@ func TestUsageLogInsert_PreservesSubsiteSelfOperatedFields(t *testing.T) {
 	}
 	prepared := prepareUsageLogInsert(log)
 	require.Len(t, prepared.args, len(usageLogInsertArgTypes))
-	require.Equal(t, "bigint", usageLogInsertArgTypes[len(usageLogInsertArgTypes)-4])
-	require.Equal(t, "text", usageLogInsertArgTypes[len(usageLogInsertArgTypes)-3])
-	require.Equal(t, "numeric", usageLogInsertArgTypes[len(usageLogInsertArgTypes)-2])
-	require.Equal(t, &subsiteID, prepared.args[len(prepared.args)-4])
-	require.Equal(t, &fundingMode, prepared.args[len(prepared.args)-3])
-	require.Equal(t, 1.25, prepared.args[len(prepared.args)-2])
+	require.Equal(t, "bigint", usageLogInsertArgTypes[len(usageLogInsertArgTypes)-5])
+	require.Equal(t, "text", usageLogInsertArgTypes[len(usageLogInsertArgTypes)-4])
+	require.Equal(t, "numeric", usageLogInsertArgTypes[len(usageLogInsertArgTypes)-3])
+	require.Equal(t, &subsiteID, prepared.args[len(prepared.args)-5])
+	require.Equal(t, &fundingMode, prepared.args[len(prepared.args)-4])
+	require.Equal(t, 1.25, prepared.args[len(prepared.args)-3])
 
 	key := usageLogBatchKey(prepared.requestID, log.APIKeyID)
 	batchQuery, batchArgs := buildUsageLogBatchInsertQuery([]string{key}, map[string]usageLogInsertPrepared{key: prepared})

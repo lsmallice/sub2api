@@ -111,6 +111,7 @@ func TestUsageLogRepositoryCreateSyncRequestTypeAndLegacyFields(t *testing.T) {
 			sqlmock.AnyArg(), // subsite_funding_mode
 			sqlmock.AnyArg(), // subsite_bonus_deducted
 			createdAt,
+			sqlmock.AnyArg(), // happy_first_token_ms
 		).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(99), createdAt))
 
@@ -214,6 +215,7 @@ func TestUsageLogRepositoryCreate_PersistsServiceTier(t *testing.T) {
 			sqlmock.AnyArg(), // subsite_funding_mode
 			sqlmock.AnyArg(), // subsite_bonus_deducted
 			createdAt,
+			sqlmock.AnyArg(), // happy_first_token_ms
 		).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(100), createdAt))
 
@@ -294,8 +296,8 @@ func TestPrepareUsageLogInsert_PersistsNativeCompactionV2WithoutChangingRequestT
 	prepared := prepareUsageLogInsert(log)
 
 	require.Len(t, prepared.args, len(usageLogInsertArgTypes))
-	require.Equal(t, "boolean", usageLogInsertArgTypes[len(usageLogInsertArgTypes)-6])
-	require.Equal(t, true, prepared.args[len(prepared.args)-6])
+	require.Equal(t, "boolean", usageLogInsertArgTypes[len(usageLogInsertArgTypes)-7])
+	require.Equal(t, true, prepared.args[len(prepared.args)-7])
 	require.Equal(t, int16(service.RequestTypeStream), prepared.args[31])
 	require.Equal(t, service.RequestTypeStream, log.RequestType)
 	require.True(t, log.Stream)
@@ -1051,6 +1053,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{},  // subsite_funding_mode
 			0.0,               // subsite_bonus_deducted
 			now,
+			sql.NullInt64{}, // happy_first_token_ms（历史行，未写出前置通知）
 		}})
 		require.NoError(t, err)
 		require.NotNil(t, log.ResponseRequestID)
@@ -1145,6 +1148,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{},  // subsite_funding_mode
 			0.0,               // subsite_bonus_deducted
 			now,
+			sql.NullInt64{}, // happy_first_token_ms（历史行，未写出前置通知）
 		}})
 		require.NoError(t, err)
 		require.NotNil(t, log.ServiceTier)
@@ -1216,6 +1220,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{},  // subsite_funding_mode
 			0.0,               // subsite_bonus_deducted
 			now,
+			sql.NullInt64{}, // happy_first_token_ms（历史行，未写出前置通知）
 		}})
 		require.NoError(t, err)
 		require.NotNil(t, log.ServiceTier)
@@ -1288,6 +1293,7 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullString{},  // subsite_funding_mode
 			0.0,               // subsite_bonus_deducted
 			now,
+			sql.NullInt64{}, // happy_first_token_ms（历史行，未写出前置通知）
 		}})
 		require.NoError(t, err)
 		require.NotNil(t, log.ServiceTier)
