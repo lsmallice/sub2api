@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/nativeipv6"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyutil"
@@ -50,9 +51,9 @@ const (
 	// defaultMaxConnsPerHost: 默认每主机最大连接数（含活跃连接）
 	// 达到上限后新请求会等待，而非无限创建连接
 	defaultMaxConnsPerHost = 240
-	// defaultIdleConnTimeout: 默认空闲连接超时时间（90秒）
-	// 超时后连接会被关闭，释放系统资源（建议小于上游 LB 超时）
-	defaultIdleConnTimeout = 90 * time.Second
+	// defaultIdleConnTimeout: 默认空闲连接超时时间（45秒）
+	// 超时后连接会被关闭，释放系统资源（严格小于上游 Nginx/Cloudflare 常见的 60–65s 空闲断连阈值）
+	defaultIdleConnTimeout = 45 * time.Second
 	// defaultResponseHeaderTimeout: 默认等待响应头超时时间（5分钟）
 	// LLM 请求可能排队较久，需要较长超时
 	defaultResponseHeaderTimeout = 300 * time.Second
@@ -315,12 +316,11 @@ func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID i
 
 	// 执行请求
 	client := s.httpClientForUpstreamRequest(entry.client, req)
-	releaseWrappedPayload := wrapUpstreamRequestPayloadForRelease(req)
-	resp, err := observedUpstreamRequest(client, req)
-	captureUpstreamHeadersForOps(req, resp)
-	s.observeUpstreamAttempt(req, accountID, resp, err)
+	finalReq, resp, releaseWrappedPayload, err := executeUpstreamRequestWithIdleConnRetry(client, req)
+	captureUpstreamHeadersForOps(finalReq, resp)
+	s.observeUpstreamAttempt(finalReq, accountID, resp, err)
 	releaseWrappedPayload()
-	clearCallerRequestPayload(origReq, req)
+	clearCallerRequestPayload(origReq, finalReq)
 	if err != nil {
 		// 请求失败，立即减少计数
 		atomic.AddInt64(&entry.inFlight, -1)
@@ -394,12 +394,11 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 	}
 
 	client := s.httpClientForUpstreamRequest(entry.client, req)
-	releaseWrappedPayload := wrapUpstreamRequestPayloadForRelease(req)
-	resp, err := observedUpstreamRequest(client, req)
-	captureUpstreamHeadersForOps(req, resp)
-	s.observeUpstreamAttempt(req, accountID, resp, err)
+	finalReq, resp, releaseWrappedPayload, err := executeUpstreamRequestWithIdleConnRetry(client, req)
+	captureUpstreamHeadersForOps(finalReq, resp)
+	s.observeUpstreamAttempt(finalReq, accountID, resp, err)
 	releaseWrappedPayload()
-	clearCallerRequestPayload(origReq, req)
+	clearCallerRequestPayload(origReq, finalReq)
 	if err != nil {
 		atomic.AddInt64(&entry.inFlight, -1)
 		atomic.StoreInt64(&entry.lastUsed, time.Now().UnixNano())
@@ -759,49 +758,11 @@ func (s *httpUpstreamService) validateRequestHost(req *http.Request) error {
 }
 
 func canonicalUpstreamOrigin(u *url.URL) string {
-	if u == nil {
-		return ""
-	}
-	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	if scheme == "" || host == "" {
-		return ""
-	}
-	port := u.Port()
-	if port == "" {
-		switch scheme {
-		case "http":
-			port = "80"
-		case "https":
-			port = "443"
-		}
-	}
-	return scheme + "://" + net.JoinHostPort(host, port)
+	return urlvalidator.CanonicalOrigin(u)
 }
 
 func stripCrossOriginRedirectCredentials(req *http.Request) {
-	if req == nil || len(req.Header) == 0 {
-		return
-	}
-	for k := range req.Header {
-		switch strings.ToLower(strings.TrimSpace(k)) {
-		case "authorization",
-			"proxy-authorization",
-			"x-api-key",
-			"x-api-token",
-			"x-access-token",
-			"x-session-token",
-			"x-goog-api-key",
-			"api-key",
-			"x-auth-token",
-			"cookie",
-			"x-amz-security-token",
-			"x-xai-token-auth",
-			"x-authenticateresponse",
-			"ocp-apim-subscription-key":
-			delete(req.Header, k)
-		}
-	}
+	urlvalidator.StripCrossOriginRedirectCredentials(req)
 }
 
 func (s *httpUpstreamService) redirectChecker(req *http.Request, via []*http.Request) error {
@@ -1149,10 +1110,12 @@ func (s *httpUpstreamService) clientIdleTTL() time.Duration {
 //   - 这确保了单账户不会占用过多连接资源
 func (s *httpUpstreamService) resolvePoolSettings(isolation string, accountConcurrency int) poolSettings {
 	settings := defaultPoolSettings(s.cfg)
-	// 账户隔离模式下，根据账户并发数调整连接池大小
+	// 账户隔离模式下，根据账户并发数调整连接池大小，同时保留至少 4 个空闲连接槽位
+	// 以避免低并发账号反复重建 TCP/TLS 连接。
 	if (isolation == config.ConnectionPoolIsolationAccount || isolation == config.ConnectionPoolIsolationAccountProxy) && accountConcurrency > 0 {
-		settings.maxIdleConns = accountConcurrency
-		settings.maxIdleConnsPerHost = accountConcurrency
+		idleConns := max(accountConcurrency, 4)
+		settings.maxIdleConns = idleConns
+		settings.maxIdleConnsPerHost = idleConns
 		settings.maxConnsPerHost = accountConcurrency
 	}
 	return settings
@@ -1635,6 +1598,10 @@ func buildUpstreamTransport(settings poolSettings, proxyURL *url.URL, protocolMo
 	return buildUpstreamTransportWithPolicy(settings, proxyURL, protocolMode, false)
 }
 
+// sharedUpstreamTLSSessionCache enables TLS 1.2/1.3 session resumption across
+// non-fingerprint upstream transports to reduce handshake CPU overhead.
+var sharedUpstreamTLSSessionCache = tls.NewLRUClientSessionCache(4096)
+
 func buildUpstreamTransportWithPolicy(settings poolSettings, proxyURL *url.URL, protocolMode string, enforcePublicHosts bool) (*http.Transport, error) {
 	dial := newUpstreamDialer().DialContext
 	if proxyURL == nil {
@@ -1652,6 +1619,11 @@ func buildUpstreamTransportWithPolicy(settings poolSettings, proxyURL *url.URL, 
 		ResponseHeaderTimeout: settings.responseHeaderTimeout,
 		ReadBufferSize:        defaultUpstreamReadBufferSize,
 		WriteBufferSize:       defaultUpstreamWriteBufferSize,
+	}
+	if protocolMode != upstreamProtocolModeOpenAIH1NoReuse {
+		transport.TLSClientConfig = &tls.Config{
+			ClientSessionCache: sharedUpstreamTLSSessionCache,
+		}
 	}
 	switch protocolMode {
 	case upstreamProtocolModeLongStreamH2:
@@ -1745,11 +1717,13 @@ func buildUpstreamTransportWithTLSFingerprintTimeout(settings poolSettings, prox
 func buildUpstreamTransportWithTLSFingerprintTimeoutPolicy(settings poolSettings, proxyURL *url.URL, profile *tlsfingerprint.Profile, tlsHandshakeTimeout time.Duration, enforcePublicHosts bool) (*http.Transport, error) {
 	baseDirectDial := upstreamDirectDialContext(newUpstreamDialer().DialContext, enforcePublicHosts)
 	if proxyURL != nil && proxyURL.Scheme == nativeipv6.Scheme {
-		var err error
-		baseDirectDial, err = nativeipv6.Dialer(proxyURL)
+		ipv6Dial, err := nativeipv6.Dialer(proxyURL)
 		if err != nil {
 			return nil, err
 		}
+		// The native dialer enforces public IPv6 destinations and source readiness.
+		// A generic safe dialer would replace its bound source address.
+		baseDirectDial = ipv6Dial
 	}
 	transport := &http.Transport{
 		DialContext:           baseDirectDial,
@@ -2155,6 +2129,74 @@ func (d *decompressedBody) Close() error {
 		d.reader = nil
 	})
 	return d.closeErr
+}
+
+// executeUpstreamRequestWithIdleConnRetry wraps the outbound payload for
+// mid-stream release, executes the request with observation, and performs at
+// most one immediate retry on a fresh connection when Go's net/http returns
+// errServerClosedIdle ("http: server closed idle connection").
+//
+// In Go's net/http, errServerClosedIdle is only produced when the peer closed
+// an idle keep-alive connection before accepting the request, so replaying once
+// via GetBody does not risk double-billing non-idempotent POST requests. Other
+// transport errors (EOF, connection reset, timeout, cancellation) are never
+// retried here.
+func executeUpstreamRequestWithIdleConnRetry(client *http.Client, req *http.Request) (*http.Request, *http.Response, func(), error) {
+	if req == nil {
+		resp, err := observedUpstreamRequest(client, req)
+		return req, resp, func() {}, err
+	}
+
+	hadBody := req.Body != nil && req.Body != http.NoBody
+	var origEmptyBody io.ReadCloser
+	if !hadBody {
+		origEmptyBody = req.Body
+	}
+	canReplay := httpclient.CanReplayRequestBody(req)
+	releaseAttempt1 := wrapUpstreamRequestPayloadForRelease(req)
+
+	resp, err := observedUpstreamRequest(client, req)
+	if err == nil || !canReplay || !httpclient.IsServerClosedIdleError(err) {
+		return req, resp, releaseAttempt1, err
+	}
+
+	retryReq, freshBody, ok := httpclient.CloneRequestForIdleConnRetry(req, origEmptyBody, hadBody)
+	if !ok {
+		return req, resp, releaseAttempt1, err
+	}
+
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if req.Body != nil && req.Body != http.NoBody {
+		_ = req.Body.Close()
+	}
+
+	var retryWrappedBody *releasableRequestBody
+	if freshBody != nil && freshBody != http.NoBody {
+		retryWrappedBody = &releasableRequestBody{rc: freshBody}
+		retryReq.Body = retryWrappedBody
+	}
+
+	host, path := "", ""
+	if req.URL != nil {
+		host = req.URL.Host
+		path = req.URL.Path
+	}
+	slog.Debug("upstream_idle_conn_retry",
+		"method", req.Method,
+		"host", host,
+		"path", path,
+	)
+
+	retryResp, retryErr := observedUpstreamRequest(client, retryReq)
+	releaseAll := func() {
+		releaseAttempt1()
+		if retryWrappedBody != nil {
+			retryWrappedBody.Release()
+		}
+	}
+	return retryReq, retryResp, releaseAll, retryErr
 }
 
 // Observe the existing transport without buffering, replaying, changing its

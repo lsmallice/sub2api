@@ -18,10 +18,15 @@ const usageBalanceSettlementAdvisoryLock int64 = 0x5355423242414c
 // balanceSettlementOldestProbeRows 是读「最老一笔」时从队首看的行数。
 const balanceSettlementOldestProbeRows = 256
 
-// balanceSettlementBacklogSQL 硬编码了 status = 3，编译期钉住枚举值避免漂移。
+// 部分索引 SQL 硬编码了 status 字面量（3=Pending, 4=Applied, 5=Refunded），
+// 编译期钉住枚举值避免漂移，同时确保 PostgreSQL generic plan 始终命中对应部分索引。
 const (
 	_ uint = uint(service.BalanceSettlementPending - 3)
 	_ uint = uint(3 - service.BalanceSettlementPending)
+	_ uint = uint(service.BalanceSettlementApplied - 4)
+	_ uint = uint(4 - service.BalanceSettlementApplied)
+	_ uint = uint(service.BalanceSettlementRefunded - 5)
+	_ uint = uint(5 - service.BalanceSettlementRefunded)
 )
 
 // balanceSettlementBacklogSQL 读取队列积压，成本与队列深度无关：
@@ -140,11 +145,11 @@ func (r *usageBalanceSettlementRepository) FlushPendingBalanceSettlements(
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, user_id, team_id, amount_usd::text, wallet_preapplied
 		FROM billing_balance_settlements
-		WHERE status = $2 AND available_at <= NOW()
+		WHERE status = 3 AND available_at <= NOW()
 		ORDER BY available_at, id
 		LIMIT $1
 		FOR UPDATE SKIP LOCKED
-	`, limit, service.BalanceSettlementPending)
+	`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -214,35 +219,50 @@ func (r *usageBalanceSettlementRepository) FlushPendingBalanceSettlements(
 		}
 	}
 
-	newBalances, err := applyUsageBalanceSettlementTotals(ctx, tx, unappliedTotals)
-	if err != nil {
-		return nil, err
-	}
+	// Acquire row locks in strict teams -> users order to avoid AB-BA deadlocks
+	// with team/user billing paths, while scoping sub2api.skip_live_balance_outbox
+	// strictly to preapplied updates so unapplied updates still enqueue outbox deltas.
 	newTeamBalances, err := applyTeamUsageBalanceSettlementTotals(ctx, tx, teamUnappliedTotals)
 	if err != nil {
 		return nil, err
 	}
-	if len(preappliedTotals) > 0 || len(teamPreappliedTotals) > 0 {
+	outboxSkipped := false
+	if len(teamPreappliedTotals) > 0 {
 		if err := skipLiveBalanceAdjustmentOutbox(ctx, tx); err != nil {
 			return nil, err
 		}
-		if len(preappliedTotals) > 0 {
-			preappliedBalances, err := applyUsageBalanceSettlementTotals(ctx, tx, preappliedTotals)
-			if err != nil {
+		outboxSkipped = true
+		preappliedTeamBalances, err := applyTeamUsageBalanceSettlementTotals(ctx, tx, teamPreappliedTotals)
+		if err != nil {
+			return nil, err
+		}
+		for teamID, settled := range preappliedTeamBalances {
+			newTeamBalances[teamID] = settled
+		}
+	}
+
+	if outboxSkipped && len(unappliedTotals) > 0 {
+		if _, err := tx.ExecContext(ctx, `RESET sub2api.skip_live_balance_outbox`); err != nil {
+			return nil, err
+		}
+		outboxSkipped = false
+	}
+	newBalances, err := applyUsageBalanceSettlementTotals(ctx, tx, unappliedTotals)
+	if err != nil {
+		return nil, err
+	}
+	if len(preappliedTotals) > 0 {
+		if !outboxSkipped {
+			if err := skipLiveBalanceAdjustmentOutbox(ctx, tx); err != nil {
 				return nil, err
-			}
-			for userID, settled := range preappliedBalances {
-				newBalances[userID] = settled
 			}
 		}
-		if len(teamPreappliedTotals) > 0 {
-			preappliedTeamBalances, err := applyTeamUsageBalanceSettlementTotals(ctx, tx, teamPreappliedTotals)
-			if err != nil {
-				return nil, err
-			}
-			for teamID, settled := range preappliedTeamBalances {
-				newTeamBalances[teamID] = settled
-			}
+		preappliedBalances, err := applyUsageBalanceSettlementTotals(ctx, tx, preappliedTotals)
+		if err != nil {
+			return nil, err
+		}
+		for userID, settled := range preappliedBalances {
+			newBalances[userID] = settled
 		}
 	}
 	validIDs := make([]int64, 0, len(pending))
@@ -491,8 +511,8 @@ func (r *usageBalanceSettlementRepository) recordBalanceSettlementFailure(
 			),
 			last_error = $2,
 			updated_at = NOW()
-		WHERE id = ANY($1::bigint[]) AND status = $3
-	`, pq.Array(ids), message, service.BalanceSettlementPending)
+		WHERE id = ANY($1::bigint[]) AND status = 3
+	`, pq.Array(ids), message)
 	return err
 }
 
@@ -511,7 +531,7 @@ func (r *usageBalanceSettlementRepository) DeleteAppliedBalanceSettlements(
 		WITH doomed AS (
 			SELECT id
 			FROM billing_balance_settlements
-			WHERE status IN ($3, $4) AND applied_at < $1
+			WHERE status IN (4, 5) AND applied_at < $1
 			ORDER BY applied_at, id
 			LIMIT $2
 			FOR UPDATE SKIP LOCKED
@@ -519,7 +539,7 @@ func (r *usageBalanceSettlementRepository) DeleteAppliedBalanceSettlements(
 		DELETE FROM billing_balance_settlements AS s
 		USING doomed
 		WHERE s.id = doomed.id
-	`, before, limit, service.BalanceSettlementApplied, service.BalanceSettlementRefunded)
+	`, before, limit)
 	if err != nil {
 		return 0, err
 	}

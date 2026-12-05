@@ -100,6 +100,8 @@ func cloneAccountJSONMap(value map[string]any) (map[string]any, error) {
 
 var duplicateAccountDiscardedExtraKeys = map[string]struct{}{
 	LocalQualityModelPausesKey: {}, OAuthAdmissionPauseKey: {}, "local_reasoning_quality_pauses": {}, "ops_automation_ramp": {},
+	// The operator-owned pause marker describes the source's switch history only.
+	accounttimer.ManualOffExtraKey: {},
 	// A retry identity belongs to the operation that created one copy, not to later copies.
 	duplicateAccountOperationIDExtraKey: {},
 	// External sync identity belongs to one local account only.
@@ -534,6 +536,10 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	if err := ValidateUpstreamRequestIDHeaderExtra(accountExtra); err != nil {
 		return nil, err
 	}
+	if err := ValidateModelWhitelistAutoSyncExtra(accountExtra); err != nil {
+		return nil, err
+	}
+	accountExtra = applyDefaultModelWhitelistAutoSyncOnCreate(input.Type, input.Credentials, accountExtra)
 
 	// 绑定分组
 	groupIDs := input.GroupIDs

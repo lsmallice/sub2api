@@ -58,6 +58,7 @@ func ProvidePricingService(cfg *config.Config, remoteClient PricingRemoteClient)
 		// Pricing service initialization failure should not block startup, use fallback prices
 		println("[Service] Warning: Pricing service initialization failed:", err.Error())
 	}
+	SetDefaultOutputCapPricingService(svc)
 	return svc, nil
 }
 
@@ -206,6 +207,7 @@ func ProvideOpenAIGatewayService(
 		svc.SetTeamUsageDailyRecorder(rec)
 	}
 	svc.EnableAsyncResponseBinding()
+	svc.EnableAsyncSessionWrites()
 	return svc
 }
 
@@ -277,6 +279,7 @@ func ProvideGatewayService(
 	if rec, ok := any(teamRepo).(TeamUsageDailyRecorder); ok {
 		svc.SetTeamUsageDailyRecorder(rec)
 	}
+	svc.EnableAsyncSessionWrites()
 	return svc
 }
 
@@ -658,6 +661,24 @@ func ProvideUserMessageQueueService(cache UserMsgQueueCache, rpmCache RPMCache, 
 	return svc
 }
 
+// ProvideCompositeRouteResolver creates CompositeRouteResolver and pre-warms
+// all active composite groups within a single bounded startup deadline before
+// the HTTP server starts accepting traffic.
+func ProvideCompositeRouteResolver(
+	repo CompositeModelRouteRepository,
+	groupRepo GroupRepository,
+) *CompositeRouteResolver {
+	resolver := NewCompositeRouteResolver(repo)
+	if repo != nil && groupRepo != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := resolver.WarmActiveCompositeGroups(ctx, groupRepo); err != nil {
+			logger.LegacyPrintf("service.composite", "[CompositeRouteResolver] Startup warmup failed: %v", err)
+		}
+	}
+	return resolver
+}
+
 // ProvideSchedulerSnapshotService creates and starts SchedulerSnapshotService.
 func ProvideSchedulerSnapshotService(
 	cache SchedulerCache,
@@ -667,6 +688,7 @@ func ProvideSchedulerSnapshotService(
 	cfg *config.Config,
 ) *SchedulerSnapshotService {
 	svc := NewSchedulerSnapshotService(cache, outboxRepo, accountRepo, groupRepo, cfg)
+	svc.EnableAccountSnapshotLocalCache(defaultAccountSnapshotLocalCacheTTL)
 	startBackgroundJob(svc.Start)
 	return svc
 }
@@ -695,6 +717,7 @@ func ProvideRateLimitService(
 	svc.SetTokenCacheInvalidator(tokenCacheInvalidator)
 	svc.SetAccountOpsService(accountOps)
 	attachAccountCircuitBreaker(svc, cfg, httpUpstream)
+	svc.EnableAsync403Reset()
 	return svc
 }
 
@@ -925,9 +948,11 @@ func ProvideBackupService(
 	dumper DBDumper,
 	lockCache LeaderLockCache,
 	db *sql.DB,
+	settingsInvalidationBus SettingCacheInvalidationBus,
 ) *BackupService {
 	svc := NewBackupService(settingRepo, cfg, encryptor, storeFactory, dumper)
 	svc.SetLeaderLock(lockCache, db)
+	svc.SetSettingsInvalidationBus(settingsInvalidationBus)
 	startBackgroundJob(svc.Start)
 	return svc
 }
@@ -1156,6 +1181,19 @@ func ProvideAPIKeyVerificationService(
 	return svc
 }
 
+// ProvideUserService creates UserService with asynchronous last-active touch
+// enabled for production routes so cross-region DB writes do not stall /auth/me.
+func ProvideUserService(
+	userRepo UserRepository,
+	settingRepo SettingRepository,
+	authCacheInvalidator APIKeyAuthCacheInvalidator,
+	billingCache BillingCache,
+) *UserService {
+	svc := NewUserService(userRepo, settingRepo, authCacheInvalidator, billingCache)
+	svc.EnableAsyncLastActiveTouch()
+	return svc
+}
+
 var ProviderSet = wire.NewSet(
 	NewExcelGrantService,
 	NewExcelBPSChannel,
@@ -1166,7 +1204,7 @@ var ProviderSet = wire.NewSet(
 	// Core services
 	ProvideAuthService,
 	NewPasskeyService,
-	NewUserService,
+	ProvideUserService,
 	ProvideAPIKeyService,
 	NewAPIKeySecretService,
 	ProvideAPIKeyVerificationService,
@@ -1178,7 +1216,7 @@ var ProviderSet = wire.NewSet(
 	ProvideAPIKeyAuthCacheInvalidator,
 	ProvideAuthCacheInvalidationWorker,
 	NewGroupService,
-	NewCompositeRouteResolver,
+	ProvideCompositeRouteResolver,
 	NewAccountService,
 	NewProxyService,
 	ProvideRedeemService,
@@ -1295,7 +1333,7 @@ var ProviderSet = wire.NewSet(
 	ProvideScheduledTestRunnerService,
 	NewGroupQualityCheckService,
 	ProvideGroupCapacityService,
-	NewChannelService,
+	ProvideChannelService,
 	wire.Bind(new(ChannelCacheInvalidator), new(*ChannelService)),
 	NewModelPricingResolver,
 	ProvideModelPlazaService,
@@ -1303,6 +1341,7 @@ var ProviderSet = wire.NewSet(
 	ProvideContentModerationWithPenalties,
 	NewAffiliateService,
 	ProvidePaymentConfigService,
+	NewInvoiceService,
 	ProvidePaymentService,
 	ProvideAPIKeyDatacenterAutoBlockService,
 	ProvideBalanceNotifyService,
@@ -1378,6 +1417,7 @@ func ProvideSubsiteService(
 		// Wire back-reference without creating a Wire dependency cycle so
 		// group visibility/overlays respect subsite distribution & pricing.
 		apiKeyService.SetSubsiteService(svc)
+		svc.SetAuthCacheInvalidator(apiKeyService)
 	}
 	startBackgroundJob(svc.StartInvalidationSubscriber)
 	return svc
@@ -1426,6 +1466,21 @@ func ProvideSubsiteSecurityService(
 	return svc
 }
 
+// ProvideChannelService creates ChannelService and attaches AccountRepository
+// while preserving the 5-arg NewChannelService constructor used by unit tests.
+func ProvideChannelService(
+	repo ChannelRepository,
+	groupRepo GroupRepository,
+	accountRepo AccountRepository,
+	authCacheInvalidator APIKeyAuthCacheInvalidator,
+	pricingService *PricingService,
+	cachePubSub ChannelCachePubSub,
+) *ChannelService {
+	svc := NewChannelService(repo, groupRepo, authCacheInvalidator, pricingService, cachePubSub)
+	svc.SetAccountRepository(accountRepo)
+	return svc
+}
+
 // ProvideSubsiteConsoleService wraps NewSubsiteConsoleService and attaches
 // SubsiteSecurityService, GroupWatch subsite price-change notifications,
 // and self-operated account/group repositories + scheduler snapshot cache.
@@ -1445,6 +1500,10 @@ func ProvideSubsiteConsoleService(
 	accountRepo AccountRepository,
 	groupRepo GroupRepository,
 	schedulerSnapshot *SchedulerSnapshotService,
+	accountTestSvc *AccountTestService,
+	upstreamBillingProbeSvc *UpstreamBillingProbeService,
+	rateLimitSvc *RateLimitService,
+	paymentService *PaymentService,
 ) *SubsiteConsoleService {
 	svc := NewSubsiteConsoleService(subsiteService, userRepo, apiKeyRepo, announcementSvc, authService, emailService, totpService, billingCache, authCache, settingService)
 	svc.SetSecurityService(securityService)
@@ -1458,6 +1517,8 @@ func ProvideSubsiteConsoleService(
 		svc.SetGroupPriceChangeNotifier(groupWatchService)
 	}
 	svc.SetSelfOperatedDeps(accountRepo, groupRepo, schedulerSnapshot)
+	svc.SetSelfOperatedR4Deps(accountTestSvc, upstreamBillingProbeSvc, rateLimitSvc)
+	svc.SetPaymentService(paymentService)
 	return svc
 }
 
@@ -1506,10 +1567,11 @@ func ProvideNotificationEmailService(settingRepo SettingRepository, emailService
 }
 
 // ProvidePaymentService creates PaymentService and attaches notification email delivery.
-func ProvidePaymentService(entClient *dbent.Client, registry *payment.Registry, loadBalancer payment.LoadBalancer, redeemService *RedeemService, subscriptionSvc *SubscriptionService, configService *PaymentConfigService, userRepo UserRepository, groupRepo GroupRepository, affiliateService *AffiliateService, notificationEmailService *NotificationEmailService, subsiteService *SubsiteService, cfg *config.Config) *PaymentService {
+func ProvidePaymentService(entClient *dbent.Client, registry *payment.Registry, loadBalancer payment.LoadBalancer, redeemService *RedeemService, subscriptionSvc *SubscriptionService, configService *PaymentConfigService, userRepo UserRepository, groupRepo GroupRepository, affiliateService *AffiliateService, notificationEmailService *NotificationEmailService, subsiteService *SubsiteService, invoiceService *InvoiceService, cfg *config.Config) *PaymentService {
 	svc := NewPaymentService(entClient, registry, loadBalancer, redeemService, subscriptionSvc, configService, userRepo, groupRepo, affiliateService)
 	svc.SetNotificationEmailService(notificationEmailService)
 	svc.SetSubsiteService(subsiteService)
+	svc.SetInvoiceChecker(invoiceService)
 	svc.SetConfig(cfg)
 	return svc
 }
@@ -1598,6 +1660,7 @@ func ProvideAdminService(
 	compositeResolver *CompositeRouteResolver,
 	channelCacheInvalidator ChannelCacheInvalidator,
 	subsiteService *SubsiteService,
+	teamRepo TeamRepository,
 ) AdminService {
 	svc := NewAdminService(
 		cfg,
@@ -1628,6 +1691,11 @@ func ProvideAdminService(
 		SetSubsiteService(*SubsiteService)
 	}); ok {
 		setter.SetSubsiteService(subsiteService)
+	}
+	if setter, ok := svc.(interface {
+		SetTeamRepository(TeamRepository)
+	}); ok {
+		setter.SetTeamRepository(teamRepo)
 	}
 	return svc
 }

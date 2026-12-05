@@ -140,9 +140,12 @@ func (s *OpenAIGatewayService) openAIRateResolver() *userGroupRateResolver {
 	if s.userGroupRateResolver != nil {
 		return s.userGroupRateResolver
 	}
-	resolver := newUserGroupRateResolver(nil, nil, resolveUserGroupRateCacheTTL(s.cfg), nil, "service.openai_gateway")
-	resolver.SetSubsiteService(s.subsiteService)
-	return resolver
+	// Never construct a fresh gocache.New (which starts a leaking background
+	// janitor goroutine) when no resolver was wired.
+	return &userGroupRateResolver{
+		logComponent:   "service.openai_gateway",
+		subsiteService: s.subsiteService,
+	}
 }
 
 // ResolveUserGroupRateMultiplier resolves the same cached multiplier used by OpenAI usage billing.
@@ -178,14 +181,28 @@ func (s *OpenAIGatewayService) resolveUserGroupRateMultiplierSnapshotOnly(userID
 	if s == nil {
 		return groupDefaultMultiplier
 	}
-	return s.openAIRateResolver().ResolveSnapshotOnly(userID, groupID, groupDefaultMultiplier)
+	if s.userGroupRateResolver != nil {
+		return s.userGroupRateResolver.ResolveSnapshotOnly(userID, groupID, groupDefaultMultiplier)
+	}
+	if s.subsiteService == nil {
+		return groupDefaultMultiplier
+	}
+	resolver := userGroupRateResolver{subsiteService: s.subsiteService}
+	return resolver.ResolveSnapshotOnly(userID, groupID, groupDefaultMultiplier)
 }
 
 func (s *OpenAIGatewayService) resolveAPIKeyRateMultiplierSnapshotOnly(apiKey *APIKey, userID, groupID int64, groupDefaultMultiplier float64) float64 {
 	if s == nil {
 		return groupDefaultMultiplier
 	}
-	return s.openAIRateResolver().ResolveForAPIKeySnapshotOnly(apiKey, userID, groupID, groupDefaultMultiplier)
+	if s.userGroupRateResolver != nil {
+		return s.userGroupRateResolver.ResolveForAPIKeySnapshotOnly(apiKey, userID, groupID, groupDefaultMultiplier)
+	}
+	if s.subsiteService == nil {
+		return groupDefaultMultiplier
+	}
+	resolver := userGroupRateResolver{subsiteService: s.subsiteService}
+	return resolver.ResolveForAPIKeySnapshotOnly(apiKey, userID, groupID, groupDefaultMultiplier)
 }
 
 // openAIUsagePricingAt 返回本次用量记录使用的定价时刻：优先请求级 PricingAt
@@ -237,7 +254,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		return errors.New("openai usage result is nil")
 	}
 	if s.rateLimitService != nil && input.Account != nil && input.Account.Platform == PlatformOpenAI {
-		s.rateLimitService.ResetOpenAI403Counter(ctx, input.Account.ID)
+		s.rateLimitService.ResetOpenAI403CounterAsync(ctx, input.Account.ID)
 	}
 
 	apiKey := input.APIKey

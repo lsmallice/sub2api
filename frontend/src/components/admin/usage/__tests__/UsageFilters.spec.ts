@@ -487,6 +487,30 @@ describe('UsageFilters — user search dropdown', () => {
     expect(wrapper.emitted('query')).toBeUndefined()
   })
 
+  it('treats users with deleted_at (and omitted deleted boolean) as soft-deleted in badge and sorting', async () => {
+    const customSearchUsers = vi.fn().mockResolvedValue([
+      { id: 20, email: 'soft-deleted@test.com', deleted_at: '2026-10-01T00:00:00Z' },
+      { id: 10, email: 'still-active@test.com' },
+    ])
+    const wrapper = mountFiltersExpanded(defaultFilters(), { searchUsersFn: customSearchUsers })
+
+    const userInput = fieldByLabel(wrapper, 'User').get('input[type="search"]')
+    await userInput.trigger('focus')
+    await userInput.setValue('test')
+    await userInput.trigger('input')
+
+    vi.advanceTimersByTime(300)
+    await flushPromises()
+
+    const buttons = wrapper.findAll('[data-testid="usage-filter-user-options"] button')
+    expect(buttons).toHaveLength(2)
+    expect(buttons[0].text()).toContain('still-active@test.com')
+    expect(buttons[0].text()).not.toContain('deleted')
+    expect(buttons[1].text()).toContain('soft-deleted@test.com')
+    expect(buttons[1].text()).toContain('deleted')
+    wrapper.unmount()
+  })
+
   it('keeps results from the latest user search when responses arrive out of order', async () => {
     const firstSearch = deferred<Array<{ id: number; email: string; deleted: boolean }>>()
     const secondSearch = deferred<Array<{ id: number; email: string; deleted: boolean }>>()
@@ -542,10 +566,64 @@ describe('UsageFilters — user search dropdown', () => {
     filters.user_id = 1
     filters.api_key_id = 9
     const wrapper = mountFilters(filters)
-    const clear = wrapper.get('[data-testid="usage-filter-clear-user"]')
+    const userField = fieldByLabel(wrapper, 'User')
+    expect(userField.findAll('[data-testid="usage-filter-clear-user"]')).toHaveLength(1)
+    const clear = userField.get('[data-testid="usage-filter-clear-user"]')
     await clear.trigger('click')
     expect(filters.user_id).toBeUndefined()
     expect(filters.api_key_id).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('renders a single clear button with reserved padding and clean focus classes while typing, and highlights selected option in listbox', async () => {
+    mockSearchUsers.mockResolvedValue([
+      { id: 851, email: 'noreply@qq.com', deleted: false },
+      { id: 852, email: 'other@qq.com', deleted: false },
+    ])
+    const filters = defaultFilters()
+    filters.api_key_id = 99
+    const wrapper = mountFiltersExpanded(filters)
+    const userField = fieldByLabel(wrapper, 'User')
+    const userInput = userField.get('input[type="search"]')
+
+    expect(userField.find('[data-testid="usage-filter-clear-user"]').exists()).toBe(false)
+    expect(userInput.classes()).toEqual(expect.arrayContaining(['h-10', 'rounded-xl', 'focus:outline-none', 'focus-visible:outline-offset-0']))
+
+    await userInput.trigger('focus')
+    await userInput.setValue('noreply@qq.com')
+    await userInput.trigger('input')
+    vi.advanceTimersByTime(300)
+    await flushPromises()
+
+    // 仅渲染 1 个自定义清除按钮，并预留右侧内边距防止文本与叉号重叠
+    expect(userField.findAll('[data-testid="usage-filter-clear-user"]')).toHaveLength(1)
+    expect(userInput.classes()).toContain('pe-10')
+
+    const listbox = userField.get('[data-testid="usage-filter-user-options"]')
+    expect(listbox.attributes('role')).toBe('listbox')
+    expect(listbox.classes()).toContain('rounded-xl')
+
+    // 尚未选中用户时点清除：只清关键词，不误伤已选的 api_key_id
+    await userField.get('[data-testid="usage-filter-clear-user"]').trigger('click')
+    expect((userInput.element as HTMLInputElement).value).toBe('')
+    expect(filters.api_key_id).toBe(99)
+    expect(userField.find('[data-testid="usage-filter-clear-user"]').exists()).toBe(false)
+
+    // 再次搜索并选中 851，重新聚焦后列表里对应项带 aria-selected="true"
+    await userInput.trigger('focus')
+    await userInput.setValue('noreply@qq.com')
+    await userInput.trigger('input')
+    vi.advanceTimersByTime(300)
+    await flushPromises()
+    await userField.findAll('[data-testid="usage-filter-user-options"] [role="option"]')[0].trigger('click')
+    await flushPromises()
+    expect(filters.user_id).toBe(851)
+    expect(userField.findAll('[data-testid="usage-filter-clear-user"]')).toHaveLength(1)
+
+    await userInput.trigger('focus')
+    const options = userField.findAll('[data-testid="usage-filter-user-options"] [role="option"]')
+    expect(options[0].attributes('aria-selected')).toBe('true')
+    expect(options[1].attributes('aria-selected')).toBe('false')
     wrapper.unmount()
   })
 })
@@ -883,6 +961,64 @@ describe('UsageFilters — compact 嵌入模式（清理弹窗）', () => {
     await flushPromises()
     expect((wrapper.vm as any).advancedOpen).toBe(true)
     expect(wrapper.emitted('groups-loaded')).toEqual([[[{ id: 8, name: 'Grok Demo' }]]])
+    wrapper.unmount()
+  })
+})
+
+describe('UsageFilters — custom fetchers and scoped visibility props', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('uses custom searchUsersFn, searchApiKeysFn, loadGroupsFn, and hides admin-only fields when toggled off', async () => {
+    window.innerWidth = 1440
+    const customSearchUsers = vi.fn().mockResolvedValue([
+      { id: 77, email: 'subsite-customer@example.test', username: 'sub', deleted: false },
+    ])
+    const customSearchApiKeys = vi.fn().mockResolvedValue([
+      { id: 88, name: 'subsite-key-1', user_id: 77 },
+    ])
+    const customLoadGroups = vi.fn().mockResolvedValue([
+      { id: 12, name: 'Subsite Group A', platform: 'anthropic' },
+    ])
+
+    const wrapper = mountFilters(defaultFilters(), {
+      searchUsersFn: customSearchUsers,
+      searchApiKeysFn: customSearchApiKeys,
+      loadGroupsFn: customLoadGroups,
+      showCleanup: false,
+      showAccountFilter: false,
+      showUpstreamAuditFilter: false,
+      showBillingModeFilter: false,
+      showExcelExport: false,
+    })
+    await flushPromises()
+
+    expect(customLoadGroups).toHaveBeenCalledTimes(1)
+    expect(mockGroupsList).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="usage-filters-cleanup"]').exists()).toBe(false)
+    expect(wrapper.find('[data-usage-dropdown="account"]').exists()).toBe(false)
+
+    const userInput = fieldByLabel(wrapper, 'User').get('input')
+    await userInput.trigger('focus')
+    ;(userInput.element as HTMLInputElement).value = 'subsite'
+    await userInput.trigger('input')
+    vi.advanceTimersByTime(300)
+    await flushPromises()
+
+    expect(customSearchUsers).toHaveBeenCalledWith('subsite')
+    expect(mockSearchUsers).not.toHaveBeenCalled()
+
+    await wrapper.get('[data-testid="usage-filter-user-options"] button').trigger('click')
+    await flushPromises()
+    expect(customSearchApiKeys).toHaveBeenCalledWith(77, '')
+    expect(mockSearchApiKeys).not.toHaveBeenCalled()
+
     wrapper.unmount()
   })
 })

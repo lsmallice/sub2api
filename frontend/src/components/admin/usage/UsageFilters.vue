@@ -67,6 +67,7 @@
           <DateRangePicker
             ref="dateRangeRef"
             class="w-full min-w-0"
+            trigger-class="h-10 rounded-xl focus:outline-none focus-visible:outline-3 focus-visible:outline-offset-0 focus-visible:outline-primary/20 focus-visible:ring-primary"
             include-time
             :start-date="startDate"
             :end-date="endDate"
@@ -89,6 +90,7 @@
               type="number"
               min="1"
               step="1"
+              :ui="plainInputUi"
               @keyup.enter="emitQuery"
               class="w-full"
               :placeholder="t('admin.usage.filters.anonymousIdPlaceholder')"
@@ -113,52 +115,67 @@
               spellcheck="false"
               data-lpignore="true"
               data-1p-ignore="true"
+              data-bwignore="true"
               data-form-type="other"
               icon="i-lucide-user"
               :loading="userSearching"
               :placeholder="t('admin.usage.searchUserPlaceholder')"
+              :ui="searchInputUi(Boolean(filters.user_id || userKeyword))"
               class="w-full"
               :aria-label="t('admin.usage.userFilter')"
               @update:model-value="debounceUserSearch"
               @focus="showUserDropdown = true"
               @keydown.esc="showUserDropdown = false"
             >
-              <template v-if="filters.user_id" #trailing>
-                <UButton
-                  icon="i-lucide-x"
-                  color="neutral"
-                  variant="link"
-                  size="xs"
-                  :padded="false"
+              <template v-if="filters.user_id || userKeyword" #trailing>
+                <button
+                  type="button"
+                  :class="CLEAR_BUTTON_CLASS"
                   :aria-label="t('admin.usage.filters.clearUser')"
+                  :title="t('admin.usage.filters.clearUser')"
                   data-testid="usage-filter-clear-user"
+                  @mousedown.prevent
                   @click="clearUser"
-                />
+                >
+                  <UIcon name="i-lucide-x" class="size-3.5" aria-hidden="true" />
+                </button>
               </template>
             </UInput>
             <div
               v-if="showUserDropdown && (userResults.length > 0 || userNoMatch)"
-              class="absolute inset-x-0 top-full z-50 mt-1 max-h-60 overflow-auto rounded-md border border-default bg-default py-1 shadow-lg"
+              role="listbox"
+              :class="DROPDOWN_PANEL_CLASS"
               data-testid="usage-filter-user-options"
             >
               <button
                 v-for="u in userResults"
                 :key="u.id"
                 type="button"
-                class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-default hover:bg-elevated"
+                role="option"
+                :aria-selected="filters.user_id === u.id"
+                :class="dropdownOptionClass(filters.user_id === u.id)"
                 @click="selectUser(u)"
               >
                 <span class="min-w-0 truncate" :title="u.email">{{ u.email }}</span>
                 <UBadge
-                  v-if="u.deleted"
+                  v-if="isUserDeleted(u)"
                   :label="t('admin.usage.userDeletedBadge')"
                   color="neutral"
                   variant="subtle"
                   size="sm"
                 />
-                <span class="ml-auto text-xs text-dimmed">#{{ u.id }}</span>
+                <span
+                  class="ml-auto shrink-0 font-mono text-xs tabular-nums"
+                  :class="filters.user_id === u.id ? 'text-primary/80' : 'text-dimmed'"
+                >#{{ u.id }}</span>
+                <UIcon
+                  v-if="filters.user_id === u.id"
+                  name="i-lucide-check"
+                  class="size-3.5 shrink-0 text-primary"
+                  aria-hidden="true"
+                />
               </button>
-              <p v-if="userResults.length === 0" class="px-3 py-2 text-sm text-muted" data-testid="usage-filter-user-empty">
+              <p v-if="userResults.length === 0" class="px-3 py-2.5 text-center text-sm text-muted" data-testid="usage-filter-user-empty">
                 {{ t('admin.usage.filters.noUser') }}
               </p>
             </div>
@@ -181,45 +198,60 @@
               spellcheck="false"
               data-lpignore="true"
               data-1p-ignore="true"
+              data-bwignore="true"
               data-form-type="other"
               icon="i-lucide-key-round"
               :loading="apiKeySearching"
               :placeholder="t('admin.usage.searchApiKeyPlaceholder')"
+              :ui="searchInputUi(Boolean(filters.api_key_id || apiKeyKeyword))"
               class="w-full"
               :aria-label="t('usage.apiKeyFilter')"
               @update:model-value="debounceApiKeySearch"
               @focus="onApiKeyFocus"
               @keydown.esc="showApiKeyDropdown = false"
             >
-              <template v-if="filters.api_key_id" #trailing>
-                <UButton
-                  icon="i-lucide-x"
-                  color="neutral"
-                  variant="link"
-                  size="xs"
-                  :padded="false"
+              <template v-if="filters.api_key_id || apiKeyKeyword" #trailing>
+                <button
+                  type="button"
+                  :class="CLEAR_BUTTON_CLASS"
                   :aria-label="t('admin.usage.filters.clearApiKey')"
+                  :title="t('admin.usage.filters.clearApiKey')"
                   data-testid="usage-filter-clear-api-key"
+                  @mousedown.prevent
                   @click="onClearApiKey"
-                />
+                >
+                  <UIcon name="i-lucide-x" class="size-3.5" aria-hidden="true" />
+                </button>
               </template>
             </UInput>
             <div
               v-if="showApiKeyDropdown && (apiKeyResults.length > 0 || apiKeyNoMatch)"
-              class="absolute inset-x-0 top-full z-50 mt-1 max-h-60 overflow-auto rounded-md border border-default bg-default py-1 shadow-lg"
+              role="listbox"
+              :class="DROPDOWN_PANEL_CLASS"
               data-testid="usage-filter-api-key-options"
             >
               <button
                 v-for="k in apiKeyResults"
                 :key="k.id"
                 type="button"
-                class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-default hover:bg-elevated"
+                role="option"
+                :aria-selected="filters.api_key_id === k.id"
+                :class="dropdownOptionClass(filters.api_key_id === k.id)"
                 @click="selectApiKey(k)"
               >
                 <span class="min-w-0 truncate" :title="k.name || `#${k.id}`">{{ k.name || `#${k.id}` }}</span>
-                <span class="ml-auto text-xs text-dimmed">#{{ k.id }}</span>
+                <span
+                  class="ml-auto shrink-0 font-mono text-xs tabular-nums"
+                  :class="filters.api_key_id === k.id ? 'text-primary/80' : 'text-dimmed'"
+                >#{{ k.id }}</span>
+                <UIcon
+                  v-if="filters.api_key_id === k.id"
+                  name="i-lucide-check"
+                  class="size-3.5 shrink-0 text-primary"
+                  aria-hidden="true"
+                />
               </button>
-              <p v-if="apiKeyResults.length === 0" class="px-3 py-2 text-sm text-muted" data-testid="usage-filter-api-key-empty">
+              <p v-if="apiKeyResults.length === 0" class="px-3 py-2.5 text-center text-sm text-muted" data-testid="usage-filter-api-key-empty">
                 {{ t('admin.usage.filters.noApiKey') }}
               </p>
             </div>
@@ -263,12 +295,28 @@
                 spellcheck="false"
                 data-lpignore="true"
                 data-1p-ignore="true"
+                data-bwignore="true"
                 data-form-type="other"
                 icon="i-lucide-hash"
+                :ui="searchInputUi(Boolean(filters.request_id))"
                 class="w-full"
                 :placeholder="t('admin.usage.filters.requestIdPlaceholder')"
                 @keyup.enter="emitQuery"
-              />
+              >
+                <template v-if="filters.request_id" #trailing>
+                  <button
+                    type="button"
+                    :class="CLEAR_BUTTON_CLASS"
+                    :aria-label="t('common.clear')"
+                    :title="t('common.clear')"
+                    data-testid="usage-filter-clear-request-id"
+                    @mousedown.prevent
+                    @click="filters.request_id = ''"
+                  >
+                    <UIcon name="i-lucide-x" class="size-3.5" aria-hidden="true" />
+                  </button>
+                </template>
+              </UInput>
             </UFormField>
 
             <UFormField
@@ -277,7 +325,7 @@
               :label="t('usage.type')"
               class="min-w-0"
             >
-              <Select v-bind="field('request_type')" :options="requestTypeOptions" :placeholder="allLabel(requestTypeOptions)" @change="emitQuery" />
+              <Select v-bind="field('request_type')" :options="requestTypeOptions" :placeholder="allLabel(requestTypeOptions)" :searchable="false" @change="emitQuery" />
             </UFormField>
 
             <UFormField
@@ -324,7 +372,7 @@
 
               <!-- 用户排行的 user-breakdown 接口不支持计费模式维度 -->
               <UFormField
-                v-if="mode === 'usage'"
+                v-if="mode === 'usage' && showBillingModeFilter"
                 v-bind="{ 'data-testid': FIELD_TESTID }"
                 :label="t('admin.usage.billingMode')"
                 class="min-w-0"
@@ -333,7 +381,7 @@
               </UFormField>
 
               <UFormField
-                v-if="mode === 'usage'"
+                v-if="mode === 'usage' && showUpstreamAuditFilter"
                 v-bind="{ 'data-testid': FIELD_TESTID }"
                 :label="t('admin.usage.upstreamModelAudit')"
                 :hint="t('admin.usage.filters.upstreamModelAuditHint')"
@@ -345,7 +393,7 @@
             </template>
 
             <UFormField
-              v-if="!observer"
+              v-if="!observer && showAccountFilter"
               v-bind="{ 'data-testid': FIELD_TESTID, 'data-usage-dropdown': 'account' }"
               :label="t('admin.usage.account')"
               class="min-w-0"
@@ -361,45 +409,60 @@
                 spellcheck="false"
                 data-lpignore="true"
                 data-1p-ignore="true"
+                data-bwignore="true"
                 data-form-type="other"
                 icon="i-lucide-server"
                 :loading="accountSearching"
                 :placeholder="t('admin.usage.searchAccountPlaceholder')"
+                :ui="searchInputUi(Boolean(filters.account_id || accountKeyword))"
                 class="w-full"
                 :aria-label="t('admin.usage.account')"
                 @update:model-value="debounceAccountSearch"
                 @focus="showAccountDropdown = true"
                 @keydown.esc="showAccountDropdown = false"
               >
-                <template v-if="filters.account_id" #trailing>
-                  <UButton
-                    icon="i-lucide-x"
-                    color="neutral"
-                    variant="link"
-                    size="xs"
-                    :padded="false"
+                <template v-if="filters.account_id || accountKeyword" #trailing>
+                  <button
+                    type="button"
+                    :class="CLEAR_BUTTON_CLASS"
                     :aria-label="t('admin.usage.filters.clearAccount')"
+                    :title="t('admin.usage.filters.clearAccount')"
                     data-testid="usage-filter-clear-account"
+                    @mousedown.prevent
                     @click="clearAccount"
-                  />
+                  >
+                    <UIcon name="i-lucide-x" class="size-3.5" aria-hidden="true" />
+                  </button>
                 </template>
               </UInput>
               <div
                 v-if="showAccountDropdown && (accountResults.length > 0 || accountNoMatch)"
-                class="absolute inset-x-0 top-full z-50 mt-1 max-h-60 overflow-auto rounded-md border border-default bg-default py-1 shadow-lg"
+                role="listbox"
+                :class="DROPDOWN_PANEL_CLASS"
                 data-testid="usage-filter-account-options"
               >
                 <button
                   v-for="a in accountResults"
                   :key="a.id"
                   type="button"
-                  class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-default hover:bg-elevated"
+                  role="option"
+                  :aria-selected="filters.account_id === a.id"
+                  :class="dropdownOptionClass(filters.account_id === a.id)"
                   @click="selectAccount(a)"
                 >
                   <span class="min-w-0 truncate" :title="a.name">{{ a.name }}</span>
-                  <span class="ml-auto text-xs text-dimmed">#{{ a.id }}</span>
+                  <span
+                    class="ml-auto shrink-0 font-mono text-xs tabular-nums"
+                    :class="filters.account_id === a.id ? 'text-primary/80' : 'text-dimmed'"
+                  >#{{ a.id }}</span>
+                  <UIcon
+                    v-if="filters.account_id === a.id"
+                    name="i-lucide-check"
+                    class="size-3.5 shrink-0 text-primary"
+                    aria-hidden="true"
+                  />
                 </button>
-                <p v-if="accountResults.length === 0" class="px-3 py-2 text-sm text-muted" data-testid="usage-filter-account-empty">
+                <p v-if="accountResults.length === 0" class="px-3 py-2.5 text-center text-sm text-muted" data-testid="usage-filter-account-empty">
                   {{ t('admin.usage.filters.noAccount') }}
                 </p>
               </div>
@@ -471,7 +534,7 @@
         </UDropdownMenu>
         </span>
 
-        <div v-if="mode === 'usage' && !observer" class="ml-auto flex items-center gap-2">
+        <div v-if="mode === 'usage' && !observer && showCleanup" class="ml-auto flex items-center gap-2">
           <UButton
             color="error"
             variant="subtle"
@@ -524,11 +587,32 @@ import { fetchPaginatedItems } from '@/utils/paginatedItems'
 import Select, { type SelectOption } from '@/components/common/Select.vue'
 import DateRangePicker from '@/components/common/DateRangePicker.vue'
 import GroupOptionItem from '@/components/common/GroupOptionItem.vue'
-import { COMMON_ERROR_STATUS_CODES } from '@/utils/errorBadges'
-import type { SimpleApiKey, SimpleUser } from '@/api/admin/usage'
+import { COMMON_ERROR_STATUS_CODES, formatErrorStatusLabel } from '@/utils/errorBadges'
+import type { SimpleApiKey } from '@/api/admin/usage'
 import type { GroupPlatform, SubscriptionType } from '@/types'
 
 type ModelValue = Record<string, any>
+
+export interface UsageFilterUserOption {
+  id: number
+  email: string
+  username?: string
+  deleted?: boolean
+  deleted_at?: string
+}
+
+interface SimpleAccount {
+  id: number
+  name: string
+}
+
+interface SimpleGroupItem {
+  id: number
+  name: string
+  platform?: string
+  subscription_type?: SubscriptionType | null
+  description?: string | null
+}
 
 interface Props {
   modelValue: ModelValue
@@ -549,6 +633,17 @@ interface Props {
   observer?: boolean
   /** 列设置菜单项（由页面注入，本组件只负责放到「更多」菜单里） */
   columnMenuItems?: DropdownMenuItem[]
+  /** 自定义数据源（分站后台等隔离视角复用筛选组件时传入） */
+  searchUsersFn?: (keyword: string) => Promise<UsageFilterUserOption[]>
+  searchApiKeysFn?: (userId?: number, keyword?: string) => Promise<SimpleApiKey[]>
+  loadGroupsFn?: () => Promise<SimpleGroupItem[]>
+  searchAccountsFn?: (keyword: string) => Promise<SimpleAccount[]>
+  /** 区块显隐开关（默认保持管理后台完整能力） */
+  showCleanup?: boolean
+  showAccountFilter?: boolean
+  showUpstreamAuditFilter?: boolean
+  showBillingModeFilter?: boolean
+  showExcelExport?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -557,7 +652,12 @@ const props = withDefaults(defineProps<Props>(), {
   flat: false,
   compact: false,
   observer: false,
-  columnMenuItems: () => []
+  columnMenuItems: () => [],
+  showCleanup: true,
+  showAccountFilter: true,
+  showUpstreamAuditFilter: true,
+  showBillingModeFilter: true,
+  showExcelExport: true
 })
 const emit = defineEmits([
   'update:modelValue',
@@ -579,6 +679,25 @@ const emit = defineEmits([
 const ICON_TRANSITION = 'transition-transform duration-200 ease-[cubic-bezier(0.23,1,0.32,1)]'
 // 每个筛选项都是一个 UFormField，字段标记用 v-bind 透传到它的根节点（测试与样式都靠它找字段）。
 const FIELD_TESTID = 'usage-filters-field'
+
+// 与 Select（min-h-10 rounded-xl）保持完全一致的高度与圆角，并清掉浏览器原生黑框重影
+const FILTER_INPUT_BASE =
+  'h-10 rounded-xl focus:outline-none focus-visible:outline-3 focus-visible:outline-offset-0 focus-visible:outline-primary/20 focus-visible:ring-primary'
+const plainInputUi = { base: FILTER_INPUT_BASE }
+const searchInputUi = (hasClear: boolean) => ({
+  base: hasClear ? `${FILTER_INPUT_BASE} pe-10` : FILTER_INPUT_BASE,
+  trailing: 'pe-2'
+})
+const CLEAR_BUTTON_CLASS =
+  'inline-flex size-6 items-center justify-center rounded-md text-dimmed transition-colors duration-150 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-elevated [@media(hover:hover)_and_(pointer:fine)]:hover:text-highlighted active:scale-95 focus-visible:outline-2 focus-visible:outline-primary'
+const DROPDOWN_PANEL_CLASS =
+  'usage-filter-dropdown absolute inset-x-0 top-full z-50 mt-1.5 max-h-60 overflow-y-auto overscroll-contain rounded-xl border border-default bg-default p-1 shadow-(--app-shadow-popover) ring-1 ring-black/[0.04] dark:border-accented/80 dark:ring-white/[0.06]'
+const dropdownOptionClass = (selected: boolean) => [
+  'flex min-h-9 w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-sm transition-colors duration-150 focus:outline-none focus-visible:bg-elevated focus-visible:text-highlighted',
+  selected
+    ? 'bg-primary/10 font-medium text-primary dark:bg-primary/15'
+    : 'text-default [@media(hover:hover)_and_(pointer:fine)]:hover:bg-elevated/80 [@media(hover:hover)_and_(pointer:fine)]:hover:text-highlighted'
+]
 
 const observerIdFilters = [
   { key: 'user_id', label: 'admin.usage.user' },
@@ -619,7 +738,7 @@ const activeFilterCount = computed(() => {
     if (f.request_id?.trim?.()) count += 1
     if (f.user_id != null && f.user_id !== '') count += 1
     if (f.api_key_id != null && f.api_key_id !== '') count += 1
-    if (f.account_id != null && f.account_id !== '') count += 1
+    if (props.showAccountFilter && f.account_id != null && f.account_id !== '') count += 1
     if (f.group_id != null && f.group_id !== '') count += 1
   } else {
     for (const filter of observerIdFilters) {
@@ -630,8 +749,8 @@ const activeFilterCount = computed(() => {
   if (f.request_type != null && f.request_type !== '') count += 1
   if (f.native_compaction_v2 != null) count += 1
   if (f.billing_type != null) count += 1
-  if (f.billing_mode != null && f.billing_mode !== '') count += 1
-  if (f.upstream_model_mismatch != null) count += 1
+  if (props.showBillingModeFilter && f.billing_mode != null && f.billing_mode !== '') count += 1
+  if (props.showUpstreamAuditFilter && f.upstream_model_mismatch != null) count += 1
   if (f.error_phase) count += 1
   if (f.error_category) count += 1
   if (f.status_code != null) count += 1
@@ -643,13 +762,13 @@ const advancedFilterCount = computed(() => {
   const f = filters.value || {}
   let count = 0
   if (!props.observer && f.request_id?.trim?.()) count += 1
-  if (!props.observer && f.account_id != null && f.account_id !== '') count += 1
+  if (!props.observer && props.showAccountFilter && f.account_id != null && f.account_id !== '') count += 1
   if (!props.observer && f.group_id != null && f.group_id !== '') count += 1
   if (f.request_type != null && f.request_type !== '') count += 1
   if (f.native_compaction_v2 != null) count += 1
   if (f.billing_type != null) count += 1
-  if (f.billing_mode != null && f.billing_mode !== '') count += 1
-  if (f.upstream_model_mismatch != null) count += 1
+  if (props.showBillingModeFilter && f.billing_mode != null && f.billing_mode !== '') count += 1
+  if (props.showUpstreamAuditFilter && f.upstream_model_mismatch != null) count += 1
   if (f.error_phase) count += 1
   if (f.error_category) count += 1
   if (f.status_code != null) count += 1
@@ -666,11 +785,14 @@ const dateRangeRef = ref<InstanceType<typeof DateRangePicker> | null>(null)
 
 // --- 用户搜索 ---
 const userKeyword = ref('')
-const userResults = ref<SimpleUser[]>([])
+const userResults = ref<UsageFilterUserOption[]>([])
 const showUserDropdown = ref(false)
 const userSearching = ref(false)
 let userSearchTimeout: ReturnType<typeof setTimeout> | null = null
 let userSearchSequence = 0
+
+const isUserDeleted = (u: UsageFilterUserOption): boolean =>
+  Boolean(u.deleted || (u as { deleted_at?: string }).deleted_at)
 
 // --- API 密钥搜索 ---
 const apiKeyKeyword = ref('')
@@ -680,10 +802,6 @@ const apiKeySearching = ref(false)
 let apiKeySearchTimeout: ReturnType<typeof setTimeout> | null = null
 
 // --- 账户搜索 ---
-interface SimpleAccount {
-  id: number
-  name: string
-}
 const accountKeyword = ref('')
 const accountResults = ref<SimpleAccount[]>([])
 const showAccountDropdown = ref(false)
@@ -704,20 +822,22 @@ const moreMenuItems = computed<DropdownMenuItem[][]>(() => {
     groups.push(props.columnMenuItems)
   }
   if (props.mode === 'usage' && !props.observer) {
-    groups.push([
-      {
+    const exportItems: DropdownMenuItem[] = []
+    if (props.showExcelExport) {
+      exportItems.push({
         label: t('usage.exportExcel'),
         icon: 'i-lucide-file-spreadsheet',
         disabled: props.exporting,
         onSelect: () => emit('export')
-      },
-      {
-        label: t('usage.exportCsv'),
-        icon: 'i-lucide-file-down',
-        disabled: props.exporting,
-        onSelect: () => emit('export-csv')
-      }
-    ])
+      })
+    }
+    exportItems.push({
+      label: t('usage.exportCsv'),
+      icon: 'i-lucide-file-down',
+      disabled: props.exporting,
+      onSelect: () => emit('export-csv')
+    })
+    groups.push(exportItems)
   }
   return groups
 })
@@ -803,7 +923,7 @@ const errorCategoryOptions = computed<SelectOption[]>(() => [
 
 const statusCodeOptions = computed<SelectOption[]>(() => [
   { value: null, label: t('usage.errors.allStatuses') },
-  ...COMMON_ERROR_STATUS_CODES.map((c) => ({ value: c, label: String(c) })),
+  ...COMMON_ERROR_STATUS_CODES.map((c) => ({ value: c, label: formatErrorStatusLabel(c, t) })),
 ])
 
 const billingModeOptions = ref<SelectOption[]>([
@@ -840,13 +960,16 @@ const debounceUserSearch = (value?: string | number | null) => {
   }
 
   const sequence = userSearchSequence
+  showUserDropdown.value = true
   userSearching.value = true
   userSearchTimeout = setTimeout(async () => {
     userSearchTimeout = null
     try {
-      const results = await adminAPI.usage.searchUsers(query)
+      const results = props.searchUsersFn
+        ? await props.searchUsersFn(query)
+        : await adminAPI.usage.searchUsers(query)
       if (sequence === userSearchSequence) {
-        userResults.value = results.sort((a, b) => Number(a.deleted) - Number(b.deleted))
+        userResults.value = [...results].sort((a, b) => Number(isUserDeleted(a)) - Number(isUserDeleted(b)))
       }
     } catch {
       if (sequence === userSearchSequence) {
@@ -861,13 +984,13 @@ const debounceUserSearch = (value?: string | number | null) => {
 const debounceApiKeySearch = () => {
   if (props.observer) return
   if (apiKeySearchTimeout) clearTimeout(apiKeySearchTimeout)
+  showApiKeyDropdown.value = true
   apiKeySearching.value = true
   apiKeySearchTimeout = setTimeout(async () => {
     try {
-      apiKeyResults.value = await adminAPI.usage.searchApiKeys(
-        filters.value.user_id,
-        apiKeyKeyword.value || ''
-      )
+      apiKeyResults.value = props.searchApiKeysFn
+        ? await props.searchApiKeysFn(filters.value.user_id, apiKeyKeyword.value || '')
+        : await adminAPI.usage.searchApiKeys(filters.value.user_id, apiKeyKeyword.value || '')
     } catch {
       apiKeyResults.value = []
     } finally {
@@ -876,7 +999,7 @@ const debounceApiKeySearch = () => {
   }, 300)
 }
 
-const selectUser = async (u: SimpleUser) => {
+const selectUser = async (u: UsageFilterUserOption) => {
   clearPendingUserSearch()
   userKeyword.value = u.email
   showUserDropdown.value = false
@@ -886,7 +1009,9 @@ const selectUser = async (u: SimpleUser) => {
 
   // 选定用户后自动带出该用户的 API 密钥候选
   try {
-    apiKeyResults.value = await adminAPI.usage.searchApiKeys(u.id, '')
+    apiKeyResults.value = props.searchApiKeysFn
+      ? await props.searchApiKeysFn(u.id, '')
+      : await adminAPI.usage.searchApiKeys(u.id, '')
   } catch {
     apiKeyResults.value = []
   }
@@ -894,12 +1019,15 @@ const selectUser = async (u: SimpleUser) => {
 }
 
 const clearUser = () => {
+  const hadSelectedUser = filters.value.user_id != null && filters.value.user_id !== ''
   clearPendingUserSearch()
   userKeyword.value = ''
   userResults.value = []
   showUserDropdown.value = false
   filters.value.user_id = undefined
-  clearApiKey()
+  if (hadSelectedUser) {
+    clearApiKey()
+  }
 }
 
 const selectApiKey = (k: SimpleApiKey) => {
@@ -910,6 +1038,11 @@ const selectApiKey = (k: SimpleApiKey) => {
 }
 
 const clearApiKey = () => {
+  if (apiKeySearchTimeout) {
+    clearTimeout(apiKeySearchTimeout)
+    apiKeySearchTimeout = null
+  }
+  apiKeySearching.value = false
   apiKeyKeyword.value = ''
   apiKeyResults.value = []
   showApiKeyDropdown.value = false
@@ -923,6 +1056,7 @@ const onClearApiKey = () => {
 const debounceAccountSearch = () => {
   if (props.observer) return
   if (accountSearchTimeout) clearTimeout(accountSearchTimeout)
+  if (accountKeyword.value) showAccountDropdown.value = true
   accountSearching.value = true
   accountSearchTimeout = setTimeout(async () => {
     if (!accountKeyword.value) {
@@ -931,8 +1065,12 @@ const debounceAccountSearch = () => {
       return
     }
     try {
-      const res = await adminAPI.accounts.list(1, 20, { search: accountKeyword.value })
-      accountResults.value = res.items.map((a) => ({ id: a.id, name: a.name }))
+      if (props.searchAccountsFn) {
+        accountResults.value = await props.searchAccountsFn(accountKeyword.value)
+      } else {
+        const res = await adminAPI.accounts.list(1, 20, { search: accountKeyword.value })
+        accountResults.value = res.items.map((a) => ({ id: a.id, name: a.name }))
+      }
     } catch {
       accountResults.value = []
     } finally {
@@ -949,6 +1087,11 @@ const selectAccount = (a: SimpleAccount) => {
 }
 
 const clearAccount = () => {
+  if (accountSearchTimeout) {
+    clearTimeout(accountSearchTimeout)
+    accountSearchTimeout = null
+  }
+  accountSearching.value = false
   accountKeyword.value = ''
   accountResults.value = []
   showAccountDropdown.value = false
@@ -994,9 +1137,11 @@ onUnmounted(() => document.removeEventListener('pointerdown', closeSearchDropdow
 onMounted(async () => {
   if (props.observer) return
   try {
-    const groups = await fetchPaginatedItems(
-      (page, size) => adminAPI.groups.list(page, size), 1000, 1000
-    )
+    const groups = props.loadGroupsFn
+      ? await props.loadGroupsFn()
+      : await fetchPaginatedItems(
+          (page, size) => adminAPI.groups.list(page, size), 1000, 1000
+        )
     groupOptions.value.push(...groups.map((g) => ({ value: g.id, label: g.name })))
     emit('groups-loaded', groups.map((g) => ({ id: g.id, name: g.name })))
     const meta = new Map<number, GroupOptionMeta>()

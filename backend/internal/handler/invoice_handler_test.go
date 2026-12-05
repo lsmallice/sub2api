@@ -1,0 +1,349 @@
+//go:build unit
+
+package handler
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/invoice"
+	"github.com/Wei-Shaw/sub2api/internal/payment"
+	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+	"github.com/shopspring/decimal"
+	"github.com/stretchr/testify/require"
+)
+
+func TestWriteSafeInvoiceDownloadHeaders(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+
+	writeSafeInvoiceDownload(c, `INV20261204";evil\r\n`, "pdf", "application/pdf", []byte("%PDF-1.7"))
+
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, "private, no-store", w.Header().Get("Cache-Control"))
+	varyJoined := strings.Join(w.Header().Values("Vary"), ", ")
+	require.Contains(t, varyJoined, "Authorization")
+	require.Contains(t, varyJoined, "Cookie")
+	require.Equal(t, "nosniff", w.Header().Get("X-Content-Type-Options"))
+	require.Equal(t, "default-src 'none'; sandbox", w.Header().Get("Content-Security-Policy"))
+	require.Equal(t, `attachment; filename="INV20261204evilrn.pdf"`, w.Header().Get("Content-Disposition"))
+	require.Equal(t, "application/pdf", w.Header().Get("Content-Type"))
+	require.Equal(t, "%PDF-1.7", w.Body.String())
+
+	// Active SVG/HTML MIME on original format must be downgraded to application/octet-stream.
+	wSVG := httptest.NewRecorder()
+	cSVG, _ := gin.CreateTestContext(wSVG)
+	writeSafeInvoiceDownload(cSVG, "INV20261204", "original", "image/svg+xml", []byte("<svg/>"))
+	require.Equal(t, "application/octet-stream", wSVG.Header().Get("Content-Type"))
+	require.Equal(t, `attachment; filename="INV20261204.bin"`, wSVG.Header().Get("Content-Disposition"))
+}
+
+func TestInvoiceWebhookRejectsInvalidAndAcceptsSignedTestEvent(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	encKey := payment.EncryptionKey([]byte("0123456789abcdef0123456789abcdef"))
+	encSecret, err := payment.EncryptProviderConfig("whsec_handler_test", encKey)
+	require.NoError(t, err)
+
+	settingRepo := &stubInvoiceSettingRepo{
+		vals: map[string]string{
+			service.SettingKeyInvoiceWebhookSecret: encSecret,
+		},
+	}
+	invSvc := service.NewInvoiceService(nil, settingRepo, nil, nil, nil, encKey)
+	wh := NewPaymentWebhookHandler(nil, nil)
+	wh.SetInvoiceService(invSvc)
+
+	r := gin.New()
+	r.POST("/api/v1/payment/webhook/invoice", wh.InvoiceWebhook)
+
+	rawBody := []byte(`{"id":"evt_test_1","sequence":1,"type":"webhook.test","created_at":1795500100,"data":{"message":"Webhook connection test"}}`)
+
+	// Unsigned request -> 401
+	reqBad := httptest.NewRequest(http.MethodPost, "/api/v1/payment/webhook/invoice", bytes.NewReader(rawBody))
+	wBad := httptest.NewRecorder()
+	r.ServeHTTP(wBad, reqBad)
+	require.Equal(t, http.StatusUnauthorized, wBad.Code)
+
+	// Properly signed request -> 204 No Content
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	mac := hmac.New(sha256.New, []byte("whsec_handler_test"))
+	_, _ = mac.Write([]byte(ts + "."))
+	_, _ = mac.Write(rawBody)
+	reqOK := httptest.NewRequest(http.MethodPost, "/api/v1/payment/webhook/invoice", bytes.NewReader(rawBody))
+	reqOK.Header.Set(invoice.HeaderWebhookID, "evt_test_1")
+	reqOK.Header.Set(invoice.HeaderWebhookEvent, invoice.EventWebhookTest)
+	reqOK.Header.Set(invoice.HeaderWebhookTimestamp, ts)
+	reqOK.Header.Set(invoice.HeaderWebhookSignature, "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	wOK := httptest.NewRecorder()
+	r.ServeHTTP(wOK, reqOK)
+	require.Equal(t, http.StatusNoContent, wOK.Code)
+}
+
+func TestPreviewInvoiceMarksSkipAudit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ph := NewPaymentHandler(nil, nil)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/payment/invoices/preview", bytes.NewBufferString(`{}`))
+	ph.PreviewInvoice(c)
+
+	require.True(t, middleware2.IsAuditSkipped(c))
+}
+
+type stubInvoiceSettingRepo struct {
+	vals map[string]string
+}
+
+func (s *stubInvoiceSettingRepo) Get(_ context.Context, key string) (*service.Setting, error) {
+	v, ok := s.vals[key]
+	if !ok {
+		return nil, service.ErrSettingNotFound
+	}
+	return &service.Setting{Key: key, Value: v}, nil
+}
+
+func (s *stubInvoiceSettingRepo) GetValue(_ context.Context, key string) (string, error) {
+	v, ok := s.vals[key]
+	if !ok {
+		return "", service.ErrSettingNotFound
+	}
+	return v, nil
+}
+
+func (s *stubInvoiceSettingRepo) Set(_ context.Context, key, value string) error {
+	s.vals[key] = value
+	return nil
+}
+
+func (s *stubInvoiceSettingRepo) GetMultiple(_ context.Context, keys []string) (map[string]string, error) {
+	out := make(map[string]string, len(keys))
+	for _, k := range keys {
+		if v, ok := s.vals[k]; ok {
+			out[k] = v
+		}
+	}
+	return out, nil
+}
+
+func (s *stubInvoiceSettingRepo) SetMultiple(_ context.Context, settings map[string]string) error {
+	for k, v := range settings {
+		s.vals[k] = v
+	}
+	return nil
+}
+
+func (s *stubInvoiceSettingRepo) GetAll(_ context.Context) (map[string]string, error) {
+	return s.vals, nil
+}
+
+func (s *stubInvoiceSettingRepo) Delete(_ context.Context, key string) error {
+	delete(s.vals, key)
+	return nil
+}
+
+type handlerInvoiceRepoStub struct {
+	userIsSubsite bool
+	orders        map[int64]service.InvoiceEligibleOrder
+	redeemCodes   map[int64]service.InvoiceEligibleRedeemCode
+	byIdempKey    map[string]*service.InvoiceRequest
+}
+
+func (r *handlerInvoiceRepoStub) WithConfigLock(ctx context.Context, fn func(context.Context) error) error {
+	return fn(ctx)
+}
+func (r *handlerInvoiceRepoStub) GetUserBalanceSnapshot(context.Context, int64) (decimal.Decimal, decimal.Decimal, bool, error) {
+	return decimal.NewFromInt(200), decimal.Zero, r.userIsSubsite, nil
+}
+func (r *handlerInvoiceRepoStub) GetOrdersForInvoicePreview(_ context.Context, userID int64, orderIDs []int64) ([]service.InvoiceEligibleOrder, error) {
+	var out []service.InvoiceEligibleOrder
+	for _, id := range orderIDs {
+		if o, ok := r.orders[id]; ok && o.UserID == userID {
+			out = append(out, o)
+		}
+	}
+	return out, nil
+}
+func (r *handlerInvoiceRepoStub) GetRedeemCodesForInvoicePreview(_ context.Context, userID int64, redeemCodeIDs []int64) ([]service.InvoiceEligibleRedeemCode, error) {
+	var out []service.InvoiceEligibleRedeemCode
+	for _, id := range redeemCodeIDs {
+		if rc, ok := r.redeemCodes[id]; ok && rc.HasUsedBy && rc.UserID == userID {
+			out = append(out, rc)
+		}
+	}
+	return out, nil
+}
+func (r *handlerInvoiceRepoStub) GetByUserAndIdempotencyKey(_ context.Context, userID int64, key string) (*service.InvoiceRequest, error) {
+	if r.byIdempKey != nil {
+		if req, ok := r.byIdempKey[key]; ok && req.UserID == userID {
+			cp := *req
+			return &cp, nil
+		}
+	}
+	return nil, nil
+}
+func (r *handlerInvoiceRepoStub) CreateInvoiceRequestAtomic(_ context.Context, input service.CreateInvoiceRequestAtomicInput) (*service.InvoiceRequest, float64, bool, error) {
+	return &service.InvoiceRequest{
+		ID:               88,
+		InvoiceNo:        input.InvoiceNo,
+		UserID:           input.UserID,
+		Status:           service.InvoiceStatusPendingReview,
+		OrderCount:       len(input.PaymentOrderIDs) + len(input.RedeemCodeIDs),
+		InvoiceAmountCNY: 100,
+		FeeAmountCNY:     4,
+		FeeBalanceAmount: 4,
+		BuyerName:        input.BuyerName,
+	}, -4, false, nil
+}
+func (r *handlerInvoiceRepoStub) ClaimForApproveSubmit(context.Context, int64, int64, bool) (*service.InvoiceRequest, bool, error) {
+	return nil, false, nil
+}
+func (r *handlerInvoiceRepoStub) RevertSubmittingToPendingReview(context.Context, int64, time.Time, string) (*service.InvoiceRequest, error) {
+	return nil, nil
+}
+func (r *handlerInvoiceRepoStub) MarkSubmittingUnknown(context.Context, int64, *time.Time, string) (*service.InvoiceRequest, error) {
+	return nil, nil
+}
+func (r *handlerInvoiceRepoStub) RejectPendingRequestAtomic(context.Context, int64, int64, string) (*service.InvoiceRequest, float64, error) {
+	return nil, 0, nil
+}
+func (r *handlerInvoiceRepoStub) ApplyUpstreamStateAtomic(context.Context, service.ApplyUpstreamStateInput) (*service.InvoiceRequest, float64, bool, error) {
+	return nil, 0, false, nil
+}
+func (r *handlerInvoiceRepoStub) GetByID(context.Context, int64) (*service.InvoiceRequest, error) {
+	return nil, nil
+}
+func (r *handlerInvoiceRepoStub) GetByUserAndID(context.Context, int64, int64) (*service.InvoiceRequest, error) {
+	return nil, nil
+}
+func (r *handlerInvoiceRepoStub) List(context.Context, service.InvoiceListParams) (*service.InvoiceListResult, error) {
+	return &service.InvoiceListResult{}, nil
+}
+func (r *handlerInvoiceRepoStub) GetActiveOrderInvoiceMap(context.Context, int64, []int64) (map[int64]service.OrderInvoiceSummary, error) {
+	return nil, nil
+}
+func (r *handlerInvoiceRepoStub) GetActiveRedeemInvoiceMap(context.Context, int64, []int64) (map[int64]service.OrderInvoiceSummary, error) {
+	return nil, nil
+}
+func (r *handlerInvoiceRepoStub) HasActiveInvoiceForOrder(context.Context, int64) (bool, error) {
+	return false, nil
+}
+func (r *handlerInvoiceRepoStub) CountActiveUpstreamInvoices(context.Context) (int64, error) {
+	return 0, nil
+}
+func (r *handlerInvoiceRepoStub) CountUncertainUpstreamInvoices(context.Context) (int64, error) {
+	return 0, nil
+}
+
+func TestPaymentHandlerInvoicePreviewAndSubmitWithRedeemCodes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	encKey := payment.EncryptionKey([]byte("0123456789abcdef0123456789abcdef"))
+	encAPIKey, err := payment.EncryptProviderConfig("test-upstream-key", encKey)
+	require.NoError(t, err)
+
+	settingRepo := &stubInvoiceSettingRepo{
+		vals: map[string]string{
+			service.SettingKeyInvoiceEnabled:    "true",
+			service.SettingKeyInvoiceAPIBaseURL: "https://invoice.example.com",
+			service.SettingKeyInvoiceAPIKey:     encAPIKey,
+		},
+	}
+	repo := &handlerInvoiceRepoStub{
+		orders:      map[int64]service.InvoiceEligibleOrder{},
+		redeemCodes: map[int64]service.InvoiceEligibleRedeemCode{},
+		byIdempKey: map[string]*service.InvoiceRequest{
+			"idem-redeem-handler-1": {
+				ID:               88,
+				InvoiceNo:        "INV-HANDLER-88",
+				UserID:           7,
+				IdempotencyKey:   "idem-redeem-handler-1",
+				Status:           service.InvoiceStatusPendingReview,
+				OrderCount:       1,
+				InvoiceAmountCNY: 100,
+				BuyerName:        "测试企业",
+				Category:         "normal",
+				Seller:           "default",
+				TaxRate:          "EXEMPT",
+				ItemName:         service.DefaultInvoiceItem,
+				RedeemItems: []service.InvoiceRequestRedeemItem{
+					{
+						ID:                 1,
+						InvoiceRequestID:   88,
+						RedeemCodeID:       101,
+						UserID:             7,
+						CodeDisplay:        "REDE****",
+						RedeemType:         service.RedeemTypeBalance,
+						ItemPayAmountCNY:   100,
+						ItemCreditedAmount: 100,
+						Active:             true,
+					},
+				},
+			},
+		},
+	}
+	invSvc := service.NewInvoiceService(repo, settingRepo, nil, nil, nil, encKey)
+	ph := NewPaymentHandler(nil, nil)
+	ph.SetInvoiceService(invSvc)
+
+	// 1. Preview rejects empty selection (both payment_order_ids and redeem_code_ids empty).
+	wEmpty := httptest.NewRecorder()
+	cEmpty, _ := gin.CreateTestContext(wEmpty)
+	cEmpty.Request = httptest.NewRequest(http.MethodPost, "/api/v1/payment/invoices/preview", bytes.NewBufferString(`{"payment_order_ids":[],"redeem_code_ids":[],"category":"normal","seller":"default","tax_rate":"EXEMPT"}`))
+	cEmpty.Request.Header.Set("Content-Type", "application/json")
+	cEmpty.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 7})
+	ph.PreviewInvoice(cEmpty)
+	require.Equal(t, http.StatusBadRequest, wEmpty.Code, wEmpty.Body.String())
+	require.Contains(t, wEmpty.Body.String(), "INVALID_ORDER_SELECTION")
+
+	// 2. Preview rejects non-positive redeem_code_ids.
+	wBadID := httptest.NewRecorder()
+	cBadID, _ := gin.CreateTestContext(wBadID)
+	cBadID.Request = httptest.NewRequest(http.MethodPost, "/api/v1/payment/invoices/preview", bytes.NewBufferString(`{"redeem_code_ids":[0],"category":"normal","seller":"default","tax_rate":"EXEMPT"}`))
+	cBadID.Request.Header.Set("Content-Type", "application/json")
+	cBadID.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 7})
+	ph.PreviewInvoice(cBadID)
+	require.Equal(t, http.StatusBadRequest, wBadID.Code, wBadID.Body.String())
+	require.Contains(t, wBadID.Body.String(), "INVALID_ORDER_SELECTION")
+
+	// 3. Submit binds redeem_code_ids and returns redeem_items on idempotent replay.
+	wReplay := httptest.NewRecorder()
+	cReplay, _ := gin.CreateTestContext(wReplay)
+	cReplay.Request = httptest.NewRequest(http.MethodPost, "/api/v1/payment/invoices", bytes.NewBufferString(`{"redeem_code_ids":[101],"idempotency_key":"idem-redeem-handler-1","buyer_name":"测试企业","category":"normal","seller":"default","tax_rate":"EXEMPT"}`))
+	cReplay.Request.Header.Set("Content-Type", "application/json")
+	cReplay.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 7})
+	ph.SubmitInvoice(cReplay)
+	require.Equal(t, http.StatusOK, wReplay.Code, wReplay.Body.String())
+	var subResp struct {
+		Data struct {
+			Invoice          service.InvoiceRequest `json:"invoice"`
+			IdempotentReplay bool                   `json:"idempotent_replay"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(wReplay.Body.Bytes(), &subResp))
+	require.True(t, subResp.Data.IdempotentReplay)
+	require.Len(t, subResp.Data.Invoice.RedeemItems, 1)
+	require.Equal(t, int64(101), subResp.Data.Invoice.RedeemItems[0].RedeemCodeID)
+
+	// 4. Submit with different redeem_code_ids on same idempotency key returns 409 INVOICE_IDEMPOTENCY_CONFLICT.
+	wConflict := httptest.NewRecorder()
+	cConflict, _ := gin.CreateTestContext(wConflict)
+	cConflict.Request = httptest.NewRequest(http.MethodPost, "/api/v1/payment/invoices", bytes.NewBufferString(`{"redeem_code_ids":[102],"idempotency_key":"idem-redeem-handler-1","buyer_name":"测试企业","category":"normal","seller":"default","tax_rate":"EXEMPT"}`))
+	cConflict.Request.Header.Set("Content-Type", "application/json")
+	cConflict.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 7})
+	ph.SubmitInvoice(cConflict)
+	require.Equal(t, http.StatusConflict, wConflict.Code, wConflict.Body.String())
+	require.Contains(t, wConflict.Body.String(), "INVOICE_IDEMPOTENCY_CONFLICT")
+}

@@ -19,15 +19,20 @@ const (
 	subsiteUserSubsiteNegativeCacheTTL = 2 * time.Minute
 )
 
+type subsiteSelfOperatedGroupIDsReader interface {
+	ListActiveSelfOperatedGroupIDsBySubsite(ctx context.Context, subsiteID int64) ([]int64, error)
+}
+
 // cachedSubsitePricingSnapshot holds the immutable in-memory pricing state for
 // one subsite so hot-path rate resolution requires zero PostgreSQL round trips.
 type cachedSubsitePricingSnapshot struct {
-	found             bool
-	subsite           *Subsite
-	groupConfigs      map[int64]SubsiteGroupConfig
-	userRates         map[string]float64 // "userID:groupID" -> multiplier
-	ownerAllowedSet   map[int64]struct{} // owner's user_allowed_groups for exclusive-group distribution gate
-	ownerAllowedKnown bool
+	found                bool
+	subsite              *Subsite
+	groupConfigs         map[int64]SubsiteGroupConfig
+	userRates            map[string]float64 // "userID:groupID" -> multiplier
+	ownerAllowedSet      map[int64]struct{} // owner's user_allowed_groups for exclusive-group distribution gate
+	ownerAllowedKnown    bool
+	selfOperatedGroupIDs map[int64]struct{} // active self-operated groups owned by this subsite
 }
 
 type cachedUserSubsiteEntry struct {
@@ -54,6 +59,7 @@ type SubsiteSpreadSettlementInput struct {
 	User                    *User
 	UserID                  int64
 	IsTeamScope             bool
+	TeamID                  *int64
 	TeamSubsiteID           *int64
 	Group                   *Group
 	GroupID                 *int64
@@ -334,6 +340,24 @@ func (s *SubsiteService) loadPricingSnapshot(ctx context.Context, subsiteID int6
 			ownerAllowedKnown = true
 		}
 
+		var selfOperatedGroupIDs map[int64]struct{}
+		selfOperatedKnown := true
+		if selfReader, ok := s.repo.(subsiteSelfOperatedGroupIDsReader); ok {
+			selfIDs, selfErr := selfReader.ListActiveSelfOperatedGroupIDsBySubsite(sfCtx, subsiteID)
+			if selfErr != nil {
+				selfOperatedKnown = false
+				slog.Warn("subsite pricing snapshot failed to load self-operated group IDs; keeping platform pricing snapshot",
+					"subsite_id", subsiteID, "error", selfErr)
+			} else if len(selfIDs) > 0 {
+				selfOperatedGroupIDs = make(map[int64]struct{}, len(selfIDs))
+				for _, gid := range selfIDs {
+					if gid > 0 {
+						selfOperatedGroupIDs[gid] = struct{}{}
+					}
+				}
+			}
+		}
+
 		cfgMap := make(map[int64]SubsiteGroupConfig, len(groupCfgs))
 		for _, c := range groupCfgs {
 			cfgMap[c.GroupID] = c
@@ -344,14 +368,15 @@ func (s *SubsiteService) loadPricingSnapshot(ctx context.Context, subsiteID int6
 		}
 		subCopy := *sub
 		snap := &cachedSubsitePricingSnapshot{
-			found:             true,
-			subsite:           &subCopy,
-			groupConfigs:      cfgMap,
-			userRates:         uMap,
-			ownerAllowedSet:   ownerAllowedSet,
-			ownerAllowedKnown: ownerAllowedKnown,
+			found:                true,
+			subsite:              &subCopy,
+			groupConfigs:         cfgMap,
+			userRates:            uMap,
+			ownerAllowedSet:      ownerAllowedSet,
+			ownerAllowedKnown:    ownerAllowedKnown,
+			selfOperatedGroupIDs: selfOperatedGroupIDs,
 		}
-		if s.pricingCache != nil && s.pricingCacheGen.Load() == gen {
+		if s.pricingCache != nil && s.pricingCacheGen.Load() == gen && selfOperatedKnown {
 			s.pricingCache.Set(cacheKey, snap, subsitePricingCachePositiveTTL)
 		}
 		return snap, nil
@@ -458,6 +483,36 @@ func evaluateSubsiteRate(
 			Applied:           false,
 			EffectiveRate:     groupDefaultMultiplier,
 			FloorRate:         groupDefaultMultiplier,
+			SubsiteID:         &sid,
+			SubsiteStatus:     sub.Status,
+			EligibleForSpread: false,
+			FreezeDays:        sub.CommissionFreezeDays,
+		}
+	}
+
+	// Self-operated groups owned by this subsite use the group's own default rate
+	// with optional L2 per-user overrides (no platform wholesale floor or spread).
+	isSelfOperated := group != nil && group.SubsiteID != nil && *group.SubsiteID == sub.ID
+	if !isSelfOperated && group == nil && snap.selfOperatedGroupIDs != nil {
+		_, isSelfOperated = snap.selfOperatedGroupIDs[groupID]
+	}
+	if isSelfOperated {
+		baseRate := groupDefaultMultiplier
+		if math.IsNaN(baseRate) || math.IsInf(baseRate, 0) || baseRate < 0 {
+			baseRate = 0
+		}
+		effectiveRate := baseRate
+		if sub.Status == SubsiteStatusActive && userID > 0 {
+			if userRate, ok := snap.userRates[fmt.Sprintf("%d:%d", userID, groupID)]; ok &&
+				!math.IsNaN(userRate) && !math.IsInf(userRate, 0) &&
+				userRate > 0 && userRate <= subsiteMaxDBRateMultiplier {
+				effectiveRate = userRate
+			}
+		}
+		return SubsiteRateResolution{
+			Applied:           true,
+			EffectiveRate:     effectiveRate,
+			FloorRate:         effectiveRate,
 			SubsiteID:         &sid,
 			SubsiteStatus:     sub.Status,
 			EligibleForSpread: false,
@@ -937,8 +992,17 @@ func (s *SubsiteService) SettleConsumptionSpread(ctx context.Context, input Subs
 			gidPtr = &g
 		}
 		fundingScope := SubsiteCommissionFundingScopePersonal
+		ledgerNote := strings.TrimSpace(input.Note)
 		if isTeamAttribution {
 			fundingScope = SubsiteCommissionFundingScopeTeam
+			if input.TeamID != nil && *input.TeamID > 0 {
+				teamTag := fmt.Sprintf("team:%d", *input.TeamID)
+				if ledgerNote == "" {
+					ledgerNote = teamTag
+				} else if ledgerNote != teamTag && !strings.HasPrefix(ledgerNote, teamTag+";") {
+					ledgerNote = teamTag + "; " + ledgerNote
+				}
+			}
 		}
 		inserted, err := s.repo.CreditFrozenCommissionAtomic(settleCtx, SubsiteCommissionCreditInput{
 			SubsiteID:    *subsiteID,
@@ -951,7 +1015,7 @@ func (s *SubsiteService) SettleConsumptionSpread(ctx context.Context, input Subs
 			PlatformCost: platformDec,
 			SpreadAmount: spreadDec,
 			FreezeDays:   res.FreezeDays,
-			Note:         input.Note,
+			Note:         ledgerNote,
 		})
 		if err != nil {
 			slog.Warn("subsite spread commission credit failed",
@@ -1089,26 +1153,51 @@ func (s *SubsiteService) ReverseCommissionForRefundOrder(
 		return 0, nil
 	}
 
+	refundCap := decimal.NewFromFloat(refundAmount).Truncate(8)
+	ratioDec := decimal.NewFromFloat(refundRatio).Truncate(8)
+
+	personalReversed := decimal.Zero
 	earnedSpread, err := s.repo.SumUserEarnedSpreadSince(ctx, *subsiteID, userID, orderCreatedAt)
 	if err != nil {
 		return 0, err
 	}
-	if earnedSpread.LessThanOrEqual(decimal.Zero) {
-		return 0, nil
+	if earnedSpread.IsPositive() {
+		proportional := earnedSpread.Mul(ratioDec).Truncate(8)
+		maxReverse := decimal.Min(proportional, refundCap).Truncate(8)
+		if maxReverse.IsPositive() {
+			rev, revErr := s.repo.ReverseCommissionForUserOrderAtomic(ctx, *subsiteID, userID, orderID, maxReverse, orderCreatedAt, refID, note)
+			if revErr != nil {
+				return 0, revErr
+			}
+			personalReversed = rev
+		}
 	}
 
-	proportional := earnedSpread.Mul(decimal.NewFromFloat(refundRatio)).Truncate(8)
-	refundCap := decimal.NewFromFloat(refundAmount).Truncate(8)
-	maxReverse := decimal.Min(proportional, refundCap).Truncate(8)
-	if maxReverse.LessThanOrEqual(decimal.Zero) {
-		return 0, nil
+	totalReversed := personalReversed
+	remainingCap := refundCap.Sub(personalReversed).Truncate(8)
+	if remainingCap.IsPositive() {
+		if teamRepo, ok := s.repo.(subsiteTeamInjectedReversalRepository); ok {
+			// Pass the full refundCap (not remainingCap) so the repository atomically
+			// subtracts the persisted personal reversal for refID on both first run and replay.
+			teamReversed, teamErr := teamRepo.ReverseTeamInjectedCommissionForUserOrderAtomic(
+				ctx,
+				*subsiteID,
+				userID,
+				orderID,
+				ratioDec,
+				refundCap,
+				orderCreatedAt,
+				refID+":team",
+				note,
+				false,
+			)
+			if teamErr != nil {
+				return 0, teamErr
+			}
+			totalReversed = totalReversed.Add(teamReversed)
+		}
 	}
-
-	reversed, err := s.repo.ReverseCommissionForUserOrderAtomic(ctx, *subsiteID, userID, orderID, maxReverse, orderCreatedAt, refID, note)
-	if err != nil {
-		return 0, err
-	}
-	val, _ := reversed.Float64()
+	val, _ := totalReversed.Float64()
 	return val, nil
 }
 
@@ -1120,6 +1209,18 @@ type subsiteCumulativeReversalRepository interface {
 		refundCap decimal.Decimal,
 		since time.Time,
 		refID, note string,
+	) (decimal.Decimal, error)
+}
+
+type subsiteTeamInjectedReversalRepository interface {
+	ReverseTeamInjectedCommissionForUserOrderAtomic(
+		ctx context.Context,
+		subsiteID, userID, orderID int64,
+		ratio decimal.Decimal,
+		refundCap decimal.Decimal,
+		since time.Time,
+		refID, note string,
+		cumulative bool,
 	) (decimal.Decimal, error)
 }
 
@@ -1161,13 +1262,15 @@ func (s *SubsiteService) ReverseCommissionForRefundOrderCumulative(
 		if subsiteID == nil || *subsiteID <= 0 {
 			return 0, nil
 		}
-		reversed, err := atomicRepo.ReverseCommissionForUserOrderByCumulativeRatioAtomic(
+		ratioDec := decimal.NewFromFloat(cumulativeRatio).Truncate(8)
+		refundCap := decimal.NewFromFloat(refundAmount).Truncate(8)
+		personalReversed, err := atomicRepo.ReverseCommissionForUserOrderByCumulativeRatioAtomic(
 			ctx,
 			*subsiteID,
 			userID,
 			orderID,
-			decimal.NewFromFloat(cumulativeRatio).Truncate(8),
-			decimal.NewFromFloat(refundAmount).Truncate(8),
+			ratioDec,
+			refundCap,
 			orderCreatedAt,
 			refID,
 			note,
@@ -1175,7 +1278,31 @@ func (s *SubsiteService) ReverseCommissionForRefundOrderCumulative(
 		if err != nil {
 			return 0, err
 		}
-		val, _ := reversed.Float64()
+		totalReversed := personalReversed
+		remainingCap := refundCap.Sub(personalReversed).Truncate(8)
+		if remainingCap.IsPositive() {
+			if teamRepo, ok := s.repo.(subsiteTeamInjectedReversalRepository); ok {
+				// Pass the full refundCap so the repository atomically enforces
+				// persisted(personal) + team <= refundCap even on retries/replays.
+				teamReversed, teamErr := teamRepo.ReverseTeamInjectedCommissionForUserOrderAtomic(
+					ctx,
+					*subsiteID,
+					userID,
+					orderID,
+					ratioDec,
+					refundCap,
+					orderCreatedAt,
+					refID+":team",
+					note,
+					true,
+				)
+				if teamErr != nil {
+					return 0, teamErr
+				}
+				totalReversed = totalReversed.Add(teamReversed)
+			}
+		}
+		val, _ := totalReversed.Float64()
 		return val, nil
 	}
 	return s.ReverseCommissionForRefundOrder(ctx, userID, orderSubsiteID, orderID, remainingRatio, refundAmount, orderCreatedAt, refID, note)
@@ -1264,14 +1391,22 @@ func (s *SubsiteService) IsGroupAllowedForSubsiteUser(ctx context.Context, user 
 // OverlaySubsiteGroupForUser applies subsite display_name, description, and clamped
 // effective rate multiplier to a copy of group for subsite downstream users.
 func (s *SubsiteService) OverlaySubsiteGroupForUser(ctx context.Context, user *User, group Group) Group {
-	if group.SubsiteID != nil && *group.SubsiteID > 0 {
-		return group
-	}
 	if s == nil || s.repo == nil || user == nil || user.SubsiteID == nil || *user.SubsiteID <= 0 {
 		return group
 	}
 	snap, err := s.loadPricingSnapshot(ctx, *user.SubsiteID)
 	if err != nil || snap == nil || !snap.found || snap.subsite == nil || snap.subsite.Status != SubsiteStatusActive {
+		return group
+	}
+	if group.SubsiteID != nil && *group.SubsiteID > 0 {
+		if *group.SubsiteID != *user.SubsiteID {
+			return group
+		}
+		if userRate, ok := snap.userRates[fmt.Sprintf("%d:%d", user.ID, group.ID)]; ok &&
+			!math.IsNaN(userRate) && !math.IsInf(userRate, 0) &&
+			userRate > 0 && userRate <= subsiteMaxDBRateMultiplier {
+			group.RateMultiplier = userRate
+		}
 		return group
 	}
 	distGroups, _ := s.loadDistributableGroupsMap(ctx)
@@ -1500,7 +1635,15 @@ func (s *SubsiteService) ResolveUserSubsiteGroupRates(ctx context.Context, user 
 			continue
 		}
 		if g.SubsiteID != nil && *g.SubsiteID > 0 {
-			out[g.ID] = g.RateMultiplier
+			rate := g.RateMultiplier
+			if snap.subsite.Status == SubsiteStatusActive && *g.SubsiteID == *user.SubsiteID {
+				if userRate, ok := snap.userRates[fmt.Sprintf("%d:%d", user.ID, g.ID)]; ok &&
+					!math.IsNaN(userRate) && !math.IsInf(userRate, 0) &&
+					userRate > 0 && userRate <= subsiteMaxDBRateMultiplier {
+					rate = userRate
+				}
+			}
+			out[g.ID] = rate
 			continue
 		}
 		res := evaluateSubsiteRate(snap, distGroups, &g, user.ID, g.ID, g.RateMultiplier)

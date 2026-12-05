@@ -2,7 +2,7 @@
 <template>
   <section class="space-y-5 p-4 sm:p-6" :aria-label="t('traffic.title')" :aria-busy="loading">
     <p class="rounded-lg bg-sky-50 p-3 text-sm text-sky-900 dark:bg-sky-950/40 dark:text-sky-200">{{ t('traffic.scope') }}</p>
-    <div v-if="admin" class="rounded-lg border p-3 text-sm" :class="healthError || health?.status === 'degraded' ? 'border-red-300 text-red-700 dark:text-red-300' : health?.status === 'delayed' ? 'border-amber-300 text-amber-700 dark:text-amber-300' : 'border-default text-muted'" data-testid="traffic-health">
+    <div v-if="admin" class="rounded-lg border p-3 text-sm" :class="healthError || health?.status === 'degraded' ? 'border-red-300 text-red-700 dark:border-red-500/40 dark:text-red-300' : health?.status === 'delayed' ? 'border-amber-300 text-amber-700 dark:border-amber-500/40 dark:text-amber-300' : 'border-default text-muted'" data-testid="traffic-health">
       <template v-if="health">
         <p class="font-medium">{{ t('traffic.nodeHealth') }} · {{ t(`traffic.healthStatuses.${health.status}`) }}</p>
         <p class="tabular-nums">{{ t('traffic.queueSummary', { queued: health.queued_events ?? 0, capacity: health.queue_capacity ?? 0, processing: health.processing_events ?? 0, dropped: health.dropped_events ?? 0 }) }}</p>
@@ -96,7 +96,7 @@
               <td class="px-4 py-3"><span class="whitespace-nowrap font-mono text-xs">{{ item.method }} {{ item.endpoint }}</span><span class="block wrap-anywhere text-xs text-muted" :title="item.event_id">{{ item.request_id || item.event_id }}</span></td>
               <td class="whitespace-nowrap px-4 py-3 tabular-nums" :title="`${item.upload_bytes} B`">{{ bytes(item.upload_bytes) }}<span v-if="!item.request_complete" class="block text-xs text-amber-700 dark:text-amber-400">{{ t('traffic.partialRead') }}</span></td>
               <td class="whitespace-nowrap px-4 py-3 tabular-nums" :title="`${item.download_bytes} B`">{{ bytes(item.download_bytes) }}</td>
-              <td class="whitespace-nowrap px-4 py-3 text-xs tabular-nums">HTTP {{ item.status_code }}<span class="block" :class="item.outcome === 'completed' ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'">{{ t(`traffic.outcomes.${item.outcome}`) }}</span></td>
+              <td class="whitespace-nowrap px-4 py-3 text-xs tabular-nums">HTTP {{ item.status_code }}<span class="block" :class="item.outcome === 'completed' ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'">{{ item.status_code === 499 ? t('traffic.outcomes.canceled') : t(`traffic.outcomes.${item.outcome}`) }}</span></td>
             </tr>
             <tr v-if="!(details.items ?? []).length"><td :colspan="admin ? 7 : 6" class="p-8 text-center text-muted">{{ t('traffic.empty') }}</td></tr>
           </tbody>

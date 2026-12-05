@@ -16,15 +16,15 @@
           :items="granularityItems"
           :aria-label="granularityLabel"
           variant="ghost"
-          class="w-24 shrink-0 data-[state=open]:bg-elevated sm:w-auto"
-          :ui="{ base: 'text-sm', trailingIcon: 'group-data-[state=open]:rotate-180 transition-transform duration-200' }"
+          class="w-24 shrink-0 rounded-lg border border-transparent transition-colors hover:border-default hover:bg-elevated/80 data-[state=open]:border-default data-[state=open]:bg-elevated sm:w-auto"
+          :ui="{ base: 'text-sm font-medium', trailingIcon: 'group-data-[state=open]:rotate-180 transition-transform duration-200' }"
           @update:model-value="onGranularity"
         />
         <UButton
           color="neutral"
           variant="ghost"
           icon="i-lucide-refresh-cw"
-          class="ml-auto size-11 shrink-0 justify-center sm:size-8"
+          class="ml-auto size-11 shrink-0 justify-center rounded-lg border border-transparent hover:border-default hover:bg-elevated/80 sm:size-8"
           :ui="{ leadingIcon: refreshing ? 'animate-spin' : '' }"
           :title="refreshLabel"
           :aria-label="refreshLabel"
@@ -83,14 +83,14 @@ function onGranularity(value: unknown) {
 
 @media (hover: hover) and (pointer: fine) {
   .dash-range.dash-range :deep(.date-picker-trigger:hover) {
-    border-color: transparent;
+    border-color: var(--ui-border);
     background: var(--ui-bg-elevated);
     box-shadow: none;
   }
 }
 
 .dash-range.dash-range :deep(.date-picker-trigger-open) {
-  border-color: transparent;
+  border-color: var(--ui-border);
   background: var(--ui-bg-elevated);
   box-shadow: none;
 }

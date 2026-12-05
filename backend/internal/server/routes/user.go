@@ -18,6 +18,20 @@ func RegisterUserRoutes(
 	settingService *service.SettingService,
 	panelRateLimiter *middleware.PanelRateLimiter,
 ) {
+	// Main-site-only user routes: mount NewMainSiteOnlyMiddleware BEFORE jwtAuth so
+	// unauthenticated requests on subsite hosts return a neutral 404 instead of 401.
+	if h.Subsite != nil {
+		mainSiteUser := v1.Group("/user")
+		mainSiteUser.Use(middleware.NewMainSiteOnlyMiddleware())
+		mainSiteUser.Use(gin.HandlerFunc(jwtAuth))
+		mainSiteUser.Use(middleware.BackendModeUserGuard(settingService))
+		mainSiteUser.Use(panelRateLimiter.Global())
+		mainSiteUser.Use(middleware.TablePagination(settingService))
+		mainSiteUser.Use(gin.HandlerFunc(auditLog))
+		mainSiteUser.GET("/subsite-application", h.Subsite.GetMyApplication)
+		mainSiteUser.POST("/subsite-application", panelRateLimiter.KeyVerification(), h.Subsite.SubmitMyApplication)
+	}
+
 	authenticated := v1.Group("")
 	authenticated.Use(gin.HandlerFunc(jwtAuth))
 	authenticated.Use(middleware.BackendModeUserGuard(settingService))
@@ -140,8 +154,7 @@ func RegisterUserRoutes(
 			}
 
 			if h.Subsite != nil {
-				user.GET("/subsite-application", h.Subsite.GetMyApplication)
-				user.POST("/subsite-application", panelRateLimiter.KeyVerification(), h.Subsite.SubmitMyApplication)
+				user.GET("/bonus-wallet", h.Subsite.GetMySubsiteBonus)
 				user.GET("/subsite-bonus", h.Subsite.GetMySubsiteBonus)
 			}
 		}
@@ -224,12 +237,11 @@ func RegisterUserRoutes(
 		}
 
 		// 卡密兑换
-		// 密钥轮换门禁：未完成「更换 Key / 设置 IP 白名单」的用户禁止兑换，
-		// 兑换历史查询同样拦截，避免绕过前端直接读兑换面数据。
+		// 密钥轮换门禁：未完成「更换 Key / 设置 IP 白名单」的用户禁止兑换写操作；
+		// 历史兑换与余额流水查询（GET /history）保持只读可查，避免账单页空白。
 		redeem := authenticated.Group("/redeem")
-		applyKeyRotationGate(redeem, keyRotationGate)
 		{
-			redeem.POST("", h.Redeem.Redeem)
+			redeem.POST("", withKeyRotationGate(keyRotationGate, h.Redeem.Redeem)...)
 			redeem.GET("/history", h.Redeem.GetHistory)
 		}
 

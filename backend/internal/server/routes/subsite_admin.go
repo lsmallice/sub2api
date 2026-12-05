@@ -1,20 +1,17 @@
 package routes
 
 import (
+	"net/http"
+
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
 
 // RegisterSubsiteAdminRoutes mounts the Subsite Owner Console (`/api/v1/subsite-admin/*`).
-//
-// Security layers:
-//  1. JWTAuthMiddleware: interactive user authentication
-//  2. PanelRateLimiter: per-user panel rate limiting
-//  3. AuditLogMiddleware: global platform audit trail on mutations
-//  4. SubsiteOwnerAuthMiddleware: rejects uak_/machine keys, verifies subsite ownership
-//     (403 SUBSITE_NOT_OWNER), and enforces lifecycle write gating (pending/suspended/closed)
-//  5. SubsiteOwnerStepUpMiddleware: mandatory 2FA + 5-min step-up grant on Tier-4 & money mutations
+// Preserves the 7-argument signature for unit tests; production callers pass settingService
+// via RegisterSubsiteAdminRoutesWithSettings.
 func RegisterSubsiteAdminRoutes(
 	v1 *gin.RouterGroup,
 	h *handler.Handlers,
@@ -24,11 +21,38 @@ func RegisterSubsiteAdminRoutes(
 	subsiteOwnerStepUp middleware.SubsiteOwnerStepUpMiddleware,
 	panelRateLimiter *middleware.PanelRateLimiter,
 ) {
+	var settingService *service.SettingService
+	if h != nil && h.SubsiteAdmin != nil {
+		settingService = h.SubsiteAdmin.SettingService()
+	}
+	RegisterSubsiteAdminRoutesWithSettings(v1, h, jwtAuth, auditLog, subsiteOwnerAuth, subsiteOwnerStepUp, panelRateLimiter, settingService)
+}
+
+// RegisterSubsiteAdminRoutesWithSettings mounts the Subsite Owner Console (`/api/v1/subsite-admin/*`).
+//
+// Security layers:
+//  1. JWTAuthMiddleware: interactive user authentication
+//  2. PanelRateLimiter: per-user panel rate limiting
+//  3. AuditLogMiddleware: global platform audit trail on mutations
+//  4. SubsiteOwnerAuthMiddleware: rejects uak_/machine keys, verifies subsite ownership
+//     (403 SUBSITE_NOT_OWNER), and enforces lifecycle write gating (pending/suspended/closed)
+//  5. SubsiteOwnerStepUpMiddleware: mandatory 2FA + 5-min step-up grant on Tier-4 & money mutations
+func RegisterSubsiteAdminRoutesWithSettings(
+	v1 *gin.RouterGroup,
+	h *handler.Handlers,
+	jwtAuth middleware.JWTAuthMiddleware,
+	auditLog middleware.AuditLogMiddleware,
+	subsiteOwnerAuth middleware.SubsiteOwnerAuthMiddleware,
+	subsiteOwnerStepUp middleware.SubsiteOwnerStepUpMiddleware,
+	panelRateLimiter *middleware.PanelRateLimiter,
+	settingService *service.SettingService,
+) {
 	if h == nil || h.SubsiteAdmin == nil {
 		return
 	}
 
 	group := v1.Group("/subsite-admin")
+	group.Use(middleware.NewMainSiteOnlyMiddleware())
 	group.Use(gin.HandlerFunc(jwtAuth))
 	if panelRateLimiter != nil {
 		group.Use(panelRateLimiter.Global())
@@ -38,9 +62,17 @@ func RegisterSubsiteAdminRoutes(
 	}
 	group.Use(gin.HandlerFunc(subsiteOwnerAuth))
 
-	stepUp := gin.HandlerFunc(func(c *gin.Context) { c.Next() })
+	stepUp := gin.HandlerFunc(func(c *gin.Context) {
+		// 装配缺失时 fail-closed，绝不因漏注入中间件放行敏感写操作或资金变更。
+		middleware.AbortWithError(c, http.StatusServiceUnavailable, "STEP_UP_UNAVAILABLE", "Step-up verification service unavailable")
+	})
 	if subsiteOwnerStepUp != nil {
 		stepUp = gin.HandlerFunc(subsiteOwnerStepUp)
+	}
+
+	heavy := gin.HandlerFunc(func(c *gin.Context) { c.Next() })
+	if panelRateLimiter != nil {
+		heavy = panelRateLimiter.Heavy()
 	}
 
 	// Overview & Branding
@@ -51,25 +83,31 @@ func RegisterSubsiteAdminRoutes(
 	// Custom Domains
 	group.GET("/domains", h.SubsiteAdmin.ListDomains)
 	group.POST("/domains", h.SubsiteAdmin.AddDomain)
-	group.POST("/domains/:id/verify-dns", h.SubsiteAdmin.VerifyDomainDNS)
-	group.POST("/domains/:id/check-cname", h.SubsiteAdmin.CheckDomainCNAME)
-	group.POST("/domains/:id/check-https", h.SubsiteAdmin.CheckDomainHTTPS)
+	group.POST("/domains/:id/verify-dns", heavy, h.SubsiteAdmin.VerifyDomainDNS)
+	group.POST("/domains/:id/check-cname", heavy, h.SubsiteAdmin.CheckDomainCNAME)
+	group.POST("/domains/:id/check-https", heavy, h.SubsiteAdmin.CheckDomainHTTPS)
 	group.DELETE("/domains/:id", h.SubsiteAdmin.DeleteDomain)
 
 	// Distributable Groups & L1 Pricing
 	group.GET("/groups", h.SubsiteAdmin.ListGroups)
+	group.GET("/assignable-groups", h.SubsiteAdmin.ListAssignableGroups)
 	group.PUT("/groups/batch", h.SubsiteAdmin.BatchUpdateGroups)
 	group.PUT("/groups/:group_id", h.SubsiteAdmin.UpdateGroup)
 
 	// Subsite Announcements (strictly scoped to subsite_id)
 	group.GET("/announcements", h.SubsiteAdmin.ListAnnouncements)
 	group.POST("/announcements", h.SubsiteAdmin.CreateAnnouncement)
+	group.POST("/announcements/batch", h.SubsiteAdmin.BatchAnnouncements)
 	group.PUT("/announcements/:id", h.SubsiteAdmin.UpdateAnnouncement)
 	group.DELETE("/announcements/:id", h.SubsiteAdmin.DeleteAnnouncement)
 
 	// Downstream Users, L2 Pricing & Tier-4 Assisted Security
 	group.GET("/users", h.SubsiteAdmin.ListUsers)
+	group.POST("/users/batch", stepUp, h.SubsiteAdmin.BatchUsers)
 	group.GET("/users/:id", h.SubsiteAdmin.GetUser)
+	group.GET("/users/:id/clawback-preview", h.SubsiteAdmin.GetUserClawbackPreview)
+	group.POST("/users/:id/bonus-clawback", stepUp, h.SubsiteAdmin.ClawbackUserBonus)
+	group.POST("/users/:id/balance-clawback", stepUp, h.SubsiteAdmin.ClawbackUserBalance)
 	group.PUT("/users/:id/status", h.SubsiteAdmin.UpdateUserStatus)
 	group.PUT("/users/:id/allowed-groups", h.SubsiteAdmin.UpdateUserAllowedGroups)
 	group.PUT("/users/:id/group-rates/:group_id", h.SubsiteAdmin.SetUserGroupRate)
@@ -84,24 +122,42 @@ func RegisterSubsiteAdminRoutes(
 	group.GET("/affiliate-config", h.SubsiteAdmin.GetAffiliateConfig)
 	group.PUT("/affiliate-config", stepUp, h.SubsiteAdmin.UpdateAffiliateConfig)
 	group.GET("/affiliate-user-rates", h.SubsiteAdmin.ListAffiliateUserRates)
+	group.POST("/affiliate-user-rates/batch", stepUp, h.SubsiteAdmin.BatchAffiliateUserRates)
+
+	// Customer Usage Logs, Stats, Charts, Filter Helpers & CSV Export (R1 / Wave C)
+	usage := group.Group("/usage")
+	usage.Use(heavy)
+	usage.GET("", h.SubsiteAdmin.ListUsage)
+	usage.GET("/stats", h.SubsiteAdmin.GetUsageStats)
+	usage.GET("/dashboard/trend", h.SubsiteAdmin.GetUsageTrend)
+	usage.GET("/dashboard/models", h.SubsiteAdmin.GetUsageModels)
+	usage.GET("/export", stepUp, h.SubsiteAdmin.ExportUsage)
+	usage.GET("/users", h.SubsiteAdmin.SearchUsageUsers)
+	usage.GET("/api-keys", h.SubsiteAdmin.SearchUsageAPIKeys)
+	usage.GET("/groups", h.SubsiteAdmin.ListUsageGroups)
 
 	// Orders, Commission Ledger & Wallet
-	group.GET("/orders", h.SubsiteAdmin.ListOrders)
-	group.GET("/commission-ledger", h.SubsiteAdmin.ListCommissionLedger)
+	group.GET("/orders", heavy, h.SubsiteAdmin.ListOrders)
+	group.GET("/orders/:id", h.SubsiteAdmin.GetOrderDetail)
+	group.POST("/orders/:id/refund-request", stepUp, h.SubsiteAdmin.SubmitOrderRefundRequest)
+	group.GET("/commission-ledger", heavy, h.SubsiteAdmin.ListCommissionLedger)
 	group.POST("/commission/transfer-to-balance", stepUp, h.SubsiteAdmin.TransferCommissionToBalance)
 
 	// Subsite-Scoped Redeem Codes & Direct Transfers
 	group.GET("/redeem-codes", h.SubsiteAdmin.ListRedeemCodes)
 	group.POST("/redeem-codes", stepUp, h.SubsiteAdmin.CreateRedeemCodes)
+	group.POST("/redeem-codes/batch-revoke", stepUp, h.SubsiteAdmin.BatchRevokeRedeemCodes)
 	group.POST("/redeem-codes/:id/revoke", stepUp, h.SubsiteAdmin.RevokeRedeemCode)
 	group.GET("/bonus-redeem-codes", h.SubsiteAdmin.ListBonusRedeemCodes)
 	group.POST("/bonus-redeem-codes", stepUp, h.SubsiteAdmin.CreateBonusRedeemCodes)
+	group.POST("/bonus-redeem-codes/batch-revoke", stepUp, h.SubsiteAdmin.BatchRevokeBonusRedeemCodes)
 	group.POST("/bonus-redeem-codes/:id/revoke", stepUp, h.SubsiteAdmin.RevokeBonusRedeemCode)
 	group.POST("/balance-transfers", stepUp, h.SubsiteAdmin.CreateBalanceTransfer)
 
 	// Tickets
 	group.GET("/tickets", h.SubsiteAdmin.ListTickets)
 	group.POST("/tickets", h.SubsiteAdmin.CreateTicket)
+	group.POST("/tickets/batch", h.SubsiteAdmin.BatchTickets)
 	group.POST("/tickets/attachments", h.SubsiteAdmin.UploadTicketAttachment)
 	group.DELETE("/tickets/attachments/:attachmentId", h.SubsiteAdmin.DeletePendingTicketAttachment)
 	group.GET("/tickets/:id", h.SubsiteAdmin.GetTicket)
@@ -110,7 +166,7 @@ func RegisterSubsiteAdminRoutes(
 	group.PUT("/tickets/:id/status", h.SubsiteAdmin.UpdateTicketStatus)
 
 	// Immutable Audit Logs
-	group.GET("/audit-logs", h.SubsiteAdmin.ListAuditLogs)
+	group.GET("/audit-logs", heavy, h.SubsiteAdmin.ListAuditLogs)
 
 	// Security Isolation (Captcha, OAuth, SMTP)
 	group.GET("/security", h.SubsiteAdmin.GetSecurity)
@@ -123,25 +179,66 @@ func RegisterSubsiteAdminRoutes(
 		group.POST("/security/smtp/test", stepUp, h.SubsiteAdmin.TestSecuritySMTP)
 	}
 
-	// Self-Operated Upstream Accounts & Groups (R2)
+	// Self-Operated Upstream Accounts & Groups (R2/R3/R4)
 	selfAccounts := group.Group("/self-operated/accounts")
 	selfAccounts.GET("", h.SubsiteAdmin.ListSelfOperatedAccounts)
-	selfAccounts.GET("/:id", h.SubsiteAdmin.GetSelfOperatedAccount)
+	selfAccounts.GET("/upstream-billing-rates", h.SubsiteAdmin.GetSelfOperatedAccountUpstreamBillingRates)
 	selfAccounts.POST("", stepUp, h.SubsiteAdmin.CreateSelfOperatedAccount)
+	selfAccounts.POST("/batch", stepUp, h.SubsiteAdmin.BatchSelfOperatedAccounts)
+	selfAccounts.POST("/models/sync-upstream-preview", stepUp, heavy, h.SubsiteAdmin.SyncSelfOperatedAccountUpstreamModelsPreview)
+	selfAccounts.POST("/upstream-billing-probe/batch", heavy, h.SubsiteAdmin.ProbeSelfOperatedAccountsUpstreamBillingBatch)
+	selfAccounts.GET("/:id", h.SubsiteAdmin.GetSelfOperatedAccount)
+	selfAccounts.POST("/:id/duplicate", stepUp, h.SubsiteAdmin.DuplicateSelfOperatedAccount)
 	selfAccounts.PUT("/:id", stepUp, h.SubsiteAdmin.UpdateSelfOperatedAccount)
 	selfAccounts.PATCH("/:id/status", stepUp, h.SubsiteAdmin.ToggleSelfOperatedAccountStatus)
 	selfAccounts.PUT("/:id/status", stepUp, h.SubsiteAdmin.ToggleSelfOperatedAccountStatus)
 	selfAccounts.DELETE("/:id", stepUp, h.SubsiteAdmin.DeleteSelfOperatedAccount)
+	selfAccounts.POST("/:id/test", heavy, h.SubsiteAdmin.TestSelfOperatedAccount)
+	selfAccounts.GET("/:id/models", h.SubsiteAdmin.GetSelfOperatedAccountModels)
+	selfAccounts.POST("/:id/models/sync-upstream", stepUp, h.SubsiteAdmin.SyncSelfOperatedAccountUpstreamModels)
+	selfAccounts.POST("/:id/upstream-billing-probe", heavy, h.SubsiteAdmin.ProbeSelfOperatedAccountUpstreamBilling)
+	selfAccounts.PUT("/:id/upstream-billing-probe", stepUp, h.SubsiteAdmin.SetSelfOperatedAccountUpstreamBillingProbeEnabled)
 
 	selfGroups := group.Group("/self-operated/groups")
 	selfGroups.GET("", h.SubsiteAdmin.ListSelfOperatedGroups)
 	selfGroups.GET("/:id", h.SubsiteAdmin.GetSelfOperatedGroup)
-	selfGroups.POST("", h.SubsiteAdmin.CreateSelfOperatedGroup)
-	selfGroups.PUT("/:id", h.SubsiteAdmin.UpdateSelfOperatedGroup)
-	selfGroups.PATCH("/:id/status", h.SubsiteAdmin.ToggleSelfOperatedGroupStatus)
-	selfGroups.PUT("/:id/status", h.SubsiteAdmin.ToggleSelfOperatedGroupStatus)
-	selfGroups.PATCH("/:id/funding-mode", h.SubsiteAdmin.SwitchSelfOperatedGroupFundingMode)
-	selfGroups.PUT("/:id/funding-mode", h.SubsiteAdmin.SwitchSelfOperatedGroupFundingMode)
-	selfGroups.PUT("/:id/accounts", h.SubsiteAdmin.BindSelfOperatedGroupAccounts)
-	selfGroups.DELETE("/:id", h.SubsiteAdmin.DeleteSelfOperatedGroup)
+	selfGroups.POST("", stepUp, h.SubsiteAdmin.CreateSelfOperatedGroup)
+	selfGroups.POST("/batch", stepUp, h.SubsiteAdmin.BatchSelfOperatedGroups)
+	selfGroups.POST("/:id/duplicate", stepUp, h.SubsiteAdmin.DuplicateSelfOperatedGroup)
+	selfGroups.PUT("/:id", stepUp, h.SubsiteAdmin.UpdateSelfOperatedGroup)
+	selfGroups.PATCH("/:id/status", stepUp, h.SubsiteAdmin.ToggleSelfOperatedGroupStatus)
+	selfGroups.PUT("/:id/status", stepUp, h.SubsiteAdmin.ToggleSelfOperatedGroupStatus)
+	selfGroups.PATCH("/:id/funding-mode", stepUp, h.SubsiteAdmin.SwitchSelfOperatedGroupFundingMode)
+	selfGroups.PUT("/:id/funding-mode", stepUp, h.SubsiteAdmin.SwitchSelfOperatedGroupFundingMode)
+	selfGroups.PUT("/:id/accounts", stepUp, h.SubsiteAdmin.BindSelfOperatedGroupAccounts)
+	selfGroups.DELETE("/:id", stepUp, h.SubsiteAdmin.DeleteSelfOperatedGroup)
+
+	// Self-Operated Channel Pricing + Peak/Valley (R5 Part A)
+	selfChannels := group.Group("/self-operated/channels")
+	selfChannels.GET("", h.SubsiteAdmin.ListSelfOperatedChannels)
+	selfChannels.GET("/model-pricing", h.SubsiteAdmin.GetSelfOperatedChannelModelDefaultPricing)
+	selfChannels.GET("/pricing/sync-models", h.SubsiteAdmin.SyncSelfOperatedChannelPricingModels)
+	selfChannels.GET("/:id", h.SubsiteAdmin.GetSelfOperatedChannel)
+	selfChannels.POST("", stepUp, h.SubsiteAdmin.CreateSelfOperatedChannel)
+	selfChannels.POST("/batch", stepUp, h.SubsiteAdmin.BatchSelfOperatedChannels)
+	selfChannels.POST("/:id/duplicate", stepUp, h.SubsiteAdmin.DuplicateSelfOperatedChannel)
+	selfChannels.PUT("/:id", stepUp, h.SubsiteAdmin.UpdateSelfOperatedChannel)
+	selfChannels.DELETE("/:id", stepUp, h.SubsiteAdmin.DeleteSelfOperatedChannel)
+
+	// Self-Operated Channel Monitoring V2 (R5 Part B)
+	// Decoupled from main-site channel_monitor_mode / global enabled toggle:
+	// subsite self-operated monitoring runs purely on tenant-owned self-operated groups.
+	_ = settingService
+	selfMonitorV2 := group.Group("/self-operated/channel-monitor-v2")
+	if panelRateLimiter != nil {
+		selfMonitorV2.Use(panelRateLimiter.Heavy())
+	}
+	selfMonitorV2.GET("/dimensions", h.SubsiteAdmin.GetSelfOperatedChannelMonitorDimensions)
+	selfMonitorV2.GET("/snapshot", h.SubsiteAdmin.GetSelfOperatedChannelMonitorSnapshot)
+	selfMonitorV2.GET("/models", h.SubsiteAdmin.GetSelfOperatedChannelMonitorModels)
+	selfMonitorV2.GET("/matrix", h.SubsiteAdmin.GetSelfOperatedChannelMonitorMatrix)
+	selfMonitorV2.GET("/errors", h.SubsiteAdmin.GetSelfOperatedChannelMonitorErrors)
+	selfMonitorV2.GET("/users", h.SubsiteAdmin.GetSelfOperatedChannelMonitorUsers)
+	selfMonitorV2.GET("/quality-events", h.SubsiteAdmin.GetSelfOperatedChannelMonitorQualityEvents)
+	selfMonitorV2.GET("/quality-events/:id/artwork", h.SubsiteAdmin.GetSelfOperatedChannelMonitorQualityArtwork)
 }

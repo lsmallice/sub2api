@@ -1,3 +1,5 @@
+import { authBindingsCoreMessages, authTotpMessages, errorMessages } from './authProfile'
+
 export default {
   dashboard: {
     loadFailed: 'Account overview could not be loaded',
@@ -94,7 +96,25 @@ export default {
     viewUsage: 'View Usage',
     checkDetailedLogs: 'Check detailed usage logs',
     redeemCode: 'Redeem Code',
-    addBalanceWithCode: 'Add balance with a code'
+    addBalanceWithCode: 'Add balance with a code',
+    adminWorkbench: {
+      quickHint: 'Direct access to core management workspaces',
+      accountPoolHealthy: 'All healthy',
+      accountPoolHealthRate: '{rate}% healthy',
+      usersTitle: 'Users',
+      accountsTitle: 'Account Pool',
+      accountsErrorsBadge: '{count} err',
+      groupsTitle: 'Groups & Pricing',
+      opsCenterTitle: 'Operations Center',
+      opsCenterDesc: 'Monitor alerts and ops workspaces',
+      ordersTitle: 'Orders',
+      ordersDesc: 'Review payment orders and refunds',
+      ticketsTitle: 'Support Tickets',
+      ticketsDesc: 'Handle customer tickets and replies',
+      settingsTitle: 'System Settings',
+      usageTitle: 'Usage Analytics',
+      usageDesc: 'Inspect global requests and usage logs'
+    }
   },
 
   // Groups (shared)
@@ -477,32 +497,32 @@ export default {
         claudeNote:
           'Choose one method: terminal env for this session, or ~/.claude/settings.json for persistence. Do not commit files that contain your API key.',
         codexNote:
-          'Export SUB2API_API_KEY, save config.toml under ~/.codex (mkdir -p ~/.codex). Prefer env_key auth; do not commit secrets.',
+          'Export {envKey}, save config.toml under ~/.codex (mkdir -p ~/.codex). Prefer env_key auth; do not commit secrets.',
         codexNoteWindows:
-          'Set $env:SUB2API_API_KEY, save config.toml under %USERPROFILE%\\.codex. Prefer env_key auth; do not commit secrets.',
+          'Set $env:{envKey}, save config.toml under %USERPROFILE%\\.codex. Prefer env_key auth; do not commit secrets.',
       },
       deepseek: {
         description: 'Configure Claude Code, Codex, or OpenCode through the current DeepSeek group.',
         codexDescription: 'Configure Codex with API key authentication through the current DeepSeek group.',
         codexConfigTomlHint: 'Save config.toml and restart Codex to load the remote catalog. In local file mode, also download the catalog to the configured path.',
-        codexNote: 'Export SUB2API_API_KEY before starting Codex. The downloaded catalog contains model metadata only, not your API key.',
+        codexNote: 'Export {envKey} before starting Codex. The downloaded catalog contains model metadata only, not your API key.',
       },
       minimax: {
         description: 'Configure Claude Code, Codex, or OpenCode through the current MiniMax group.',
         codexDescription: 'Configure Codex with API key authentication through the current MiniMax group.',
         codexConfigTomlHint: 'Save config.toml and restart Codex to load the remote catalog. In local file mode, also download the catalog to the configured path.',
-        codexNote: 'Export SUB2API_API_KEY before starting Codex. The downloaded catalog contains model metadata only, not your API key.',
+        codexNote: 'Export {envKey} before starting Codex. The downloaded catalog contains model metadata only, not your API key.',
       },
       composite: {
         description: 'Configure supported clients through the current Composite routing group.',
         codexDescription: 'Configure Codex with API key authentication and the complete model catalog for this Composite group.',
         codexConfigTomlHint: 'Save config.toml and restart Codex to load the remote catalog. In local file mode, also download the catalog to the configured path.',
-        codexNote: 'Export SUB2API_API_KEY before starting Codex. Model requests are routed by the selected catalog slug.',
+        codexNote: 'Export {envKey} before starting Codex. Model requests are routed by the selected catalog slug.',
       },
       routedCodex: {
         description: 'Configure Codex with the complete model catalog for the current routed group.',
         configTomlHint: 'Save config.toml and restart Codex to load the remote catalog. In local file mode, also download the catalog to the configured path.',
-        note: 'Export SUB2API_API_KEY before starting Codex. The downloaded catalog contains model metadata only, not your API key.',
+        note: 'Export {envKey} before starting Codex. The downloaded catalog contains model metadata only, not your API key.',
       },
       codexModelCatalog: {
         mode: 'Catalog source',
@@ -668,10 +688,6 @@ export default {
     description: 'View and analyze your API usage history',
     costDetails: 'Cost Breakdown',
     costDetailsStandard: 'Cost Breakdown (Standard price)',
-    requestFailed: 'Related error',
-    failedMetered: 'Related error (metered)',
-    failedMeteredHint: 'This bill is associated with a stream error sharing the request identifier and a nearby completion time. Observed usage remains billed. The error code is not the HTTP status after streaming has started.',
-    failureCode: 'Error code',
     toolBilling: 'Tool billing',
     fixedPerCall: 'Fixed per call',
     tokenDetails: 'Token Breakdown',
@@ -756,7 +772,7 @@ export default {
     latencyFirstToken: 'First',
     latencyDuration: 'Total',
     outputRate: 'Output rate',
-    outputRateHint: 'Average output tokens per second',
+    outputRateHint: 'Output tokens per second after first token (output tokens / (duration - TTFT))',
     time: 'Time',
     ws: 'WS',
     stream: 'Stream',
@@ -848,10 +864,13 @@ export default {
       keyName: 'Key Name', keyDeleted: 'Deleted', allKeys: 'All keys',
       modelPlaceholder: 'Search model', allCategories: 'All categories', allStatuses: 'All status codes',
       empty: 'No error requests', failedToLoad: 'Failed to load error requests',
+      status499Badge: '499 · User disconnected or network issue',
+      status499Label: 'User disconnected or network issue',
       categories: {
         auth: 'Auth failed', rate_limit: 'Rate limited', quota: 'Balance/Subscription',
         invalid_request: 'Invalid request', service_unavailable: 'Service unavailable',
         upstream: 'Upstream error', internal: 'Platform error', other: 'Other', cyber: 'Cyber policy',
+        client_disconnected: 'User disconnected',
       },
       detail: {
         title: 'Error Request Detail',
@@ -1106,6 +1125,12 @@ export default {
       perImage: 'Per image',
       perVideo: 'Per second',
       perTool: 'Tool',
+      billingLabel: 'Billing ID',
+      toolSearch: 'Web Search',
+      toolFetch: 'Web Fetch',
+      toolOcr: 'Document OCR',
+      toolTts: 'Speech TTS',
+      toolAsr: 'Speech ASR',
       contextLabel: 'Context',
       contextHint: 'Maximum context window per request (tokens)',
       maxOutputLabel: 'Output',
@@ -1264,6 +1289,8 @@ export default {
     balanceAddedAdmin: 'Balance Added (Admin)',
     balanceDeductedAdmin: 'Balance Deducted (Admin)',
     balanceRevokedCrypto: 'Balance Deducted (On-chain deposit reversed)',
+    invoiceFeeDeducted: 'Invoice Service Fee Deducted',
+    invoiceFeeRefunded: 'Invoice Service Fee Refunded',
     // A negative balance means a provisional credit was rolled back after the
     // balance was already spent; explain it instead of letting it look like an error.
     negativeBalanceTitle: 'Your balance is negative',
@@ -1354,7 +1381,7 @@ export default {
       setupStep1: 'Scan the QR code below with your authenticator app',
       setupStep2: 'Enter the 6-digit code from your app',
       manualEntry: "Can't scan? Enter the key manually:",
-      enterCode: 'Enter 6-digit code',
+      ...authTotpMessages,
       verify: 'Verify',
       setupFailed: 'Failed to get setup information',
       verifyFailed: 'Invalid code, please try again',
@@ -1371,12 +1398,6 @@ export default {
       serverAuthorizationCode: 'Server one-time authorization code',
       useServerAuthorization: 'Authenticator unavailable? Use a server authorization code',
       disableServerAuthorizationHint: 'Use this only when you have lost access to 2FA. Generate a one-time authorization code for this account on the server. It expires in 10 minutes and can be used once. Your administrator password, email code, or previous authorization cannot replace this verification.',
-      loginTitle: 'Two-Factor Authentication',
-      loginRateLimited: 'Too many attempts, please try again in {seconds}s',
-      loginHint: 'Enter the 6-digit code from your authenticator app',
-      loginFailed: 'Verification failed, please try again',
-      loginInvalidCredentials:
-        'Email, password, or code is incorrect. Please try again; if this account has no two-factor authentication, tap Back and re-enter the password.',
       // New translations for email verification
       verifyEmailFirst: 'Please verify your email first',
       verifyPasswordFirst: 'Please verify your identity first',
@@ -1600,9 +1621,8 @@ export default {
       title: 'Connected Sign-In Methods',
       description: 'View current bindings and connect another provider to this account.',
       bindAction: 'Bind {providerName}',
-      bindSuccess: 'Account linked successfully',
+      ...authBindingsCoreMessages,
       bindFailed: 'Failed to start third-party account binding. Please try again.',
-      subsiteBindUnsupported: 'Direct third-party account binding is currently unavailable on this site. Please link your email or contact support.',
       emailPlaceholder: 'Enter email address',
       codePlaceholder: 'Enter verification code',
       passwordPlaceholder: 'Set a login password',
@@ -1671,16 +1691,7 @@ export default {
   },
 
   // Errors
-  errors: {
-    somethingWentWrong: 'Something went wrong',
-    pageNotFound: 'Page not found',
-    unauthorized: 'Unauthorized',
-    forbidden: 'Forbidden',
-    serverError: 'Server error',
-    networkError: 'Network error',
-    timeout: 'Request timeout',
-    tryAgain: 'Please try again'
-  },
+  errors: errorMessages,
 
   // Dates
   dates: {

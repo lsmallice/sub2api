@@ -63,7 +63,9 @@ describe('siteBrand helpers', () => {
 
   it('derives TOML/env-safe provider slugs without leaking sub2api on subsites', () => {
     expect(resolveSiteProviderSlug('Sub2API')).toBe('sub2api')
-    expect(resolveSiteProviderSlug('')).toBe('sub2api')
+    expect(resolveSiteProviderSlug('AI2Jarvis')).toBe('ai2jarvis')
+    expect(resolveSiteProviderSlug('AI API Gateway')).toBe('gateway')
+    expect(resolveSiteProviderSlug('')).toBe('gateway')
     expect(resolveSiteProviderSlug('Partner AI', { isSubsite: true })).toBe('partner_ai')
     expect(resolveSiteProviderSlug('123 Cloud', { isSubsite: true })).toBe('p_123_cloud')
     expect(

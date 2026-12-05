@@ -30,10 +30,12 @@ type CustomEndpoint struct {
 	MinRecharge *float64 `json:"min_recharge,omitempty"`
 }
 
-// SMTPRelayConfig represents one backup SMTP relay in API responses (never returns plaintext password).
+// SMTPRelayConfig represents one backup email relay in API responses (never returns plaintext password/token).
 type SMTPRelayConfig struct {
 	ID                 string `json:"id"`
 	Name               string `json:"name"`
+	Provider           string `json:"provider"`
+	AccountID          string `json:"account_id,omitempty"`
 	Enabled            bool   `json:"enabled"`
 	Priority           int    `json:"priority"`
 	Weight             int    `json:"weight"`
@@ -48,10 +50,12 @@ type SMTPRelayConfig struct {
 	MaxPerHour         int    `json:"max_per_hour"`
 }
 
-// SMTPRelayInput represents one backup SMTP relay submitted in PUT /api/v1/admin/settings.
+// SMTPRelayInput represents one backup email relay submitted in PUT /api/v1/admin/settings.
 type SMTPRelayInput struct {
 	ID           string `json:"id"`
 	Name         string `json:"name"`
+	Provider     string `json:"provider"`
+	AccountID    string `json:"account_id"`
 	Enabled      bool   `json:"enabled"`
 	Priority     *int   `json:"priority"`
 	Weight       int    `json:"weight"`
@@ -66,10 +70,12 @@ type SMTPRelayInput struct {
 	MaxPerHour   int    `json:"max_per_hour"`
 }
 
-// SMTPRelayStatus represents live runtime health metrics for an SMTP relay.
+// SMTPRelayStatus represents live runtime health metrics for an email relay.
 type SMTPRelayStatus struct {
 	ID                  string `json:"id"`
 	Name                string `json:"name"`
+	Provider            string `json:"provider"`
+	AccountID           string `json:"account_id,omitempty"`
 	Host                string `json:"host"`
 	Port                int    `json:"port"`
 	Priority            int    `json:"priority"`
@@ -367,6 +373,17 @@ type SystemSettings struct {
 	// Use Alipay face-to-face precreate and an app deep link on mobile clients.
 	PaymentAlipayMobilePrecreateDeepLink bool `json:"payment_alipay_mobile_precreate_deep_link"`
 
+	// Invoice integration configuration (default disabled; main-site only).
+	InvoiceEnabled                 bool    `json:"invoice_enabled"`
+	InvoiceAPIBaseURL              string  `json:"invoice_api_base_url"`
+	InvoiceAPIKeyConfigured        bool    `json:"invoice_api_key_configured"`
+	InvoiceFeeSurchargePercent     float64 `json:"invoice_fee_surcharge_percent"`
+	InvoiceCNYToBalanceRate        float64 `json:"invoice_cny_to_balance_rate"`
+	InvoiceDefaultItem             string  `json:"invoice_default_item"`
+	InvoiceMinAmountCNY            float64 `json:"invoice_min_amount_cny"`
+	InvoiceWebhookURL              string  `json:"invoice_webhook_url"`
+	InvoiceWebhookSecretConfigured bool    `json:"invoice_webhook_secret_configured"`
+
 	// 余额、订阅到期与账号限额通知
 	BalanceLowNotifyEnabled         bool               `json:"balance_low_notify_enabled"`
 	BalanceLowNotifyThreshold       float64            `json:"balance_low_notify_threshold"`
@@ -482,8 +499,9 @@ type PublicSettings struct {
 	GoogleOAuthEnabled                  bool                     `json:"google_oauth_enabled"`
 	BackendModeEnabled                  bool                     `json:"backend_mode_enabled"`
 	PaymentEnabled                      bool                     `json:"payment_enabled"`
+	InvoiceEnabled                      bool                     `json:"invoice_enabled"`
 	CryptoEnabled                       bool                     `json:"crypto_enabled"`
-	Version                             string                   `json:"version"`
+	Version                             string                   `json:"version,omitempty"`
 	// 服务器全局时区（IANA 名称与当前 UTC 偏移，如 "Asia/Shanghai" / "+08:00"）。
 	// 高峰时段等按服务器本地时间判定的窗口，前端展示时据此标注，避免用户按浏览器本地时间误读。
 	ServerTimezone              string  `json:"server_timezone"`
@@ -522,13 +540,18 @@ type PublicSettings struct {
 	ThemeFont        string  `json:"theme_font"`
 	ThemeDefaultMode string  `json:"theme_default_mode"`
 
+	TenantIsolated bool     `json:"tenant_isolated,omitempty"`
+	SiteFooterText string   `json:"site_footer_text,omitempty"`
+	SiteContactURL string   `json:"site_contact_url,omitempty"`
+	OAuthProviders []string `json:"oauth_providers,omitempty"`
+
 	SubsiteID               *int64   `json:"subsite_id,omitempty"`
 	SubsiteDomain           string   `json:"subsite_domain,omitempty"`
 	OAuthBrokerOrigin       string   `json:"oauth_broker_origin,omitempty"`
 	OAuthCustomProviders    []string `json:"oauth_custom_providers,omitempty"`
 	SubsiteFooterText       string   `json:"subsite_footer_text,omitempty"`
 	SubsiteContactURL       string   `json:"subsite_contact_url,omitempty"`
-	SubsiteSelfApplyEnabled bool     `json:"subsite_self_apply_enabled"`
+	SubsiteSelfApplyEnabled *bool    `json:"subsite_self_apply_enabled,omitempty"`
 }
 
 type LoginAgreementDocument struct {

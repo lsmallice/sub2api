@@ -21,6 +21,24 @@
           data-testid="self-operated-subtab-accounts"
           @click="switchSubtab('accounts')"
         />
+        <UButton
+          size="sm"
+          :color="activeSubtab === 'channels' ? 'primary' : 'neutral'"
+          :variant="activeSubtab === 'channels' ? 'solid' : 'outline'"
+          icon="i-lucide-sliders-horizontal"
+          :label="t('subsiteAdmin.selfOperated.subtabs.channels')"
+          data-testid="self-operated-subtab-channels"
+          @click="switchSubtab('channels')"
+        />
+        <UButton
+          size="sm"
+          :color="activeSubtab === 'monitor' ? 'primary' : 'neutral'"
+          :variant="activeSubtab === 'monitor' ? 'solid' : 'outline'"
+          icon="i-lucide-activity"
+          :label="t('subsiteAdmin.selfOperated.subtabs.monitor')"
+          data-testid="self-operated-subtab-monitor"
+          @click="switchSubtab('monitor')"
+        />
       </div>
     </div>
 
@@ -76,17 +94,97 @@
         </div>
       </div>
 
+      <div class="px-4 pt-3 sm:px-5">
+        <SubsiteBatchBar
+          v-if="!readOnly"
+          :count="groupSelection.selectedCount.value"
+          @clear="groupSelection.clear"
+        >
+          <UButton
+            size="xs"
+            color="success"
+            variant="subtle"
+            icon="i-lucide-check-circle-2"
+            :loading="batchRunning"
+            :label="t('subsiteAdmin.batch.enable')"
+            data-testid="self-operated-groups-batch-enable"
+            @click="requestGroupBatch('enable')"
+          />
+          <UButton
+            size="xs"
+            color="neutral"
+            variant="subtle"
+            icon="i-lucide-pause-circle"
+            :loading="batchRunning"
+            :label="t('subsiteAdmin.batch.disable')"
+            data-testid="self-operated-groups-batch-disable"
+            @click="requestGroupBatch('disable')"
+          />
+          <UButton
+            size="xs"
+            color="primary"
+            variant="subtle"
+            icon="i-lucide-arrow-left-right"
+            :loading="batchRunning"
+            :label="t('subsiteAdmin.selfOperated.groups.fundingModes.bonus_only')"
+            data-testid="self-operated-groups-batch-bonus"
+            @click="requestGroupBatch('funding_mode', 'bonus_only')"
+          />
+          <UButton
+            size="xs"
+            color="primary"
+            variant="outline"
+            icon="i-lucide-arrow-left-right"
+            :loading="batchRunning"
+            :label="t('subsiteAdmin.selfOperated.groups.fundingModes.balance_only')"
+            data-testid="self-operated-groups-batch-balance"
+            @click="requestGroupBatch('funding_mode', 'balance_only')"
+          />
+          <UButton
+            size="xs"
+            color="error"
+            variant="subtle"
+            icon="i-lucide-trash-2"
+            :loading="batchRunning"
+            :label="t('subsiteAdmin.batch.delete')"
+            data-testid="self-operated-groups-batch-delete"
+            @click="requestGroupBatch('delete')"
+          />
+        </SubsiteBatchBar>
+      </div>
+
       <div class="max-md:bg-elevated/35 max-md:p-3">
         <DataTable
           :columns="groupColumns"
           :data="groups"
           :loading="groupsLoading"
+          :selectable="!readOnly"
+          :selected-keys="groupSelection.selectedIds.value"
           row-key="id"
+          @update:selected-keys="(keys) => groupSelection.setSelectedIds(keys.map(Number))"
         >
           <template #cell-name="{ row }">
             <div class="min-w-0 whitespace-normal break-words">
               <div class="flex flex-wrap items-center gap-1.5 font-medium text-highlighted">
                 <span>{{ row.name }}</span>
+                <button
+                  type="button"
+                  class="inline-flex items-center rounded p-0.5 text-muted hover:text-primary"
+                  :title="t('subsiteAdmin.copy.name')"
+                  :data-testid="`copy-self-operated-group-name-${row.id}`"
+                  @click.stop="copyValue(row.name)"
+                >
+                  <Icon name="copy" size="xs" />
+                </button>
+                <button
+                  type="button"
+                  class="rounded bg-elevated px-1.5 py-0.5 text-[11px] font-normal tabular-nums text-muted hover:text-primary"
+                  :title="t('subsiteAdmin.copy.id')"
+                  :data-testid="`copy-self-operated-group-id-${row.id}`"
+                  @click.stop="copyValue(String(row.id))"
+                >
+                  #{{ row.id }}
+                </button>
                 <UBadge v-if="row.is_exclusive" color="warning" variant="subtle" size="xs">
                   {{ t('availableChannels.exclusive') }}
                 </UBadge>
@@ -177,6 +275,14 @@
                 @click="openBindAccountsDialog(row)"
               />
               <AdminRowAction
+                :label="t('subsiteAdmin.selfOperated.groups.duplicate')"
+                icon="copy"
+                tone="neutral"
+                :disabled="readOnly || duplicatingGroupIds.has(row.id)"
+                :data-testid="`duplicate-self-operated-group-${row.id}`"
+                @click="handleDuplicateGroup(row)"
+              />
+              <AdminRowAction
                 :label="t('common.edit')"
                 icon="edit"
                 tone="primary"
@@ -212,7 +318,7 @@
     </div>
 
     <!-- ==================== SUBTAB B: SELF-OPERATED UPSTREAM ACCOUNTS ==================== -->
-    <div v-else class="surface-card overflow-hidden">
+    <div v-else-if="activeSubtab === 'accounts'" class="surface-card overflow-hidden">
       <div class="space-y-3.5 border-b border-default p-4 sm:space-y-4 sm:p-5">
         <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
           <div>
@@ -271,23 +377,203 @@
         </div>
       </div>
 
+      <div class="px-4 pt-3 sm:px-5">
+        <SubsiteBatchBar
+          v-if="!readOnly"
+          :count="accountSelection.selectedCount.value"
+          @clear="accountSelection.clear"
+        >
+          <UButton
+            size="xs"
+            color="success"
+            variant="subtle"
+            icon="i-lucide-check-circle-2"
+            :loading="batchRunning"
+            :label="t('subsiteAdmin.batch.enable')"
+            data-testid="self-operated-accounts-batch-enable"
+            @click="requestAccountBatch('enable')"
+          />
+          <UButton
+            size="xs"
+            color="neutral"
+            variant="subtle"
+            icon="i-lucide-pause-circle"
+            :loading="batchRunning"
+            :label="t('subsiteAdmin.batch.disable')"
+            data-testid="self-operated-accounts-batch-disable"
+            @click="requestAccountBatch('disable')"
+          />
+          <UButton
+            size="xs"
+            color="primary"
+            variant="subtle"
+            icon="i-lucide-play"
+            :loading="batchRunning"
+            :label="t('subsiteAdmin.batch.enableSchedule')"
+            data-testid="self-operated-accounts-batch-sched-on"
+            @click="requestAccountBatch('set_schedulable', true)"
+          />
+          <UButton
+            size="xs"
+            color="warning"
+            variant="subtle"
+            icon="i-lucide-pause"
+            :loading="batchRunning"
+            :label="t('subsiteAdmin.batch.disableSchedule')"
+            data-testid="self-operated-accounts-batch-sched-off"
+            @click="requestAccountBatch('set_schedulable', false)"
+          />
+          <UButton
+            size="xs"
+            color="neutral"
+            variant="outline"
+            icon="i-lucide-eraser"
+            :loading="batchRunning"
+            :label="t('subsiteAdmin.batch.clearError')"
+            data-testid="self-operated-accounts-batch-clear-error"
+            @click="requestAccountBatch('clear_error')"
+          />
+          <UButton
+            size="xs"
+            color="primary"
+            variant="subtle"
+            icon="i-lucide-play"
+            :loading="batchRunning"
+            :label="t('subsiteAdmin.selfOperated.accounts.batchTest')"
+            data-testid="self-operated-accounts-batch-test"
+            @click="openBatchTestModal"
+          />
+          <UButton
+            size="xs"
+            color="primary"
+            variant="outline"
+            icon="i-lucide-sliders-horizontal"
+            :loading="batchRunning"
+            :label="t('subsiteAdmin.selfOperated.accounts.batchEditButton')"
+            data-testid="self-operated-accounts-batch-edit"
+            @click="openBatchEditAccountsDialog"
+          />
+          <UButton
+            size="xs"
+            color="neutral"
+            variant="outline"
+            icon="i-lucide-activity"
+            :loading="batchProbingBilling"
+            :label="t('subsiteAdmin.selfOperated.accounts.batchProbeBilling')"
+            data-testid="self-operated-accounts-batch-probe"
+            @click="handleBatchProbeUpstreamBilling"
+          />
+          <UButton
+            size="xs"
+            color="error"
+            variant="subtle"
+            icon="i-lucide-trash-2"
+            :loading="batchRunning"
+            :label="t('subsiteAdmin.batch.delete')"
+            data-testid="self-operated-accounts-batch-delete"
+            @click="requestAccountBatch('delete')"
+          />
+        </SubsiteBatchBar>
+
+        <div
+          v-if="lastCreatedAccount && !readOnly"
+          class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/5 px-3.5 py-2.5"
+          data-testid="self-operated-account-post-create-banner"
+        >
+          <div class="flex min-w-0 items-center gap-2 text-xs text-highlighted">
+            <UIcon name="i-lucide-check-circle-2" class="size-4 shrink-0 text-primary" />
+            <span class="truncate">
+              {{ t('subsiteAdmin.selfOperated.accounts.postCreateQuickActions', { name: lastCreatedAccount.name }) }}
+            </span>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <UButton
+              size="xs"
+              color="primary"
+              variant="soft"
+              icon="i-lucide-play"
+              :label="t('subsiteAdmin.selfOperated.accounts.testConnection')"
+              data-testid="post-create-test-connection-btn"
+              @click="openTestAccount(lastCreatedAccount)"
+            />
+            <UButton
+              size="xs"
+              color="neutral"
+              variant="outline"
+              icon="i-lucide-cpu"
+              :label="t('subsiteAdmin.selfOperated.accounts.viewModels')"
+              data-testid="post-create-view-models-btn"
+              @click="modelsAccount = lastCreatedAccount"
+            />
+            <UButton
+              size="xs"
+              color="neutral"
+              variant="ghost"
+              icon="i-lucide-x"
+              square
+              :aria-label="t('common.close')"
+              @click="lastCreatedAccount = null"
+            />
+          </div>
+        </div>
+      </div>
+
       <div class="max-md:bg-elevated/35 max-md:p-3">
         <DataTable
           :columns="accountColumns"
           :data="accounts"
           :loading="accountsLoading"
+          :selectable="!readOnly"
+          :selected-keys="accountSelection.selectedIds.value"
+          :sticky-actions-column="false"
           row-key="id"
+          @update:selected-keys="(keys) => accountSelection.setSelectedIds(keys.map(Number))"
         >
           <template #cell-name="{ row }">
-            <div class="min-w-0 whitespace-normal break-words">
-              <div class="font-medium text-highlighted wrap-anywhere">{{ row.name }}</div>
-              <p v-if="row.notes" class="mt-0.5 text-xs text-muted">{{ row.notes }}</p>
+            <div class="min-w-0 max-w-[185px] whitespace-normal break-words">
+              <div class="flex flex-wrap items-center gap-1 font-medium text-highlighted wrap-anywhere">
+                <span>{{ row.name }}</span>
+                <button
+                  type="button"
+                  class="inline-flex items-center rounded p-0.5 text-muted hover:text-primary"
+                  :title="t('subsiteAdmin.copy.name')"
+                  :data-testid="`copy-self-operated-account-name-${row.id}`"
+                  @click.stop="copyValue(row.name)"
+                >
+                  <Icon name="copy" size="xs" />
+                </button>
+                <button
+                  type="button"
+                  class="rounded bg-elevated px-1.5 py-0.5 text-[11px] font-normal tabular-nums text-muted hover:text-primary"
+                  :title="t('subsiteAdmin.copy.id')"
+                  :data-testid="`copy-self-operated-account-id-${row.id}`"
+                  @click.stop="copyValue(String(row.id))"
+                >
+                  #{{ row.id }}
+                </button>
+              </div>
+              <div
+                v-if="safeAccountBaseUrl(row)"
+                class="mt-0.5 flex items-center gap-1 text-xs text-muted"
+              >
+                <span class="max-w-[140px] truncate font-mono">{{ safeAccountBaseUrl(row) }}</span>
+                <button
+                  type="button"
+                  class="inline-flex shrink-0 items-center rounded p-0.5 text-muted hover:text-primary"
+                  :title="t('subsiteAdmin.selfOperated.accounts.copyBaseUrl')"
+                  :data-testid="`copy-self-operated-account-url-${row.id}`"
+                  @click.stop="copyValue(safeAccountBaseUrl(row), t('subsiteAdmin.selfOperated.accounts.baseUrlCopied'))"
+                >
+                  <Icon name="copy" size="xs" />
+                </button>
+              </div>
+              <p v-if="row.notes" class="mt-0.5 line-clamp-2 text-xs text-muted">{{ row.notes }}</p>
               <p v-if="row.error_message" class="mt-0.5 text-xs text-error">{{ row.error_message }}</p>
             </div>
           </template>
 
           <template #cell-platform_type="{ row }">
-            <div class="flex flex-wrap items-center gap-1.5">
+            <div class="flex flex-col items-start gap-1">
               <PlatformTypeBadge :platform="toGroupPlatform(row.platform)" />
               <UBadge color="neutral" variant="outline" size="xs">
                 {{ accountTypeLabel(row.type) }}
@@ -296,49 +582,148 @@
           </template>
 
           <template #cell-concurrency="{ row }">
-            <span class="text-xs tabular-nums text-highlighted">
-              {{ row.concurrency ?? 0 }} / P{{ row.priority ?? 0 }}
-            </span>
+            <div class="flex flex-col items-start gap-1">
+              <AccountCapacityCell :account="toVisualAccount(row)" />
+              <UBadge
+                color="neutral"
+                variant="subtle"
+                size="xs"
+                class="tabular-nums"
+                :data-testid="`self-operated-account-priority-${row.id}`"
+              >
+                P{{ row.priority ?? 0 }}
+              </UBadge>
+            </div>
           </template>
 
-          <template #cell-groups="{ row }">
-            <span class="text-xs tabular-nums text-muted">
-              {{ Array.isArray(row.group_ids) ? row.group_ids.length : 0 }}
-            </span>
-          </template>
-
-          <template #cell-status="{ row }">
-            <div class="flex items-center gap-2">
-              <USwitch
-                :model-value="row.status === 'active'"
-                size="sm"
-                :disabled="readOnly"
-                :data-testid="`toggle-self-operated-account-status-${row.id}`"
-                @update:model-value="(val: boolean) => handleToggleAccountStatus(row, val)"
-              />
-              <span class="text-xs text-muted">
-                {{ row.status === 'active' ? t('subsiteAdmin.selfOperated.accounts.statusActive') : t('subsiteAdmin.selfOperated.accounts.statusDisabled') }}
+          <template #cell-rate_multiplier="{ row }">
+            <div class="inline-flex items-center gap-1 font-medium tabular-nums text-highlighted">
+              <span>{{ formatMultiplier(row.rate_multiplier ?? 1) }}x</span>
+              <span
+                v-if="Boolean(row.extra?.upstream_billing_rate_sync_enabled)"
+                :title="t('subsiteAdmin.selfOperated.accounts.rateSyncEnabledHint')"
+                class="inline-flex text-primary-500"
+                :data-testid="`self-operated-account-rate-sync-${row.id}`"
+              >
+                <Icon name="link" size="xs" />
               </span>
             </div>
           </template>
 
-          <template #cell-schedulable="{ row }">
-            <div class="flex items-center gap-2">
-              <USwitch
-                :model-value="Boolean(row.schedulable)"
-                size="sm"
-                :disabled="readOnly"
-                :data-testid="`toggle-self-operated-account-schedulable-${row.id}`"
-                @update:model-value="(val: boolean) => handleToggleAccountSchedulable(row, val)"
+          <template #cell-upstream_billing="{ row }">
+            <div class="max-w-[165px] space-y-1">
+              <UpstreamBillingRateCell
+                :account="toBillingCellAccount(row)"
+                :now="upstreamBillingNow"
+                :probing="probingUpstreamBilling.has(row.id)"
+                :read-only="readOnly"
+                @probe="handleProbeUpstreamBilling(row)"
               />
-              <span class="text-xs text-muted">
-                {{ row.schedulable ? t('subsiteAdmin.selfOperated.accounts.schedulableOn') : t('subsiteAdmin.selfOperated.accounts.schedulableOff') }}
-              </span>
+              <div
+                v-if="row.extra?.upstream_billing_probe?.rate_sync_rejected_reason"
+                class="mt-1 flex flex-col items-start gap-0.5"
+                :data-testid="`self-operated-account-rate-anomaly-${row.id}`"
+              >
+                <UBadge
+                  color="warning"
+                  variant="subtle"
+                  size="xs"
+                  :title="rateAnomalyTooltip(row)"
+                >
+                  {{ t('subsiteAdmin.selfOperated.accounts.rateSyncAnomalyBadge') }}
+                  ({{ formatMultiplier(row.extra.upstream_billing_probe.rate_sync_rejected_value ?? 0) }}x)
+                </UBadge>
+                <UButton
+                  v-if="!readOnly && resolveAnomalyCandidateRate(row.extra?.upstream_billing_probe) !== null"
+                  size="xs"
+                  color="warning"
+                  variant="link"
+                  class="p-0 text-xs"
+                  :label="t('subsiteAdmin.selfOperated.accounts.rateSyncAnomalyOverrideButton')"
+                  :data-testid="`self-operated-account-rate-override-${row.id}`"
+                  @click="openAnomalyOverrideDialog(row)"
+                />
+              </div>
+            </div>
+          </template>
+
+          <template #header-upstream_balance="{ column }">
+            <div class="flex w-36 items-center justify-end gap-1">
+              <span>{{ column.label }}</span>
+            </div>
+          </template>
+
+          <template #cell-upstream_balance="{ row }">
+            <UpstreamBalanceCell
+              :account="toBillingCellAccount(row)"
+              :now="upstreamBillingNow"
+              :probing="probingUpstreamBilling.has(row.id)"
+              :read-only="readOnly"
+              @probe="handleProbeUpstreamBilling(row)"
+            />
+          </template>
+
+          <template #cell-groups="{ row }">
+            <div class="max-w-[130px]">
+              <AccountGroupsCell
+                :groups="resolveAccountGroups(row)"
+                :max-display="1"
+              />
+            </div>
+          </template>
+
+          <template #cell-status="{ row }">
+            <div class="flex flex-col items-start gap-1.5">
+              <div class="flex items-center gap-1.5">
+                <USwitch
+                  :model-value="row.status === 'active'"
+                  size="xs"
+                  :disabled="readOnly"
+                  :data-testid="`toggle-self-operated-account-status-${row.id}`"
+                  @update:model-value="(val: boolean) => handleToggleAccountStatus(row, val)"
+                />
+                <AccountStatusIndicator :account="toVisualAccount(row)" />
+              </div>
+              <div class="flex items-center gap-1.5">
+                <USwitch
+                  :model-value="Boolean(row.schedulable)"
+                  size="xs"
+                  :disabled="readOnly"
+                  :data-testid="`toggle-self-operated-account-schedulable-${row.id}`"
+                  @update:model-value="(val: boolean) => handleToggleAccountSchedulable(row, val)"
+                />
+                <span class="whitespace-nowrap text-[11px] text-muted">
+                  {{ row.schedulable ? t('subsiteAdmin.selfOperated.accounts.schedulableOn') : t('subsiteAdmin.selfOperated.accounts.schedulableOff') }}
+                </span>
+              </div>
             </div>
           </template>
 
           <template #cell-actions="{ row }">
-            <div class="flex items-center justify-end gap-1">
+            <div class="flex items-center justify-end gap-0.5">
+              <AdminRowAction
+                :label="t('subsiteAdmin.selfOperated.accounts.testConnection')"
+                icon="play"
+                tone="primary"
+                :disabled="readOnly"
+                :data-testid="`test-self-operated-account-${row.id}`"
+                @click="openTestAccount(row)"
+              />
+              <AdminRowAction
+                :label="t('subsiteAdmin.selfOperated.accounts.viewModels')"
+                icon="cpu"
+                tone="neutral"
+                :data-testid="`models-self-operated-account-${row.id}`"
+                @click="modelsAccount = row"
+              />
+              <AdminRowAction
+                :label="t('subsiteAdmin.selfOperated.accounts.duplicate')"
+                icon="copy"
+                tone="neutral"
+                :disabled="readOnly || duplicatingAccountIds.has(row.id)"
+                :data-testid="`duplicate-self-operated-account-${row.id}`"
+                @click="handleDuplicateAccount(row)"
+              />
               <AdminRowAction
                 :label="t('common.edit')"
                 icon="edit"
@@ -371,6 +756,50 @@
         :page-size="accountsQuery.page_size"
         @update:page="handleAccountsPageChange"
         @update:pageSize="handleAccountsPageSizeChange"
+      />
+    </div>
+
+    <!-- ==================== SUBTAB C: SELF-OPERATED CHANNEL PRICING ==================== -->
+    <div v-else-if="activeSubtab === 'channels'" class="surface-card overflow-hidden p-4 sm:p-5">
+      <div class="mb-4">
+        <h2 class="text-base font-semibold text-highlighted">
+          {{ t('subsiteAdmin.selfOperated.channels.title') }}
+        </h2>
+        <p class="mt-1 text-xs leading-5 text-muted">
+          {{ t('subsiteAdmin.selfOperated.channels.description') }}
+        </p>
+      </div>
+      <ChannelManagementPanel
+        ref="channelsPanelRef"
+        :adapter="subsiteChannelsAdapter"
+        :embedded="true"
+        :read-only="readOnly"
+      />
+    </div>
+
+    <!-- ==================== SUBTAB D: SELF-OPERATED CHANNEL MONITOR ==================== -->
+    <div v-else-if="activeSubtab === 'monitor'" class="surface-card overflow-hidden p-4 sm:p-5">
+      <div class="mb-4">
+        <h2 class="text-base font-semibold text-highlighted">
+          {{ t('subsiteAdmin.selfOperated.monitor.title') }}
+        </h2>
+        <p class="mt-1 text-xs leading-5 text-muted">
+          {{ t('subsiteAdmin.selfOperated.monitor.description') }}
+        </p>
+      </div>
+      <MonitorDashboardPanel
+        ref="monitorPanelRef"
+        scope="subsite"
+        :show-throughput="true"
+        :show-user-ranking="true"
+        :show-error-details="true"
+        :sync-route-query="false"
+        :show-header="false"
+        :embedded="true"
+        :empty-no-groups-title="t('subsiteAdmin.selfOperated.monitor.emptyNoGroupsTitle')"
+        :empty-no-groups-description="t('subsiteAdmin.selfOperated.monitor.emptyNoGroupsDescription')"
+        :empty-no-groups-action-label="t('subsiteAdmin.selfOperated.monitor.emptyNoGroupsAction')"
+        @empty-action="switchSubtab('groups')"
       />
     </div>
 
@@ -451,6 +880,26 @@
             <UInput v-model="groupForm.monthly_limit_usd" type="number" min="0" step="any" class="w-full" placeholder="—" />
           </UFormField>
         </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-default bg-muted/20 px-3.5 py-2.5">
+          <div class="min-w-0 flex-1 space-y-0.5">
+            <p class="text-xs font-medium text-highlighted">
+              {{ t('subsiteAdmin.selfOperated.groups.timePricingHintTitle') }}
+            </p>
+            <p class="text-xs text-muted">
+              {{ t('subsiteAdmin.selfOperated.groups.timePricingHintDesc') }}
+            </p>
+          </div>
+          <UButton
+            size="xs"
+            color="primary"
+            variant="soft"
+            icon="i-lucide-clock-3"
+            :label="t('subsiteAdmin.selfOperated.groups.gotoChannelsButton')"
+            data-testid="group-modal-goto-channels-btn"
+            @click="goToChannelsFromGroupModal"
+          />
+        </div>
       </form>
       <template #footer>
         <div class="flex justify-end gap-2">
@@ -472,7 +921,7 @@
       :show="Boolean(bindingGroup)"
       width="normal"
       :title="bindingGroup ? t('subsiteAdmin.selfOperated.groups.bindAccountsTitle', { name: bindingGroup.name }) : ''"
-      @close="bindingGroup = null"
+      @close="closeBindAccountsDialog"
     >
       <div v-if="bindingGroup" class="space-y-4">
         <UAlert
@@ -481,19 +930,88 @@
           icon="i-lucide-info"
           :description="t('subsiteAdmin.selfOperated.groups.bindAccountsHint', { platform: bindingGroup.platform })"
         />
+        <UAlert
+          v-if="selectedLossRiskCount > 0"
+          color="warning"
+          variant="subtle"
+          icon="i-lucide-triangle-alert"
+          data-testid="bind-accounts-loss-summary"
+          :description="t('subsiteAdmin.selfOperated.groups.bindLossSummaryWarning', {
+            count: selectedLossRiskCount,
+            rate: formatMultiplier(bindingGroup.rate_multiplier ?? 1),
+          })"
+        />
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <UBadge
+              color="primary"
+              variant="subtle"
+              size="sm"
+              data-testid="bind-group-rate-badge"
+            >
+              {{ t('subsiteAdmin.selfOperated.groups.groupRateBadge', { rate: formatMultiplier(bindingGroup.rate_multiplier ?? 1) }) }}
+            </UBadge>
+            <span class="text-xs tabular-nums text-muted">
+              {{ t('subsiteAdmin.selfOperated.groups.bindSelectedCount', {
+                count: selectedBindAccountIds.length,
+                total: bindableAccounts.length,
+              }) }}
+            </span>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <UButton
+              size="xs"
+              color="neutral"
+              variant="outline"
+              :disabled="filteredBindableAccounts.length === 0"
+              :label="t('subsiteAdmin.selfOperated.groups.bindSelectAll')"
+              data-testid="bind-accounts-select-all"
+              @click="selectAllFilteredBindAccounts"
+            />
+            <UButton
+              size="xs"
+              color="neutral"
+              variant="ghost"
+              :disabled="selectedBindAccountIds.length === 0"
+              :label="t('subsiteAdmin.selfOperated.groups.bindClearAll')"
+              data-testid="bind-accounts-clear-all"
+              @click="selectedBindAccountIds = []"
+            />
+          </div>
+        </div>
+        <div class="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_9.5rem_9.5rem]">
+          <SearchInput
+            v-model="bindAccountSearch"
+            :placeholder="t('subsiteAdmin.selfOperated.groups.bindSearchPlaceholder')"
+            data-testid="bind-accounts-search"
+          />
+          <Select
+            v-model="bindAccountMarginFilter"
+            :options="bindAccountMarginFilterOptions"
+            :searchable="false"
+            data-testid="bind-accounts-margin-filter"
+          />
+          <Select
+            v-model="bindAccountSort"
+            :options="bindAccountSortOptions"
+            :searchable="false"
+            data-testid="bind-accounts-sort-select"
+          />
+        </div>
         <div v-if="bindingAccountsLoading" class="flex justify-center py-6">
           <LoadingSpinner />
         </div>
-        <div v-else-if="bindableAccounts.length === 0" class="py-6 text-center text-sm text-muted">
+        <div v-else-if="filteredBindableAccounts.length === 0" class="py-6 text-center text-sm text-muted">
           {{ t('subsiteAdmin.selfOperated.groups.bindAccountsEmpty') }}
         </div>
         <div v-else class="max-h-72 space-y-2 overflow-y-auto pr-1">
           <label
-            v-for="acc in bindableAccounts"
+            v-for="acc in filteredBindableAccounts"
             :key="acc.id"
-            class="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-default px-3.5 py-2.5 transition hover:border-primary/50"
+            class="flex cursor-pointer flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 transition hover:border-primary/50"
+            :class="isBindAccountLossRisk(acc) ? 'border-warning/60 bg-warning/5' : 'border-default'"
           >
-            <div class="flex min-w-0 items-center gap-2.5">
+            <div class="flex min-w-0 flex-1 items-center gap-2.5">
               <UCheckbox
                 :model-value="selectedBindAccountIds.includes(acc.id)"
                 :data-testid="`bind-account-checkbox-${acc.id}`"
@@ -504,18 +1022,41 @@
                 <p class="text-xs text-muted">{{ accountTypeLabel(acc.type) }} · #{{ acc.id }}</p>
               </div>
             </div>
-            <UBadge :color="acc.status === 'active' ? 'success' : 'neutral'" variant="subtle" size="xs">
-              {{ acc.status === 'active' ? t('subsiteAdmin.selfOperated.accounts.statusActive') : t('subsiteAdmin.selfOperated.accounts.statusDisabled') }}
-            </UBadge>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <UBadge
+                v-if="isBindAccountLossRisk(acc)"
+                color="warning"
+                variant="subtle"
+                size="xs"
+                :data-testid="`bind-account-loss-warning-${acc.id}`"
+              >
+                {{ t('subsiteAdmin.selfOperated.groups.bindLossRiskBadge') }}
+              </UBadge>
+              <UBadge
+                :color="isBindAccountLossRisk(acc) ? 'warning' : 'neutral'"
+                variant="outline"
+                size="xs"
+                :data-testid="`bind-account-rate-${acc.id}`"
+              >
+                {{ formatMultiplier(acc.rate_multiplier ?? 1) }}x
+              </UBadge>
+              <UBadge color="neutral" variant="subtle" size="xs">
+                {{ t('subsiteAdmin.selfOperated.groups.priorityShort', { priority: acc.priority ?? 0 }) }}
+              </UBadge>
+              <UBadge :color="acc.status === 'active' ? 'success' : 'neutral'" variant="subtle" size="xs">
+                {{ acc.status === 'active' ? t('subsiteAdmin.selfOperated.accounts.statusActive') : t('subsiteAdmin.selfOperated.accounts.statusDisabled') }}
+              </UBadge>
+            </div>
           </label>
         </div>
       </div>
       <template #footer>
         <div class="flex justify-end gap-2">
-          <UButton color="neutral" variant="subtle" :label="t('common.cancel')" @click="bindingGroup = null" />
+          <UButton color="neutral" variant="subtle" :label="t('common.cancel')" @click="closeBindAccountsDialog" />
           <UButton
             color="primary"
             :loading="savingBindings"
+            :disabled="!bindingSelectionReady || savingBindings || readOnly"
             :label="t('common.save')"
             data-testid="self-operated-bind-accounts-save-btn"
             @click="handleSaveAccountBindings"
@@ -623,6 +1164,25 @@
           </UFormField>
         </div>
 
+        <div class="space-y-2 rounded-xl border border-default bg-muted/20 p-3.5">
+          <div class="flex items-center justify-between gap-2">
+            <h4 class="text-xs font-semibold uppercase tracking-wide text-muted">
+              {{ t('subsiteAdmin.selfOperated.accounts.modelMappingTitle') }}
+            </h4>
+          </div>
+          <p class="text-xs text-muted">
+            {{ t('subsiteAdmin.selfOperated.accounts.modelMappingHint') }}
+          </p>
+          <ModelWhitelistSelector
+            v-model="previewSyncedModels"
+            :platform="accountForm.platform"
+            :account-id="editingAccount?.id"
+            :sync-credentials="editingAccount ? undefined : previewSyncCredentials"
+            :sync-upstream-models-fn="subsiteAdminAPI.syncSelfOperatedAccountModels"
+            :sync-upstream-preview-fn="subsiteAdminAPI.syncSelfOperatedAccountModelsPreview"
+          />
+        </div>
+
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
           <UFormField :label="t('subsiteAdmin.selfOperated.accounts.concurrencyLabel')">
             <UInput v-model.number="accountForm.concurrency" type="number" min="1" step="1" class="w-full" />
@@ -630,8 +1190,49 @@
           <UFormField :label="t('subsiteAdmin.selfOperated.accounts.priorityLabel')">
             <UInput v-model.number="accountForm.priority" type="number" step="1" class="w-full" />
           </UFormField>
-          <UFormField :label="t('subsiteAdmin.selfOperated.accounts.rateLabel')">
-            <UInput v-model.number="accountForm.rate_multiplier" type="number" min="0.01" step="any" class="w-full" />
+          <UFormField
+            :label="t('subsiteAdmin.selfOperated.accounts.rateLabel')"
+            :hint="effectiveAccountRateSyncLocked ? t('subsiteAdmin.selfOperated.accounts.rateLockedBySyncHint') : undefined"
+          >
+            <UInput
+              v-model.number="accountForm.rate_multiplier"
+              type="number"
+              min="0.01"
+              step="any"
+              class="w-full"
+              :disabled="effectiveAccountRateSyncLocked"
+              data-testid="self-operated-account-rate-input"
+            />
+          </UFormField>
+        </div>
+
+        <div
+          v-if="accountForm.type === 'apikey'"
+          class="space-y-2.5 rounded-xl border border-default bg-muted/30 px-3.5 py-3"
+        >
+          <UFormField
+            :label="t('subsiteAdmin.selfOperated.accounts.probeEnabledLabel')"
+            :description="t('subsiteAdmin.selfOperated.accounts.probeEnabledHint')"
+            orientation="horizontal"
+            :ui="{ root: 'items-center gap-4', description: 'text-xs', container: 'shrink-0' }"
+          >
+            <USwitch
+              :model-value="accountForm.upstream_billing_probe_enabled"
+              data-testid="self-operated-account-probe-enabled"
+              @update:model-value="handleFormProbeToggle"
+            />
+          </UFormField>
+          <UFormField
+            :label="t('subsiteAdmin.selfOperated.accounts.rateSyncEnabledLabel')"
+            :description="t('subsiteAdmin.selfOperated.accounts.rateSyncToggleHint')"
+            orientation="horizontal"
+            :ui="{ root: 'items-center gap-4', description: 'text-xs', container: 'shrink-0' }"
+          >
+            <USwitch
+              :model-value="accountForm.upstream_billing_rate_sync_enabled"
+              data-testid="self-operated-account-rate-sync-enabled"
+              @update:model-value="handleFormRateSyncToggle"
+            />
           </UFormField>
         </div>
 
@@ -648,8 +1249,20 @@
         </UFormField>
       </form>
       <template #footer>
-        <div class="flex justify-end gap-2">
+        <div class="flex flex-wrap items-center justify-end gap-2">
           <UButton color="neutral" variant="subtle" :label="t('common.cancel')" @click="accountDialogOpen = false" />
+          <UButton
+            v-if="!editingAccount"
+            type="button"
+            color="primary"
+            variant="soft"
+            icon="i-lucide-play"
+            :loading="savingAccount"
+            :disabled="readOnly"
+            :label="t('subsiteAdmin.selfOperated.accounts.saveAndTestButton')"
+            data-testid="self-operated-account-save-and-test-btn"
+            @click="handleSaveAccount({ openTestAfterSave: true })"
+          />
           <UButton
             type="submit"
             form="self-operated-account-form"
@@ -657,6 +1270,130 @@
             :loading="savingAccount"
             :label="t('common.save')"
             data-testid="self-operated-account-save-btn"
+          />
+        </div>
+      </template>
+    </BaseDialog>
+
+    <!-- ==================== DIALOG: BATCH EDIT SELF-OPERATED ACCOUNTS ==================== -->
+    <BaseDialog
+      :show="batchEditDialogOpen"
+      width="normal"
+      :title="t('subsiteAdmin.selfOperated.accounts.batchEditTitle', { count: accountSelection.selectedCount.value })"
+      @close="batchEditDialogOpen = false"
+    >
+      <form id="self-operated-accounts-batch-edit-form" class="space-y-4" @submit.prevent="handleSubmitBatchEditAccounts">
+        <p class="text-xs text-muted">
+          {{ t('subsiteAdmin.selfOperated.accounts.batchEditHint') }}
+        </p>
+
+        <div class="space-y-3">
+          <div class="rounded-xl border border-default p-3">
+            <div class="flex items-center justify-between gap-2">
+              <UCheckbox
+                v-model="batchEditForm.applyRateMultiplier"
+                :label="t('subsiteAdmin.selfOperated.accounts.rateLabel')"
+                data-testid="batch-edit-toggle-rate"
+              />
+              <UInput
+                v-model.number="batchEditForm.rate_multiplier"
+                type="number"
+                min="0.01"
+                step="any"
+                class="w-36"
+                :disabled="!batchEditForm.applyRateMultiplier"
+                data-testid="batch-edit-rate-input"
+              />
+            </div>
+          </div>
+
+          <div class="rounded-xl border border-default p-3">
+            <div class="flex items-center justify-between gap-2">
+              <UCheckbox
+                v-model="batchEditForm.applyConcurrency"
+                :label="t('subsiteAdmin.selfOperated.accounts.concurrencyLabel')"
+                data-testid="batch-edit-toggle-concurrency"
+              />
+              <UInput
+                v-model.number="batchEditForm.concurrency"
+                type="number"
+                min="1"
+                step="1"
+                class="w-36"
+                :disabled="!batchEditForm.applyConcurrency"
+                data-testid="batch-edit-concurrency-input"
+              />
+            </div>
+          </div>
+
+          <div class="rounded-xl border border-default p-3">
+            <div class="flex items-center justify-between gap-2">
+              <UCheckbox
+                v-model="batchEditForm.applyPriority"
+                :label="t('subsiteAdmin.selfOperated.accounts.priorityLabel')"
+                data-testid="batch-edit-toggle-priority"
+              />
+              <UInput
+                v-model.number="batchEditForm.priority"
+                type="number"
+                step="1"
+                class="w-36"
+                :disabled="!batchEditForm.applyPriority"
+                data-testid="batch-edit-priority-input"
+              />
+            </div>
+          </div>
+
+          <div class="rounded-xl border border-default p-3">
+            <div class="flex items-center justify-between gap-2">
+              <UCheckbox
+                v-model="batchEditForm.applySchedulable"
+                :label="t('subsiteAdmin.selfOperated.accounts.schedulableLabel')"
+                data-testid="batch-edit-toggle-schedulable"
+              />
+              <div class="w-40">
+                <Select
+                  v-model="batchEditForm.schedulable"
+                  :options="batchEditSchedulableOptions"
+                  :searchable="false"
+                  :disabled="!batchEditForm.applySchedulable"
+                  data-testid="batch-edit-schedulable-select"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div class="space-y-2 rounded-xl border border-default p-3">
+            <UCheckbox
+              v-model="batchEditForm.applyGroupIds"
+              :label="t('subsiteAdmin.selfOperated.accounts.batchEditGroupsLabel')"
+              data-testid="batch-edit-toggle-groups"
+            />
+            <Select
+              v-model="batchEditForm.group_ids"
+              multiple
+              :options="batchEditGroupOptions"
+              :disabled="!batchEditForm.applyGroupIds"
+              :placeholder="t('subsiteAdmin.selfOperated.accounts.batchEditGroupsPlaceholder')"
+              data-testid="batch-edit-groups-select"
+            />
+            <p class="text-xs text-muted">
+              {{ t('subsiteAdmin.selfOperated.accounts.batchEditGroupsHint') }}
+            </p>
+          </div>
+        </div>
+      </form>
+      <template #footer>
+        <div class="flex justify-end gap-2">
+          <UButton color="neutral" variant="subtle" :label="t('common.cancel')" @click="batchEditDialogOpen = false" />
+          <UButton
+            type="submit"
+            form="self-operated-accounts-batch-edit-form"
+            color="primary"
+            :loading="batchRunning"
+            :disabled="readOnly || !hasAnyBatchEditFieldSelected"
+            :label="t('common.save')"
+            data-testid="batch-edit-submit-btn"
           />
         </div>
       </template>
@@ -697,13 +1434,77 @@
       @cancel="pendingDeleteAccount = null"
       @confirm="confirmDeleteAccount"
     />
+
+    <ConfirmDialog
+      :show="Boolean(pendingBatchConfirm)"
+      :title="pendingBatchConfirm?.title ?? ''"
+      :message="pendingBatchConfirm?.message ?? ''"
+      :confirm-text="pendingBatchConfirm?.confirmText ?? t('common.confirm')"
+      :cancel-text="t('common.cancel')"
+      :danger="Boolean(pendingBatchConfirm?.danger)"
+      @cancel="pendingBatchConfirm = null"
+      @confirm="confirmBatchOperation"
+    />
+
+    <ConfirmDialog
+      :show="Boolean(pendingAnomalyOverride)"
+      :title="t('subsiteAdmin.selfOperated.accounts.rateSyncAnomalyConfirmTitle')"
+      :message="pendingAnomalyOverride ? t('subsiteAdmin.selfOperated.accounts.rateSyncAnomalyConfirmMessage', {
+        name: pendingAnomalyOverride.account.name,
+        value: formatMultiplier(pendingAnomalyOverride.expectedRateMultiplier),
+        reason: pendingAnomalyOverride.reason,
+        current: formatMultiplier(pendingAnomalyOverride.currentRateMultiplier),
+      }) : ''"
+      :confirm-text="t('subsiteAdmin.selfOperated.accounts.rateSyncAnomalyOverrideButton')"
+      :cancel-text="t('common.cancel')"
+      danger
+      @cancel="pendingAnomalyOverride = null"
+      @confirm="confirmAnomalyRateOverride"
+    />
+
+    <AccountTestModal
+      :show="Boolean(testingAccount)"
+      :account="testingAccount"
+      :fetch-models="subsiteAdminAPI.getSelfOperatedAccountModels"
+      :build-test-url="subsiteAdminAPI.getSelfOperatedAccountTestUrl"
+      :on-fix-account="handleFixTestedAccount"
+      @close="testingAccount = null"
+    />
+
+    <AccountBatchTestModal
+      :show="batchTestModalOpen"
+      :accounts="batchTestAccounts"
+      variant="batch"
+      :fetch-models="subsiteAdminAPI.getSelfOperatedAccountModels"
+      :build-test-url="subsiteAdminAPI.getSelfOperatedAccountTestUrl"
+      :on-fix-account="handleFixTestedAccount"
+      @close="batchTestModalOpen = false"
+    />
+
+    <SubsiteAccountModelsModal
+      :show="Boolean(modelsAccount)"
+      :account="modelsAccount"
+      :read-only="readOnly"
+      @close="modelsAccount = null"
+      @synced="loadAccounts"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AdminRowAction from '@/components/admin/page/AdminRowAction.vue'
+import AccountBatchTestModal from '@/components/admin/account/AccountBatchTestModal.vue'
+import AccountTestModal from '@/components/admin/account/AccountTestModal.vue'
+import ChannelManagementPanel from '@/components/admin/channel/ChannelManagementPanel.vue'
+import type { ChannelsAdapter } from '@/components/admin/channel/channelAdapter'
+import AccountCapacityCell from '@/components/account/AccountCapacityCell.vue'
+import AccountGroupsCell from '@/components/account/AccountGroupsCell.vue'
+import AccountStatusIndicator from '@/components/account/AccountStatusIndicator.vue'
+import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
+import UpstreamBillingRateCell from '@/components/account/UpstreamBillingRateCell.vue'
+import UpstreamBalanceCell from '@/components/account/UpstreamBalanceCell.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import DataTable from '@/components/common/DataTable.vue'
@@ -713,17 +1514,30 @@ import Pagination from '@/components/common/Pagination.vue'
 import PlatformTypeBadge from '@/components/common/PlatformTypeBadge.vue'
 import SearchInput from '@/components/common/SearchInput.vue'
 import Select from '@/components/common/Select.vue'
+import Icon from '@/components/icons/Icon.vue'
+import MonitorDashboardPanel from '@/features/channel-monitor-v2/MonitorDashboardPanel.vue'
+import SubsiteAccountModelsModal from './SubsiteAccountModelsModal.vue'
+import SubsiteBatchBar from './SubsiteBatchBar.vue'
 import type { Column } from '@/components/common/types'
 import { CONCRETE_PLATFORM_OPTIONS } from '@/constants/platforms'
+import { useClipboard } from '@/composables/useClipboard'
+import { useTableSelection } from '@/composables/useTableSelection'
 import { useAppStore } from '@/stores'
+import type { Account, Group, GroupPlatform } from '@/types'
+import type { BatchTestAccount } from '@/utils/accountModelTest'
+import { formatMultiplier } from '@/utils/formatters'
+import { fetchPaginatedItems } from '@/utils/paginatedItems'
 import { isStepUpCancelled } from '@/utils/stepUpErrors'
+import { notifySubsiteBatchResult } from '@/utils/subsiteBatchFeedback'
 import { extractSubsiteErrorMessage, formatSubsiteRate, toGroupPlatform } from '@/utils/subsiteFormat'
 import {
   subsiteAdminAPI,
   type SubsiteSelfOperatedAccount,
+  type SubsiteSelfOperatedAccountBatchAction,
   type SubsiteSelfOperatedAccountType,
   type SubsiteSelfOperatedFundingMode,
   type SubsiteSelfOperatedGroup,
+  type SubsiteSelfOperatedGroupBatchAction,
 } from '@/api/subsiteAdmin'
 
 const props = withDefaults(defineProps<{ readOnly?: boolean }>(), {
@@ -732,8 +1546,10 @@ const props = withDefaults(defineProps<{ readOnly?: boolean }>(), {
 
 const { t } = useI18n()
 const appStore = useAppStore()
+const { copyToClipboard } = useClipboard()
 
-const activeSubtab = ref<'groups' | 'accounts'>('groups')
+type SelfOperatedSubtab = 'groups' | 'accounts' | 'channels' | 'monitor'
+const activeSubtab = ref<SelfOperatedSubtab>('groups')
 const groupsLoaded = ref(false)
 const accountsLoaded = ref(false)
 const groupsLoading = ref(false)
@@ -742,6 +1558,87 @@ const savingGroup = ref(false)
 const savingAccount = ref(false)
 const bindingAccountsLoading = ref(false)
 const savingBindings = ref(false)
+
+const testingAccount = ref<BatchTestAccount | null>(null)
+const batchTestModalOpen = ref(false)
+const batchTestAccounts = ref<BatchTestAccount[]>([])
+const modelsAccount = ref<SubsiteSelfOperatedAccount | null>(null)
+const lastCreatedAccount = ref<SubsiteSelfOperatedAccount | null>(null)
+const previewSyncedModels = ref<string[]>([])
+const initialEditModelMapping = ref<Record<string, string>>({})
+const initialEditModelKeys = ref<string[]>([])
+const upstreamBillingNow = ref(Date.now())
+const upstreamBillingRateETag = ref<string | null>(null)
+const upstreamBillingRateRefreshing = ref(false)
+interface PendingAnomalyOverride {
+  account: SubsiteSelfOperatedAccount
+  expectedRateMultiplier: number
+  reason: string
+  currentRateMultiplier: number
+}
+
+const probingUpstreamBilling = reactive(new Set<number>())
+const batchProbingBilling = ref(false)
+const pendingAnomalyOverride = ref<PendingAnomalyOverride | null>(null)
+const channelsPanelRef = ref<InstanceType<typeof ChannelManagementPanel> | null>(null)
+const monitorPanelRef = ref<InstanceType<typeof MonitorDashboardPanel> | null>(null)
+let upstreamBillingAbortController: AbortController | null = null
+let upstreamBillingTimer: ReturnType<typeof setInterval> | null = null
+let upstreamBillingEpoch = 0
+let accountsLoadSeq = 0
+
+const subsiteChannelsAdapter: ChannelsAdapter = {
+  listChannels: (page, pageSize, filters, options) =>
+    subsiteAdminAPI.listSelfOperatedChannels(page, pageSize, filters, options),
+  getChannelById: (id) => subsiteAdminAPI.getSelfOperatedChannel(id),
+  createChannel: (req) => subsiteAdminAPI.createSelfOperatedChannel(req),
+  updateChannel: (id, req) => subsiteAdminAPI.updateSelfOperatedChannel(id, req),
+  duplicateChannel: (id, req) => subsiteAdminAPI.duplicateSelfOperatedChannel(id, req),
+  batchChannels: (ids, action) => subsiteAdminAPI.batchSelfOperatedChannels({ ids, action }),
+  deleteChannel: (id) => subsiteAdminAPI.deleteSelfOperatedChannel(id),
+  getModelDefaultPricing: (model) => subsiteAdminAPI.getSelfOperatedChannelModelPricing(model),
+  syncPricingModels: (platform) => subsiteAdminAPI.syncSelfOperatedChannelPricingModels(platform),
+  listGroups: async () => {
+    const items = await fetchPaginatedItems(
+      (page, pageSize) => subsiteAdminAPI.listSelfOperatedGroups({ page, page_size: pageSize }),
+      200,
+      1000,
+    )
+    return items.map((g) => ({
+      id: g.id,
+      name: g.name,
+      platform: g.platform as GroupPlatform,
+      rate_multiplier: g.rate_multiplier,
+      account_count: g.account_count ?? 0,
+    }))
+  },
+  searchAccounts: async (platform, keyword, options) => {
+    const res = await subsiteAdminAPI.listSelfOperatedAccounts(
+      {
+        page: 1,
+        page_size: 20,
+        platform,
+        search: keyword || undefined,
+      },
+      options,
+    )
+    return (res.items ?? []).map((a) => ({
+      id: a.id,
+      name: a.name,
+      platform: a.platform,
+    }))
+  },
+  getAccountLabel: async (accountId) => {
+    const acc = await subsiteAdminAPI.getSelfOperatedAccount(accountId)
+    return acc ? { id: acc.id, name: acc.name } : null
+  },
+  extractError: (error, fallback) => extractSubsiteErrorMessage(error, fallback, t),
+  hiddenColumnsStorageKey: 'subsite-channel-hidden-columns',
+  allowCompositeGroups: false,
+  allowPlatformFeatureToggles: false,
+  allowAccountStatsRules: true,
+  handleRouteDeepLink: false,
+}
 
 const groups = ref<SubsiteSelfOperatedGroup[]>([])
 const groupsTotal = ref(0)
@@ -790,6 +1687,85 @@ const pendingDeleteGroup = ref<SubsiteSelfOperatedGroup | null>(null)
 const bindingGroup = ref<SubsiteSelfOperatedGroup | null>(null)
 const bindableAccounts = ref<SubsiteSelfOperatedAccount[]>([])
 const selectedBindAccountIds = ref<number[]>([])
+const bindAccountSearch = ref('')
+const bindAccountSort = ref<'default' | 'rate_asc' | 'rate_desc' | 'priority_desc'>('default')
+const bindAccountMarginFilter = ref<'all' | 'safe' | 'loss_risk'>('all')
+const bindingSelectionReady = ref(false)
+let bindDialogRequestToken = 0
+
+const batchEditDialogOpen = ref(false)
+const batchEditGroupsPool = ref<SubsiteSelfOperatedGroup[]>([])
+const batchEditForm = reactive({
+  applyRateMultiplier: false,
+  rate_multiplier: 1,
+  applyConcurrency: false,
+  concurrency: 10,
+  applyPriority: false,
+  priority: 50,
+  applySchedulable: false,
+  schedulable: true,
+  applyGroupIds: false,
+  group_ids: [] as number[],
+})
+
+const batchEditSchedulableOptions = computed(() => [
+  { value: true, label: t('subsiteAdmin.selfOperated.accounts.schedulableOn') },
+  { value: false, label: t('subsiteAdmin.selfOperated.accounts.schedulableOff') },
+])
+
+const batchEditGroupOptions = computed(() =>
+  batchEditGroupsPool.value.map((g) => ({
+    value: g.id,
+    label: `${g.name} (${g.platform} · ${formatSubsiteRate(g.rate_multiplier)})`,
+  })),
+)
+
+const hasAnyBatchEditFieldSelected = computed(
+  () =>
+    batchEditForm.applyRateMultiplier ||
+    batchEditForm.applyConcurrency ||
+    batchEditForm.applyPriority ||
+    batchEditForm.applySchedulable ||
+    batchEditForm.applyGroupIds,
+)
+
+const bindAccountSortOptions = computed(() => [
+  { value: 'default', label: t('subsiteAdmin.selfOperated.groups.bindSortDefault') },
+  { value: 'rate_asc', label: t('subsiteAdmin.selfOperated.groups.bindSortRateAsc') },
+  { value: 'rate_desc', label: t('subsiteAdmin.selfOperated.groups.bindSortRateDesc') },
+  { value: 'priority_desc', label: t('subsiteAdmin.selfOperated.groups.bindSortPriorityDesc') },
+])
+
+const bindAccountMarginFilterOptions = computed(() => [
+  { value: 'all', label: t('subsiteAdmin.selfOperated.groups.bindFilterAll') },
+  { value: 'safe', label: t('subsiteAdmin.selfOperated.groups.bindFilterSafe') },
+  { value: 'loss_risk', label: t('subsiteAdmin.selfOperated.groups.bindFilterLossRisk') },
+])
+
+const groupSelection = useTableSelection({
+  rows: groups,
+  getId: (row) => row.id,
+})
+const accountSelection = useTableSelection({
+  rows: accounts,
+  getId: (row) => row.id,
+})
+const batchRunning = ref(false)
+const duplicatingGroupIds = reactive(new Set<number>())
+const duplicatingAccountIds = reactive(new Set<number>())
+
+interface PendingSelfOperatedBatchConfirm {
+  scope: 'groups' | 'accounts'
+  groupAction?: SubsiteSelfOperatedGroupBatchAction
+  fundingMode?: SubsiteSelfOperatedFundingMode
+  accountAction?: SubsiteSelfOperatedAccountBatchAction
+  schedulable?: boolean
+  title: string
+  message: string
+  confirmText: string
+  danger?: boolean
+}
+const pendingBatchConfirm = ref<PendingSelfOperatedBatchConfirm | null>(null)
 
 const accountDialogOpen = ref(false)
 const editingAccount = ref<SubsiteSelfOperatedAccount | null>(null)
@@ -807,7 +1783,34 @@ const accountForm = reactive({
   rate_multiplier: 1,
   notes: '',
   schedulable: true,
+  upstream_billing_probe_enabled: false,
+  upstream_billing_rate_sync_enabled: false,
 })
+
+const effectiveAccountRateSyncLocked = computed(
+  () => accountForm.type === 'apikey' && accountForm.upstream_billing_rate_sync_enabled,
+)
+
+const previewSyncCredentials = computed(() => ({
+  platform: accountForm.platform,
+  type: accountForm.type,
+  api_key: accountForm.apiKey.trim() || accountForm.token.trim(),
+  base_url: accountForm.baseUrl.trim() || undefined,
+}))
+
+function handleFormProbeToggle(val: boolean) {
+  accountForm.upstream_billing_probe_enabled = Boolean(val)
+  if (!val) {
+    accountForm.upstream_billing_rate_sync_enabled = false
+  }
+}
+
+function handleFormRateSyncToggle(val: boolean) {
+  accountForm.upstream_billing_rate_sync_enabled = Boolean(val)
+  if (val) {
+    accountForm.upstream_billing_probe_enabled = true
+  }
+}
 
 const ACCOUNT_TYPES: SubsiteSelfOperatedAccountType[] = [
   'apikey',
@@ -859,12 +1862,68 @@ const groupColumns = computed<Column[]>(() => [
 const accountColumns = computed<Column[]>(() => [
   { key: 'name', label: t('subsiteAdmin.selfOperated.accounts.columns.name') },
   { key: 'platform_type', label: t('subsiteAdmin.selfOperated.accounts.columns.platformType') },
-  { key: 'concurrency', label: t('subsiteAdmin.selfOperated.accounts.columns.concurrencyPriority') },
-  { key: 'groups', label: t('subsiteAdmin.selfOperated.accounts.columns.groups') },
   { key: 'status', label: t('subsiteAdmin.selfOperated.accounts.columns.status') },
-  { key: 'schedulable', label: t('subsiteAdmin.selfOperated.accounts.columns.schedulable') },
-  { key: 'actions', label: t('subsiteAdmin.selfOperated.accounts.columns.actions'), class: 'text-right' },
+  { key: 'concurrency', label: t('subsiteAdmin.selfOperated.accounts.columns.concurrencyPriority') },
+  { key: 'rate_multiplier', label: t('subsiteAdmin.selfOperated.accounts.columns.rate') },
+  { key: 'upstream_billing', label: t('subsiteAdmin.selfOperated.accounts.columns.upstreamBilling') },
+  { key: 'upstream_balance', label: t('subsiteAdmin.selfOperated.accounts.columns.upstreamBalance') },
+  { key: 'groups', label: t('subsiteAdmin.selfOperated.accounts.columns.groups') },
+  { key: 'actions', label: t('subsiteAdmin.selfOperated.accounts.columns.actions'), class: 'whitespace-nowrap text-right' },
 ])
+
+function isBindAccountLossRisk(acc: SubsiteSelfOperatedAccount): boolean {
+  if (!bindingGroup.value) return false
+  const groupRate = Number(bindingGroup.value.rate_multiplier ?? 1)
+  const accountRate = Number(acc.rate_multiplier ?? 1)
+  return Number.isFinite(groupRate) && Number.isFinite(accountRate) && accountRate > groupRate + 1e-9
+}
+
+const selectedLossRiskCount = computed(() => {
+  if (!bindingGroup.value || selectedBindAccountIds.value.length === 0) return 0
+  const selected = new Set(selectedBindAccountIds.value)
+  return bindableAccounts.value.filter((acc) => selected.has(acc.id) && isBindAccountLossRisk(acc)).length
+})
+
+const filteredBindableAccounts = computed(() => {
+  const kw = bindAccountSearch.value.trim().toLowerCase()
+  const filtered = bindableAccounts.value.filter((acc) => {
+    if (
+      kw &&
+      !acc.name.toLowerCase().includes(kw) &&
+      !String(acc.id).includes(kw) &&
+      !acc.type.toLowerCase().includes(kw)
+    ) {
+      return false
+    }
+    if (bindAccountMarginFilter.value === 'loss_risk') {
+      return isBindAccountLossRisk(acc)
+    }
+    if (bindAccountMarginFilter.value === 'safe') {
+      return !isBindAccountLossRisk(acc)
+    }
+    return true
+  })
+  if (bindAccountSort.value === 'rate_asc') {
+    return [...filtered].sort((a, b) => (a.rate_multiplier ?? 1) - (b.rate_multiplier ?? 1))
+  }
+  if (bindAccountSort.value === 'rate_desc') {
+    return [...filtered].sort((a, b) => (b.rate_multiplier ?? 1) - (a.rate_multiplier ?? 1))
+  }
+  if (bindAccountSort.value === 'priority_desc') {
+    return [...filtered].sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0))
+  }
+  return filtered
+})
+
+function copyValue(value: string, message?: string) {
+  if (!value) return
+  void copyToClipboard(value, message || t('subsiteAdmin.copy.copied'))
+}
+
+function safeAccountBaseUrl(account: SubsiteSelfOperatedAccount): string {
+  const url = account.credentials?.base_url
+  return typeof url === 'string' ? url.trim() : ''
+}
 
 function fundingModeLabel(mode: string): string {
   return mode === 'balance_only'
@@ -898,7 +1957,21 @@ async function loadGroups() {
   }
 }
 
+function invalidateUpstreamBillingPolls(resetETag = false) {
+  upstreamBillingEpoch++
+  if (upstreamBillingAbortController) {
+    upstreamBillingAbortController.abort()
+    upstreamBillingAbortController = null
+    upstreamBillingRateRefreshing.value = false
+  }
+  if (resetETag) {
+    upstreamBillingRateETag.value = null
+  }
+}
+
 async function loadAccounts() {
+  invalidateUpstreamBillingPolls(true)
+  const seq = ++accountsLoadSeq
   accountsLoading.value = true
   try {
     const res = await subsiteAdminAPI.listSelfOperatedAccounts({
@@ -909,17 +1982,466 @@ async function loadAccounts() {
       status: accountsQuery.status || undefined,
       search: accountsQuery.search.trim() || undefined,
     })
+    if (seq !== accountsLoadSeq) return
     accounts.value = res.items ?? []
     accountsTotal.value = res.total ?? 0
     accountsLoaded.value = true
   } catch (error) {
+    if (seq !== accountsLoadSeq) return
     appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError'), t))
   } finally {
-    accountsLoading.value = false
+    if (seq === accountsLoadSeq) {
+      accountsLoading.value = false
+    }
   }
 }
 
-async function switchSubtab(next: 'groups' | 'accounts') {
+function toBillingCellAccount(row: SubsiteSelfOperatedAccount): Account {
+  return toVisualAccount(row)
+}
+
+function toAccountPlatform(platform: string | null | undefined): Account['platform'] {
+  const gp = toGroupPlatform(platform)
+  return gp === 'composite' ? 'anthropic' : gp
+}
+
+function toVisualAccount(row: SubsiteSelfOperatedAccount): Account {
+  return {
+    id: row.id,
+    name: row.name,
+    notes: row.notes ?? null,
+    platform: toAccountPlatform(row.platform),
+    type: row.type as Account['type'],
+    credentials: row.credentials ?? {},
+    extra: row.extra ?? {},
+    proxy_id: null,
+    concurrency: row.concurrency ?? 0,
+    current_concurrency:
+      typeof row.current_concurrency === 'number' && Number.isFinite(row.current_concurrency)
+        ? row.current_concurrency
+        : undefined,
+    priority: row.priority ?? 0,
+    rate_multiplier: row.rate_multiplier ?? 1,
+    status: (row.status === 'active' || row.status === 'inactive' || row.status === 'error'
+      ? row.status
+      : 'inactive') as Account['status'],
+    error_message: row.error_message ?? null,
+    last_used_at: row.last_used_at ?? null,
+    expires_at: null,
+    auto_pause_on_expired: false,
+    schedulable: Boolean(row.schedulable),
+    rate_limited_at: null,
+    rate_limit_reset_at: null,
+    overload_until: null,
+    temp_unschedulable_until: null,
+    temp_unschedulable_reason: null,
+    session_window_start: null,
+    session_window_end: null,
+    session_window_status: null,
+    group_ids: Array.isArray(row.group_ids) ? row.group_ids : [],
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  }
+}
+
+const groupsById = computed(() => {
+  const map = new Map<number, SubsiteSelfOperatedGroup>()
+  for (const g of groups.value) {
+    map.set(g.id, g)
+  }
+  return map
+})
+
+function resolveAccountGroups(
+  row: SubsiteSelfOperatedAccount,
+): Array<Pick<Group, 'id' | 'name' | 'platform' | 'subscription_type' | 'rate_multiplier'>> {
+  const ids = Array.isArray(row.group_ids) ? row.group_ids : []
+  if (ids.length === 0) return []
+  return ids.map((id) => {
+    const matched = groupsById.value.get(id)
+    return {
+      id,
+      name: matched?.name || `#${id}`,
+      platform: toGroupPlatform(matched?.platform || row.platform),
+      rate_multiplier: matched?.rate_multiplier ?? 1,
+      subscription_type: 'standard',
+    }
+  })
+}
+
+function rateAnomalyTooltip(row: SubsiteSelfOperatedAccount): string {
+  const probe = row.extra?.upstream_billing_probe
+  if (!probe?.rate_sync_rejected_reason) return ''
+  const base = t('subsiteAdmin.selfOperated.accounts.rateSyncAnomalyTooltip', {
+    value: formatMultiplier(probe.rate_sync_rejected_value ?? 0),
+    reason: probe.rate_sync_rejected_reason,
+    current: formatMultiplier(row.rate_multiplier ?? 1),
+  })
+  if (!probe.rate_sync_rejected_at) return base
+  const parsed = Date.parse(probe.rate_sync_rejected_at)
+  if (!Number.isFinite(parsed)) return base
+  return `${base} (${new Date(parsed).toLocaleString()})`
+}
+
+function openTestAccount(account: SubsiteSelfOperatedAccount) {
+  if (props.readOnly) return
+  testingAccount.value = {
+    id: account.id,
+    name: account.name,
+    platform: account.platform,
+    type: account.type,
+    status: account.status,
+  }
+}
+
+function openBatchTestModal() {
+  if (props.readOnly || accountSelection.selectedIds.value.length === 0) return
+  const selectedSet = new Set(accountSelection.selectedIds.value)
+  const map = new Map(accounts.value.map(a => [a.id, a]))
+  batchTestAccounts.value = accountSelection.selectedIds.value
+    .filter(id => selectedSet.has(id))
+    .map((id) => {
+      const acc = map.get(id)
+      return acc
+        ? { id: acc.id, name: acc.name, platform: acc.platform, type: acc.type, status: acc.status }
+        : { id, name: `#${id}`, platform: '', type: '' }
+    })
+  batchTestModalOpen.value = true
+}
+
+async function handleFixTestedAccount(accountId: number) {
+  testingAccount.value = null
+  batchTestModalOpen.value = false
+  if (props.readOnly) return
+  const existing = accounts.value.find(a => a.id === accountId)
+  if (existing) {
+    openEditAccountDialog(existing)
+    return
+  }
+  try {
+    const fetched = await subsiteAdminAPI.getSelfOperatedAccount(accountId)
+    openEditAccountDialog(fetched)
+  } catch (error) {
+    if (isStepUpCancelled(error)) return
+    appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError'), t))
+  }
+}
+
+function patchUpstreamBillingSnapshot(
+  accountId: number,
+  snapshot: NonNullable<SubsiteSelfOperatedAccount['extra']>['upstream_billing_probe'],
+) {
+  accounts.value = accounts.value.map((acc) => {
+    if (acc.id !== accountId) return acc
+    const nextExtra = { ...(acc.extra ?? {}) }
+    if (snapshot) nextExtra.upstream_billing_probe = snapshot
+    else delete nextExtra.upstream_billing_probe
+    return {
+      ...acc,
+      extra: nextExtra,
+    }
+  })
+  upstreamBillingNow.value = Date.now()
+}
+
+type UpstreamBillingSnapshot = NonNullable<SubsiteSelfOperatedAccount['extra']>['upstream_billing_probe']
+
+function resolveAnomalyCandidateRate(probe: UpstreamBillingSnapshot | null | undefined): number | null {
+  const candidate = probe?.rate_sync_rejected_value
+  return typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0 ? candidate : null
+}
+
+function openAnomalyOverrideDialog(row: SubsiteSelfOperatedAccount) {
+  if (props.readOnly) return
+  const probe = row.extra?.upstream_billing_probe
+  const expectedRateMultiplier = resolveAnomalyCandidateRate(probe)
+  if (expectedRateMultiplier === null) return
+  pendingAnomalyOverride.value = {
+    account: row,
+    expectedRateMultiplier,
+    reason: probe?.rate_sync_rejected_reason ?? '',
+    currentRateMultiplier: row.rate_multiplier ?? 1,
+  }
+}
+
+function extractErrorAnomalySnapshot(error: unknown): UpstreamBillingSnapshot | null {
+  if (!error || typeof error !== 'object') return null
+  const errObj = error as {
+    snapshot?: UpstreamBillingSnapshot
+    details?: Record<string, unknown>
+    response?: { data?: Record<string, unknown> }
+  }
+  const errData = (errObj.response?.data ?? errObj) as Record<string, unknown> | undefined
+  const candidate = (errData?.snapshot ??
+    (errData?.details as Record<string, unknown> | undefined)?.snapshot) as
+    | UpstreamBillingSnapshot
+    | undefined
+  if (candidate && typeof candidate === 'object') return candidate
+  return null
+}
+
+function extractErrorAnomalyCandidate(error: unknown): { value: number; reason: string } | null {
+  if (!error || typeof error !== 'object') return null
+  const errObj = error as {
+    details?: Record<string, unknown>
+    response?: { data?: Record<string, unknown> }
+  }
+  const errData = (errObj.response?.data ?? errObj) as Record<string, unknown> | undefined
+  const details = (errData?.details ?? errData) as Record<string, unknown> | undefined
+  if (!details || typeof details !== 'object') return null
+  const rawValue =
+    details.resolved_rate_multiplier ??
+    details.rate_sync_rejected_value ??
+    details.actual_rate_multiplier
+  const value = typeof rawValue === 'number' ? rawValue : Number(rawValue)
+  if (!Number.isFinite(value) || value <= 0) return null
+  const rawReason = details.rate_sync_rejected_reason ?? details.reason ?? errData?.message ?? ''
+  return {
+    value,
+    reason: typeof rawReason === 'string' ? rawReason : '',
+  }
+}
+
+async function handleProbeUpstreamBilling(
+  account: SubsiteSelfOperatedAccount,
+  override?: { confirmRateAnomaly: true; expectedRateMultiplier: number },
+) {
+  if (props.readOnly || probingUpstreamBilling.has(account.id)) return
+  if (override && (!Number.isFinite(override.expectedRateMultiplier) || override.expectedRateMultiplier <= 0)) {
+    return
+  }
+  invalidateUpstreamBillingPolls(true)
+  probingUpstreamBilling.add(account.id)
+  try {
+    const res = await subsiteAdminAPI.probeSelfOperatedUpstreamBilling(
+      account.id,
+      override
+        ? {
+            confirm_rate_anomaly: true,
+            expected_rate_multiplier: override.expectedRateMultiplier,
+          }
+        : undefined,
+    )
+    if (res?.snapshot) {
+      patchUpstreamBillingSnapshot(account.id, res.snapshot)
+    }
+    await loadAccounts()
+    if (override && res?.snapshot?.rate_sync_rejected_reason) {
+      const freshCandidate = resolveAnomalyCandidateRate(res.snapshot)
+      const refreshedAccount = accounts.value.find((acc) => acc.id === account.id) ?? {
+        ...account,
+        extra: {
+          ...(account.extra ?? {}),
+          upstream_billing_probe: res.snapshot,
+        },
+      }
+      if (freshCandidate !== null) {
+        pendingAnomalyOverride.value = {
+          account: refreshedAccount,
+          expectedRateMultiplier: freshCandidate,
+          reason: res.snapshot.rate_sync_rejected_reason,
+          currentRateMultiplier: refreshedAccount.rate_multiplier ?? account.rate_multiplier ?? 1,
+        }
+      }
+      appStore.showWarning(
+        rateAnomalyTooltip(refreshedAccount) ||
+          t('subsiteAdmin.selfOperated.accounts.rateSyncAnomalyBadge'),
+      )
+      return
+    }
+    appStore.showSuccess(
+      override
+        ? t('subsiteAdmin.selfOperated.accounts.rateSyncOverrideSuccess', { name: account.name })
+        : t('subsiteAdmin.selfOperated.accounts.probeTriggered'),
+    )
+  } catch (error) {
+    if (isStepUpCancelled(error)) return
+    if (override) {
+      const errSnapshot = extractErrorAnomalySnapshot(error)
+      const errCandidate = extractErrorAnomalyCandidate(error)
+      if (errSnapshot) {
+        patchUpstreamBillingSnapshot(account.id, errSnapshot)
+      }
+      try {
+        await loadAccounts()
+      } catch {
+        // Ignore secondary refresh error while surfacing original probe error
+      }
+      const refreshedAccount = accounts.value.find((acc) => acc.id === account.id) ?? (
+        errSnapshot
+          ? {
+              ...account,
+              extra: {
+                ...(account.extra ?? {}),
+                upstream_billing_probe: errSnapshot,
+              },
+            }
+          : account
+      )
+      const snapshotCandidate = resolveAnomalyCandidateRate(errSnapshot ?? refreshedAccount.extra?.upstream_billing_probe)
+      const snapshotReason =
+        errSnapshot?.rate_sync_rejected_reason ??
+        refreshedAccount.extra?.upstream_billing_probe?.rate_sync_rejected_reason ??
+        ''
+      const hasNewSnapshotAnomaly =
+        Boolean(errSnapshot?.rate_sync_rejected_reason) ||
+        (snapshotCandidate !== null &&
+          Boolean(snapshotReason) &&
+          Math.abs(snapshotCandidate - override.expectedRateMultiplier) > 1e-9)
+      if (hasNewSnapshotAnomaly && snapshotCandidate !== null) {
+        pendingAnomalyOverride.value = {
+          account: refreshedAccount,
+          expectedRateMultiplier: snapshotCandidate,
+          reason: snapshotReason,
+          currentRateMultiplier: refreshedAccount.rate_multiplier ?? account.rate_multiplier ?? 1,
+        }
+      } else if (errCandidate !== null) {
+        pendingAnomalyOverride.value = {
+          account: refreshedAccount,
+          expectedRateMultiplier: errCandidate.value,
+          reason: errCandidate.reason,
+          currentRateMultiplier: refreshedAccount.rate_multiplier ?? account.rate_multiplier ?? 1,
+        }
+      }
+    }
+    appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError'), t))
+  } finally {
+    probingUpstreamBilling.delete(account.id)
+  }
+}
+
+async function confirmAnomalyRateOverride() {
+  const target = pendingAnomalyOverride.value
+  if (!target || props.readOnly) return
+  const { account, expectedRateMultiplier } = target
+  if (!Number.isFinite(expectedRateMultiplier) || expectedRateMultiplier <= 0) return
+  pendingAnomalyOverride.value = null
+  await handleProbeUpstreamBilling(account, {
+    confirmRateAnomaly: true,
+    expectedRateMultiplier,
+  })
+}
+
+async function handleBatchProbeUpstreamBilling() {
+  const ids = accountSelection.selectedIds.value
+  if (props.readOnly || ids.length === 0 || batchProbingBilling.value) return
+  invalidateUpstreamBillingPolls(true)
+  batchProbingBilling.value = true
+  try {
+    const results = await subsiteAdminAPI.probeSelfOperatedUpstreamBillingBatch(ids)
+    let success = 0
+    let failed = 0
+    for (const r of results) {
+      if (r.snapshot) patchUpstreamBillingSnapshot(r.account_id, r.snapshot)
+      if (r.snapshot?.status === 'ok') success += 1
+      else failed += 1
+    }
+    await loadAccounts()
+    appStore.showSuccess(t('subsiteAdmin.selfOperated.accounts.probeBatchSummary', { success, failed }))
+  } catch (error) {
+    if (isStepUpCancelled(error)) return
+    appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError'), t))
+  } finally {
+    batchProbingBilling.value = false
+  }
+}
+
+function sameAccountIDOrder(left: number[], right: number[]) {
+  return left.length === right.length && left.every((id, index) => id === right[index])
+}
+
+async function refreshUpstreamBillingRates() {
+  if (
+    activeSubtab.value !== 'accounts' ||
+    upstreamBillingRateRefreshing.value ||
+    accountsLoading.value ||
+    accounts.value.length === 0 ||
+    probingUpstreamBilling.size > 0 ||
+    batchProbingBilling.value ||
+    accountDialogOpen.value ||
+    batchEditDialogOpen.value ||
+    Boolean(testingAccount.value) ||
+    batchTestModalOpen.value ||
+    Boolean(modelsAccount.value) ||
+    (typeof document !== 'undefined' && document.hidden) ||
+    typeof subsiteAdminAPI.getSelfOperatedUpstreamBillingRatesWithEtag !== 'function'
+  ) {
+    return
+  }
+
+  const pollEpoch = upstreamBillingEpoch
+  const ctrl = new AbortController()
+  upstreamBillingAbortController = ctrl
+  upstreamBillingRateRefreshing.value = true
+  try {
+    const result = await subsiteAdminAPI.getSelfOperatedUpstreamBillingRatesWithEtag(
+      accountsQuery.page,
+      accountsQuery.page_size,
+      {
+        platform: accountsQuery.platform || undefined,
+        type: accountsQuery.type || undefined,
+        status: accountsQuery.status || undefined,
+        search: accountsQuery.search.trim() || undefined,
+      },
+      { etag: upstreamBillingRateETag.value, signal: ctrl.signal },
+    )
+    if (pollEpoch !== upstreamBillingEpoch || ctrl.signal.aborted || activeSubtab.value !== 'accounts') {
+      return
+    }
+    if (result.etag) upstreamBillingRateETag.value = result.etag
+    if (!result.notModified && result.data) {
+      const nextIDs = result.data.items.map(item => item.account_id)
+      const currentIDs = accounts.value.map(acc => acc.id)
+      if (result.data.total !== accountsTotal.value || !sameAccountIDOrder(nextIDs, currentIDs)) {
+        await loadAccounts()
+        return
+      }
+      const byId = new Map(result.data.items.map(item => [item.account_id, item]))
+      let changed = false
+      let syncedRateChanged = false
+      const nextAccounts = accounts.value.map((acc) => {
+        const item = byId.get(acc.id)
+        if (!item) return acc
+        const nextSnapshot = item.snapshot ?? null
+        const prevSnapshot = acc.extra?.upstream_billing_probe ?? null
+        if (JSON.stringify(prevSnapshot) === JSON.stringify(nextSnapshot)) return acc
+        if (
+          acc.extra?.upstream_billing_rate_sync_enabled === true &&
+          nextSnapshot?.synced_rate_multiplier !== prevSnapshot?.synced_rate_multiplier
+        ) {
+          syncedRateChanged = true
+        }
+        const nextExtra = { ...(acc.extra ?? {}) }
+        if (nextSnapshot) nextExtra.upstream_billing_probe = nextSnapshot
+        else delete nextExtra.upstream_billing_probe
+        changed = true
+        return {
+          ...acc,
+          extra: nextExtra,
+        }
+      })
+      if (changed) {
+        accounts.value = nextAccounts
+        upstreamBillingNow.value = Date.now()
+        if (syncedRateChanged) {
+          await loadAccounts()
+        }
+      }
+    }
+  } catch {
+    // Silent background ETag poll failure
+  } finally {
+    if (upstreamBillingAbortController === ctrl) {
+      upstreamBillingAbortController = null
+      upstreamBillingRateRefreshing.value = false
+    }
+  }
+}
+
+async function switchSubtab(next: SelfOperatedSubtab) {
+  if (activeSubtab.value !== next) {
+    invalidateUpstreamBillingPolls(false)
+  }
   activeSubtab.value = next
   if (next === 'groups' && !groupsLoaded.value) await loadGroups()
   else if (next === 'accounts' && !accountsLoaded.value) await loadAccounts()
@@ -932,7 +2454,9 @@ async function ensureLoaded() {
 
 async function refresh() {
   if (activeSubtab.value === 'groups') await loadGroups()
-  else await loadAccounts()
+  else if (activeSubtab.value === 'accounts') await loadAccounts()
+  else if (activeSubtab.value === 'channels') await channelsPanelRef.value?.refresh?.()
+  else if (activeSubtab.value === 'monitor') await monitorPanelRef.value?.reload?.(false)
 }
 
 function handleGroupsFilter() {
@@ -960,11 +2484,13 @@ function handleGroupsPageSizeChange(pageSize: number) {
 }
 
 function handleAccountsFilter() {
+  invalidateUpstreamBillingPolls(true)
   accountsQuery.page = 1
   void loadAccounts()
 }
 
 function handleAccountsSearch() {
+  invalidateUpstreamBillingPolls(true)
   if (accountsSearchTimer) clearTimeout(accountsSearchTimer)
   accountsSearchTimer = setTimeout(() => {
     accountsQuery.page = 1
@@ -973,11 +2499,13 @@ function handleAccountsSearch() {
 }
 
 function handleAccountsPageChange(page: number) {
+  invalidateUpstreamBillingPolls(true)
   accountsQuery.page = page
   void loadAccounts()
 }
 
 function handleAccountsPageSizeChange(pageSize: number) {
+  invalidateUpstreamBillingPolls(true)
   accountsQuery.page_size = pageSize
   accountsQuery.page = 1
   void loadAccounts()
@@ -987,6 +2515,11 @@ function parseOptionalLimit(val: string | number): number | null {
   if (val === '' || val === null || val === undefined) return null
   const num = Number(val)
   return Number.isFinite(num) && num > 0 ? num : null
+}
+
+function goToChannelsFromGroupModal() {
+  groupDialogOpen.value = false
+  void switchSubtab('channels')
 }
 
 function openCreateGroupDialog() {
@@ -1109,27 +2642,96 @@ async function confirmDeleteGroup() {
   }
 }
 
+function closeBindAccountsDialog() {
+  bindDialogRequestToken++
+  bindingGroup.value = null
+  bindableAccounts.value = []
+  selectedBindAccountIds.value = []
+  bindAccountSearch.value = ''
+  bindAccountSort.value = 'default'
+  bindAccountMarginFilter.value = 'all'
+  bindingAccountsLoading.value = false
+  bindingSelectionReady.value = false
+}
+
 async function openBindAccountsDialog(group: SubsiteSelfOperatedGroup) {
+  const requestToken = ++bindDialogRequestToken
   bindingGroup.value = group
   bindableAccounts.value = []
   selectedBindAccountIds.value = []
+  bindAccountSearch.value = ''
+  bindAccountSort.value = 'default'
+  bindAccountMarginFilter.value = 'all'
+  bindingSelectionReady.value = false
   bindingAccountsLoading.value = true
   try {
-    const res = await subsiteAdminAPI.listSelfOperatedAccounts({
-      page: 1,
-      page_size: 100,
-      platform: group.platform,
-    })
-    const items = res.items ?? []
-    bindableAccounts.value = items
-    selectedBindAccountIds.value = items
-      .filter((acc) => Array.isArray(acc.group_ids) && acc.group_ids.includes(group.id))
-      .map((acc) => acc.id)
+    const [groupDetail, accounts] = await Promise.all([
+      subsiteAdminAPI.getSelfOperatedGroup(group.id),
+      fetchPaginatedItems(
+        (page, page_size) =>
+          subsiteAdminAPI.listSelfOperatedAccounts({
+            page,
+            page_size,
+            platform: group.platform,
+          }),
+        100,
+        1000,
+      ),
+    ])
+    if (requestToken !== bindDialogRequestToken || bindingGroup.value?.id !== group.id) return
+    bindingGroup.value = groupDetail ? { ...group, ...groupDetail } : group
+    const hasAuthoritativeBoundList =
+      Array.isArray(groupDetail?.bound_accounts) || Array.isArray(groupDetail?.account_groups)
+    const boundList = groupDetail?.bound_accounts ?? groupDetail?.account_groups ?? []
+    const accountMap = new Map<number, SubsiteSelfOperatedAccount>()
+    for (const acc of accounts) {
+      accountMap.set(acc.id, acc)
+    }
+    for (const b of boundList) {
+      if (!accountMap.has(b.account_id)) {
+        accountMap.set(b.account_id, {
+          id: b.account_id,
+          name: b.name,
+          platform: b.platform,
+          type: b.type,
+          status: b.status,
+          schedulable: b.schedulable,
+          priority: b.priority,
+          rate_multiplier: b.rate_multiplier,
+          concurrency: 0,
+          group_ids: [group.id],
+          created_at: '',
+          updated_at: '',
+        })
+      }
+    }
+    const mergedAccounts = Array.from(accountMap.values())
+    bindableAccounts.value = mergedAccounts
+    if (hasAuthoritativeBoundList) {
+      selectedBindAccountIds.value = boundList.map((b) => b.account_id)
+    } else {
+      selectedBindAccountIds.value = mergedAccounts
+        .filter((acc) => Array.isArray(acc.group_ids) && acc.group_ids.includes(group.id))
+        .map((acc) => acc.id)
+    }
+    bindingSelectionReady.value = true
   } catch (error) {
+    if (requestToken !== bindDialogRequestToken) return
+    bindingSelectionReady.value = false
     appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError'), t))
   } finally {
-    bindingAccountsLoading.value = false
+    if (requestToken === bindDialogRequestToken) {
+      bindingAccountsLoading.value = false
+    }
   }
+}
+
+function selectAllFilteredBindAccounts() {
+  const next = new Set(selectedBindAccountIds.value)
+  for (const acc of filteredBindableAccounts.value) {
+    next.add(acc.id)
+  }
+  selectedBindAccountIds.value = [...next]
 }
 
 function toggleBindAccountSelection(accountId: number, checked: boolean) {
@@ -1140,11 +2742,15 @@ function toggleBindAccountSelection(accountId: number, checked: boolean) {
 }
 
 async function handleSaveAccountBindings() {
-  if (!bindingGroup.value || props.readOnly) return
+  if (!bindingGroup.value || !bindingSelectionReady.value || savingBindings.value || props.readOnly) return
+  const targetGroupId = bindingGroup.value.id
+  const saveToken = bindDialogRequestToken
   savingBindings.value = true
   try {
-    await subsiteAdminAPI.bindSelfOperatedGroupAccounts(bindingGroup.value.id, selectedBindAccountIds.value)
-    bindingGroup.value = null
+    await subsiteAdminAPI.bindSelfOperatedGroupAccounts(targetGroupId, selectedBindAccountIds.value)
+    if (saveToken === bindDialogRequestToken) {
+      closeBindAccountsDialog()
+    }
     appStore.showSuccess(t('subsiteAdmin.selfOperated.groups.bindAccountsSaved'))
     await Promise.all([loadGroups(), accountsLoaded.value ? loadAccounts() : Promise.resolve()])
   } catch (error) {
@@ -1155,8 +2761,47 @@ async function handleSaveAccountBindings() {
   }
 }
 
+const initialEditBaseUrl = ref('')
+const initialEditProbeEnabled = ref(false)
+const initialEditRateSyncEnabled = ref(false)
+
+function extractExistingModelMapping(account: SubsiteSelfOperatedAccount): Record<string, string> {
+  const raw = account.credentials?.model_mapping
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const result: Record<string, string> = {}
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = k.trim()
+    const val = typeof v === 'string' ? v.trim() : ''
+    if (key && val) {
+      result[key] = val
+    }
+  }
+  return result
+}
+
+function buildModelMappingPayload(): Record<string, string> {
+  const result: Record<string, string> = {}
+  for (const rawModel of previewSyncedModels.value) {
+    const model = rawModel.trim()
+    if (!model) continue
+    result[model] = initialEditModelMapping.value[model] || model
+  }
+  return result
+}
+
+function isModelMappingDirty(): boolean {
+  const current = Array.from(
+    new Set(previewSyncedModels.value.map((m) => m.trim()).filter(Boolean)),
+  ).sort()
+  const initial = [...initialEditModelKeys.value].sort()
+  return current.length !== initial.length || current.some((m, i) => m !== initial[i])
+}
+
 function openCreateAccountDialog() {
   editingAccount.value = null
+  previewSyncedModels.value = []
+  initialEditModelMapping.value = {}
+  initialEditModelKeys.value = []
   accountForm.name = ''
   accountForm.platform = 'anthropic'
   accountForm.type = 'apikey'
@@ -1169,13 +2814,20 @@ function openCreateAccountDialog() {
   accountForm.rate_multiplier = 1
   accountForm.notes = ''
   accountForm.schedulable = true
+  accountForm.upstream_billing_probe_enabled = false
+  accountForm.upstream_billing_rate_sync_enabled = false
+  initialEditProbeEnabled.value = false
+  initialEditRateSyncEnabled.value = false
   accountDialogOpen.value = true
 }
 
-const initialEditBaseUrl = ref('')
-
 function openEditAccountDialog(account: SubsiteSelfOperatedAccount) {
   editingAccount.value = account
+  const existingMapping = extractExistingModelMapping(account)
+  const existingKeys = Object.keys(existingMapping)
+  initialEditModelMapping.value = existingMapping
+  initialEditModelKeys.value = existingKeys
+  previewSyncedModels.value = [...existingKeys]
   accountForm.name = account.name
   accountForm.platform = account.platform
   accountForm.type = account.type || 'apikey'
@@ -1189,6 +2841,12 @@ function openEditAccountDialog(account: SubsiteSelfOperatedAccount) {
   accountForm.rate_multiplier = account.rate_multiplier ?? 1
   accountForm.notes = account.notes || ''
   accountForm.schedulable = Boolean(account.schedulable)
+  const probeEnabled = account.extra?.upstream_billing_probe_enabled === true
+  const rateSyncEnabled = account.extra?.upstream_billing_rate_sync_enabled === true
+  accountForm.upstream_billing_probe_enabled = probeEnabled
+  accountForm.upstream_billing_rate_sync_enabled = rateSyncEnabled
+  initialEditProbeEnabled.value = probeEnabled
+  initialEditRateSyncEnabled.value = rateSyncEnabled
   accountDialogOpen.value = true
 }
 
@@ -1223,8 +2881,11 @@ function buildCredentialsPayload(): Record<string, unknown> | null {
   return creds
 }
 
-async function handleSaveAccount() {
+async function handleSaveAccount(options?: { openTestAfterSave?: boolean } | Event) {
   if (props.readOnly) return
+  const openTestAfterSave = Boolean(
+    options && typeof options === 'object' && 'openTestAfterSave' in options && options.openTestAfterSave,
+  )
   if (!accountForm.name.trim() || !accountForm.platform || !accountForm.type) {
     appStore.showError(t('subsiteAdmin.selfOperated.accounts.invalidInput'))
     return
@@ -1238,40 +2899,152 @@ async function handleSaveAccount() {
     return
   }
 
+  const modelMapping = buildModelMappingPayload()
   savingAccount.value = true
   try {
+    let createdAccount: SubsiteSelfOperatedAccount | null = null
     if (editingAccount.value) {
+      const probeChanged =
+        accountForm.type === 'apikey' &&
+        (accountForm.upstream_billing_probe_enabled !== initialEditProbeEnabled.value ||
+          accountForm.upstream_billing_rate_sync_enabled !== initialEditRateSyncEnabled.value)
       await subsiteAdminAPI.updateSelfOperatedAccount(editingAccount.value.id, {
         name: accountForm.name.trim(),
         type: accountForm.type,
         ...(Object.keys(creds).length > 0 ? { credentials: creds } : {}),
+        ...(isModelMappingDirty() ? { model_mapping: modelMapping } : {}),
         concurrency: accountForm.concurrency,
         priority: accountForm.priority,
-        rate_multiplier: accountForm.rate_multiplier,
+        ...(effectiveAccountRateSyncLocked.value
+          ? {}
+          : { rate_multiplier: accountForm.rate_multiplier }),
+        ...(probeChanged
+          ? {
+              probe_enabled: accountForm.upstream_billing_probe_enabled,
+              rate_sync_enabled: accountForm.upstream_billing_rate_sync_enabled,
+            }
+          : {}),
         notes: accountForm.notes.trim() || null,
         schedulable: accountForm.schedulable,
       })
       appStore.showSuccess(t('subsiteAdmin.selfOperated.accounts.saveSuccess'))
     } else {
-      await subsiteAdminAPI.createSelfOperatedAccount({
+      createdAccount = await subsiteAdminAPI.createSelfOperatedAccount({
         name: accountForm.name.trim(),
         platform: accountForm.platform,
         type: accountForm.type,
         credentials: creds,
+        ...(Object.keys(modelMapping).length > 0 ? { model_mapping: modelMapping } : {}),
         concurrency: accountForm.concurrency,
         priority: accountForm.priority,
         rate_multiplier: accountForm.rate_multiplier,
+        ...(accountForm.type === 'apikey'
+          ? {
+              probe_enabled: accountForm.upstream_billing_probe_enabled,
+              rate_sync_enabled: accountForm.upstream_billing_rate_sync_enabled,
+            }
+          : {}),
         notes: accountForm.notes.trim() || null,
       })
+      lastCreatedAccount.value = createdAccount
       appStore.showSuccess(t('subsiteAdmin.selfOperated.accounts.createSuccess'))
     }
     accountDialogOpen.value = false
     await loadAccounts()
+    if (openTestAfterSave && createdAccount) {
+      openTestAccount(createdAccount)
+    }
   } catch (error) {
     if (isStepUpCancelled(error)) return
     appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError'), t))
   } finally {
     savingAccount.value = false
+  }
+}
+
+async function openBatchEditAccountsDialog() {
+  if (props.readOnly || accountSelection.selectedCount.value === 0) return
+  batchEditForm.applyRateMultiplier = false
+  batchEditForm.rate_multiplier = 1
+  batchEditForm.applyConcurrency = false
+  batchEditForm.concurrency = 10
+  batchEditForm.applyPriority = false
+  batchEditForm.priority = 50
+  batchEditForm.applySchedulable = false
+  batchEditForm.schedulable = true
+  batchEditForm.applyGroupIds = false
+  batchEditForm.group_ids = []
+  batchEditDialogOpen.value = true
+  try {
+    batchEditGroupsPool.value = await fetchPaginatedItems(
+      (page, page_size) => subsiteAdminAPI.listSelfOperatedGroups({ page, page_size }),
+      200,
+      1000,
+    )
+  } catch {
+    batchEditGroupsPool.value = groups.value
+  }
+}
+
+async function handleSubmitBatchEditAccounts() {
+  if (props.readOnly || accountSelection.selectedCount.value === 0 || !hasAnyBatchEditFieldSelected.value) {
+    return
+  }
+  const updates: {
+    rate_multiplier?: number
+    concurrency?: number
+    priority?: number
+    schedulable?: boolean
+    group_ids?: number[]
+  } = {}
+  if (batchEditForm.applyRateMultiplier) {
+    const rate = Number(batchEditForm.rate_multiplier)
+    if (!Number.isFinite(rate) || rate <= 0) {
+      appStore.showError(t('subsiteAdmin.selfOperated.accounts.batchEditInvalidInput'))
+      return
+    }
+    updates.rate_multiplier = rate
+  }
+  if (batchEditForm.applyConcurrency) {
+    const concurrency = Number(batchEditForm.concurrency)
+    if (!Number.isInteger(concurrency) || concurrency < 1) {
+      appStore.showError(t('subsiteAdmin.selfOperated.accounts.batchEditInvalidInput'))
+      return
+    }
+    updates.concurrency = concurrency
+  }
+  if (batchEditForm.applyPriority) {
+    const priority = Number(batchEditForm.priority)
+    if (!Number.isInteger(priority)) {
+      appStore.showError(t('subsiteAdmin.selfOperated.accounts.batchEditInvalidInput'))
+      return
+    }
+    updates.priority = priority
+  }
+  if (batchEditForm.applySchedulable) {
+    updates.schedulable = Boolean(batchEditForm.schedulable)
+  }
+  if (batchEditForm.applyGroupIds) {
+    updates.group_ids = batchEditForm.group_ids.map(Number)
+  }
+  batchRunning.value = true
+  try {
+    const result = await subsiteAdminAPI.batchSelfOperatedAccounts({
+      ids: accountSelection.selectedIds.value,
+      action: 'batch_update',
+      updates,
+    })
+    batchEditDialogOpen.value = false
+    notifySubsiteBatchResult(result, appStore, t)
+    if (result.success_ids.length > 0) {
+      accountSelection.removeMany(result.success_ids)
+    }
+    await Promise.all([loadAccounts(), groupsLoaded.value ? loadGroups() : Promise.resolve()])
+  } catch (error) {
+    if (isStepUpCancelled(error)) return
+    appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError'), t))
+  } finally {
+    batchRunning.value = false
   }
 }
 
@@ -1317,7 +3090,204 @@ async function confirmDeleteAccount() {
   }
 }
 
+async function handleDuplicateGroup(group: SubsiteSelfOperatedGroup) {
+  if (props.readOnly || duplicatingGroupIds.has(group.id)) return
+  duplicatingGroupIds.add(group.id)
+  try {
+    const created = await subsiteAdminAPI.duplicateSelfOperatedGroup(group.id)
+    appStore.showSuccess(
+      t('subsiteAdmin.selfOperated.groups.duplicateSuccess', { name: created.name }),
+    )
+    await loadGroups()
+  } catch (error) {
+    if (isStepUpCancelled(error)) return
+    appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError'), t))
+  } finally {
+    duplicatingGroupIds.delete(group.id)
+  }
+}
+
+async function handleDuplicateAccount(account: SubsiteSelfOperatedAccount) {
+  if (props.readOnly || duplicatingAccountIds.has(account.id)) return
+  duplicatingAccountIds.add(account.id)
+  try {
+    const created = await subsiteAdminAPI.duplicateSelfOperatedAccount(account.id)
+    appStore.showSuccess(
+      t('subsiteAdmin.selfOperated.accounts.duplicateSuccess', { name: created.name }),
+    )
+    await loadAccounts()
+  } catch (error) {
+    if (isStepUpCancelled(error)) return
+    appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError'), t))
+  } finally {
+    duplicatingAccountIds.delete(account.id)
+  }
+}
+
+function requestGroupBatch(
+  action: SubsiteSelfOperatedGroupBatchAction,
+  fundingMode?: SubsiteSelfOperatedFundingMode,
+) {
+  const count = groupSelection.selectedCount.value
+  if (count === 0 || props.readOnly) return
+  if (action === 'enable') {
+    pendingBatchConfirm.value = {
+      scope: 'groups',
+      groupAction: action,
+      title: t('subsiteAdmin.batch.confirmEnableTitle'),
+      message: t('subsiteAdmin.batch.confirmEnableMessage', { count }),
+      confirmText: t('subsiteAdmin.batch.enable'),
+    }
+    return
+  }
+  if (action === 'disable') {
+    pendingBatchConfirm.value = {
+      scope: 'groups',
+      groupAction: action,
+      title: t('subsiteAdmin.batch.confirmDisableTitle'),
+      message: t('subsiteAdmin.batch.confirmDisableMessage', { count }),
+      confirmText: t('subsiteAdmin.batch.disable'),
+    }
+    return
+  }
+  if (action === 'funding_mode' && fundingMode) {
+    pendingBatchConfirm.value = {
+      scope: 'groups',
+      groupAction: action,
+      fundingMode,
+      title: t('subsiteAdmin.batch.confirmFundingModeTitle'),
+      message: t('subsiteAdmin.batch.confirmFundingModeMessage', {
+        count,
+        mode: fundingModeLabel(fundingMode),
+      }),
+      confirmText: t('common.confirm'),
+    }
+    return
+  }
+  pendingBatchConfirm.value = {
+    scope: 'groups',
+    groupAction: 'delete',
+    title: t('subsiteAdmin.batch.confirmDeleteTitle'),
+    message: t('subsiteAdmin.batch.confirmDeleteMessage', { count }),
+    confirmText: t('common.delete'),
+    danger: true,
+  }
+}
+
+function requestAccountBatch(
+  action: SubsiteSelfOperatedAccountBatchAction,
+  schedulable?: boolean,
+) {
+  const count = accountSelection.selectedCount.value
+  if (count === 0 || props.readOnly) return
+  if (action === 'enable') {
+    pendingBatchConfirm.value = {
+      scope: 'accounts',
+      accountAction: action,
+      title: t('subsiteAdmin.batch.confirmEnableTitle'),
+      message: t('subsiteAdmin.batch.confirmEnableMessage', { count }),
+      confirmText: t('subsiteAdmin.batch.enable'),
+    }
+    return
+  }
+  if (action === 'disable') {
+    pendingBatchConfirm.value = {
+      scope: 'accounts',
+      accountAction: action,
+      title: t('subsiteAdmin.batch.confirmDisableTitle'),
+      message: t('subsiteAdmin.batch.confirmDisableMessage', { count }),
+      confirmText: t('subsiteAdmin.batch.disable'),
+    }
+    return
+  }
+  if (action === 'set_schedulable') {
+    pendingBatchConfirm.value = {
+      scope: 'accounts',
+      accountAction: action,
+      schedulable,
+      title: t('subsiteAdmin.batch.confirmSchedulableTitle'),
+      message: t('subsiteAdmin.batch.confirmSchedulableMessage', {
+        count,
+        state: schedulable
+          ? t('subsiteAdmin.selfOperated.accounts.schedulableOn')
+          : t('subsiteAdmin.selfOperated.accounts.schedulableOff'),
+      }),
+      confirmText: t('common.confirm'),
+    }
+    return
+  }
+  if (action === 'clear_error') {
+    pendingBatchConfirm.value = {
+      scope: 'accounts',
+      accountAction: action,
+      title: t('subsiteAdmin.batch.confirmClearErrorTitle'),
+      message: t('subsiteAdmin.batch.confirmClearErrorMessage', { count }),
+      confirmText: t('subsiteAdmin.batch.clearError'),
+    }
+    return
+  }
+  pendingBatchConfirm.value = {
+    scope: 'accounts',
+    accountAction: 'delete',
+    title: t('subsiteAdmin.batch.confirmDeleteTitle'),
+    message: t('subsiteAdmin.batch.confirmDeleteMessage', { count }),
+    confirmText: t('common.delete'),
+    danger: true,
+  }
+}
+
+async function confirmBatchOperation() {
+  const pending = pendingBatchConfirm.value
+  if (!pending || props.readOnly) return
+  pendingBatchConfirm.value = null
+  batchRunning.value = true
+  try {
+    if (pending.scope === 'groups' && pending.groupAction) {
+      const ids = groupSelection.selectedIds.value
+      const result = await subsiteAdminAPI.batchSelfOperatedGroups({
+        ids,
+        action: pending.groupAction,
+        self_operated_funding_mode: pending.fundingMode,
+      })
+      notifySubsiteBatchResult(result, appStore, t)
+      if (result.success_ids.length > 0) {
+        groupSelection.removeMany(result.success_ids)
+      }
+      await Promise.all([loadGroups(), accountsLoaded.value ? loadAccounts() : Promise.resolve()])
+      return
+    }
+    if (pending.scope === 'accounts' && pending.accountAction) {
+      const ids = accountSelection.selectedIds.value
+      const result = await subsiteAdminAPI.batchSelfOperatedAccounts({
+        ids,
+        action: pending.accountAction,
+        schedulable: pending.schedulable,
+      })
+      notifySubsiteBatchResult(result, appStore, t)
+      if (result.success_ids.length > 0) {
+        accountSelection.removeMany(result.success_ids)
+      }
+      await Promise.all([loadAccounts(), groupsLoaded.value ? loadGroups() : Promise.resolve()])
+    }
+  } catch (error) {
+    if (isStepUpCancelled(error)) return
+    appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError'), t))
+  } finally {
+    batchRunning.value = false
+  }
+}
+
+onMounted(() => {
+  upstreamBillingTimer = setInterval(() => {
+    upstreamBillingNow.value = Date.now()
+    void refreshUpstreamBillingRates()
+  }, 30_000)
+})
+
 onUnmounted(() => {
+  bindDialogRequestToken++
+  accountsLoadSeq++
+  invalidateUpstreamBillingPolls(false)
   if (groupsSearchTimer) {
     clearTimeout(groupsSearchTimer)
     groupsSearchTimer = null
@@ -1325,6 +3295,10 @@ onUnmounted(() => {
   if (accountsSearchTimer) {
     clearTimeout(accountsSearchTimer)
     accountsSearchTimer = null
+  }
+  if (upstreamBillingTimer) {
+    clearInterval(upstreamBillingTimer)
+    upstreamBillingTimer = null
   }
 })
 

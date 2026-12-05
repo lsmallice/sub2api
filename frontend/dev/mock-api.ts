@@ -43,6 +43,7 @@ import type {
 import type { UpstreamMonitorOverview } from '../src/api/admin/upstreamMonitor'
 import type { ExcelGrantRecord } from '../src/api/admin/excelGrants'
 import type { ConnectionTrace } from '../src/api/admin/usageConnections'
+import type { OpsErrorDetail } from '../src/api/admin/ops'
 import { readFileSync } from 'node:fs'
 import { operationsPreviewRead } from './operations-fixtures'
 
@@ -216,12 +217,299 @@ export function createMockApi(now = new Date()) {
     customUsageConfigs.set(account.id, config)
     customUsageCache.set(account.id, previewUsageResult(config))
   })
+  const demoInvoiceConfig = {
+    invoice_enabled: true,
+    invoice_api_base_url: 'https://invoice.example.com',
+    invoice_api_key_configured: true,
+    invoice_fee_surcharge_percent: 1,
+    invoice_cny_to_balance_rate: 0,
+    invoice_default_item: '技术服务费',
+    invoice_min_amount_cny: 0.01,
+    invoice_webhook_url: 'https://preview.example.com/api/v1/payment/webhook/invoice',
+    invoice_webhook_secret_configured: true,
+  }
   const adminSettings = () => ({
-    ...settings, ops_monitoring_enabled: false, ops_realtime_monitoring_enabled: false,
+    ...settings, ops_monitoring_enabled: true, ops_realtime_monitoring_enabled: false,
     ops_query_mode_default: 'auto', custom_menu_items: [],
     payment_recharge_center_enabled: data.checkoutInfo.recharge_center_enabled === true,
     payment_enabled_types: data.paymentConfig.enabled_payment_types,
+    ...demoInvoiceConfig,
   })
+  const demoInvoiceRates: Record<string, number> = { EXEMPT: 3, '6%': 10, '13%': 17 }
+  const demoInvoiceTaxRates: Record<string, string[]> = {
+    default_normal: ['EXEMPT', '6%', '13%'],
+    default_special: ['6%', '13%'],
+    tech_normal: ['EXEMPT'],
+    tech_special: ['6%', '13%'],
+  }
+  let nextDemoInvoiceId = 7103
+  const demoInvoices: Array<Record<string, unknown>> = [
+    {
+      id: 7102,
+      invoice_no: 'INV202612040002DEMO',
+      user_id: data.user.id,
+      user_email: data.user.email,
+      status: 'PENDING_REVIEW',
+      upstream_invoice_id: '',
+      upstream_status: '',
+      red_flush_status: 'NONE',
+      downloadable: false,
+      upstream_refunded: false,
+      order_count: 1,
+      invoice_amount_cny: 128.0,
+      credited_amount_total: 128.0,
+      upstream_fee_rate: 3,
+      surcharge_fee_rate: 1,
+      user_fee_rate: 4,
+      cny_to_balance_rate: 1,
+      fee_amount_cny: 5.12,
+      fee_balance_amount: 5.12,
+      upstream_charge_cny: 0,
+      fee_deducted: true,
+      fee_refunded: false,
+      buyer_name: '示例智能科技有限公司',
+      buyer_tax_id: '91310000MA00000001',
+      category: 'normal',
+      seller: 'default',
+      tax_rate: 'EXEMPT',
+      item_name: '技术服务费',
+      created_at: new Date(now.getTime() - 2 * 3600_000).toISOString(),
+      updated_at: new Date(now.getTime() - 2 * 3600_000).toISOString(),
+      orders: [
+        { id: 1, invoice_request_id: 7102, payment_order_id: 50998, user_id: data.user.id, order_out_trade_no: 'LOCAL-DEMO-20260910-098', order_type: 'balance', order_pay_amount_cny: 128, order_credited_amount: 128, active: true, created_at: new Date(now.getTime() - 2 * 3600_000).toISOString() },
+      ],
+    },
+    {
+      id: 7101,
+      invoice_no: 'INV202612010001DEMO',
+      user_id: data.user.id,
+      user_email: data.user.email,
+      status: 'COMPLETED',
+      upstream_invoice_id: 'inv_demo_completed',
+      upstream_status: 'COMPLETED',
+      red_flush_status: 'NONE',
+      downloadable: true,
+      upstream_refunded: false,
+      order_count: 2,
+      invoice_amount_cny: 500.0,
+      credited_amount_total: 500.0,
+      upstream_fee_rate: 6,
+      surcharge_fee_rate: 1,
+      user_fee_rate: 7,
+      cny_to_balance_rate: 1,
+      fee_amount_cny: 35.0,
+      fee_balance_amount: 35.0,
+      upstream_charge_cny: 30.0,
+      fee_deducted: true,
+      fee_refunded: false,
+      buyer_name: '星河云计算有限公司',
+      buyer_tax_id: '91440300MA00000088',
+      category: 'special',
+      seller: 'default',
+      tax_rate: '6%',
+      item_name: '技术服务费',
+      created_at: new Date(now.getTime() - 4 * 86400_000).toISOString(),
+      updated_at: new Date(now.getTime() - 3 * 86400_000).toISOString(),
+      orders: [
+        { id: 2, invoice_request_id: 7101, payment_order_id: 50991, user_id: data.user.id, order_out_trade_no: 'LOCAL-DEMO-20260901-091', order_type: 'balance', order_pay_amount_cny: 200, order_credited_amount: 200, active: true, created_at: new Date(now.getTime() - 4 * 86400_000).toISOString() },
+        { id: 3, invoice_request_id: 7101, payment_order_id: 50992, user_id: data.user.id, order_out_trade_no: 'LOCAL-DEMO-20260902-092', order_type: 'balance', order_pay_amount_cny: 300, order_credited_amount: 300, active: true, created_at: new Date(now.getTime() - 4 * 86400_000).toISOString() },
+      ],
+    },
+  ]
+  const ALLOWED_REDEEM_HISTORY_TYPES = new Set([
+    'balance',
+    'payment_balance',
+    'admin_balance',
+    'concurrency',
+    'admin_concurrency',
+    'subscription',
+    'invitation',
+    'subsite_bonus',
+    'affiliate_balance',
+    'crypto_revoke',
+    'invoice_fee',
+    'invoice_fee_refund',
+  ])
+  const isCallerSubsite = () => Boolean(data.user.subsite_id && data.user.subsite_id > 0)
+  const isInvoiceActive = () => !isCallerSubsite() && demoInvoiceConfig.invoice_enabled === true
+  const resolveDemoRedeemBalanceRate = (): { balancePerCNY: number; cnyPerBalance: number } => {
+    if (Number.isFinite(demoInvoiceConfig.invoice_cny_to_balance_rate) && demoInvoiceConfig.invoice_cny_to_balance_rate > 0) {
+      return { balancePerCNY: demoInvoiceConfig.invoice_cny_to_balance_rate, cnyPerBalance: 0 }
+    }
+    if (Number.isFinite(data.paymentConfig.balance_recharge_multiplier) && data.paymentConfig.balance_recharge_multiplier > 0) {
+      return { balancePerCNY: data.paymentConfig.balance_recharge_multiplier, cnyPerBalance: 0 }
+    }
+    if (Number.isFinite(data.paymentConfig.subscription_usd_to_cny_rate) && data.paymentConfig.subscription_usd_to_cny_rate > 0) {
+      return { balancePerCNY: 0, cnyPerBalance: data.paymentConfig.subscription_usd_to_cny_rate }
+    }
+    return { balancePerCNY: 1, cnyPerBalance: 0 }
+  }
+  const parseRedeemSourceRefCNY = (sourceRef?: string): number | null => {
+    if (!sourceRef || !sourceRef.trim()) return null
+    for (const part of sourceRef.split(/[|;,]/)) {
+      const seg = part.trim()
+      if (seg.length <= 4 || !seg.slice(0, 4).toLowerCase().startsWith('cny:')) continue
+      const parsed = Number(seg.slice(4).trim())
+      if (!Number.isFinite(parsed)) continue
+      const rounded = Number(parsed.toFixed(2))
+      if (rounded >= 0.01 && rounded <= 9_999_999_999.99) return rounded
+    }
+    return null
+  }
+  const resolveDemoRedeemPayCNY = (item: { value: number; source_ref?: string }): number => {
+    const explicit = parseRedeemSourceRefCNY(item.source_ref)
+    if (explicit !== null) return explicit
+    const val = Number(item.value || 0)
+    const rate = resolveDemoRedeemBalanceRate()
+    if (rate.balancePerCNY > 0) {
+      return Number((val / rate.balancePerCNY).toFixed(2))
+    }
+    if (rate.cnyPerBalance > 0) {
+      return Number((val * rate.cnyPerBalance).toFixed(2))
+    }
+    return Number(val.toFixed(2))
+  }
+  const isLegacyShadowRedeemCode = (item: { code?: string; code_prefix?: string }) => {
+    const code = String(item.code || '').trim()
+    const prefix = String(item.code_prefix || '').trim()
+    return (
+      code.startsWith('PAY-') ||
+      code.toLowerCase().startsWith('crypto-') ||
+      prefix.startsWith('PAY-') ||
+      prefix.toLowerCase().startsWith('crypto-')
+    )
+  }
+  const enrichRedeemHistoryItem = (item: (typeof data.redeemHistory)[number]) => {
+    const cloned = copy(item) as (typeof data.redeemHistory)[number] & {
+      subsite_id?: number | null
+      source_ref?: string
+      code_prefix?: string
+    }
+    delete cloned.invoice
+    delete cloned.invoice_eligible
+    delete cloned.invoice_amount_cny
+    if (!isInvoiceActive()) return cloned
+    if (cloned.subsite_id != null && cloned.subsite_id > 0) return cloned
+    if (cloned.status !== 'used' || cloned.type !== 'balance') {
+      return cloned
+    }
+    if (isLegacyShadowRedeemCode(cloned)) {
+      return cloned
+    }
+    if (!(Number(cloned.value || 0) > 0)) return cloned
+    if (item.invoice) {
+      cloned.invoice = copy(item.invoice)
+      cloned.invoice_eligible = false
+      return cloned
+    }
+    const payCNY = resolveDemoRedeemPayCNY(cloned)
+    if (payCNY < 0.01) return cloned
+    cloned.invoice_eligible = true
+    cloned.invoice_amount_cny = payCNY
+    return cloned
+  }
+  const parseUniquePositiveIds = (raw: unknown): number[] => {
+    if (raw === undefined || raw === null) return []
+    if (!Array.isArray(raw)) throw new PreviewError(400, '无效的开票条目参数', 'INVALID_ORDER_SELECTION')
+    const seen = new Set<number>()
+    for (const entry of raw) {
+      const id = Number(entry)
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        throw new PreviewError(400, '开票条目 ID 必须为正整数', 'INVALID_ORDER_SELECTION')
+      }
+      seen.add(id)
+    }
+    return [...seen]
+  }
+  const validateInvoiceSelections = (rawOrderIds: unknown, rawRedeemIds: unknown) => {
+    if (!isInvoiceActive()) {
+      throw new PreviewError(403, '发票功能暂未开启', 'INVOICE_DISABLED')
+    }
+    const orderIds = parseUniquePositiveIds(rawOrderIds)
+    const redeemIds = parseUniquePositiveIds(rawRedeemIds)
+    const totalCount = orderIds.length + redeemIds.length
+    if (totalCount < 1 || totalCount > 100) {
+      throw new PreviewError(400, '请至少选择 1 笔（最多 100 笔）符合条件的记录', 'INVALID_ORDER_SELECTION')
+    }
+    const matchedOrders = orderIds.map((id) => {
+      const order = data.paymentOrders.find(o => o.id === id)
+      if (!order) throw new PreviewError(404, '本地演示订单不存在', 'ORDER_NOT_FOUND')
+      if (order.user_id !== data.user.id) throw new PreviewError(403, '订单不属于当前用户', 'ORDER_FORBIDDEN')
+      if (order.subsite_id) throw new PreviewError(403, '发票功能暂未开启', 'INVOICE_DISABLED')
+      if (order.invoice) throw new PreviewError(409, '所选订单中存在已申请开票的订单', 'ORDER_ALREADY_INVOICED')
+      if (order.status !== 'COMPLETED') throw new PreviewError(400, '仅已完成订单支持开票', 'ORDER_NOT_COMPLETED')
+      if (Number(order.refund_amount || 0) > 0) throw new PreviewError(400, '已退款订单不支持开票', 'ORDER_REFUNDED')
+      if (order.currency && order.currency.toUpperCase() !== 'CNY') {
+        throw new PreviewError(400, '仅人民币支付订单支持开票', 'ORDER_CURRENCY_UNSUPPORTED')
+      }
+      if (Number(order.pay_amount || 0) < 0.01) {
+        throw new PreviewError(400, '订单金额低于最小开票金额', 'ORDER_AMOUNT_TOO_SMALL')
+      }
+      return order
+    })
+    const matchedRedeems = redeemIds.map((id) => {
+      const item = data.redeemHistory.find(r => r.id === id) as ((typeof data.redeemHistory)[number] & { subsite_id?: number | null; source_ref?: string }) | undefined
+      if (!item) throw new PreviewError(404, '本地演示充值记录不存在', 'REDEEM_NOT_FOUND')
+      if (item.subsite_id != null && item.subsite_id > 0) {
+        throw new PreviewError(403, '发票功能暂未开启', 'INVOICE_DISABLED')
+      }
+      if (item.invoice) throw new PreviewError(409, '所选充值记录已关联有效开票申请', 'ORDER_ALREADY_INVOICED')
+      if (item.status !== 'used') throw new PreviewError(400, '仅已使用的充值记录支持开票', 'REDEEM_NOT_USED')
+      if (item.type !== 'balance') {
+        throw new PreviewError(400, '仅支持正向余额兑换码充值记录开票', 'REDEEM_TYPE_UNSUPPORTED')
+      }
+      if (isLegacyShadowRedeemCode(item)) {
+        throw new PreviewError(400, '仅支持正向余额兑换码充值记录开票', 'REDEEM_TYPE_UNSUPPORTED')
+      }
+      if (!(Number(item.value || 0) > 0)) {
+        throw new PreviewError(400, '仅正向入账金额支持开票', 'REDEEM_AMOUNT_NON_POSITIVE')
+      }
+      const payCNY = resolveDemoRedeemPayCNY(item)
+      if (payCNY < 0.01) {
+        throw new PreviewError(400, '记录折合人民币面额低于最小开票金额', 'ORDER_AMOUNT_TOO_SMALL')
+      }
+      return { item, payCNY }
+    })
+    return { matchedOrders, matchedRedeems }
+  }
+  const computeDemoInvoicePreview = (orderIds: number[], redeemIds: number[], taxRate: string) => {
+    const { matchedOrders, matchedRedeems } = validateInvoiceSelections(orderIds, redeemIds)
+    const orderPaySum = matchedOrders.reduce((s, o) => s + Number(o.pay_amount || 0), 0)
+    const redeemPaySum = matchedRedeems.reduce((s, r) => s + r.payCNY, 0)
+    const invoiceAmountCNY = Number((orderPaySum + redeemPaySum).toFixed(2))
+    const orderCreditedSum = matchedOrders.reduce((s, o) => s + Number(o.amount || 0), 0)
+    const redeemCreditedSum = matchedRedeems.reduce((s, r) => s + Number(r.item.value || 0), 0)
+    const creditedTotal = Number((orderCreditedSum + redeemCreditedSum).toFixed(8))
+    const upRate = demoInvoiceRates[taxRate] ?? 3
+    const surRate = demoInvoiceConfig.invoice_fee_surcharge_percent
+    const userRate = upRate + surRate
+    const feeCNY = Number(((invoiceAmountCNY * userRate) / 100).toFixed(2))
+    const usedOverride = demoInvoiceConfig.invoice_cny_to_balance_rate > 0
+    const convRate = usedOverride
+      ? demoInvoiceConfig.invoice_cny_to_balance_rate
+      : (invoiceAmountCNY > 0 ? creditedTotal / invoiceAmountCNY : 1)
+    const feeBal = Number((usedOverride ? feeCNY * convRate : (invoiceAmountCNY > 0 ? (feeCNY * creditedTotal) / invoiceAmountCNY : 0)).toFixed(4))
+    const avail = Number(data.user.balance.toFixed(4))
+    return {
+      order_count: matchedOrders.length + matchedRedeems.length,
+      invoice_amount_cny: invoiceAmountCNY,
+      credited_amount_total: creditedTotal,
+      upstream_fee_rate: upRate,
+      surcharge_fee_rate: surRate,
+      user_fee_rate: userRate,
+      cny_to_balance_rate: Number(convRate.toFixed(6)),
+      used_override_rate: usedOverride,
+      fee_amount_cny: feeCNY,
+      fee_balance_amount: feeBal,
+      user_balance: avail,
+      unsettled_balance: 0,
+      available_balance: avail,
+      remaining_balance: Number((avail - feeBal).toFixed(4)),
+      sufficient_balance: avail >= feeBal,
+      matchedOrders,
+      matchedRedeems,
+    }
+  }
   const scheduledPlanOverrides = new Map<number, Record<string, unknown>>()
   let nextScheduledPlanID = 99
   let nextId = data.keys.length + 1
@@ -635,6 +923,11 @@ export function createMockApi(now = new Date()) {
     if (!order) throw new PreviewError(404, '本地演示订单不存在')
     return order
   }
+  function findUserOrder(id: number) {
+    const order = findOrder(id)
+    if (order.user_id !== data.user.id) throw new PreviewError(404, '本地演示订单不存在')
+    return order
+  }
   function orderByTradeNo(value: unknown) {
     if (typeof value !== 'string' || !value) throw new PreviewError(422, '缺少演示订单号')
     const order = data.paymentOrders.find(item => item.out_trade_no === value)
@@ -682,7 +975,7 @@ export function createMockApi(now = new Date()) {
   }
   // Stateful backup, usage cleanup, and ticket preview stores so every upgraded workflow works interactively.
   let demoBackupGitHubConfig = {
-    repository: 'kedaya-ops/sub2api-backups-private',
+    repository: 'demo-ops/demo-preview-backups',
     token_configured: true,
     tag_prefix: 'sub2api-backup',
     api_base_url: 'https://api.github.com',
@@ -712,7 +1005,7 @@ export function createMockApi(now = new Date()) {
       scope: 'critical',
       encrypted: true,
       storage_provider: 'github',
-      storage_location: 'kedaya-ops/sub2api-backups-private@sub2api-backup-2026-12',
+      storage_location: 'demo-ops/demo-preview-backups@sub2api-backup-2026-12',
       preserve_remote: true,
       file_name: `sub2api_${now.toISOString().slice(0, 10).replaceAll('-', '')}_040200.critical.sql.gz.age`,
       s3_key: `asset:9001/sub2api-backup-2026-12/sub2api_${now.toISOString().slice(0, 10).replaceAll('-', '')}_040200_bk-demo-gh.critical.sql.gz.age`,
@@ -947,6 +1240,46 @@ export function createMockApi(now = new Date()) {
     unregisterTicketAttachment(id: number) {
       demoTicketAttachmentMeta.delete(id)
     },
+    exportSubsiteUsageCsv(query: URLSearchParams) {
+      return subsiteMock.exportUsageCsv(query)
+    },
+    downloadInvoice(id: number, admin = false, _format = 'pdf') {
+      const found = demoInvoices.find(
+        item => Number(item.id) === id && (admin || Number(item.user_id) === data.user.id),
+      )
+      if (!found) {
+        throw new PreviewError(404, '本地演示发票记录不存在')
+      }
+      if (found.status !== 'COMPLETED' || !found.downloadable || found.red_flush_status === 'COMPLETED') {
+        throw new PreviewError(409, '当前发票尚未生成可下载文件', 'INVOICE_NOT_DOWNLOADABLE')
+      }
+      const safeNo = String(found.invoice_no || id).replace(/[()\\]/g, '')
+      const stream = `BT\n/F1 14 Tf\n50 750 Td\n(Demo Invoice #${id} - ${safeNo}) Tj\nET\n`
+      const objects = [
+        '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+        '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+        '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n',
+        `4 0 obj\n<< /Length ${Buffer.byteLength(stream, 'utf8')} >>\nstream\n${stream}endstream\nendobj\n`,
+        '5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+      ]
+      let pdf = '%PDF-1.4\n'
+      const offsets: number[] = []
+      for (const obj of objects) {
+        offsets.push(Buffer.byteLength(pdf, 'utf8'))
+        pdf += obj
+      }
+      const xrefStart = Buffer.byteLength(pdf, 'utf8')
+      pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+      for (const offset of offsets) {
+        pdf += `${String(offset).padStart(10, '0')} 00000 n \n`
+      }
+      pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`
+      return {
+        contentType: 'application/pdf',
+        filename: `invoice-${id}.pdf`,
+        data: Buffer.from(pdf, 'utf8'),
+      }
+    },
     assertCanUploadTicketAttachment(admin = false) {
       if (admin || data.user.role === 'admin') return
       const currentBalance = Number(data.user.balance || 0)
@@ -970,10 +1303,37 @@ export function createMockApi(now = new Date()) {
       path: string,
       query: URLSearchParams,
       body: Record<string, unknown> = {},
-      headers: { authorization?: string; 'x-goog-api-key'?: string } = {},
+      headers: {
+        authorization?: string
+        'x-goog-api-key'?: string
+        'idempotency-key'?: string
+        'Idempotency-Key'?: string
+      } = {},
     ): unknown {
       if (path === '/api/v1/admin/request-captures/config' || path.startsWith('/api/v1/admin/request-captures/small') || path === '/api/v1/__preview/small-retention') {
         return copy(smallRetention(method, path, query, body))
+      }
+      if (path === '/api/v1/admin/accounts/schedulable-timers/batch-summary' && method === 'POST') {
+        const rawIds = Array.isArray(body.account_ids) ? body.account_ids : []
+        if (rawIds.length > 200) throw new PreviewError(400, '批量查询账号数量超限')
+        const summaries: Record<string, unknown> = {}
+        for (const rawId of rawIds) {
+          const id = Number(rawId)
+          if (!Number.isInteger(id) || id <= 0) continue
+          const state = demoTimers(id)
+          const pending = state.tasks.filter(task => task.status === 'pending')
+          const recurring = state.recurring && state.recurring.enabled ? copy(state.recurring) : null
+          summaries[String(id)] = {
+            account_id: id,
+            has_schedule: pending.length > 0 || !!recurring,
+            pending: copy(pending),
+            recurring,
+          }
+        }
+        return {
+          summaries,
+          server_now: new Date(now.getTime()).toISOString(),
+        }
       }
       const timerPath = path.match(/^\/api\/v1\/admin\/accounts\/(\d+)\/schedulable-timers(?:\/(open|close|recurring))?$/)
       if (timerPath) {
@@ -1051,7 +1411,11 @@ export function createMockApi(now = new Date()) {
           return [String(id), copy(customUsageCache.get(id) ?? { enabled: config.enabled, configured: !!config.configured, interval_minutes: config.interval_minutes, unit: '' })]
         })) }
       }
-      const subsiteResult = subsiteMock.handle(method, path, query, body)
+      if (method === 'GET' && path === '/api/v1/user/bonus-wallet') {
+        const bonusSummary = subsiteMock.handle('GET', '/api/v1/user/subsite-bonus', query, body, headers)
+        if (bonusSummary !== undefined) return bonusSummary
+      }
+      const subsiteResult = subsiteMock.handle(method, path, query, body, headers)
       if (subsiteResult !== undefined) return subsiteResult
       const teamsResult = teamsMock.handle(method, path, query, body)
       if (teamsResult !== undefined) return teamsResult
@@ -1135,7 +1499,7 @@ export function createMockApi(now = new Date()) {
         if (path === '/api/v1/admin/access-keys') return { items: [], permissions: [] }
         if (path === '/api/v1/admin/settings/gateway-ip-notice') return { enabled: false, ips: [], message: '', rpm: 0, auto_add_enabled: false, sharing_window_minutes: 60, sharing_threshold: 3, key_disable_enabled: false, auto_entries: [] }
         if (path === '/api/v1/admin/settings/key-rotation-risk-ack') return { enabled: false, hours: 24 }
-        if (path === '/api/v1/admin/backups/s3-config') return { endpoint: 'https://demo.r2.cloudflarestorage.com', region: 'auto', bucket: 'kedaya-preview-backups', access_key_id: 'DEMOKEY', prefix: 'backups/', force_path_style: false }
+        if (path === '/api/v1/admin/backups/s3-config') return { endpoint: 'https://demo.r2.cloudflarestorage.com', region: 'auto', bucket: 'demo-preview-backups', access_key_id: 'DEMOKEY', prefix: 'backups/', force_path_style: false }
         if (path === '/api/v1/admin/backups/github-config') return copy(demoBackupGitHubConfig)
         if (path === '/api/v1/admin/backups/image-storage') return { config: { enabled: false, reuse_backup_s3: false, bucket: '', prefix: '', public_base_url: '', presign_expiry_hours: 24, max_download_bytes: 10485760, endpoint: '', region: '', access_key_id: '', force_path_style: false }, secret_configured: false }
         if (path === '/api/v1/admin/backups/schedule') return copy(demoBackupSchedule)
@@ -1182,9 +1546,74 @@ export function createMockApi(now = new Date()) {
           }
           return dashboard
         }
-        if (path === '/api/v1/admin/payment/orders') return page(data.paymentOrders, query)
+        if (path === '/api/v1/admin/payment/orders') {
+          const status = (query.get('status') || '').trim().toUpperCase()
+          const paymentType = (query.get('payment_type') || '').trim().toLowerCase()
+          const orderType = (query.get('order_type') || '').trim().toLowerCase()
+          const keyword = (query.get('keyword') || '').trim().toLowerCase()
+          const filtered = data.paymentOrders.filter((order) => {
+            if (status && order.status.toUpperCase() !== status) return false
+            if (paymentType && order.payment_type.toLowerCase() !== paymentType) return false
+            if (orderType && order.order_type.toLowerCase() !== orderType) return false
+            if (keyword) {
+              const hay = `${order.id} ${order.out_trade_no} ${order.user_id}`.toLowerCase()
+              if (!hay.includes(keyword)) return false
+            }
+            return true
+          })
+          return page(filtered, query)
+        }
+        const adminPaymentOrderMatch = path.match(/^\/api\/v1\/admin\/payment\/orders\/(\d+)$/)
+        if (adminPaymentOrderMatch) {
+          const order = findOrder(Number(adminPaymentOrderMatch[1]))
+          const auditLogs = order.refund_requested_at
+            ? [
+                {
+                  id: 1,
+                  action: 'REFUND_REQUESTED',
+                  detail: JSON.stringify({
+                    requestedAmount: order.refund_amount,
+                    reason: order.refund_request_reason || '',
+                  }),
+                  operator: order.refund_requested_by || 'user',
+                  created_at: order.refund_requested_at,
+                },
+              ]
+            : []
+          return { order, auditLogs }
+        }
         if (path === '/api/v1/admin/payment/plans') return data.paymentPlans
         if (path === '/api/v1/admin/payment/providers') return []
+        if (path === '/api/v1/admin/payment/invoices') {
+          const st = (query.get('status') || '').toUpperCase()
+          const q = (query.get('search') || '').trim().toLowerCase()
+          const filtered = demoInvoices.filter(item => {
+            if (st && st !== 'PROCESSING' && String(item.status) !== st) return false
+            if (st === 'PROCESSING' && !['SUBMITTING', 'QUEUED', 'UNKNOWN', 'PENDING'].includes(String(item.status))) return false
+            if (q && !`${item.invoice_no} ${item.buyer_name} ${item.user_email}`.toLowerCase().includes(q)) return false
+            return true
+          })
+          return page(copy(filtered), query)
+        }
+        if (path === '/api/v1/admin/payment/invoices/upstream/status') {
+          const configured = Boolean(demoInvoiceConfig.invoice_api_base_url.trim() && demoInvoiceConfig.invoice_api_key_configured)
+          return {
+            configured,
+            connected: configured,
+            balance: configured ? '1280.50' : '',
+            currency: 'CNY',
+            processing_days: configured ? '2-3 个工作日' : '',
+            rates: demoInvoiceRates,
+            webhook_url: demoInvoiceConfig.invoice_webhook_url,
+            webhook_enabled: demoInvoiceConfig.invoice_webhook_secret_configured,
+          }
+        }
+        const adminInvDetail = path.match(/^\/api\/v1\/admin\/payment\/invoices\/(\d+)$/)
+        if (adminInvDetail) {
+          const found = demoInvoices.find(i => Number(i.id) === Number(adminInvDetail[1]))
+          if (!found) throw new PreviewError(404, '本地演示发票记录不存在')
+          return copy(found)
+        }
         if (path === '/api/v1/admin/plugins') {
           const plugins: PluginInstallation[] = [
             {
@@ -1429,7 +1858,7 @@ export function createMockApi(now = new Date()) {
             blocked_keywords: [],
             keyword_blocking_mode: 'keyword_and_api',
             model_filter: { type: 'all', models: [] },
-            cyber_policy_exclude_from_ban_count: false,
+            cyber_policy_exclude_from_ban_count: true,
           }
           return cfg
         }
@@ -1439,6 +1868,7 @@ export function createMockApi(now = new Date()) {
             enabled: false,
             risk_control_enabled: true,
             mode: 'off',
+            keyword_blocking_mode: 'keyword_and_api',
             worker_count: 4,
             max_workers: 8,
             active_workers: 0,
@@ -1631,6 +2061,7 @@ export function createMockApi(now = new Date()) {
             credit_min_amount: 0.001,
             credit_max_amount: 10000,
             credit_multiplier: 6.7,
+            credit_bonus_percent: 1,
             credit_rate_mode: 'okx_c2c',
             okx_c2c_price_url: '',
             native_price_url: '',
@@ -1648,7 +2079,9 @@ export function createMockApi(now = new Date()) {
                 mode: 'custom',
                 configured_mode: 'okx_c2c',
                 custom_rate: 6.7,
-                effective_rate: 6.7,
+                bonus_percent: 1,
+                base_rate: 6.7,
+                effective_rate: 6.767,
                 source: 'custom',
                 cached: false,
                 cache_ttl_seconds: 600,
@@ -1657,7 +2090,9 @@ export function createMockApi(now = new Date()) {
                 mode: 'okx_c2c',
                 configured_mode: 'okx_c2c',
                 custom_rate: 6.7,
-                effective_rate: 6.617,
+                bonus_percent: 1,
+                base_rate: 6.617,
+                effective_rate: 6.68317,
                 source: 'okx_c2c',
                 cached: !refresh,
                 cache_ttl_seconds: 600,
@@ -2116,7 +2551,364 @@ export function createMockApi(now = new Date()) {
           }
           return report
         }
-        if (path === '/api/v1/admin/ops/errors') return page([], query)
+        const buildDemoOpsErrors = (): OpsErrorDetail[] => [
+          {
+            id: 8801,
+            created_at: new Date(now.getTime() - 2 * 60_000).toISOString(),
+            phase: 'upstream',
+            type: 'upstream_http',
+            error_owner: 'provider',
+            error_source: 'upstream_http',
+            severity: 'P1',
+            status_code: 503,
+            upstream_status_code: 529,
+            platform: 'anthropic',
+            model: 'claude-sonnet-4-5',
+            requested_model: 'claude-sonnet-4-5',
+            upstream_model: 'claude-sonnet-4-5-20250929',
+            resolved: false,
+            client_request_id: 'cli_20261204_session_8801_alpha',
+            request_id: 'req_550e8400e29b41d4a716446655448801',
+            upstream_request_id: '202612040343110636313488268d9d6hBPJEqUy',
+            message: 'Upstream provider returned 529 overloaded_error',
+            error_body: JSON.stringify({ error: { type: 'overloaded_error', message: 'Overloaded' } }),
+            upstream_error_message: 'Overloaded',
+            upstream_error_detail: JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } }),
+            upstream_errors: '[]',
+            user_id: 910002,
+            user_email: 'member-02@example.test',
+            api_key_id: 1,
+            api_key_name: 'preview-key-01',
+            api_key_prefix: 'demo-key-01',
+            account_id: 920001,
+            account_name: '演示账号-Anthropic-01',
+            group_id: 1,
+            group_name: 'Claude 演示分组',
+            client_ip: '198.51.100.21',
+            request_path: '/v1/messages',
+            inbound_endpoint: '/v1/messages',
+            upstream_endpoint: '/v1/messages',
+            stream: true,
+            request_type: 2,
+            user_agent: 'demo-cli/2.1',
+            is_business_limited: false,
+            request_headers: { 'x-request-id': 'req_550e8400e29b41d4a716446655448801', 'content-type': 'application/json' },
+            upstream_request_headers: { 'x-request-id': 'gw_out_8801', 'anthropic-version': '2023-06-01' },
+            upstream_response_headers: { 'x-oneapi-request-id': '202612040343110636313488268d9d6hBPJEqUy', 'content-type': 'application/json' },
+          },
+          {
+            id: 8802,
+            created_at: new Date(now.getTime() - 9 * 60_000).toISOString(),
+            phase: 'upstream',
+            type: 'rate_limit',
+            error_owner: 'provider',
+            error_source: 'upstream_http',
+            severity: 'P2',
+            status_code: 429,
+            upstream_status_code: 429,
+            platform: 'openai',
+            model: 'gpt-5',
+            requested_model: 'gpt-5',
+            upstream_model: 'gpt-5',
+            resolved: false,
+            client_request_id: '',
+            request_id: 'req_demo_429_8802',
+            upstream_request_id: 'req_019a2f8c7b6d5e4f3a2b1c0d',
+            message: 'Rate limit reached for gpt-5 on tokens per min',
+            error_body: JSON.stringify({ error: { type: 'rate_limit_error', message: 'Rate limit reached' } }),
+            upstream_error_message: 'Rate limit reached for gpt-5',
+            upstream_error_detail: '',
+            upstream_errors: '[]',
+            user_id: 910003,
+            user_email: 'member-03@example.test',
+            api_key_id: 2,
+            api_key_name: 'preview-key-02',
+            account_id: 920002,
+            account_name: '演示账号-OpenAI-02',
+            group_id: 2,
+            group_name: 'OpenAI 演示分组',
+            client_ip: '198.51.100.34',
+            request_path: '/v1/responses',
+            inbound_endpoint: '/v1/responses',
+            upstream_endpoint: '/v1/responses',
+            stream: true,
+            request_type: 2,
+            user_agent: 'demo-sdk/1.4',
+            is_business_limited: false,
+            upstream_response_headers: { 'x-request-id': 'req_019a2f8c7b6d5e4f3a2b1c0d' },
+          },
+          {
+            id: 8803,
+            created_at: new Date(now.getTime() - 18 * 60_000).toISOString(),
+            phase: 'request',
+            type: 'client_disconnected',
+            error_owner: 'client',
+            error_source: 'client_request',
+            severity: 'P3',
+            status_code: 499,
+            upstream_status_code: null,
+            platform: 'gemini',
+            model: 'gemini-2.5-pro',
+            requested_model: 'gemini-2.5-pro',
+            upstream_model: 'gemini-2.5-pro',
+            resolved: false,
+            client_request_id: 'cli_only_demo_8803_xyz',
+            request_id: '',
+            upstream_request_id: '',
+            message: 'context canceled',
+            error_body: '',
+            upstream_error_message: '',
+            upstream_error_detail: '',
+            upstream_errors: '[]',
+            user_id: 910004,
+            user_email: 'member-04@example.test',
+            api_key_id: 3,
+            api_key_name: 'preview-key-03',
+            account_id: null,
+            account_name: '',
+            group_id: 3,
+            group_name: 'Gemini 演示分组',
+            client_ip: '198.51.100.47',
+            request_path: '/v1/chat/completions',
+            inbound_endpoint: '/v1/chat/completions',
+            upstream_endpoint: '',
+            stream: true,
+            request_type: 2,
+            user_agent: 'demo-client/0.9',
+            is_business_limited: false,
+          },
+        ]
+        if (path === '/api/v1/admin/ops/settings/metric-thresholds') {
+          return {
+            sla_percent_min: 99,
+            ttft_p99_ms_max: 2500,
+            request_error_rate_percent_max: 5,
+            upstream_error_rate_percent_max: 5,
+          }
+        }
+        if (path === '/api/v1/admin/ops/advanced-settings') {
+          return {
+            data_retention: {
+              cleanup_enabled: true,
+              cleanup_schedule: '0 3 * * *',
+              error_log_retention_days: 30,
+              minute_metrics_retention_days: 7,
+              hourly_metrics_retention_days: 30,
+            },
+            aggregation: { aggregation_enabled: true },
+            openai_account_quota_auto_pause: { default_threshold_5h: 0, default_threshold_7d: 0 },
+            ignore_count_tokens_errors: false,
+            ignore_context_canceled: false,
+            ignore_no_available_accounts: false,
+            ignore_invalid_api_key_errors: false,
+            ignore_insufficient_balance_errors: false,
+            display_openai_token_stats: false,
+            display_alert_events: true,
+            auto_refresh_enabled: false,
+            auto_refresh_interval_seconds: 30,
+          }
+        }
+        if (path.startsWith('/api/v1/admin/ops/dashboard/')) {
+          const endIso = now.toISOString()
+          const startIso = new Date(now.getTime() - 3600_000).toISOString()
+          const overview = {
+            start_time: startIso,
+            end_time: endIso,
+            platform: query.get('platform') || '',
+            group_id: query.get('group_id') ? Number(query.get('group_id')) : null,
+            health_score: 99.2,
+            system_metrics: {
+              id: 1,
+              created_at: endIso,
+              window_minutes: 5,
+              cpu_usage_percent: 18.4,
+              memory_used_mb: 640,
+              memory_total_mb: 4096,
+              memory_usage_percent: 15.6,
+              db_ok: true,
+              redis_ok: true,
+              db_max_open_conns: 50,
+              redis_pool_size: 64,
+              redis_conn_total: 12,
+              redis_conn_idle: 10,
+              db_conn_active: 3,
+              db_conn_idle: 8,
+              db_conn_waiting: 0,
+              goroutine_count: 142,
+              concurrency_queue_depth: 0,
+              account_switch_count: 2,
+            },
+            job_heartbeats: [],
+            success_count: 1420,
+            error_count_total: 3,
+            business_limited_count: 1,
+            error_count_sla: 2,
+            request_count_total: 1423,
+            request_count_sla: 1422,
+            token_consumed: 284600,
+            sla: 99.86,
+            error_rate: 0.21,
+            upstream_error_rate: 0.14,
+            upstream_error_count_excl_429_529: 2,
+            upstream_429_count: 1,
+            upstream_529_count: 0,
+            qps: { current: 1.8, peak: 4.2, avg: 1.5 },
+            tps: { current: 820, peak: 1940, avg: 680 },
+            duration: { p50_ms: 420, p90_ms: 980, p95_ms: 1240, p99_ms: 1850, avg_ms: 510, max_ms: 2300 },
+            ttft: { p50_ms: 210, p90_ms: 480, p95_ms: 620, p99_ms: 910, avg_ms: 260, max_ms: 1120 },
+          }
+          const throughputTrend = {
+            bucket: '15m',
+            points: [
+              { bucket_start: new Date(now.getTime() - 45 * 60_000).toISOString(), request_count: 340, token_consumed: 68000, switch_count: 0, qps: 1.4, tps: 620 },
+              { bucket_start: new Date(now.getTime() - 30 * 60_000).toISOString(), request_count: 375, token_consumed: 75400, switch_count: 1, qps: 1.6, tps: 710 },
+              { bucket_start: new Date(now.getTime() - 15 * 60_000).toISOString(), request_count: 360, token_consumed: 71200, switch_count: 1, qps: 1.7, tps: 760 },
+              { bucket_start: endIso, request_count: 348, token_consumed: 70000, switch_count: 0, qps: 1.8, tps: 820 },
+            ],
+            by_platform: [
+              { platform: 'anthropic', request_count: 820, token_consumed: 164000 },
+              { platform: 'openai', request_count: 450, token_consumed: 91600 },
+              { platform: 'gemini', request_count: 153, token_consumed: 29000 },
+            ],
+            top_groups: [
+              { group_id: 1, group_name: 'Claude 混合号池', request_count: 820, token_consumed: 164000 },
+              { group_id: 2, group_name: 'OpenAI 演示分组', request_count: 450, token_consumed: 91600 },
+            ],
+          }
+          const errorTrend = {
+            bucket: '15m',
+            points: [
+              { bucket_start: new Date(now.getTime() - 45 * 60_000).toISOString(), error_count_total: 1, business_limited_count: 0, error_count_sla: 1, upstream_error_count_excl_429_529: 1, upstream_429_count: 0, upstream_529_count: 0 },
+              { bucket_start: new Date(now.getTime() - 30 * 60_000).toISOString(), error_count_total: 1, business_limited_count: 1, error_count_sla: 0, upstream_error_count_excl_429_529: 0, upstream_429_count: 1, upstream_529_count: 0 },
+              { bucket_start: new Date(now.getTime() - 15 * 60_000).toISOString(), error_count_total: 0, business_limited_count: 0, error_count_sla: 0, upstream_error_count_excl_429_529: 0, upstream_429_count: 0, upstream_529_count: 0 },
+              { bucket_start: endIso, error_count_total: 1, business_limited_count: 0, error_count_sla: 1, upstream_error_count_excl_429_529: 1, upstream_429_count: 0, upstream_529_count: 0 },
+            ],
+          }
+          if (path === '/api/v1/admin/ops/dashboard/overview') return overview
+          if (path === '/api/v1/admin/ops/dashboard/throughput-trend') return throughputTrend
+          if (path === '/api/v1/admin/ops/dashboard/error-trend') return errorTrend
+          if (path === '/api/v1/admin/ops/dashboard/snapshot-v2') {
+            return { generated_at: endIso, overview, throughput_trend: throughputTrend, error_trend: errorTrend }
+          }
+          if (path === '/api/v1/admin/ops/dashboard/latency-histogram') {
+            return {
+              start_time: startIso,
+              end_time: endIso,
+              platform: query.get('platform') || '',
+              group_id: query.get('group_id') ? Number(query.get('group_id')) : null,
+              total_requests: 1423,
+              buckets: [
+                { range: '0-200ms', count: 310 },
+                { range: '200-500ms', count: 680 },
+                { range: '500-1000ms', count: 320 },
+                { range: '1000-2000ms', count: 95 },
+                { range: '2000ms+', count: 18 },
+              ],
+            }
+          }
+          if (path === '/api/v1/admin/ops/dashboard/error-distribution') {
+            return {
+              total: 3,
+              items: [
+                { status_code: 502, total: 2, sla: 2, business_limited: 0 },
+                { status_code: 429, total: 1, sla: 0, business_limited: 1 },
+              ],
+            }
+          }
+          if (path === '/api/v1/admin/ops/dashboard/openai-token-stats') {
+            return { time_range: '1h', start_time: startIso, end_time: endIso, items: [], total: 0, page: 1, page_size: 10 }
+          }
+        }
+        if (path === '/api/v1/admin/ops/concurrency') {
+          return { enabled: true, platform: {}, group: {}, account: {}, timestamp: now.toISOString() }
+        }
+        if (path === '/api/v1/admin/ops/user-concurrency') {
+          return { enabled: true, user: {}, timestamp: now.toISOString() }
+        }
+        if (path === '/api/v1/admin/ops/account-availability') {
+          return { enabled: true, platform: {}, group: {}, account: {}, timestamp: now.toISOString() }
+        }
+        if (path === '/api/v1/admin/ops/realtime-traffic') {
+          return { enabled: false, summary: null, timestamp: now.toISOString() }
+        }
+        if (path === '/api/v1/admin/ops/alert-events') return []
+        if (path === '/api/v1/admin/ops/alert-rules') return []
+        if (path === '/api/v1/admin/ops/system-logs') return page([], query)
+        if (path === '/api/v1/admin/ops/system-logs/health') {
+          return { queue_depth: 0, queue_capacity: 1024, dropped_count: 0, write_failed_count: 0, written_count: 128, avg_write_delay_ms: 1.2 }
+        }
+        if (path === '/api/v1/admin/ops/runtime/logging') {
+          return { level: 'info', persist_access_logs: false, enable_sampling: false, sampling_initial: 100, sampling_thereafter: 100, caller: false, stacktrace_level: 'error', retention_days: 7 }
+        }
+        if (path === '/api/v1/admin/ops/runtime/alert') {
+          return { evaluation_interval_seconds: 60, distributed_lock: { enabled: true, key: 'ops:alert:lock', ttl_seconds: 30 }, silencing: { enabled: false, global_until_rfc3339: '', global_reason: '', entries: [] }, thresholds: { sla_percent_min: 99 } }
+        }
+        if (path === '/api/v1/admin/ops/email-notification/config') {
+          return {
+            alert: { enabled: false, recipients: [], min_severity: 'critical', rate_limit_per_hour: 10, batching_window_seconds: 60, include_resolved_alerts: false },
+            report: { enabled: false, recipients: [], daily_summary_enabled: false, daily_summary_schedule: '0 9 * * *', weekly_summary_enabled: false, weekly_summary_schedule: '0 9 * * 1', error_digest_enabled: false, error_digest_schedule: '0 * * * *', error_digest_min_count: 5, account_health_enabled: false, account_health_schedule: '0 9 * * *', account_health_error_rate_threshold: 5 },
+          }
+        }
+        if (path === '/api/v1/admin/ops/requests') {
+          const allErrors = buildDemoOpsErrors()
+          return page(
+            allErrors.map((row) => ({
+              kind: 'error' as const,
+              created_at: row.created_at,
+              request_id: row.request_id,
+              platform: row.platform,
+              model: row.model,
+              duration_ms: row.upstream_latency_ms ?? 320,
+              first_token_ms: null,
+              status_code: row.status_code,
+              error_id: row.id,
+              phase: row.phase,
+              severity: row.severity,
+              message: row.message,
+              user_id: row.user_id,
+              api_key_id: row.api_key_id,
+              account_id: row.account_id,
+              group_id: row.group_id,
+              stream: row.stream,
+            })),
+            query,
+          )
+        }
+        if (path === '/api/v1/admin/ops/errors' || path === '/api/v1/admin/ops/request-errors' || path === '/api/v1/admin/ops/upstream-errors') {
+          const allErrors = buildDemoOpsErrors()
+          const qText = (query.get('q') || '').trim().toLowerCase()
+          const filtered = qText
+            ? allErrors.filter((row) =>
+                [row.request_id, row.client_request_id, row.upstream_request_id, row.message, row.model]
+                  .some((field) => String(field || '').toLowerCase().includes(qText))
+              )
+            : allErrors
+          return page(filtered, query)
+        }
+        const opsErrorUpstreamMatch = path.match(/^\/api\/v1\/admin\/ops\/request-errors\/(\d+)\/upstream-errors$/)
+        if (opsErrorUpstreamMatch) {
+          const id = Number(opsErrorUpstreamMatch[1])
+          const matched = buildDemoOpsErrors().find((row) => row.id === id)
+          if (!matched || !matched.upstream_request_id) return page([], query)
+          return page(
+            [
+              {
+                ...matched,
+                id: id * 10 + 1,
+                phase: 'upstream',
+                status_code: matched.upstream_status_code ?? matched.status_code,
+              },
+            ],
+            query
+          )
+        }
+        const opsErrorDetailMatch = path.match(/^\/api\/v1\/admin\/ops\/(?:errors|request-errors|upstream-errors)\/(\d+)$/)
+        if (opsErrorDetailMatch) {
+          const id = Number(opsErrorDetailMatch[1])
+          const matched = buildDemoOpsErrors().find((row) => row.id === id)
+          if (!matched) throw new PreviewError(404, '本地演示错误记录不存在')
+          return matched
+        }
         if (path === '/api/v1/groups/available') return data.groups
         if (path === '/api/v1/groups/rates') return {}
         if (path === '/api/v1/user/platform-quotas') return { platform_quotas: [] }
@@ -2212,7 +3004,7 @@ export function createMockApi(now = new Date()) {
         // asset, a native coin is market-priced (rate null, display-only quote)
         // and there is no response-wide rate any more.
         if (path === '/api/v1/crypto/deposit-info') {
-          const stable = { market_priced: false, rate: 6.617 }
+          const stable = { market_priced: false, rate: 6.68317 }
           const rateUpdatedAt = new Date(Math.max(now.getTime(), Date.now()) - 2 * 60_000).toISOString()
           return { data: {
             enabled: true,
@@ -2237,7 +3029,8 @@ export function createMockApi(now = new Date()) {
             ],
             min_amount: 0.001, max_amount: 10000,
             rate_source: 'okx_c2c',
-            rate_updated_at: rateUpdatedAt
+            rate_updated_at: rateUpdatedAt,
+            bonus_percent: 1
           } }
         }
         if (path === '/api/v1/crypto/deposit-history') {
@@ -2291,12 +3084,45 @@ export function createMockApi(now = new Date()) {
         }
         if (path === '/api/v1/payment/orders/my') {
           const status = query.get('status')
-          const orders = data.paymentOrders.filter(order => !status || order.status === status).sort((a, b) => b.id - a.id)
+          const orders = data.paymentOrders
+            .filter(order => order.user_id === data.user.id && (!status || order.status === status))
+            .sort((a, b) => b.id - a.id)
           return page(orders, query)
         }
         if (path === '/api/v1/payment/orders/refund-eligible-providers') return { provider_instance_ids: ['local-demo-alipay', 'local-demo-wxpay'] }
+        if (path === '/api/v1/payment/invoices/options') {
+          const userRates: Record<string, number> = {}
+          for (const [k, v] of Object.entries(demoInvoiceRates)) {
+            userRates[k] = v + demoInvoiceConfig.invoice_fee_surcharge_percent
+          }
+          return {
+            enabled: demoInvoiceConfig.invoice_enabled,
+            upstream_rates: demoInvoiceRates,
+            user_rates: userRates,
+            tax_rates: demoInvoiceTaxRates,
+            surcharge_percent: demoInvoiceConfig.invoice_fee_surcharge_percent,
+            cny_to_balance_rate: demoInvoiceConfig.invoice_cny_to_balance_rate,
+            default_item: demoInvoiceConfig.invoice_default_item,
+            min_amount_cny: demoInvoiceConfig.invoice_min_amount_cny,
+            processing_days: '2–3 个工作日',
+            available_balance: data.user.balance,
+            user_balance: data.user.balance,
+            unsettled_balance: 0,
+          }
+        }
+        if (path === '/api/v1/payment/invoices') {
+          const st = (query.get('status') || '').toUpperCase()
+          const mine = demoInvoices.filter(item => Number(item.user_id) === data.user.id && (!st || (st === 'PROCESSING' ? ['SUBMITTING', 'QUEUED', 'UNKNOWN', 'PENDING'].includes(String(item.status)) : String(item.status) === st)))
+          return page(copy(mine), query)
+        }
+        const myInvDetail = path.match(/^\/api\/v1\/payment\/invoices\/(\d+)$/)
+        if (myInvDetail) {
+          const found = demoInvoices.find(i => Number(i.id) === Number(myInvDetail[1]) && Number(i.user_id) === data.user.id)
+          if (!found) throw new PreviewError(404, '本地演示发票记录不存在')
+          return copy(found)
+        }
         const paymentOrder = path.match(/^\/api\/v1\/payment\/orders\/(\d+)$/)
-        if (paymentOrder) return findOrder(Number(paymentOrder[1]))
+        if (paymentOrder) return findUserOrder(Number(paymentOrder[1]))
         if (path === '/api/v1/subscriptions') return data.subscriptions
         if (path === '/api/v1/subscriptions/active') return data.subscriptions.filter(item => item.status === 'active')
         if (path === '/api/v1/subscriptions/progress') return data.subscriptionProgress
@@ -2317,7 +3143,14 @@ export function createMockApi(now = new Date()) {
           })) }
         }
         if (path === '/api/v1/redeem/history') {
-          return query.has('page') || query.has('page_size') ? page(data.redeemHistory, query) : data.redeemHistory
+          const rawType = query.get('type')?.trim() ?? ''
+          if (rawType && !ALLOWED_REDEEM_HISTORY_TYPES.has(rawType)) {
+            throw new PreviewError(400, 'Invalid type')
+          }
+          const filtered = data.redeemHistory
+            .filter(item => !rawType || item.type === rawType)
+            .map(enrichRedeemHistoryItem)
+          return query.has('page') || query.has('page_size') ? page(filtered, query) : filtered
         }
         if (path === '/api/v1/user/aff') {
           return {
@@ -2620,14 +3453,14 @@ export function createMockApi(now = new Date()) {
       }
       const cancelOrder = path.match(/^\/api\/v1\/payment\/orders\/(\d+)\/cancel$/)
       if (method === 'POST' && cancelOrder) {
-        const order = findOrder(Number(cancelOrder[1]))
+        const order = findUserOrder(Number(cancelOrder[1]))
         if (order.status !== 'PENDING') throw new PreviewError(409, '只有待支付的本地演示订单可以取消')
         order.status = 'CANCELLED'
         return { message: '本地演示订单已取消' }
       }
       const refundOrder = path.match(/^\/api\/v1\/payment\/orders\/(\d+)\/refund-request$/)
       if (method === 'POST' && refundOrder) {
-        const order = findOrder(Number(refundOrder[1]))
+        const order = findUserOrder(Number(refundOrder[1]))
         if (order.status !== 'COMPLETED') throw new PreviewError(409, '只有已完成的本地演示订单可以申请退款')
         if (typeof body.reason !== 'string' || !body.reason.trim()) throw new PreviewError(422, '请输入本地演示退款原因')
         order.status = 'REFUND_REQUESTED'
@@ -2636,6 +3469,185 @@ export function createMockApi(now = new Date()) {
         return order
       }
       if (method === 'POST' && path === '/api/v1/payment/orders/verify') return orderByTradeNo(body.out_trade_no)
+      if (method === 'POST' && path === '/api/v1/payment/invoices/preview') {
+        const orderIds = Array.isArray(body.payment_order_ids) ? body.payment_order_ids.map(Number) : []
+        const redeemIds = Array.isArray(body.redeem_code_ids) ? body.redeem_code_ids.map(Number) : []
+        const { matchedOrders: _o, matchedRedeems: _r, ...preview } = computeDemoInvoicePreview(orderIds, redeemIds, String(body.tax_rate || 'EXEMPT'))
+        return preview
+      }
+      if (method === 'POST' && path === '/api/v1/payment/invoices') {
+        const orderIds = Array.isArray(body.payment_order_ids) ? body.payment_order_ids.map(Number) : []
+        const redeemIds = Array.isArray(body.redeem_code_ids) ? body.redeem_code_ids.map(Number) : []
+        const taxRate = String(body.tax_rate || 'EXEMPT')
+        const calc = computeDemoInvoicePreview(orderIds, redeemIds, taxRate)
+        if (!calc.sufficient_balance) {
+          throw new PreviewError(400, '账户可用余额不足，无法扣除开票服务费', 'INSUFFICIENT_BALANCE')
+        }
+        const id = nextDemoInvoiceId++
+        const invoiceNo = `INV20261204${String(id).padStart(4, '0')}DEMO`
+        const createdAt = new Date().toISOString()
+        const created: Record<string, unknown> = {
+          id,
+          invoice_no: invoiceNo,
+          user_id: data.user.id,
+          user_email: data.user.email,
+          status: 'PENDING_REVIEW',
+          red_flush_status: 'NONE',
+          downloadable: false,
+          upstream_refunded: false,
+          order_count: calc.order_count,
+          invoice_amount_cny: calc.invoice_amount_cny,
+          credited_amount_total: calc.credited_amount_total,
+          upstream_fee_rate: calc.upstream_fee_rate,
+          surcharge_fee_rate: calc.surcharge_fee_rate,
+          user_fee_rate: calc.user_fee_rate,
+          cny_to_balance_rate: calc.cny_to_balance_rate,
+          fee_amount_cny: calc.fee_amount_cny,
+          fee_balance_amount: calc.fee_balance_amount,
+          upstream_charge_cny: 0,
+          fee_deducted: true,
+          fee_refunded: false,
+          buyer_name: String(body.buyer_name || '本地演示企业'),
+          buyer_tax_id: String(body.buyer_tax_id || ''),
+          category: String(body.category || 'normal'),
+          seller: String(body.seller || 'default'),
+          tax_rate: taxRate,
+          item_name: String(body.item_name || '技术服务费'),
+          created_at: createdAt,
+          updated_at: createdAt,
+          orders: calc.matchedOrders.map((o, idx) => ({
+            id: idx + 1, invoice_request_id: id, payment_order_id: o.id, user_id: data.user.id,
+            order_out_trade_no: o.out_trade_no, order_type: o.order_type, order_pay_amount_cny: o.pay_amount,
+            order_credited_amount: o.amount, active: true, created_at: createdAt,
+          })),
+          redeem_items: calc.matchedRedeems.map((entry, idx) => ({
+            id: idx + 1, invoice_request_id: id, redeem_code_id: entry.item.id, user_id: data.user.id,
+            code_display: entry.item.code, redeem_type: entry.item.type, item_pay_amount_cny: entry.payCNY,
+            item_credited_amount: entry.item.value, active: true, created_at: createdAt,
+          })),
+        }
+        data.user.balance = Math.max(0, Number((data.user.balance - calc.fee_balance_amount).toFixed(4)))
+        const summary = { invoice_request_id: id, invoice_no: invoiceNo, status: 'PENDING_REVIEW' as const, red_flush_status: 'NONE', downloadable: false }
+        for (const o of calc.matchedOrders) {
+          o.invoice = { ...summary }
+        }
+        for (const entry of calc.matchedRedeems) {
+          entry.item.invoice = { ...summary }
+        }
+        demoInvoices.unshift(created)
+        return { invoice: copy(created), idempotent_replay: false }
+      }
+      const userInvSync = path.match(/^\/api\/v1\/payment\/invoices\/(\d+)\/sync$/)
+      if (method === 'POST' && userInvSync) {
+        const found = demoInvoices.find(i => Number(i.id) === Number(userInvSync[1]) && Number(i.user_id) === data.user.id)
+        if (!found) throw new PreviewError(404, '本地演示发票记录不存在')
+        if (['QUEUED', 'PENDING', 'SUBMITTING', 'UNKNOWN'].includes(String(found.status))) {
+          found.status = 'COMPLETED'
+          found.upstream_invoice_id = found.upstream_invoice_id || `inv_demo_${found.id}`
+          found.upstream_status = 'COMPLETED'
+          found.downloadable = true
+          found.updated_at = new Date().toISOString()
+          for (const o of data.paymentOrders) {
+            if (o.invoice?.invoice_request_id === Number(found.id)) {
+              o.invoice = { ...o.invoice, status: 'COMPLETED', downloadable: true }
+            }
+          }
+          for (const r of data.redeemHistory) {
+            if (r.invoice?.invoice_request_id === Number(found.id)) {
+              r.invoice = { ...r.invoice, status: 'COMPLETED', downloadable: true }
+            }
+          }
+        }
+        return copy(found)
+      }
+      const adminInvAction = path.match(/^\/api\/v1\/admin\/payment\/invoices\/(\d+)\/(approve|reject|sync|cancel)$/)
+      if (method === 'POST' && adminInvAction) {
+        const found = demoInvoices.find(i => Number(i.id) === Number(adminInvAction[1]))
+        if (!found) throw new PreviewError(404, '本地演示发票记录不存在')
+        const action = adminInvAction[2]
+        const invoiceId = Number(found.id)
+        const releaseItems = () => {
+          for (const o of data.paymentOrders) {
+            if (o.invoice?.invoice_request_id === invoiceId) {
+              o.invoice = undefined
+            }
+          }
+          for (const r of data.redeemHistory) {
+            if (r.invoice?.invoice_request_id === invoiceId) {
+              r.invoice = undefined
+            }
+          }
+          if (Array.isArray(found.orders)) {
+            for (const o of found.orders as Array<{ active?: boolean }>) o.active = false
+          }
+          if (Array.isArray(found.redeem_items)) {
+            for (const r of found.redeem_items as Array<{ active?: boolean }>) r.active = false
+          }
+        }
+        if (action === 'approve') {
+          found.status = 'QUEUED'
+          found.upstream_invoice_id = `inv_demo_${found.id}`
+          found.upstream_status = 'QUEUED'
+          for (const o of data.paymentOrders) {
+            if (o.invoice?.invoice_request_id === invoiceId) {
+              o.invoice = { ...o.invoice, status: 'QUEUED' }
+            }
+          }
+          for (const r of data.redeemHistory) {
+            if (r.invoice?.invoice_request_id === invoiceId) {
+              r.invoice = { ...r.invoice, status: 'QUEUED' }
+            }
+          }
+        } else if (action === 'sync') {
+          if (['QUEUED', 'PENDING', 'SUBMITTING', 'UNKNOWN'].includes(String(found.status))) {
+            found.status = 'COMPLETED'
+            found.upstream_invoice_id = found.upstream_invoice_id || `inv_demo_${found.id}`
+            found.upstream_status = 'COMPLETED'
+            found.downloadable = true
+            for (const o of data.paymentOrders) {
+              if (o.invoice?.invoice_request_id === invoiceId) {
+                o.invoice = { ...o.invoice, status: 'COMPLETED', downloadable: true }
+              }
+            }
+            for (const r of data.redeemHistory) {
+              if (r.invoice?.invoice_request_id === invoiceId) {
+                r.invoice = { ...r.invoice, status: 'COMPLETED', downloadable: true }
+              }
+            }
+          }
+        } else if (action === 'reject') {
+          found.status = 'REJECTED'
+          found.reject_reason = String(body.reason || '管理员拒绝')
+          const refundAmt = Number(found.fee_balance_amount || 0)
+          if (found.fee_deducted && !found.fee_refunded && refundAmt > 0) {
+            data.user.balance = Number((data.user.balance + refundAmt).toFixed(4))
+            found.fee_refunded = true
+          }
+          releaseItems()
+        } else if (action === 'cancel') {
+          const cancellableStatuses = ['PENDING_REVIEW', 'QUEUED', 'PENDING', 'SUBMITTING', 'UNKNOWN']
+          if (!cancellableStatuses.includes(String(found.status))) {
+            throw new PreviewError(409, 'invoice request cannot be cancelled in its current state', 'INVOICE_CANNOT_CANCEL')
+          }
+          found.status = 'CANCELLED'
+          const refundAmt = Number(found.fee_balance_amount || 0)
+          if (found.fee_deducted && !found.fee_refunded && refundAmt > 0) {
+            data.user.balance = Number((data.user.balance + refundAmt).toFixed(4))
+            found.fee_refunded = true
+          }
+          releaseItems()
+        }
+        found.updated_at = new Date().toISOString()
+        return copy(found)
+      }
+      if (method === 'POST' && path === '/api/v1/admin/payment/invoices/upstream/webhook/sync') {
+        demoInvoiceConfig.invoice_webhook_url = String(body.url || demoInvoiceConfig.invoice_webhook_url)
+        demoInvoiceConfig.invoice_webhook_secret_configured = true
+        return { url: demoInvoiceConfig.invoice_webhook_url, enabled: true, updated_at: Math.floor(Date.now() / 1000) }
+      }
+      if (method === 'POST' && path === '/api/v1/admin/payment/invoices/upstream/webhook/test') {
+        return { queued: true }
+      }
       if (method === 'POST' && path === '/api/v1/payment/public/orders/verify') return publicOrder(orderByTradeNo(body.out_trade_no))
       if (method === 'POST' && path === '/api/v1/payment/public/orders/resolve') {
         if (typeof body.resume_token !== 'string' || !/^local-demo-resume-\d+$/.test(body.resume_token)) throw new PreviewError(404, '本地演示恢复令牌不存在')
@@ -2951,11 +3963,23 @@ export function createMockApi(now = new Date()) {
         return copy({ ticket: entry.ticket, messages: entry.messages, has_more: false })
       }
       if (method === 'PUT' && path === '/api/v1/admin/settings') {
-        if (!('payment_recharge_center_enabled' in body)) throw new PreviewError(405, '演示不支持修改其他系统设置')
+        const hasInvoicePatch = Object.keys(body).some(k => k.startsWith('invoice_'))
+        if (!('payment_recharge_center_enabled' in body) && !hasInvoicePatch) throw new PreviewError(405, '演示不支持修改其他系统设置')
         if ('payment_recharge_center_enabled' in body) {
           if (typeof body.payment_recharge_center_enabled !== 'boolean') throw new PreviewError(422, '页面开关必须是布尔值')
           data.checkoutInfo.recharge_center_enabled = body.payment_recharge_center_enabled
         }
+        if (typeof body.invoice_enabled === 'boolean') {
+          demoInvoiceConfig.invoice_enabled = body.invoice_enabled
+          settings.invoice_enabled = body.invoice_enabled
+        }
+        if (typeof body.invoice_api_base_url === 'string') demoInvoiceConfig.invoice_api_base_url = body.invoice_api_base_url
+        if (body.invoice_clear_api_key === true) demoInvoiceConfig.invoice_api_key_configured = false
+        if (typeof body.invoice_api_key === 'string' && body.invoice_api_key.trim()) demoInvoiceConfig.invoice_api_key_configured = true
+        if (typeof body.invoice_fee_surcharge_percent === 'number') demoInvoiceConfig.invoice_fee_surcharge_percent = body.invoice_fee_surcharge_percent
+        if (typeof body.invoice_cny_to_balance_rate === 'number') demoInvoiceConfig.invoice_cny_to_balance_rate = body.invoice_cny_to_balance_rate
+        if (typeof body.invoice_default_item === 'string') demoInvoiceConfig.invoice_default_item = body.invoice_default_item
+        if (typeof body.invoice_min_amount_cny === 'number') demoInvoiceConfig.invoice_min_amount_cny = body.invoice_min_amount_cny
         return adminSettings()
       }
       const planWrite = path.match(/^\/api\/v1\/admin\/scheduled-test-plans(?:\/(\d+))?$/)

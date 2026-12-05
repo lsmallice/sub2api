@@ -93,8 +93,31 @@ type keyInfoResponse struct {
 	ObservedAt       time.Time         `json:"observed_at"`
 }
 
+func useNeutralSelfServiceObject(c *gin.Context) bool {
+	if c == nil || c.Request == nil {
+		return false
+	}
+	if c.Request.URL != nil {
+		p := c.Request.URL.Path
+		if p == "/v1/account" || strings.HasPrefix(p, "/v1/account/") {
+			return true
+		}
+	}
+	if tenant, ok := service.SubsiteTenantFromContext(c.Request.Context()); ok && tenant != nil && tenant.IsActive() {
+		return true
+	}
+	return false
+}
+
+func keySelfServiceObjectName(c *gin.Context, neutralObject, legacyObject string) string {
+	if useNeutralSelfServiceObject(c) {
+		return neutralObject
+	}
+	return legacyObject
+}
+
 // KeyInfo returns what the authenticated API key is.
-// GET /v1/sub2api/key
+// GET /v1/sub2api/key (alias: GET /v1/account/key)
 func (h *GatewayHandler) KeyInfo(c *gin.Context) {
 	apiKey, ok := h.keyInfoSubject(c)
 	if !ok {
@@ -102,7 +125,7 @@ func (h *GatewayHandler) KeyInfo(c *gin.Context) {
 	}
 	now := timezone.Now()
 	resp := keyInfoResponse{
-		Object:           "sub2api.key",
+		Object:           keySelfServiceObjectName(c, "account.key", "sub2api.key"),
 		SchemaVersion:    keyInfoSchemaVersion,
 		ID:               apiKey.ID,
 		Name:             apiKey.Name,
@@ -195,12 +218,19 @@ func (h *GatewayHandler) keyInfoGroups(ctx context.Context, apiKey *service.APIK
 	}
 	byID := h.keyInfoGroupCatalog(ctx)
 	var subsiteSvc *service.SubsiteService
-	var userSubsiteID *int64
+	var subsiteID *int64
+	projUserID := apiKey.UserID
+	isTeam := isTeamAPIKey(apiKey)
 	if h.apiKeyService != nil {
 		subsiteSvc = h.apiKeyService.SubsiteService()
 	}
-	if apiKey.User != nil {
-		userSubsiteID = apiKey.User.SubsiteID
+	if isTeam {
+		projUserID = 0
+		if apiKey.Team != nil {
+			subsiteID = apiKey.Team.SubsiteID
+		}
+	} else if apiKey.User != nil {
+		subsiteID = apiKey.User.SubsiteID
 	}
 	for i, id := range ids {
 		var g *service.Group
@@ -213,8 +243,8 @@ func (h *GatewayHandler) keyInfoGroups(ctx context.Context, apiKey *service.APIK
 			continue
 		}
 		name := g.Name
-		if subsiteSvc != nil && (userSubsiteID != nil || apiKey.User == nil) {
-			name = subsiteSvc.GroupDisplayNameForUser(ctx, apiKey.UserID, userSubsiteID, g.ID, name)
+		if subsiteSvc != nil && (subsiteID != nil || (!isTeam && apiKey.User == nil)) {
+			name = subsiteSvc.GroupDisplayNameForUser(ctx, projUserID, subsiteID, g.ID, name)
 		}
 		out = append(out, keyInfoGroupRef{ID: g.ID, Name: name, Platform: g.Platform, Status: g.Status, Primary: i == 0})
 	}
@@ -352,12 +382,35 @@ func (h *GatewayHandler) KeyGroups(c *gin.Context) {
 		}
 	}
 	for i := range available {
-		appendGroup(&available[i])
+		g := &available[i]
+		if isTeamAPIKey(apiKey) {
+			if g.IsSubscriptionType() || g.IsSelfOperated() {
+				continue
+			}
+			// Re-align candidate group to raw catalog & Team.SubsiteID when team subsite differs
+			// from the creator's personal user overlay applied by GetAvailableGroups.
+			if rawGroup, ok := catalog[g.ID]; ok && rawGroup != nil {
+				g = rawGroup
+			}
+			if subsiteSvc := h.apiKeyService.SubsiteService(); subsiteSvc != nil && apiKey.Team != nil && apiKey.Team.SubsiteID != nil && *apiKey.Team.SubsiteID > 0 {
+				var checkUser service.User
+				if apiKey.User != nil {
+					checkUser = *apiKey.User
+				} else {
+					checkUser = service.User{ID: apiKey.UserID}
+				}
+				checkUser.SubsiteID = apiKey.Team.SubsiteID
+				if !subsiteSvc.IsGroupAllowedForSubsiteUser(ctx, &checkUser, g) {
+					continue
+				}
+			}
+		}
+		appendGroup(g)
 	}
 
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, keyInfoGroupsResponse{
-		Object:        "sub2api.key_groups",
+		Object:        keySelfServiceObjectName(c, "account.key_groups", "sub2api.key_groups"),
 		SchemaVersion: keyInfoSchemaVersion,
 		Groups:        out,
 		Timezone:      timezone.Location().String(),
@@ -367,17 +420,24 @@ func (h *GatewayHandler) KeyGroups(c *gin.Context) {
 
 func (h *GatewayHandler) buildKeyInfoGroup(ctx context.Context, apiKey *service.APIKey, g *service.Group, bound, primary bool, now time.Time) keyInfoGroup {
 	userID := apiKey.UserID
+	isTeam := isTeamAPIKey(apiKey)
 	name := g.Name
 	desc := g.Description
 	baseRate := g.RateMultiplier
 	resolved := h.resolveKeyInfoGroupRate(ctx, userID, g)
 	if h.apiKeyService != nil && h.apiKeyService.SubsiteService() != nil {
-		var userSubsiteID *int64
-		if apiKey.User != nil {
-			userSubsiteID = apiKey.User.SubsiteID
+		var subsiteID *int64
+		projUserID := userID
+		if isTeam {
+			projUserID = 0
+			if apiKey.Team != nil {
+				subsiteID = apiKey.Team.SubsiteID
+			}
+		} else if apiKey.User != nil {
+			subsiteID = apiKey.User.SubsiteID
 		}
-		if userSubsiteID != nil || apiKey.User == nil {
-			proj := h.apiKeyService.SubsiteService().ProjectSubsiteGroupForUser(ctx, userID, userSubsiteID, g.ID, name, desc, baseRate)
+		if subsiteID != nil || (!isTeam && apiKey.User == nil) {
+			proj := h.apiKeyService.SubsiteService().ProjectSubsiteGroupForUser(ctx, projUserID, subsiteID, g.ID, name, desc, baseRate)
 			if proj.Applied {
 				name = proj.DisplayName
 				desc = proj.Description
@@ -605,7 +665,7 @@ func (h *GatewayHandler) KeyUsage(c *gin.Context) {
 
 	statsCtx, cancel := context.WithTimeout(c.Request.Context(), keyInfoQueryBudget*2)
 	defer cancel()
-	resp := keyUsageResponse{Object: "sub2api.key_usage", SchemaVersion: keyInfoSchemaVersion, Timezone: loc.String(), ObservedAt: now.UTC()}
+	resp := keyUsageResponse{Object: keySelfServiceObjectName(c, "account.key_usage", "sub2api.key_usage"), SchemaVersion: keyInfoSchemaVersion, Timezone: loc.String(), ObservedAt: now.UTC()}
 	partial := make([]string, 0, 3)
 
 	block := func(label string, start, endExclusive time.Time) (keyUsageBlock, bool) {

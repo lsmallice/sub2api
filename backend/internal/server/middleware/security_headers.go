@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
@@ -44,9 +46,9 @@ const (
 	AirwallexStaticDomain = "https://static.airwallex.com"
 	// AirwallexCheckoutDomain 是 Airwallex 生产环境收银台元素和 iframe 域名。
 	AirwallexCheckoutDomain = "https://checkout.airwallex.com"
-	// AirwallexDemoStaticDomain 是 Airwallex 沙箱环境 SDK 脚本域名。
+	// AirwallexDemoStaticDomain 是 Airwallex 沙箱环境 SDK 脚本域名（不默认注入生产 CSP，仅按需手动配置）。
 	AirwallexDemoStaticDomain = "https://static-demo.airwallex.com"
-	// AirwallexDemoCheckoutDomain 是 Airwallex 沙箱环境收银台元素和 iframe 域名。
+	// AirwallexDemoCheckoutDomain 是 Airwallex 沙箱环境收银台元素和 iframe 域名（不默认注入生产 CSP，仅按需手动配置）。
 	AirwallexDemoCheckoutDomain = "https://checkout-demo.airwallex.com"
 )
 
@@ -79,21 +81,142 @@ var requiredCSPDirectiveValues = []struct {
 	{"style-src", AirwallexStaticDomain},
 	{"style-src", AirwallexCheckoutDomain},
 	{"frame-src", AirwallexCheckoutDomain},
-	{"script-src", AirwallexDemoStaticDomain},
-	{"script-src", AirwallexDemoCheckoutDomain},
-	{"style-src", AirwallexDemoStaticDomain},
-	{"style-src", AirwallexDemoCheckoutDomain},
-	{"frame-src", AirwallexDemoCheckoutDomain},
+}
+
+var (
+	// 预分配只读 len==cap==1 切片，避免热路径对固定安全头做 Header.Set 的逐请求切片分配。
+	securityHeaderNosniff           = []string{"nosniff"}
+	securityHeaderReferrerPolicy    = []string{"strict-origin-when-cross-origin"}
+	securityHeaderPermissionsPolicy = []string{"geolocation=(), camera=(), usb=()"}
+	securityHeaderFrameDeny         = []string{"DENY"}
+	securityHeaderFrameSameOrigin   = []string{"SAMEORIGIN"}
+	securityHeaderAPICSP            = []string{"default-src 'none'; frame-ancestors 'none'"}
+	generateNonceFunc               = GenerateNonce
+)
+
+type cspPolicyTemplate struct {
+	normalParts       []string
+	normalBaseLen     int
+	normalNoNonce     []string
+	sameOriginParts   []string
+	sameOriginLen     int
+	sameOriginNoNonce []string
+}
+
+type cachedDynamicCSPPolicy struct {
+	origins  []string
+	template cspPolicyTemplate
+}
+
+func newCSPPolicyTemplate(policy string) cspPolicyTemplate {
+	normalParts, normalLen := splitCSPNonceTemplate(policy)
+	sameOriginPolicy := rewriteCSPFrameAncestors(policy, "'self'")
+	sameOriginParts, sameOriginLen := splitCSPNonceTemplate(sameOriginPolicy)
+	return cspPolicyTemplate{
+		normalParts:       normalParts,
+		normalBaseLen:     normalLen,
+		normalNoNonce:     []string{stripCSPNoncePlaceholder(policy)},
+		sameOriginParts:   sameOriginParts,
+		sameOriginLen:     sameOriginLen,
+		sameOriginNoNonce: []string{stripCSPNoncePlaceholder(sameOriginPolicy)},
+	}
+}
+
+func (t *cspPolicyTemplate) noNonceHeader(sameOrigin bool) []string {
+	if sameOrigin {
+		return t.sameOriginNoNonce
+	}
+	return t.normalNoNonce
+}
+
+func stripCSPNoncePlaceholder(policy string) string {
+	rawDirectives := strings.Split(policy, ";")
+	out := make([]string, 0, len(rawDirectives))
+	for _, raw := range rawDirectives {
+		fields := strings.Fields(raw)
+		if len(fields) == 0 {
+			continue
+		}
+		filtered := make([]string, 0, len(fields))
+		for _, field := range fields {
+			if field == NonceTemplate {
+				continue
+			}
+			cleaned := strings.ReplaceAll(field, NonceTemplate, "")
+			if cleaned != "" {
+				filtered = append(filtered, cleaned)
+			}
+		}
+		if len(filtered) == 1 {
+			filtered = append(filtered, "'none'")
+		}
+		if len(filtered) > 0 {
+			out = append(out, strings.Join(filtered, " "))
+		}
+	}
+	return strings.Join(out, "; ")
+}
+
+func splitCSPNonceTemplate(policy string) ([]string, int) {
+	parts := strings.Split(policy, NonceTemplate)
+	baseLen := 0
+	for _, p := range parts {
+		baseLen += len(p)
+	}
+	return parts, baseLen
+}
+
+func (t *cspPolicyTemplate) render(sameOrigin bool, prefix, nonce, suffix string) string {
+	parts := t.normalParts
+	baseLen := t.normalBaseLen
+	if sameOrigin {
+		parts = t.sameOriginParts
+		baseLen = t.sameOriginLen
+	}
+	if len(parts) == 1 {
+		return parts[0]
+	}
+	replLen := len(prefix) + len(nonce) + len(suffix)
+	var b strings.Builder
+	b.Grow(baseLen + (len(parts)-1)*replLen)
+	_, _ = b.WriteString(parts[0])
+	for _, p := range parts[1:] {
+		_, _ = b.WriteString(prefix)
+		_, _ = b.WriteString(nonce)
+		_, _ = b.WriteString(suffix)
+		_, _ = b.WriteString(p)
+	}
+	return b.String()
+}
+
+func resolveDynamicCSPTemplate(cache *atomic.Pointer[cachedDynamicCSPPolicy], basePolicy string, origins []string) *cspPolicyTemplate {
+	if cached := cache.Load(); cached != nil && slices.Equal(cached.origins, origins) {
+		return &cached.template
+	}
+	finalPolicy := basePolicy
+	for _, origin := range origins {
+		if origin != "" {
+			finalPolicy = addToDirective(finalPolicy, "frame-src", origin)
+		}
+	}
+	next := &cachedDynamicCSPPolicy{
+		origins:  slices.Clone(origins),
+		template: newCSPPolicyTemplate(finalPolicy),
+	}
+	cache.Store(next)
+	return &next.template
 }
 
 // GenerateNonce generates a cryptographically secure random nonce.
 // 返回 error 以确保调用方在 crypto/rand 失败时能正确降级。
 func GenerateNonce() (string, error) {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
 		return "", fmt.Errorf("generate CSP nonce: %w", err)
 	}
-	return base64.StdEncoding.EncodeToString(b), nil
+	var encoded [24]byte
+	base64.StdEncoding.Encode(encoded[:], b[:])
+	return string(encoded[:]), nil
 }
 
 // GetNonceFromContext retrieves the CSP nonce from gin context
@@ -117,51 +240,55 @@ func SecurityHeaders(cfg config.CSPConfig, getFrameSrcOrigins func() []string) g
 
 	// Enhance policy with required directives (nonce placeholder and Cloudflare Insights)
 	policy = enhanceCSPPolicy(policy)
+	baseTemplate := newCSPPolicyTemplate(policy)
+	var dynamicCache atomic.Pointer[cachedDynamicCSPPolicy]
 
 	return func(c *gin.Context) {
-		finalPolicy := policy
-		// Main-site frame-src origins (home_content, purchase_subscription_url,
-		// custom_menu_items) belong exclusively to the main site and are cleared on
-		// subsites; skip injecting them on active subsite requests so main-site
-		// domains never leak into subsite CSP headers.
-		_, isSubsite := GetSubsiteTenantFromContext(c)
-		if getFrameSrcOrigins != nil && !isSubsite {
-			for _, origin := range getFrameSrcOrigins() {
-				if origin != "" {
-					finalPolicy = addToDirective(finalPolicy, "frame-src", origin)
-				}
-			}
-		}
-
-		c.Header("X-Content-Type-Options", "nosniff")
-		c.Header("Referrer-Policy", "strict-origin-when-cross-origin")
-		if isSameOriginEmbedPath(c) {
-			// 无限画布页用同源 iframe 嵌 /canvas；XFO/CSP 必须在被嵌目标上放开。
-			c.Header("X-Frame-Options", "SAMEORIGIN")
-		} else {
-			c.Header("X-Frame-Options", "DENY")
-		}
+		hdr := c.Writer.Header()
+		hdr["X-Content-Type-Options"] = securityHeaderNosniff
+		hdr["Referrer-Policy"] = securityHeaderReferrerPolicy
+		hdr["Permissions-Policy"] = securityHeaderPermissionsPolicy
 		if isAPIRoutePath(c) {
+			hdr["X-Frame-Options"] = securityHeaderFrameDeny
+			if cfg.Enabled {
+				hdr["Content-Security-Policy"] = securityHeaderAPICSP
+			}
 			c.Next()
 			return
 		}
 
+		sameOrigin := isSameOriginEmbedPath(c)
+		if sameOrigin {
+			// 无限画布页用同源 iframe 嵌 /canvas；XFO/CSP 必须在被嵌目标上放开。
+			hdr["X-Frame-Options"] = securityHeaderFrameSameOrigin
+		} else {
+			hdr["X-Frame-Options"] = securityHeaderFrameDeny
+		}
+
 		if cfg.Enabled {
+			tmpl := &baseTemplate
+			// Main-site frame-src origins (home_content, purchase_subscription_url,
+			// custom_menu_items) belong exclusively to the main site and are cleared on
+			// subsites; skip injecting them on active subsite requests so main-site
+			// domains never leak into subsite CSP headers.
+			if getFrameSrcOrigins != nil {
+				if _, isSubsite := GetSubsiteTenantFromContext(c); !isSubsite {
+					if origins := getFrameSrcOrigins(); len(origins) > 0 {
+						tmpl = resolveDynamicCSPTemplate(&dynamicCache, policy, origins)
+					}
+				}
+			}
+
 			// Generate nonce for this request
-			nonce, err := GenerateNonce()
-			var csp string
+			nonce, err := generateNonceFunc()
 			if err != nil {
-				// crypto/rand 失败时降级为无 nonce 的 CSP 策略
-				log.Printf("[SecurityHeaders] %v — 降级为无 nonce 的 CSP", err)
-				csp = strings.ReplaceAll(finalPolicy, NonceTemplate, "'unsafe-inline'")
+				// crypto/rand 失败时 fail-closed 移除 nonce 占位符，绝不降级放开 'unsafe-inline'
+				log.Printf("[SecurityHeaders] %v — fail-closed 移除 CSP nonce 占位符", err)
+				hdr["Content-Security-Policy"] = tmpl.noNonceHeader(sameOrigin)
 			} else {
 				c.Set(CSPNonceKey, nonce)
-				csp = strings.ReplaceAll(finalPolicy, NonceTemplate, "'nonce-"+nonce+"'")
+				hdr["Content-Security-Policy"] = []string{tmpl.render(sameOrigin, "'nonce-", nonce, "'")}
 			}
-			if isSameOriginEmbedPath(c) {
-				csp = rewriteCSPFrameAncestors(csp, "'self'")
-			}
-			c.Header("Content-Security-Policy", csp)
 		}
 		c.Next()
 	}
@@ -197,7 +324,8 @@ func isAPIRoutePath(c *gin.Context) bool {
 		return false
 	}
 	path := c.Request.URL.Path
-	return strings.HasPrefix(path, "/v1/") ||
+	return strings.HasPrefix(path, "/api/") ||
+		strings.HasPrefix(path, "/v1/") ||
 		strings.HasPrefix(path, "/v1beta/") ||
 		strings.HasPrefix(path, "/antigravity/") ||
 		strings.HasPrefix(path, "/responses") ||

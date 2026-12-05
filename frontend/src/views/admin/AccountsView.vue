@@ -136,31 +136,31 @@
             />
           </template>
           <template #cell-id="{ value }">
-            <span class="font-mono text-xs text-muted">#{{ value }}</span>
+            <span class="whitespace-nowrap font-mono text-xs tabular-nums text-muted"><span class="text-dimmed">#</span>{{ value }}</span>
           </template>
           <template #cell-name="{ row, value }">
-            <div class="flex min-w-0 flex-col">
+            <div class="flex min-w-0 max-w-[168px] flex-col">
               <HelpTooltip
                 v-if="accountHomepageUrl(row)"
                 :content="accountHomepageUrl(row)"
                 width-class="w-max max-w-sm wrap-anywhere"
-                class="-ml-1 self-start"
+                class="ml-0! min-w-0 max-w-[168px] self-start"
               >
                 <template #trigger>
                   <a
                     :href="accountHomepageUrl(row)"
                     target="_blank"
                     rel="noopener noreferrer"
-                    class="border-b border-dotted border-accented font-medium text-highlighted"
+                    class="inline-flex min-w-0 max-w-[168px] items-center gap-1 overflow-hidden border-b border-dotted border-accented/60 font-medium text-highlighted transition-colors hover:border-primary/70 hover:text-primary"
                   >
-                    {{ value }}
+                    <span class="min-w-0 truncate" :title="value">{{ value }}</span>
                   </a>
                 </template>
               </HelpTooltip>
-              <span v-else class="font-medium text-highlighted">{{ value }}</span>
+              <span v-else class="truncate font-medium text-highlighted" :title="value">{{ value }}</span>
               <span
                 v-if="accountDisplayEmail(row) || hiddenColumns.has('id')"
-                class="max-w-[220px] truncate text-xs text-muted"
+                class="max-w-[168px] truncate text-xs text-muted"
                 :title="accountDisplayEmail(row) + (row.parent_chatgpt_account_id ? ' · ' + row.parent_chatgpt_account_id : '')"
               >
                 <span v-if="hiddenColumns.has('id')" class="font-mono">#{{ row.id }}</span>
@@ -170,34 +170,38 @@
             </div>
           </template>
           <template #cell-notes="{ value }">
-            <span v-if="value" :title="value" class="block max-w-xs truncate text-sm text-default">{{ value }}</span>
+            <span v-if="value" :title="value" class="block max-w-[180px] truncate text-sm text-default">{{ value }}</span>
             <span v-else class="text-sm text-dimmed">-</span>
           </template>
           <template #cell-platform_type="{ row }">
-            <div class="flex min-w-0 flex-col gap-1">
-              <div class="flex flex-wrap items-center gap-1">
-                <PlatformTypeBadge :platform="row.platform" :type="row.type"
-                  :auth-mode="getOpenAIAuthMode(row)"
-                  :plan-type="getAccountPlanType(row)"
-                  :privacy-mode="row.extra?.privacy_mode || row.parent_privacy_mode"
-                  :subscription-expires-at="row.credentials?.subscription_expires_at || row.parent_subscription_expires_at" />
+            <div class="flex min-w-0 flex-col items-start gap-1">
+              <PlatformTypeBadge :platform="row.platform" :type="row.type"
+                :auth-mode="getOpenAIAuthMode(row)"
+                :plan-type="getAccountPlanType(row)"
+                :privacy-mode="row.extra?.privacy_mode || row.parent_privacy_mode"
+                :subscription-expires-at="row.credentials?.subscription_expires_at || row.parent_subscription_expires_at" />
+              <div
+                v-if="upstreamKindOf(row) || getAntigravityTierLabel(row)"
+                class="flex flex-wrap items-center gap-1"
+              >
                 <UpstreamKindBadge v-if="upstreamKindOf(row)" :kind="upstreamKindOf(row)!" />
                 <UBadge
                   v-if="getAntigravityTierLabel(row)"
                   :color="getAntigravityTierColor(row)"
                   variant="subtle"
                   size="sm"
+                  class="h-[22px] whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] font-medium leading-4"
                 >
                   {{ getAntigravityTierLabel(row) }}
                 </UBadge>
               </div>
               <div
                 v-if="getOpenAICompactMeta(row)"
-                :class="['inline-flex items-center gap-1.5 pl-0.5 text-xs leading-4', getOpenAICompactMeta(row)?.className]"
+                :class="['inline-flex items-center gap-1.5 pl-0.5 text-[11px] font-medium leading-4', getOpenAICompactMeta(row)?.className]"
                 :title="getOpenAICompactTitle(row)"
               >
-                <span :class="['size-1.5 rounded-full', getOpenAICompactMeta(row)?.dotClass]" />
-                <span>{{ getOpenAICompactMeta(row)?.label }}</span>
+                <span :class="['size-1.5 shrink-0 rounded-full', getOpenAICompactMeta(row)?.dotClass]" />
+                <span class="whitespace-nowrap">{{ getOpenAICompactMeta(row)?.label }}</span>
               </div>
             </div>
           </template>
@@ -208,7 +212,7 @@
             <AccountStatusIndicator :account="row" @show-temp-unsched="handleShowTempUnsched" />
           </template>
           <template #cell-schedulable="{ row }">
-            <div class="flex min-w-24 flex-wrap items-center gap-x-1 gap-y-1">
+            <div class="inline-flex items-center gap-1 whitespace-nowrap">
               <USwitch
                 :model-value="row.schedulable"
                 :disabled="togglingSchedulable === row.id"
@@ -217,14 +221,30 @@
                 :aria-label="row.schedulable ? t('admin.accounts.schedulableEnabled') : t('admin.accounts.schedulableDisabled')"
                 @update:model-value="handleToggleSchedulable(row)"
               />
+              <UBadge
+                v-if="isManualSchedulingOff(row)"
+                color="warning"
+                variant="subtle"
+                size="sm"
+                icon="i-lucide-hand"
+                class="cursor-help"
+                data-testid="schedulable-manual-off"
+                :title="t('admin.accounts.schedulableManualOffHint')"
+                :aria-label="t('admin.accounts.schedulableManualOffHint')"
+              >
+                {{ t('admin.accounts.schedulableManualOff') }}
+              </UBadge>
               <SchedulableTimerControl
                 v-if="authStore.isAdmin && !authStore.isAdminObserver"
                 :account-id="row.id"
                 :refresh-key="timerRefreshKey"
                 :schedulable="row.schedulable"
                 :schedulable-busy="togglingSchedulable === row.id"
+                :batch-mode="true"
+                :summary="timerSummariesByAccountId[String(row.id)] ?? null"
                 @executed="handleTimerExecuted"
                 @schedule-state="setTimerScheduleState(row.id, $event)"
+                @summary-updated="handleTimerSummaryUpdated(row.id, $event)"
                 @toggle-schedulable="handleToggleSchedulable(row)"
               />
             </div>
@@ -237,7 +257,7 @@
             />
           </template>
           <template #cell-groups="{ row }">
-            <AccountGroupsCell :groups="accountGroupsForRow(row)" :max-display="4" />
+            <AccountGroupsCell :groups="accountGroupsForRow(row)" :max-display="3" />
           </template>
           <template #header-usage="{ column }">
             <div class="flex items-center">
@@ -246,9 +266,9 @@
             </div>
           </template>
           <template #cell-usage="{ row }">
-            <!-- A fixed width lets the window stats and action row wrap instead of
-                 stretching the column under the sticky actions column. -->
-            <div class="w-60 max-w-60 whitespace-normal">
+            <!-- A bounded width lets the window stats and action row wrap cleanly
+                 without inflating the table past 1680px viewports. -->
+            <div class="w-[184px] max-w-[184px] whitespace-normal">
             <AccountUsageCell
               :account="row"
               :today-stats="todayStatsInUsage ? (todayStatsByAccountId[String(row.id)] ?? null) : null"
@@ -286,11 +306,11 @@
             </div>
           </template>
           <template #cell-rate_multiplier="{ row }">
-            <span class="inline-flex items-center gap-1 font-mono text-sm tabular-nums text-default">
+            <span class="inline-flex items-center gap-1.5 whitespace-nowrap font-mono text-xs font-medium tabular-nums text-highlighted">
               <span>{{ formatMultiplier(row.rate_multiplier ?? 1) }}x</span>
               <span
                 v-if="row.extra?.upstream_billing_rate_sync_enabled === true"
-                class="inline-flex cursor-help text-success"
+                class="inline-flex cursor-help items-center justify-center rounded bg-emerald-500/12 p-0.5 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-400"
                 :aria-label="t('admin.accounts.upstreamBilling.syncedRateTooltip')"
                 :title="t('admin.accounts.upstreamBilling.syncedRateTooltip')"
                 data-testid="account-rate-sync-indicator"
@@ -331,7 +351,7 @@
             />
           </template>
           <template #cell-priority="{ value }">
-            <span class="text-sm tabular-nums text-default">{{ value }}</span>
+            <span class="whitespace-nowrap font-mono text-xs font-medium tabular-nums text-default">{{ value }}</span>
           </template>
           <template #header-scheduler_score="{ column }">
             <div class="flex items-center">
@@ -357,26 +377,26 @@
             <span v-else class="text-sm text-dimmed">-</span>
           </template>
           <template #cell-last_used_at="{ value }">
-            <span class="text-sm text-muted">{{ formatRelativeTime(value) }}</span>
+            <span class="whitespace-nowrap text-xs tabular-nums text-muted">{{ formatRelativeTime(value) }}</span>
           </template>
           <template #cell-created_at="{ value }">
-            <span class="text-sm tabular-nums text-muted">{{ formatDateTime(value) }}</span>
+            <span class="whitespace-nowrap text-xs tabular-nums text-muted">{{ formatDateTime(value) }}</span>
           </template>
           <template #cell-expires_at="{ row, value }">
             <div class="flex flex-col items-start gap-1">
-              <span class="text-sm tabular-nums text-muted">{{ formatExpiresAt(value) }}</span>
+              <span class="whitespace-nowrap text-xs tabular-nums text-muted">{{ formatExpiresAt(value) }}</span>
               <div v-if="isExpired(value) || (row.auto_pause_on_expired && value)" class="flex items-center gap-1">
-                <UBadge v-if="isExpired(value)" color="warning" variant="subtle" size="sm">
+                <UBadge v-if="isExpired(value)" color="warning" variant="subtle" size="sm" class="h-[22px] whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] font-medium leading-4">
                   {{ t('admin.accounts.expired') }}
                 </UBadge>
-                <UBadge v-if="row.auto_pause_on_expired && value" color="neutral" variant="subtle" size="sm">
+                <UBadge v-if="row.auto_pause_on_expired && value" color="neutral" variant="subtle" size="sm" class="h-[22px] whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] font-medium leading-4">
                   {{ t('admin.accounts.autoPauseOnExpired') }}
                 </UBadge>
               </div>
             </div>
           </template>
           <template #cell-actions="{ row }">
-            <div class="flex items-center justify-end gap-0.5">
+            <div class="flex items-center justify-end gap-0.5 whitespace-nowrap">
               <AdminRowAction :label="t('admin.accounts.accountDetail.open')" icon="eye" data-test="open-account-detail" @click="openDetail(row)" />
               <AdminRowAction
                 :label="t('common.edit')"
@@ -441,6 +461,7 @@
       :today-stats="detailAccount ? (todayStatsByAccountId[String(detailAccount.id)] ?? null) : null"
       :show-timer="authStore.isAdmin && !authStore.isAdminObserver"
       :timer-refresh-key="timerRefreshKey"
+      :timer-summary="detailAccount ? (timerSummariesByAccountId[String(detailAccount.id)] ?? null) : null"
       :usage-refresh-key="usageManualRefreshToken"
       :global-probe-enabled="upstreamBillingProbeGloballyEnabled"
       :now="upstreamBillingNow"
@@ -450,6 +471,7 @@
       @stats="handleViewStats"
       @schedule="handleSchedule"
       @timer-executed="handleTimerExecuted"
+      @timer-summary-updated="handleTimerSummaryUpdated"
       @show-temp-unsched="handleShowTempUnsched"
       @account-updated="handleAccountUpdated"
       @probe-upstream-billing="handleProbeUpstreamBilling"
@@ -501,6 +523,7 @@ import SchedulableTimerControl from '@/components/account/SchedulableTimerContro
 import timerZh from '@/components/account/schedulableTimer.zh'
 import timerEn from '@/components/account/schedulableTimer.en'
 import { adminAPI } from '@/api/admin'
+import { schedulableTimersAPI, type TimerSummary } from '@/api/admin/schedulableTimers'
 import { useTableLoader } from '@/composables/useTableLoader'
 import { useSwipeSelect, type SwipeSelectVirtualContext } from '@/composables/useSwipeSelect'
 import { useTableSelection } from '@/composables/useTableSelection'
@@ -739,6 +762,10 @@ const todayStatsLoading = ref(false)
 const todayStatsError = ref<string | null>(null)
 const todayStatsReqSeq = ref(0)
 const pendingTodayStatsRefresh = ref(false)
+const timerSummariesByAccountId = ref<Record<string, TimerSummary>>({})
+const timerSummariesReqSeq = ref(0)
+const timerSummaryRevisionByAccountId = new Map<number, number>()
+const canViewSchedulableTimers = computed(() => authStore.isAdmin && !authStore.isAdminObserver)
 const usageManualRefreshToken = ref(0)
 
 const desktopViewportQuery = '(min-width: 768px)'
@@ -1205,28 +1232,99 @@ const resetAutoRefreshCache = () => {
   upstreamBillingRateETag.value = null
 }
 
+// Monotonic list epoch. Every explicit load and local row mutation bumps it so
+// background auto-refresh responses started earlier are dropped, not merged.
+let listMutationEpoch = 0
+const bumpListMutationEpoch = () => {
+  listMutationEpoch += 1
+}
+
 type AccountLoadOptions = {
   refreshTodayStats?: boolean
 }
 
+const refreshTimerSummariesBatch = async () => {
+  if (!canViewSchedulableTimers.value) return
+  const accountIDs = accounts.value.map(account => account.id)
+  const reqSeq = ++timerSummariesReqSeq.value
+  if (accountIDs.length === 0) {
+    timerSummariesByAccountId.value = {}
+    return
+  }
+
+  const revisionSnapshot = new Map<number, number>()
+  for (const accountID of accountIDs) {
+    revisionSnapshot.set(accountID, timerSummaryRevisionByAccountId.get(accountID) ?? 0)
+  }
+
+  try {
+    const merged: Record<string, TimerSummary> = {}
+    for (let offset = 0; offset < accountIDs.length; offset += 200) {
+      const chunk = accountIDs.slice(offset, offset + 200)
+      const result = await schedulableTimersAPI.batchSummary(chunk)
+      if (reqSeq !== timerSummariesReqSeq.value) return
+      Object.assign(merged, result.summaries ?? {})
+    }
+    if (reqSeq !== timerSummariesReqSeq.value) return
+    const nextSummaries: Record<string, TimerSummary> = {}
+    for (const accountID of accountIDs) {
+      const key = String(accountID)
+      if ((timerSummaryRevisionByAccountId.get(accountID) ?? 0) !== revisionSnapshot.get(accountID)) {
+        const current = timerSummariesByAccountId.value[key]
+        if (current) nextSummaries[key] = current
+        continue
+      }
+      const summary = merged[key] ?? {
+        account_id: accountID,
+        has_schedule: false,
+        pending: [],
+        recurring: null
+      }
+      nextSummaries[key] = summary
+      timerScheduleState.set(accountID, summary.has_schedule)
+    }
+    timerSummariesByAccountId.value = nextSummaries
+  } catch (error) {
+    if (reqSeq !== timerSummariesReqSeq.value) return
+    for (const accountID of accountIDs) {
+      if ((timerSummaryRevisionByAccountId.get(accountID) ?? 0) !== revisionSnapshot.get(accountID)) {
+        continue
+      }
+      if (timerScheduleState.get(accountID) === false) {
+        timerScheduleState.delete(accountID)
+      }
+    }
+    const status = (error as { status?: number; response?: { status?: number } })?.status
+      ?? (error as { response?: { status?: number } })?.response?.status
+    if (!isSilentStepUpReadError(error) && status !== 403) {
+      console.error('Failed to load account schedulable timer summaries:', error)
+    }
+  }
+}
+
 const load = async (options: AccountLoadOptions = {}) => {
   const requestParams = params as any
+  bumpListMutationEpoch()
   syncAccountListDerivedParams()
   hasPendingListSync.value = false
   resetAutoRefreshCache()
   pendingTodayStatsRefresh.value = false
   requestParams.lite = '1'
   await baseLoad()
-  if (options.refreshTodayStats !== false) await refreshTodayStatsBatch()
+  await Promise.all([
+    options.refreshTodayStats !== false ? refreshTodayStatsBatch() : Promise.resolve(),
+    refreshTimerSummariesBatch()
+  ])
 }
 
 const reload = async () => {
+  bumpListMutationEpoch()
   syncAccountListDerivedParams()
   hasPendingListSync.value = false
   resetAutoRefreshCache()
   pendingTodayStatsRefresh.value = false
   await baseReload()
-  await refreshTodayStatsBatch()
+  await Promise.all([refreshTodayStatsBatch(), refreshTimerSummariesBatch()])
 }
 
 const buildUpstreamBillingRateFilters = () => {
@@ -1345,6 +1443,7 @@ const refreshUpstreamBillingSortedList = async (force = false) => {
 useIntervalFn(() => { void refreshUpstreamBillingRates() }, 5 * 60_000, { immediate: false })
 
 const debouncedReload = () => {
+  bumpListMutationEpoch()
   clearSelection()
   syncAccountListDerivedParams()
   hasPendingListSync.value = false
@@ -1354,6 +1453,7 @@ const debouncedReload = () => {
 }
 
 const handlePageChange = (page: number) => {
+  bumpListMutationEpoch()
   syncAccountListDerivedParams()
   hasPendingListSync.value = false
   resetAutoRefreshCache()
@@ -1362,6 +1462,7 @@ const handlePageChange = (page: number) => {
 }
 
 const handlePageSizeChange = (size: number) => {
+  bumpListMutationEpoch()
   syncAccountListDerivedParams()
   hasPendingListSync.value = false
   resetAutoRefreshCache()
@@ -1392,6 +1493,9 @@ watch(loading, (isLoading, wasLoading) => {
     refreshTodayStatsBatch().catch((error) => {
       console.error('Failed to refresh account today stats after table load:', error)
     })
+    refreshTimerSummariesBatch().catch((error) => {
+      console.error('Failed to refresh account schedulable timer summaries after table load:', error)
+    })
   }
 })
 
@@ -1408,6 +1512,9 @@ watch(accounts, (rows) => {
   )
   usageBatchRequestTokenByAccountId.value = Object.fromEntries(
     Object.entries(usageBatchRequestTokenByAccountId.value).filter(([key]) => visibleIDs.has(key))
+  )
+  timerSummariesByAccountId.value = Object.fromEntries(
+    Object.entries(timerSummariesByAccountId.value).filter(([key]) => visibleIDs.has(key))
   )
 })
 
@@ -1499,6 +1606,10 @@ const refreshAccountsIncrementally = async () => {
   if (autoRefreshFetching.value) return
   syncAccountListDerivedParams()
   autoRefreshFetching.value = true
+  // A delete / schedulable toggle / explicit reload that lands while this
+  // request is in flight makes its snapshot stale: merging it would bring a
+  // deleted row back (#878) or flip a switch back to its old value (#873).
+  const requestEpoch = listMutationEpoch
   try {
     const result = await adminAPI.accounts.listWithEtag(
       pagination.page,
@@ -1517,6 +1628,7 @@ const refreshAccountsIncrementally = async () => {
       { etag: autoRefreshETag.value }
     )
 
+    if (requestEpoch !== listMutationEpoch || loading.value) return
     if (result.etag) {
       autoRefreshETag.value = result.etag
     }
@@ -1528,7 +1640,7 @@ const refreshAccountsIncrementally = async () => {
     }
     upstreamBillingNow.value = Date.now()
 
-    await refreshTodayStatsBatch()
+    await Promise.all([refreshTodayStatsBatch(), refreshTimerSummariesBatch()])
   } catch (error) {
     console.error('Auto refresh failed:', error)
   } finally {
@@ -2068,6 +2180,7 @@ const toggleSelectAllVisible = (value: boolean | 'indeterminate') => {
 const handleBulkDelete = async () => {
   const accountIds = [...selIds.value]
   if (!(await confirm(t('admin.accounts.bulkActions.confirmDelete', { count: accountIds.length })))) return
+  bumpListMutationEpoch()
   try {
     const result = await adminAPI.accounts.batchDelete(accountIds)
     if (result.failed > 0) {
@@ -2157,8 +2270,17 @@ const handleBulkProbeUpstreamBilling = async () => {
 }
 const updateSchedulableInList = (accountIds: number[], schedulable: boolean) => {
   if (accountIds.length === 0) return
+  bumpListMutationEpoch()
   const idSet = new Set(accountIds)
-  accounts.value = accounts.value.map((account) => (idSet.has(account.id) ? { ...account, schedulable } : account))
+  // Both callers are explicit operator switches; mirror the server-side
+  // operator-owned pause marker so the "manual" badge updates immediately.
+  const withManualOffMarker = (account: Account): Account => {
+    const extra: Record<string, unknown> = { ...((account.extra as Record<string, unknown> | undefined) ?? {}) }
+    if (schedulable) delete extra.schedulable_manual_off
+    else extra.schedulable_manual_off = { source: 'manual', at: new Date().toISOString() }
+    return { ...account, schedulable, extra } as Account
+  }
+  accounts.value = accounts.value.map((account) => (idSet.has(account.id) ? withManualOffMarker(account) : account))
 }
 const normalizeBulkSchedulableResult = (
   result: {
@@ -2225,6 +2347,14 @@ const timerScheduleState = reactive(new Map<number, boolean>())
 const setTimerScheduleState = (accountId: number, hasSchedule: boolean) => {
   timerScheduleState.set(accountId, hasSchedule)
 }
+const handleTimerSummaryUpdated = (accountId: number, summary: TimerSummary) => {
+  timerSummaryRevisionByAccountId.set(accountId, (timerSummaryRevisionByAccountId.get(accountId) ?? 0) + 1)
+  timerSummariesByAccountId.value = {
+    ...timerSummariesByAccountId.value,
+    [String(accountId)]: summary
+  }
+  timerScheduleState.set(accountId, summary.has_schedule)
+}
 let timerListRefresh: ReturnType<typeof setTimeout> | undefined
 const handleTimerExecuted = () => {
   if (timerListRefresh !== undefined) return
@@ -2244,6 +2374,7 @@ const handleBulkToggleSchedulable = async (schedulable: boolean) => {
   try {
     const result = await adminAPI.accounts.bulkUpdate(accountIds, { schedulable })
     timerRefreshKey.value++
+    void refreshTimerSummariesBatch()
     const { successIds, failedIds, successCount, failedCount, hasIds, hasCounts } = normalizeBulkSchedulableResult(result, accountIds)
     if (!hasIds && !hasCounts) {
       appStore.showError(t('admin.accounts.bulkSchedulableResultUnknown'))
@@ -2434,6 +2565,7 @@ const syncPaginationAfterLocalRemoval = () => {
 const patchAccountInList = (updatedAccount: Account) => {
   const index = accounts.value.findIndex(account => account.id === updatedAccount.id)
   if (index === -1) return
+  bumpListMutationEpoch()
   const mergedAccount = mergeRuntimeFields(accounts.value[index], updatedAccount)
   if (!accountMatchesCurrentFilters(mergedAccount)) {
     accounts.value = accounts.value.filter(account => account.id !== mergedAccount.id)
@@ -2688,16 +2820,57 @@ const confirmCreateSparkShadow = async () => {
   }
 }
 const handleDelete = (a: Account) => { deletingAcc.value = a; showDeleteDialog.value = true }
-const confirmDelete = async () => { if(!deletingAcc.value) return; try { await adminAPI.accounts.delete(deletingAcc.value.id); showDeleteDialog.value = false; deletingAcc.value = null; reload() } catch (error) { console.error('Failed to delete account:', error) } }
+// Operator-owned pause (accounts.extra.schedulable_manual_off): automatic
+// recovery never reopens it, so the list marks it apart from automatic pauses.
+const isManualSchedulingOff = (account: Account) => {
+  if (account.schedulable) return false
+  const marker = (account.extra as Record<string, unknown> | undefined)?.schedulable_manual_off
+  return typeof marker === 'object' && marker !== null && !Array.isArray(marker)
+}
+const confirmDelete = async () => {
+  if (!deletingAcc.value) return
+  const deletingID = deletingAcc.value.id
+  // Invalidate any auto-refresh snapshot taken before the delete commits.
+  bumpListMutationEpoch()
+  try {
+    await adminAPI.accounts.delete(deletingID)
+    bumpListMutationEpoch()
+    accounts.value = accounts.value.filter(account => account.id !== deletingID)
+    removeSelectedAccounts([deletingID])
+    showDeleteDialog.value = false
+    deletingAcc.value = null
+    reload()
+  } catch (error) {
+    console.error('Failed to delete account:', error)
+  }
+}
 const handleToggleSchedulable = async (a: Account) => {
   if (shouldConfirmImmediateSchedulableToggle(timerScheduleState.get(a.id))
     && !(await confirm(t('admin.accounts.timer.manualOverrideConfirm')))) return
   const nextSchedulable = !a.schedulable
   togglingSchedulable.value = a.id
+  bumpListMutationEpoch()
   try {
     const updated = await adminAPI.accounts.setSchedulable(a.id, nextSchedulable)
     timerRefreshKey.value++
+    void refreshTimerSummariesBatch()
     updateSchedulableInList([a.id], updated?.schedulable ?? nextSchedulable)
+    if (updated?.extra) {
+      // Reconcile only the operator-owned pause marker from the server response
+      // so newer unrelated extra fields (e.g. upstream_billing_probe) that
+      // landed while setSchedulable was in flight are never clobbered.
+      const serverManualOff = (updated.extra as Record<string, unknown>).schedulable_manual_off
+      accounts.value = accounts.value.map((account) => {
+        if (account.id !== a.id) return account
+        const mergedExtra: Record<string, unknown> = { ...((account.extra as Record<string, unknown> | undefined) ?? {}) }
+        if (serverManualOff && typeof serverManualOff === 'object' && !Array.isArray(serverManualOff)) {
+          mergedExtra.schedulable_manual_off = serverManualOff
+        } else {
+          delete mergedExtra.schedulable_manual_off
+        }
+        return { ...account, extra: mergedExtra }
+      })
+    }
     enterAutoRefreshSilentWindow()
   } catch (error) {
     console.error('Failed to toggle schedulable:', error)
@@ -2878,6 +3051,34 @@ onUnmounted(() => {
   overflow-x: auto;
 }
 
+.accounts-table-stage :deep([data-data-table] > table > thead > tr > th) {
+  padding-block: 9px !important;
+  padding-inline: 8px !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.01em;
+  color: var(--ui-text-muted) !important;
+  white-space: nowrap;
+}
+
+.accounts-table-stage :deep([data-data-table] > table > tbody > tr > td) {
+  padding-block: 10px !important;
+  padding-inline: 8px !important;
+  vertical-align: middle;
+}
+
+.accounts-table-stage :deep([data-data-table] > table > thead > tr > th:first-child),
+.accounts-table-stage :deep([data-data-table] > table > tbody > tr > td:first-child) {
+  padding-inline-start: 10px !important;
+  padding-inline-end: 4px !important;
+}
+
+.accounts-table-stage :deep([data-data-table] > table > thead > tr > th.data-table-pin-end),
+.accounts-table-stage :deep([data-data-table] > table > tbody > tr > td.data-table-pin-end) {
+  padding-inline-start: 8px !important;
+  padding-inline-end: 10px !important;
+}
+
 .accounts-table-stage {
   display: flex;
   width: 100%;
@@ -2887,6 +3088,7 @@ onUnmounted(() => {
   flex: 1 1 auto;
   flex-direction: column;
   overflow: hidden;
+  border-radius: 12px;
 }
 
 /* Footer: selected count + selection helpers above the pager, like the template's

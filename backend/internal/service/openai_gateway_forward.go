@@ -50,6 +50,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	inForwardHTTPStream := false
 	estimatedInputTokens := 0
 	hasEstimatedInputTokens := false
+	requestedMaxOutputTokens := 0
 	clearForwardOwnedBodies := func() {
 		body = nil
 		canonicalImageIntentBody = nil
@@ -61,6 +62,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	ctx, releaseForwardSvc := PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 		if inForwardHTTPStream && !hasEstimatedInputTokens && len(body) > 0 {
 			estimatedInputTokens, _ = estimateIncompleteResponsesInput(body)
+			requestedMaxOutputTokens = extractRequestedMaxOutputTokens(body)
 			hasEstimatedInputTokens = true
 		}
 		clearForwardOwnedBodies()
@@ -217,7 +219,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 	if nativeDeepSeekResponses && account.Type == AccountTypeAPIKey && !compactPath &&
 		needsOpenAIResponsesClientToolAdaptation(body) {
-		adaptedBody, mapping, adaptErr := adaptOpenAIResponsesClientTools(body)
+		adaptedBody, mapping, adaptErr := adaptOpenAIResponsesClientToolsAlreadyChecked(body)
 		if adaptErr != nil {
 			return nil, fmt.Errorf("adapt DeepSeek Responses client tools: %w", adaptErr)
 		}
@@ -1574,7 +1576,12 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				}
 				// The stream ended without a terminal frame after the upstream produced
 				// output: bill an estimate instead of dropping the output for free.
-				applyIncompleteOpenAIStreamUsageWithEstimate(account, streamResult, body, estimatedInputTokens, hasEstimatedInputTokens, upstreamModel, err)
+				reqMaxOut := requestedMaxOutputTokens
+				if reqMaxOut <= 0 && len(body) > 0 {
+					reqMaxOut = extractRequestedMaxOutputTokens(body)
+				}
+				outputCap := resolveIncompleteOutputTokenCap(reqMaxOut, resolveModelMaxOutputTokens(s.billingService, account, upstreamModel, originalModel))
+				applyIncompleteOpenAIStreamUsageWithCap(account, streamResult, body, estimatedInputTokens, hasEstimatedInputTokens, outputCap, upstreamModel, err)
 				return preserveOpenAIStreamingResultOnError(buildForwardResult(), err)
 			}
 		} else {
@@ -1585,7 +1592,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					if usage == nil {
 						usage = &OpenAIUsage{}
 					}
-					fillIncompleteStreamUsage(usage, nonStreamResult.incompleteOutputTokens, body)
+					outputCap := resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokens(body), resolveModelMaxOutputTokens(s.billingService, account, upstreamModel, originalModel))
+					fillIncompleteStreamUsageWithCap(usage, nonStreamResult.incompleteOutputTokens, body, 0, false, outputCap, false)
 					return buildForwardResult(), err
 				}
 				if nonStreamResult != nil && errors.Is(err, errOpenAIUpstreamWaitLimit) {

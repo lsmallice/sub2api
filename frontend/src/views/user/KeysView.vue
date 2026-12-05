@@ -254,9 +254,9 @@
           </template>
 
           <template #cell-name="{ value, row }">
-            <div class="flex flex-col gap-1">
-              <div class="flex items-center gap-1.5">
-                <span class="font-medium text-highlighted">{{ value }}</span>
+            <div class="flex min-w-0 max-w-[220px] flex-col gap-1">
+              <div class="flex min-w-0 items-center gap-1.5">
+                <span class="truncate font-medium text-highlighted" :title="value">{{ value }}</span>
                 <Icon
                   v-if="row.ip_whitelist?.length > 0 || row.ip_blacklist?.length > 0"
                   name="shield"
@@ -350,7 +350,7 @@
               <UBadge v-else-if="primaryGroupId(row) != null" color="neutral" variant="subtle" size="sm" data-test="key-bound-group" :data-group-id="primaryGroupId(row)">#{{ primaryGroupId(row) }}</UBadge>
               <span v-else class="text-sm text-dimmed">{{ t('keys.noGroup') }}</span>
               <UBadge
-                v-if="groupForKey(row, primaryGroupId(row))?.self_operated_funding_mode === 'bonus_only'"
+                v-if="(groupForKey(row, primaryGroupId(row))?.wallet_mode ?? groupForKey(row, primaryGroupId(row))?.self_operated_funding_mode) === 'bonus_only'"
                 color="success"
                 variant="subtle"
                 size="xs"
@@ -397,7 +397,7 @@
                 :show-rate-change="showRateChangeFor(groupForKey(row, primaryGroupId(row)))"
               />
               <UBadge
-                v-if="groupForKey(row, primaryGroupId(row))?.self_operated_funding_mode === 'bonus_only'"
+                v-if="(groupForKey(row, primaryGroupId(row))?.wallet_mode ?? groupForKey(row, primaryGroupId(row))?.self_operated_funding_mode) === 'bonus_only'"
                 color="success"
                 variant="subtle"
                 size="xs"
@@ -574,17 +574,17 @@
 
           <template #cell-expires_at="{ value }">
             <span v-if="value" :class="[
-              'text-sm tabular-nums',
+              'whitespace-nowrap text-sm tabular-nums',
               new Date(value) < new Date() ? 'text-error' : 'text-muted'
             ]">
               {{ formatDateTime(value) }}
             </span>
-            <span v-else class="text-sm text-dimmed">{{ t('keys.noExpiration') }}</span>
+            <span v-else class="whitespace-nowrap text-sm text-dimmed">{{ t('keys.noExpiration') }}</span>
           </template>
 
           <template #cell-status="{ value }">
             <span :class="[
-              'badge',
+              'badge whitespace-nowrap',
               value === 'active' ? 'badge-success' :
               value === 'quota_exhausted' ? 'badge-warning' :
               value === 'expired' || value === 'disabled' ? 'badge-danger' :
@@ -595,21 +595,21 @@
           </template>
 
           <template #cell-last_used_at="{ value }">
-            <span v-if="value" class="text-sm tabular-nums text-muted">
+            <span v-if="value" class="whitespace-nowrap text-sm tabular-nums text-muted">
               {{ formatDateTime(value) }}
             </span>
             <span v-else class="text-sm text-dimmed">-</span>
           </template>
 
           <template #cell-last_used_ip="{ value }">
-            <span v-if="value" class="font-mono text-sm tabular-nums text-muted">
+            <span v-if="value" class="font-mono text-sm tabular-nums text-muted md:whitespace-nowrap">
               {{ value }}
             </span>
             <span v-else class="text-sm text-dimmed">-</span>
           </template>
 
           <template #cell-created_at="{ value }">
-            <span class="text-sm tabular-nums text-muted">{{ formatDateTime(value) }}</span>
+            <span class="whitespace-nowrap text-sm tabular-nums text-muted">{{ formatDateTime(value) }}</span>
           </template>
 
           <template #cell-actions="{ row }">
@@ -1619,7 +1619,24 @@
             :description="t('keys.batchRotate.sealHint')"
             data-test="batch-rotate-seal-checkbox"
           />
-          <div v-if="batchRotateSealEnabled" class="space-y-1.5 pl-6">
+          <form
+            v-if="batchRotateSealEnabled"
+            autocomplete="off"
+            class="space-y-1.5 pl-6"
+            data-test="batch-rotate-seal-form"
+            @submit.prevent="resealRotatedKeys"
+          >
+            <input
+              type="text"
+              name="username"
+              autocomplete="username"
+              :value="authStore.user?.email || ''"
+              readonly
+              tabindex="-1"
+              aria-hidden="true"
+              class="sr-only"
+              data-test="batch-rotate-seal-username"
+            />
             <label for="batch-rotate-seal-password" class="block text-xs font-medium text-default">
               {{ t('keys.seal.passwordLabel') }}
             </label>
@@ -1627,13 +1644,18 @@
               id="batch-rotate-seal-password"
               v-model="batchRotateSealPassword"
               type="password"
+              name="batch-rotate-seal-passphrase"
               autocomplete="current-password"
+              data-lpignore="true"
+              data-1p-ignore="true"
+              data-bwignore="true"
               :disabled="batchRotateSealing"
               class="w-full"
               data-test="batch-rotate-seal-password"
             />
             <div class="flex flex-wrap items-center gap-2">
               <UButton
+                type="button"
                 color="neutral"
                 variant="soft"
                 size="xs"
@@ -1654,7 +1676,7 @@
                 }) }}
               </span>
             </div>
-          </div>
+          </form>
           <p v-if="batchRotateSealError" class="text-xs text-error" role="alert" data-test="batch-rotate-seal-error">
             {{ batchRotateSealError }}
           </p>
@@ -1794,6 +1816,8 @@
           <button
             v-for="option in filteredGroupOptions"
             :key="option.value ?? 'null'"
+            data-test="group-selector-option"
+            :data-group-id="option.value ?? undefined"
             @click="changeGroup(selectedKeyForGroup!, option.value)"
             :class="[
               'flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-sm transition-colors',
@@ -2409,7 +2433,11 @@ const groupStatusClasses = ref<Record<number, string>>({})
 const publicSettings = ref<PublicSettings | null>(null)
 const customEndpoints = ref<CustomEndpoint[]>([])
 const isSubsiteContext = computed(
-  () => appStore.subsiteId > 0 || (publicSettings.value?.subsite_id ?? 0) > 0 || authStore.isSubsiteUser
+  () =>
+    appStore.isSubsite ||
+    Boolean(publicSettings.value?.tenant_isolated) ||
+    (publicSettings.value?.subsite_id ?? 0) > 0 ||
+    authStore.isSubsiteUser
 )
 const effectiveSubsiteDomain = computed(
   () => publicSettings.value?.subsite_domain || appStore.subsiteDomain || ''
@@ -2608,7 +2636,7 @@ const groupOptions = computed(() =>
     signals: group,
     showRateChange: showRateChangeFor(group),
     isSelfOperated: Boolean(group.is_self_operated),
-    selfOperatedFundingMode: group.self_operated_funding_mode ?? null
+    selfOperatedFundingMode: group.wallet_mode ?? group.self_operated_funding_mode ?? null
   }))
 )
 
@@ -3343,13 +3371,19 @@ const changeGroup = async (key: ApiKey, newGroupId: number | null) => {
   }
   if (key.group_id === newGroupId) return
 
+  const previousGroupId = key.group_id
+  const previousGroupIds = key.group_ids
   try {
+    // The badge reads group_ids first, so the optimistic patch must move both fields together.
     key.group_id = newGroupId
+    key.group_ids = newGroupId == null ? [] : [newGroupId]
     const updated = await keysAPI.update(key.id, { group_id: newGroupId })
     // Merge the response so the row and its group badge update in place.
     mergeKeyLocally(updated)
     appStore.showSuccess(t('keys.groupChangedSuccess'))
   } catch (error) {
+    key.group_id = previousGroupId
+    key.group_ids = previousGroupIds
     appStore.showError(t('keys.failedToChangeGroup'))
   }
 }
@@ -3497,6 +3531,16 @@ const mergeKeyLocally = (updated: ApiKey | null | undefined): ApiKey | null => {
     if (value === undefined) continue
     if (value === null && (field === 'group' || field === 'user')) continue
     target[field] = value
+  }
+  // The server omits group_ids (omitempty) for single-route keys. Without this reset the
+  // route list resolved after the first switch stays on the row and wins over every later
+  // group_id, so the badge froze after one change (#888).
+  if (
+    Object.prototype.hasOwnProperty.call(patch, 'group_id') &&
+    !(Array.isArray(patch.group_ids) && patch.group_ids.length > 0) &&
+    patch.route_mode !== 'smart'
+  ) {
+    merged.group_ids = merged.group_id == null ? [] : [merged.group_id]
   }
   if (merged.group_id == null) {
     merged.group = undefined

@@ -2,6 +2,8 @@
  * Payment System Type Definitions
  */
 
+import type { OrderInvoiceSummary } from './invoice'
+
 // ==================== Enums / Union Types ====================
 
 export type OrderStatus =
@@ -113,12 +115,19 @@ export interface PaymentOrder {
   paid_at?: string
   completed_at?: string
   refund_amount: number
+  settled_refund_amount?: number
+  refund_decision?: 'pending' | 'approved' | 'rejected' | ''
+  active_refund_request_audit_id?: number
+  refund_rejected_at?: string | null
+  refund_reject_reason?: string | null
   refund_reason?: string
   refund_requested_at?: string
   refund_requested_by?: string
   refund_request_reason?: string
   plan_id?: number
+  subsite_id?: number | null
   provider_instance_id?: string
+  invoice?: OrderInvoiceSummary | null
 }
 
 /** Raw plan DTO returned by GET /payment/plans and admin plan endpoints. */

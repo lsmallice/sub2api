@@ -3,7 +3,9 @@ package service
 import (
 	"context"
 	"errors"
+	"io"
 	"math"
+	"sync"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -12,6 +14,7 @@ import (
 
 type liveBalanceAdjustmentCacheStub struct {
 	billingCacheWorkerStub
+	mu                  sync.Mutex
 	result              LiveBalanceResult
 	watermarkResults    []LiveBalanceResult
 	adjustErr           error
@@ -19,10 +22,18 @@ type liveBalanceAdjustmentCacheStub struct {
 	initializeErr       error
 	invalidateErr       error
 	invalidateCalls     int
+	invalidatedUserIDs  []int64
 	deductErr           error
 	deductCalls         int
 	deductUserID        int64
 	deductAmount        float64
+	setLowerErr         error
+	setLowerCalls       int
+	setLowerUserID      int64
+	setLowerBalance     float64
+	setBalanceErr       error
+	setBalanceCalls     int
+	cachedBalances      map[int64]float64
 	adjustCalls         int
 	userID              int64
 	eventID             string
@@ -44,6 +55,19 @@ type liveBalanceAdjustmentCacheStub struct {
 	rebuildBalance      float64
 	rebuildWatermark    int64
 	rebuildExpected     LiveBalanceWatermarkState
+}
+
+type liveBalanceUserRepoStub struct {
+	UserRepository
+	user *User
+	err  error
+}
+
+func (s *liveBalanceUserRepoStub) GetByID(_ context.Context, _ int64) (*User, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	return s.user, nil
 }
 
 type liveBalanceSnapshotReaderStub struct {
@@ -81,16 +105,86 @@ func (s *liveBalanceReadCacheStub) GetUserBalance(context.Context, int64) (float
 	return 999, nil
 }
 
-func (s *liveBalanceAdjustmentCacheStub) InvalidateUserBalance(context.Context, int64) error {
+func (s *liveBalanceAdjustmentCacheStub) InvalidateUserBalance(_ context.Context, userID int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.invalidateCalls++
-	return s.invalidateErr
+	s.invalidatedUserIDs = append(s.invalidatedUserIDs, userID)
+	if s.invalidateErr != nil {
+		return s.invalidateErr
+	}
+	delete(s.cachedBalances, userID)
+	return nil
 }
 
 func (s *liveBalanceAdjustmentCacheStub) DeductUserBalance(_ context.Context, userID int64, amount float64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.deductCalls++
 	s.deductUserID = userID
 	s.deductAmount = amount
+	if s.cachedBalances != nil {
+		if cur, ok := s.cachedBalances[userID]; ok {
+			s.cachedBalances[userID] = cur - amount
+		}
+	}
 	return s.deductErr
+}
+
+func (s *liveBalanceAdjustmentCacheStub) GetUserBalance(_ context.Context, userID int64) (float64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cachedBalances != nil {
+		if v, ok := s.cachedBalances[userID]; ok {
+			return v, nil
+		}
+	}
+	return 0, errors.New("cache miss")
+}
+
+func (s *liveBalanceAdjustmentCacheStub) SetUserBalance(_ context.Context, userID int64, balance float64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setBalanceCalls++
+	if s.setBalanceErr != nil {
+		return s.setBalanceErr
+	}
+	if s.cachedBalances == nil {
+		s.cachedBalances = make(map[int64]float64)
+	}
+	s.cachedBalances[userID] = balance
+	return nil
+}
+
+func (s *liveBalanceAdjustmentCacheStub) SetUserBalanceIfAbsent(_ context.Context, userID int64, balance float64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cachedBalances == nil {
+		s.cachedBalances = make(map[int64]float64)
+	}
+	if _, exists := s.cachedBalances[userID]; !exists {
+		s.cachedBalances[userID] = balance
+	}
+	return nil
+}
+
+func (s *liveBalanceAdjustmentCacheStub) SetUserBalanceIfLower(_ context.Context, userID int64, balance float64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setLowerCalls++
+	s.setLowerUserID = userID
+	s.setLowerBalance = balance
+	if s.setLowerErr != nil {
+		return s.setLowerErr
+	}
+	if s.cachedBalances == nil {
+		s.cachedBalances = make(map[int64]float64)
+	}
+	cur, exists := s.cachedBalances[userID]
+	if !exists || balance < cur {
+		s.cachedBalances[userID] = balance
+	}
+	return nil
 }
 
 func (s *liveBalanceAdjustmentCacheStub) AdjustLiveBalance(_ context.Context, userID int64, eventID string, delta float64) (LiveBalanceResult, error) {
@@ -498,6 +592,63 @@ func TestSyncCommittedLiveBalanceAdjustment_MergeSettlementDeductsDebitsRelative
 		require.Zero(t, cache.deductCalls)
 	})
 
+	t.Run("merge on does not retry relative deduction on ambiguous Redis EOF error", func(t *testing.T) {
+		// Simulate Redis applying DECRBYFLOAT server-side before returning io.EOF
+		// to the client. Retrying would deduct 2x-3x from billing:balance:{uid},
+		// and invalidating would resurrect unsettled queued charges.
+		cache := &liveBalanceAdjustmentCacheStub{
+			cachedBalances: map[int64]float64{42: 100.0},
+			deductErr:      io.EOF,
+		}
+		svc := &BillingCacheService{cache: cache, cfg: mergeOn}
+
+		syncCommittedLiveBalanceAdjustment(svc, 42, "admin-balance:eof", -12.5)
+
+		require.Equal(t, 1, cache.deductCalls, "relative DeductUserBalance must execute at most once")
+		require.Zero(t, cache.invalidateCalls, "must not invalidate legacy cache under merge settlement")
+		require.InDelta(t, 87.5, cache.cachedBalances[42], 1e-9, "cached balance must only be deducted 1x")
+	})
+
+	t.Run("merge on ambiguous EOF falls back to idempotent SetUserBalanceIfLower when userRepo is available", func(t *testing.T) {
+		// Case A: Redis already applied DECRBYFLOAT before EOF AND user has $17.50 unsettled charges
+		// (so Redis cache is 82.5 - 12.5 = 70.0, while committed PG users.balance is 87.5).
+		// Monotonic SetUserBalanceIfLower(87.5) is a no-op: no double-deduction AND no resurrection of $17.50!
+		cacheApplied := &liveBalanceAdjustmentCacheStub{
+			cachedBalances: map[int64]float64{42: 82.5},
+			deductErr:      io.EOF,
+		}
+		userRepo := &liveBalanceUserRepoStub{
+			user: &User{ID: 42, Balance: 87.5},
+		}
+		svcApplied := &BillingCacheService{cache: cacheApplied, userRepo: userRepo, cfg: mergeOn}
+
+		syncCommittedLiveBalanceAdjustment(svcApplied, 42, "admin-balance:eof-applied", -12.5)
+
+		require.Equal(t, 1, cacheApplied.deductCalls)
+		require.Equal(t, 1, cacheApplied.setLowerCalls)
+		require.Zero(t, cacheApplied.invalidateCalls)
+		require.InDelta(t, 70.0, cacheApplied.cachedBalances[42], 1e-9, "must preserve lower cached balance without resurrecting unsettled charges")
+
+		// Case B: DeductUserBalance failed BEFORE reaching Redis (cache still 100.0, PG committed 87.5).
+		// Monotonic SetUserBalanceIfLower(87.5) clamps the stale 100.0 down to 87.5!
+		cacheMissed := &liveBalanceAdjustmentCacheStub{
+			cachedBalances: map[int64]float64{42: 100.0},
+			deductErr:      errors.New("dial tcp: i/o timeout"),
+		}
+		// Override stub behavior: simulate failure before reaching Redis by resetting cache to 100.0
+		// via a dedicated pre-apply error: here DeductUserBalance subtracts 12.5 in the stub, so
+		// seed 112.5 to model Redis still holding 100.0 after a pre-request dial failure.
+		cacheMissed.cachedBalances[42] = 112.5
+		svcMissed := &BillingCacheService{cache: cacheMissed, userRepo: userRepo, cfg: mergeOn}
+
+		syncCommittedLiveBalanceAdjustment(svcMissed, 42, "admin-balance:dial-fail", -12.5)
+
+		require.Equal(t, 1, cacheMissed.deductCalls)
+		require.Equal(t, 1, cacheMissed.setLowerCalls)
+		require.Zero(t, cacheMissed.invalidateCalls)
+		require.InDelta(t, 87.5, cacheMissed.cachedBalances[42], 1e-9, "must clamp stale higher balance down to committed PG balance")
+	})
+
 	t.Run("ignores non-finite deltas", func(t *testing.T) {
 		cache := &liveBalanceAdjustmentCacheStub{}
 		svc := &BillingCacheService{cache: cache, cfg: mergeOn}
@@ -507,6 +658,61 @@ func TestSyncCommittedLiveBalanceAdjustment_MergeSettlementDeductsDebitsRelative
 
 		require.Zero(t, cache.invalidateCalls)
 		require.Zero(t, cache.deductCalls)
+	})
+}
+
+func TestBillingCacheService_SetBalanceCacheAtMost(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("uses monotonic SetUserBalanceIfLower semantics across all races", func(t *testing.T) {
+		cache := &liveBalanceAdjustmentCacheStub{}
+		svc := &BillingCacheService{cache: cache}
+
+		// 1. Stale cached $50 -> lowered to $35.
+		require.NoError(t, cache.SetUserBalance(ctx, 101, 50.0))
+		require.NoError(t, svc.SetBalanceCacheAtMost(ctx, 101, 35.0))
+		bal, err := cache.GetUserBalance(ctx, 101)
+		require.NoError(t, err)
+		require.InDelta(t, 35.0, bal, 1e-9)
+
+		// 2. Post-commit cache already $35 -> stays $35 (no double deduction).
+		require.NoError(t, svc.SetBalanceCacheAtMost(ctx, 101, 35.0))
+		bal, err = cache.GetUserBalance(ctx, 101)
+		require.NoError(t, err)
+		require.InDelta(t, 35.0, bal, 1e-9)
+
+		// 3. Post-commit usage drops cache to $25 -> $35 must NOT resurrect $25.
+		require.NoError(t, cache.SetUserBalance(ctx, 101, 25.0))
+		require.NoError(t, svc.SetBalanceCacheAtMost(ctx, 101, 35.0))
+		bal, err = cache.GetUserBalance(ctx, 101)
+		require.NoError(t, err)
+		require.InDelta(t, 25.0, bal, 1e-9)
+
+		// 4. Cache miss writes $35 so racing pre-commit SetUserBalanceIfAbsent($50) cannot overwrite it.
+		require.NoError(t, svc.SetBalanceCacheAtMost(ctx, 202, 35.0))
+		require.NoError(t, cache.SetUserBalanceIfAbsent(ctx, 202, 50.0))
+		bal, err = cache.GetUserBalance(ctx, 202)
+		require.NoError(t, err)
+		require.InDelta(t, 35.0, bal, 1e-9)
+
+		// 5. Non-finite inputs are ignored.
+		beforeCalls := cache.setLowerCalls
+		require.NoError(t, svc.SetBalanceCacheAtMost(ctx, 202, math.NaN()))
+		require.NoError(t, svc.SetBalanceCacheAtMost(ctx, 202, math.Inf(1)))
+		require.Equal(t, beforeCalls, cache.setLowerCalls)
+	})
+
+	t.Run("falls back to SetUserBalance when cache does not implement SetUserBalanceIfLower", func(t *testing.T) {
+		workerStub := &billingCacheWorkerStub{}
+		svc := &BillingCacheService{cache: workerStub}
+		require.NoError(t, svc.SetBalanceCacheAtMost(ctx, 303, 19.5))
+		require.Equal(t, int64(1), workerStub.balanceUpdates)
+	})
+
+	t.Run("nil service or nil cache is a no-op", func(t *testing.T) {
+		var nilSvc *BillingCacheService
+		require.NoError(t, nilSvc.SetBalanceCacheAtMost(ctx, 1, 10))
+		require.NoError(t, (&BillingCacheService{}).SetBalanceCacheAtMost(ctx, 1, 10))
 	})
 }
 

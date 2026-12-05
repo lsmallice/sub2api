@@ -1,3 +1,4 @@
+import { ref } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -24,6 +25,7 @@ const {
     checkDomainHTTPS: vi.fn(),
     deleteDomain: vi.fn(),
     listGroups: vi.fn(),
+    listAssignableGroups: vi.fn(),
     updateGroup: vi.fn(),
     batchUpdateGroups: vi.fn(),
     listAnnouncements: vi.fn(),
@@ -40,6 +42,11 @@ const {
     listUserApiKeys: vi.fn(),
     disableUserApiKey: vi.fn(),
     listOrders: vi.fn(),
+    getOrder: vi.fn(),
+    requestOrderRefund: vi.fn(),
+    getUserClawbackPreview: vi.fn(),
+    clawbackUserBonus: vi.fn(),
+    clawbackUserBalance: vi.fn(),
     listCommissionLedger: vi.fn(),
     transferCommissionToBalance: vi.fn(),
     listRedeemCodes: vi.fn(),
@@ -79,9 +86,42 @@ const {
     switchSelfOperatedGroupFundingMode: vi.fn(),
     bindSelfOperatedGroupAccounts: vi.fn(),
     deleteSelfOperatedGroup: vi.fn(),
+    getSelfOperatedAccountTestUrl: vi.fn((id: number) => `/api/v1/subsite-admin/self-operated/accounts/${id}/test`),
+    getSelfOperatedAccountModels: vi.fn(),
+    syncSelfOperatedAccountModels: vi.fn(),
+    syncSelfOperatedAccountModelsPreview: vi.fn(),
+    setSelfOperatedUpstreamBillingProbeConfig: vi.fn(),
+    probeSelfOperatedUpstreamBilling: vi.fn(),
+    probeSelfOperatedUpstreamBillingBatch: vi.fn(),
+    getSelfOperatedUpstreamBillingRatesWithEtag: vi.fn(),
+    listSelfOperatedChannels: vi.fn(),
+    getSelfOperatedChannel: vi.fn(),
+    createSelfOperatedChannel: vi.fn(),
+    updateSelfOperatedChannel: vi.fn(),
+    deleteSelfOperatedChannel: vi.fn(),
+    getSelfOperatedChannelModelPricing: vi.fn(),
+    syncSelfOperatedChannelPricingModels: vi.fn(),
     listBonusRedeemCodes: vi.fn(),
     createBonusRedeemCodes: vi.fn(),
     revokeBonusRedeemCode: vi.fn(),
+    duplicateSelfOperatedAccount: vi.fn(),
+    batchSelfOperatedAccounts: vi.fn(),
+    duplicateSelfOperatedGroup: vi.fn(),
+    batchSelfOperatedGroups: vi.fn(),
+    batchUpdateUsers: vi.fn(),
+    batchRevokeRedeemCodes: vi.fn(),
+    batchRevokeBonusRedeemCodes: vi.fn(),
+    batchUpdateTickets: vi.fn(),
+    batchUpdateAffiliateUserRates: vi.fn(),
+    batchUpdateAnnouncements: vi.fn(),
+    listUsage: vi.fn(),
+    getUsageStats: vi.fn(),
+    getUsageTrend: vi.fn(),
+    getUsageModels: vi.fn(),
+    exportUsageCsv: vi.fn(),
+    searchUsageUsers: vi.fn(),
+    searchUsageApiKeys: vi.fn(),
+    listUsageGroups: vi.fn(),
   },
   showSuccessMock: vi.fn(),
   showErrorMock: vi.fn(),
@@ -102,6 +142,7 @@ vi.mock('vue-i18n', () => ({
   useI18n: () => ({
     t: (key: string) =>
       key === 'subsiteAdmin.finance.auditTargets.wallet' ? 'LocalizedWallet' : key,
+    locale: ref('en'),
   }),
 }))
 
@@ -115,6 +156,16 @@ vi.mock('@/stores', () => ({
   }),
   useAuthStore: () => ({
     refreshUser: (...args: unknown[]) => refreshUserMock(...args),
+  }),
+}))
+
+vi.mock('@/stores/app', () => ({
+  useAppStore: () => ({
+    showSuccess: (...args: unknown[]) => showSuccessMock(...args),
+    showError: (...args: unknown[]) => showErrorMock(...args),
+    showWarning: (...args: unknown[]) => showWarningMock(...args),
+    showInfo: (...args: unknown[]) => showInfoMock(...args),
+    fetchPublicSettings: (...args: unknown[]) => fetchPublicSettingsMock(...args),
   }),
 }))
 
@@ -275,6 +326,7 @@ describe('SubsiteAdminView', () => {
         },
       ],
     })
+    apiMock.listAssignableGroups.mockResolvedValue({ items: [] })
     apiMock.listUsers.mockResolvedValue({
       items: [
         {
@@ -318,6 +370,59 @@ describe('SubsiteAdminView', () => {
       },
     ])
     apiMock.listRedeemCodes.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20, pages: 1 })
+    apiMock.listOrders.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20, pages: 1 })
+    apiMock.getOrder.mockResolvedValue({
+      order: {
+        id: 701,
+        out_trade_no: 'SUB-DEMO-2026-001',
+        user_id: 910001,
+        user_email: 'sub-user-1@example.test',
+        order_type: 'balance',
+        amount: 14,
+        pay_amount: 100,
+        fee_rate: 0,
+        currency: 'CNY',
+        payment_type: 'alipay',
+        status: 'COMPLETED',
+        created_at: '2026-10-01T00:00:00Z',
+        refund_amount: 0,
+      },
+      user_balance: 64.5,
+      auditLogs: [],
+    })
+    apiMock.requestOrderRefund.mockResolvedValue({
+      order: { id: 701, status: 'REFUND_REQUESTED', refund_amount: 14 },
+      idempotent_replay: false,
+    })
+    apiMock.getUserClawbackPreview.mockResolvedValue({
+      user_id: 910001,
+      user_email: 'sub-user-1@example.test',
+      username: 'user1',
+      bonus_balance: 25,
+      user_balance: 20,
+      unsettled_balance: 0,
+      available_balance: 20,
+      owner_net_funded: 15,
+      max_balance_clawback: 15,
+      owner_debt_balance: 0,
+    })
+    apiMock.clawbackUserBonus.mockResolvedValue({
+      user_id: 910001,
+      deducted_amount: 10,
+      before_balance: 25,
+      after_balance: 15,
+      zero_out: false,
+    })
+    apiMock.clawbackUserBalance.mockResolvedValue({
+      user_id: 910001,
+      deducted_amount: 5,
+      before_balance: 20,
+      after_balance: 15,
+      debt_offset: 0,
+      owner_refunded: 5,
+      owner_net_funded_remaining: 10,
+      max_deductible_remaining: 10,
+    })
     apiMock.listTickets.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20, pages: 1 })
     apiMock.getAffiliateConfig.mockResolvedValue({
       enabled: true,
@@ -374,6 +479,29 @@ describe('SubsiteAdminView', () => {
       page_size: 20,
       pages: 1,
     })
+    apiMock.getSelfOperatedGroup.mockResolvedValue({
+      id: 8101,
+      name: 'Self Claude Bonus',
+      platform: 'anthropic',
+      rate_multiplier: 1.0,
+      is_exclusive: false,
+      status: 'active',
+      self_operated_funding_mode: 'bonus_only',
+      account_count: 1,
+      active_account_count: 1,
+      bound_accounts: [
+        {
+          account_id: 9101,
+          name: 'Anthropic Key #1',
+          platform: 'anthropic',
+          type: 'apikey',
+          status: 'active',
+          schedulable: true,
+          priority: 50,
+          rate_multiplier: 1,
+        },
+      ],
+    })
     apiMock.listSelfOperatedAccounts.mockResolvedValue({
       items: [
         {
@@ -413,6 +541,50 @@ describe('SubsiteAdminView', () => {
       page_size: 20,
       pages: 1,
     })
+    apiMock.batchSelfOperatedGroups.mockResolvedValue({ total: 1, success_count: 1, failed_count: 0, success_ids: [8101], failed_ids: [] })
+    apiMock.batchSelfOperatedAccounts.mockResolvedValue({ total: 1, success_count: 1, failed_count: 0, success_ids: [9101], failed_ids: [] })
+    apiMock.batchUpdateUsers.mockResolvedValue({ total: 1, success_count: 1, failed_count: 0, success_ids: [910001], failed_ids: [] })
+    apiMock.batchRevokeRedeemCodes.mockResolvedValue({ total: 1, success_count: 1, failed_count: 0, success_ids: [901], failed_ids: [], refunded_amount: 10 })
+    apiMock.batchRevokeBonusRedeemCodes.mockResolvedValue({ total: 1, success_count: 1, failed_count: 0, success_ids: [6201], failed_ids: [] })
+    apiMock.batchUpdateTickets.mockResolvedValue({ total: 1, success_count: 1, failed_count: 0, success_ids: [1001], failed_ids: [] })
+    apiMock.batchUpdateAffiliateUserRates.mockResolvedValue({ total: 1, success_count: 1, failed_count: 0, success_ids: [910001], failed_ids: [] })
+    apiMock.batchUpdateAnnouncements.mockResolvedValue({
+      total: 1,
+      success_count: 1,
+      failed_count: 0,
+      success_ids: [301],
+      failed_ids: [],
+      results: [{ id: 301, success: true }],
+    })
+    apiMock.listUsage.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20, pages: 1 })
+    apiMock.getUsageStats.mockResolvedValue({
+      total_requests: 0,
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      total_cache_tokens: 0,
+      total_cache_creation_tokens: 0,
+      total_cache_read_tokens: 0,
+      total_tokens: 0,
+      total_cost: 0,
+      total_actual_cost: 0,
+      total_account_cost: 0,
+      average_duration_ms: 0,
+    })
+    apiMock.getUsageTrend.mockResolvedValue({
+      trend: [],
+      start_date: '2026-10-01',
+      end_date: '2026-10-07',
+      granularity: 'day',
+    })
+    apiMock.getUsageModels.mockResolvedValue({
+      models: [],
+      start_date: '2026-10-01',
+      end_date: '2026-10-07',
+    })
+    apiMock.exportUsageCsv.mockResolvedValue(new Blob(['\ufeffid\n'], { type: 'text/csv' }))
+    apiMock.searchUsageUsers.mockResolvedValue([])
+    apiMock.searchUsageApiKeys.mockResolvedValue([])
+    apiMock.listUsageGroups.mockResolvedValue([])
   })
 
   it('renders not-owner state strictly on SUBSITE_NOT_OWNER and retryable load error on generic 403', async () => {
@@ -858,10 +1030,11 @@ describe('SubsiteAdminView', () => {
     wrapper.unmount()
   })
 
-  it('supports 2FA-gated password reset with receipt and masked API key disable for downstream users', async () => {
+  it('supports 2FA-gated password reset via email link only and masked API key disable for downstream users', async () => {
     apiMock.resetUserPassword.mockResolvedValue({
       message: 'ok',
-      temp_password: 'TempOnce#99',
+      email_sent: true,
+      sessions_revoked: true,
     })
     apiMock.disableUserApiKey.mockResolvedValue({ message: 'disabled' })
 
@@ -874,6 +1047,7 @@ describe('SubsiteAdminView', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('demo-key-****1001')
+    expect(wrapper.find('[data-testid="reset-password-link-only-hint"]').exists()).toBe(true)
 
     await wrapper.get('[data-testid="reset-password-reason-input"]').setValue('User lost access')
     await wrapper.get('[data-testid="reset-password-submit"]').trigger('click')
@@ -883,6 +1057,7 @@ describe('SubsiteAdminView', () => {
       reason: 'User lost access',
     })
     expect(wrapper.find('[data-testid="reset-password-receipt"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="reset-password-email-sent"]').exists()).toBe(true)
 
     await wrapper.get('[data-testid="disable-user-key-401"]').trigger('click')
     await wrapper.get('[data-testid="confirm-yes"]').trigger('click')
@@ -1674,6 +1849,66 @@ describe('SubsiteAdminView', () => {
       }),
     )
     expect(showSuccessMock).toHaveBeenCalledWith('subsiteAdmin.security.smtp.testSuccess')
+
+    // Switch custom email delivery to Cloudflare Email Service: tutorial renders, SMTP fields hide, Cloudflare payload saves & tests
+    wrapper.getComponent('[data-testid="security-smtp-provider-select"]').vm.$emit('update:modelValue', 'cloudflare')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="cloudflare-email-guide"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="cloudflare-email-guide-body"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="security-smtp-host"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="security-smtp-use-tls"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="security-smtp-provider-badge"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="security-smtp-cf-account-id"]').setValue('0123456789abcdef0123456789abcdef')
+    await wrapper.get('[data-testid="security-smtp-password"]').setValue('cf-subsite-token-demo')
+    await wrapper.get('[data-testid="security-smtp-from-email"]').setValue('noreply@partner.example.test')
+    await wrapper.get('[data-testid="security-smtp-test-email"]').setValue('qa@example.test')
+
+    apiMock.updateSecuritySMTP.mockResolvedValueOnce({
+      ...sampleSecurity,
+      smtp_mode: 'custom',
+      smtp_provider: 'cloudflare',
+      smtp_cloudflare_account_id: '0123456789abcdef0123456789abcdef',
+      smtp_host: '',
+      smtp_from_email: 'noreply@partner.example.test',
+      smtp_password_configured: true,
+    })
+    await wrapper.get('[data-testid="security-smtp-card"]').trigger('submit')
+    await flushPromises()
+    expect(apiMock.updateSecuritySMTP).toHaveBeenCalledWith(
+      expect.objectContaining({
+        smtp_mode: 'custom',
+        smtp_provider: 'cloudflare',
+        smtp_cloudflare_account_id: '0123456789abcdef0123456789abcdef',
+        smtp_from_email: 'noreply@partner.example.test',
+        smtp_password: 'cf-subsite-token-demo',
+      }),
+    )
+
+    await wrapper.get('[data-testid="security-smtp-test-btn"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.testSecuritySMTP).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        smtp_provider: 'cloudflare',
+        smtp_cloudflare_account_id: '0123456789abcdef0123456789abcdef',
+        smtp_from_email: 'noreply@partner.example.test',
+        to_email: 'qa@example.test',
+      }),
+    )
+
+    // Typing an unsaved Cloudflare API token and switching back to SMTP must never send that token as smtp_password
+    await wrapper.get('[data-testid="security-smtp-password"]').setValue('unsaved-cf-token-do-not-leak')
+    wrapper.getComponent('[data-testid="security-smtp-provider-select"]').vm.$emit('update:modelValue', 'smtp')
+    await flushPromises()
+    expect((wrapper.get('[data-testid="security-smtp-password"]').element as HTMLInputElement).value).toBe('')
+    await wrapper.get('[data-testid="security-smtp-host"]').setValue('smtp.partner.example.test')
+    await wrapper.get('[data-testid="security-smtp-card"]').trigger('submit')
+    await flushPromises()
+    expect(apiMock.updateSecuritySMTP).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({
+        smtp_password: 'unsaved-cf-token-do-not-leak',
+      }),
+    )
 
     // Admin disabled flags show banners & disable saves
     apiMock.getSecurityConfig.mockResolvedValueOnce({
@@ -2468,5 +2703,432 @@ describe('SubsiteAdminView', () => {
     } finally {
       window.matchMedia = origMatchMedia
     }
+  })
+
+  it('mounts Usage tab lazily and invokes subsite usage endpoints', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    expect(apiMock.listUsage).not.toHaveBeenCalled()
+    expect(apiMock.getUsageStats).not.toHaveBeenCalled()
+
+    await clickTab(wrapper, 'subsiteAdmin.tabs.usage')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="subsite-panel-usage"]').exists()).toBe(true)
+    expect(apiMock.listUsage).toHaveBeenCalledTimes(1)
+    expect(apiMock.getUsageStats).toHaveBeenCalledTimes(1)
+
+    wrapper.unmount()
+  })
+
+  it('supports copy buttons and batch actions across overview, tickets, and redeem codes', async () => {
+    apiMock.listTickets.mockResolvedValue({
+      items: [
+        {
+          id: 1001,
+          user_id: 910001,
+          user_email: 'sub-user-1@example.test',
+          subject: 'Need billing help',
+          status: 'open',
+          priority: 'normal',
+          unread_count: 1,
+          last_reply_at: '2026-10-02T00:00:00Z',
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-02T00:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+    apiMock.listRedeemCodes.mockResolvedValue({
+      items: [
+        {
+          id: 901,
+          code: 'SUB-DEMO-CODE-901',
+          value: 10,
+          status: 'unused',
+          created_at: '2026-10-01T00:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+
+    await wrapper.get('[data-testid="copy-overview-primary-domain"]').trigger('click')
+    expect(copyToClipboardMock).toHaveBeenCalledWith('partner.example.test')
+
+    await clickTab(wrapper, 'subsiteAdmin.tabs.tickets')
+    await wrapper.get('[data-testid="copy-ticket-id-1001"]').trigger('click')
+    expect(copyToClipboardMock).toHaveBeenCalledWith('1001')
+
+    const ticketCheckbox = wrapper.get('[data-testid="subsite-panel-tickets"] [data-test="select-row"]')
+    await ticketCheckbox.trigger('click')
+    await wrapper.get('[data-testid="tickets-batch-resolve"]').trigger('click')
+    await wrapper.get('[data-testid="confirm-yes"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.batchUpdateTickets).toHaveBeenCalledWith({ ids: [1001], action: 'resolve' })
+
+    await clickTab(wrapper, 'subsiteAdmin.tabs.finance')
+    await wrapper.get('[data-testid="copy-redeem-code-901"]').trigger('click')
+    expect(copyToClipboardMock).toHaveBeenCalledWith('SUB-DEMO-CODE-901')
+
+    const redeemCheckbox = wrapper.get('[data-testid="subsite-panel-finance"] [data-test="select-row"]')
+    await redeemCheckbox.trigger('click')
+    await wrapper.get('[data-testid="redeem-codes-batch-revoke"]').trigger('click')
+    await wrapper.get('[data-testid="confirm-yes"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.batchRevokeRedeemCodes).toHaveBeenCalledWith([901])
+
+    const ordersTabBtn = wrapper.findAll('button').find((b) => b.text().includes('subsiteAdmin.finance.subtabs.orders'))
+    expect(ordersTabBtn).toBeTruthy()
+    await ordersTabBtn!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="subsite-panel-orders"]').exists()).toBe(true)
+    expect(apiMock.listOrders).toHaveBeenCalled()
+
+    // Users tab & Manage User modal open SubsiteClawbackDialog
+    await clickTab(wrapper, 'subsiteAdmin.tabs.users')
+    await wrapper.get('[data-testid="clawback-user-910001"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.getUserClawbackPreview).toHaveBeenCalledWith(910001)
+    expect(wrapper.find('[data-testid="subsite-clawback-dialog"]').exists()).toBe(true)
+
+    wrapper.unmount()
+  })
+
+  it('refreshes default L2 user rate from refreshed assignable groups unless user edited rate or switched group while loading', async () => {
+    const initialGroups = [
+      {
+        group_id: 1,
+        group_name: 'Claude Core',
+        display_name: 'Claude Subsite',
+        platform: 'anthropic',
+        floor_rate_multiplier: 1.1,
+        rate_multiplier: 1.4,
+        enabled: true,
+        is_self_operated: false,
+      },
+      {
+        group_id: 2,
+        group_name: 'Self DeepSeek',
+        display_name: 'Self DeepSeek',
+        platform: 'deepseek',
+        floor_rate_multiplier: 0,
+        rate_multiplier: 0.8,
+        enabled: true,
+        is_self_operated: true,
+      },
+    ]
+    apiMock.listGroups.mockResolvedValue({
+      items: [
+        {
+          group_id: 1,
+          group_name: 'Claude Core',
+          platform: 'anthropic',
+          floor_rate_multiplier: 1.1,
+          max_rate_multiplier: 3.3,
+          rate_multiplier: 1.4,
+          enabled: true,
+          display_name: 'Claude Subsite',
+          description: 'Fast',
+          sort_order: 1,
+        },
+        {
+          group_id: 2,
+          group_name: 'Self DeepSeek',
+          platform: 'deepseek',
+          floor_rate_multiplier: 0.5,
+          max_rate_multiplier: 3,
+          rate_multiplier: 0.8,
+          enabled: true,
+          display_name: 'Self DeepSeek',
+          description: '',
+          sort_order: 2,
+        },
+      ],
+    })
+
+    // Case 1: Untouched dialog updates stale cached rate (1.4) to refreshed group base rate (2.3).
+    let resolveAssignable1!: (val: unknown) => void
+    apiMock.listAssignableGroups.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveAssignable1 = resolve }),
+    )
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.users')
+
+    const openClick1 = wrapper.get('[data-testid="manage-user-910001"]').trigger('click')
+    await flushPromises()
+    expect((wrapper.get('[data-testid="user-exclusive-rate-input"]').element as HTMLInputElement).value).toBe('1.4')
+
+    resolveAssignable1({
+      items: [
+        { ...initialGroups[0], rate_multiplier: 2.3 },
+        initialGroups[1],
+      ],
+    })
+    await openClick1
+    await flushPromises()
+    expect((wrapper.get('[data-testid="user-exclusive-rate-input"]').element as HTMLInputElement).value).toBe('2.3')
+
+    // Case 2: Manually editing rate while refresh is in flight preserves user input (1.95).
+    const closeBtn1 = wrapper
+      .findAll('[data-testid="base-dialog"] button')
+      .find((btn) => btn.text().includes('common.close'))
+    await closeBtn1!.trigger('click')
+    await flushPromises()
+
+    let resolveAssignable2!: (val: unknown) => void
+    apiMock.listAssignableGroups.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveAssignable2 = resolve }),
+    )
+    const openClick2 = wrapper.get('[data-testid="manage-user-910001"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="user-exclusive-rate-input"]').setValue('1.95')
+    resolveAssignable2({
+      items: [
+        { ...initialGroups[0], rate_multiplier: 3.1 },
+        initialGroups[1],
+      ],
+    })
+    await openClick2
+    await flushPromises()
+    expect((wrapper.get('[data-testid="user-exclusive-rate-input"]').element as HTMLInputElement).value).toBe('1.95')
+
+    // Case 3: Switching selected group while refresh is in flight preserves selected group & its rate (0.8).
+    const closeBtn2 = wrapper
+      .findAll('[data-testid="base-dialog"] button')
+      .find((btn) => btn.text().includes('common.close'))
+    await closeBtn2!.trigger('click')
+    await flushPromises()
+
+    let resolveAssignable3!: (val: unknown) => void
+    apiMock.listAssignableGroups.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveAssignable3 = resolve }),
+    )
+    const openClick3 = wrapper.get('[data-testid="manage-user-910001"]').trigger('click')
+    await flushPromises()
+    wrapper.getComponent('[data-testid="user-exclusive-rate-group-select"]').vm.$emit('update:modelValue', 2)
+    await flushPromises()
+    expect((wrapper.get('[data-testid="user-exclusive-rate-input"]').element as HTMLInputElement).value).toBe('0.8')
+
+    resolveAssignable3({
+      items: [
+        { ...initialGroups[0], rate_multiplier: 4.2 },
+        { ...initialGroups[1], rate_multiplier: 0.9 },
+      ],
+    })
+    await openClick3
+    await flushPromises()
+    expect((wrapper.get('[data-testid="user-exclusive-rate-input"]').element as HTMLInputElement).value).toBe('0.8')
+
+    wrapper.unmount()
+  })
+
+  it('preserves lastGeneratedCodes receipt across finance subtab switches and emits overview refresh before reload finishes', async () => {
+    apiMock.createRedeemCodes.mockResolvedValueOnce({
+      codes: [
+        {
+          id: 9501,
+          code: 'SUB-RECEIPT-ALPHA',
+          value: 10,
+          status: 'unused',
+          created_at: '2026-10-01T00:00:00Z',
+        },
+      ],
+      total_deducted: 10,
+    })
+
+    let resolveReloadAfterCreate!: (value: unknown) => void
+    apiMock.listRedeemCodes
+      .mockResolvedValueOnce({ items: [], total: 0, page: 1, page_size: 20, pages: 1 })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveReloadAfterCreate = resolve
+          }),
+      )
+      .mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20, pages: 1 })
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.finance')
+
+    const overviewCallsBefore = apiMock.getOverview.mock.calls.length
+    await wrapper.get('[data-testid="open-create-redeem-btn"]').trigger('click')
+    await wrapper.get('[data-testid="redeem-value-input"]').setValue('10')
+    await wrapper.get('[data-testid="redeem-count-input"]').setValue('1')
+    await wrapper.get('#create-redeem-form').trigger('submit')
+    await flushPromises()
+
+    // overview-changed must fire BEFORE listRedeemCodes reload finishes
+    expect(apiMock.getOverview.mock.calls.length).toBeGreaterThan(overviewCallsBefore)
+    expect(wrapper.text()).toContain('SUB-RECEIPT-ALPHA')
+
+    resolveReloadAfterCreate({ items: [], total: 0, page: 1, page_size: 20, pages: 1 })
+    await flushPromises()
+
+    // Switch away to Ledger subtab and return to Codes & Transfer -> receipt must persist
+    await wrapper.get('[data-testid="finance-subtab-ledger"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="finance-subtab-codesAndTransfer"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('SUB-RECEIPT-ALPHA')
+    wrapper.unmount()
+  })
+
+  it('retries failed announcements on Brand tab revisit without clobbering loaded brand form while Refresh reloads both', async () => {
+    apiMock.getBrand
+      .mockResolvedValueOnce({
+        site_name: 'Initial Brand Name',
+        site_subtitle: 'Subtitle',
+        logo_url: '',
+        contact_url: 'https://support.example.test',
+        footer_text: 'Footer',
+        model_plaza_description: '',
+        show_main_announcements: true,
+      })
+      .mockResolvedValueOnce({
+        site_name: 'Refreshed Brand Name',
+        site_subtitle: 'Subtitle',
+        logo_url: '',
+        contact_url: 'https://support.example.test',
+        footer_text: 'Footer',
+        model_plaza_description: '',
+        show_main_announcements: true,
+      })
+
+    apiMock.listAnnouncements
+      .mockRejectedValueOnce(new Error('announcements temporary outage'))
+      .mockResolvedValueOnce({
+        items: [
+          {
+            id: 401,
+            title: 'Recovered Announcement',
+            content: 'Now loaded on revisit',
+            status: 'active',
+            notify_mode: 'silent',
+            created_at: '2026-10-01T00:00:00Z',
+            updated_at: '2026-10-01T00:00:00Z',
+          },
+        ],
+        total: 1,
+        page: 1,
+        page_size: 50,
+        pages: 1,
+      })
+      .mockResolvedValueOnce({
+        items: [
+          {
+            id: 402,
+            title: 'Refreshed Announcement',
+            content: 'After explicit refresh',
+            status: 'active',
+            notify_mode: 'silent',
+            created_at: '2026-10-01T00:00:00Z',
+            updated_at: '2026-10-01T00:00:00Z',
+          },
+        ],
+        total: 1,
+        page: 1,
+        page_size: 50,
+        pages: 1,
+      })
+
+    const wrapper = mountView()
+    await flushPromises()
+
+    // First visit to Brand tab: getBrand succeeds, listAnnouncements fails
+    await clickTab(wrapper, 'subsiteAdmin.tabs.brand')
+    expect(apiMock.getBrand).toHaveBeenCalledTimes(1)
+    expect(apiMock.listAnnouncements).toHaveBeenCalledTimes(1)
+    expect((wrapper.get('[data-testid="brand-site-name"]').element as HTMLInputElement).value).toBe('Initial Brand Name')
+
+    // User edits brand form locally
+    await wrapper.get('[data-testid="brand-site-name"]').setValue('Unsaved Owner Edit')
+
+    // Switch away to Overview and return to Brand tab
+    await clickTab(wrapper, 'subsiteAdmin.tabs.overview')
+    await clickTab(wrapper, 'subsiteAdmin.tabs.brand')
+
+    // Announcements must retry, while getBrand is NOT re-called and unsaved brand edit is preserved
+    expect(apiMock.listAnnouncements).toHaveBeenCalledTimes(2)
+    expect(apiMock.getBrand).toHaveBeenCalledTimes(1)
+    expect((wrapper.get('[data-testid="brand-site-name"]').element as HTMLInputElement).value).toBe('Unsaved Owner Edit')
+    expect(wrapper.text()).toContain('Recovered Announcement')
+
+    // Explicit Refresh reloads both brand and announcements
+    await wrapper.get('[data-testid="subsite-refresh-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(apiMock.getBrand).toHaveBeenCalledTimes(2)
+    expect(apiMock.listAnnouncements).toHaveBeenCalledTimes(3)
+    expect((wrapper.get('[data-testid="brand-site-name"]').element as HTMLInputElement).value).toBe('Refreshed Brand Name')
+    expect(wrapper.text()).toContain('Refreshed Announcement')
+    wrapper.unmount()
+  })
+
+  it('allows Security tab ensureLoaded retry when an earlier pending load later fails', async () => {
+    let rejectFirstSecurity!: (err: unknown) => void
+    apiMock.getSecurityConfig
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectFirstSecurity = reject
+          }),
+      )
+      .mockResolvedValueOnce({
+        captcha_provider: 'turnstile',
+        turnstile_site_key: 'site-key-retry-ok',
+        has_turnstile_secret_key: false,
+        tencent_app_id: '',
+        tencent_region: 'cn',
+        has_tencent_app_secret_key: false,
+        has_tencent_cloud_secret_id: false,
+        has_tencent_cloud_secret_key: false,
+        aliyun_scene_id: '',
+        aliyun_prefix: '',
+        aliyun_region: 'cn',
+        has_aliyun_access_key_id: false,
+        has_aliyun_access_key_secret: false,
+        oauth_providers: {},
+        smtp_mode: 'inherit_platform',
+        smtp_provider: 'smtp',
+        smtp_port: 587,
+        smtp_use_tls: true,
+        has_smtp_password: false,
+      })
+
+    const wrapper = mountView()
+    await flushPromises()
+
+    // First entry starts slow security config request
+    await clickTab(wrapper, 'subsiteAdmin.tabs.security')
+    expect(apiMock.getSecurityConfig).toHaveBeenCalledTimes(1)
+
+    // Leave and revisit Security tab while first request is still pending -> must retry
+    await clickTab(wrapper, 'subsiteAdmin.tabs.overview')
+    await clickTab(wrapper, 'subsiteAdmin.tabs.security')
+    expect(apiMock.getSecurityConfig).toHaveBeenCalledTimes(2)
+
+    // First stale request fails later -> must be ignored without clobbering or popping stale error
+    rejectFirstSecurity(new Error('stale security failure'))
+    await flushPromises()
+    expect(showErrorMock).not.toHaveBeenCalled()
+
+    // Revisit again after successful load -> skipped because securityLoaded is now true
+    await clickTab(wrapper, 'subsiteAdmin.tabs.overview')
+    await clickTab(wrapper, 'subsiteAdmin.tabs.security')
+    expect(apiMock.getSecurityConfig).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
   })
 })

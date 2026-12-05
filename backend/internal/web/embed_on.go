@@ -319,11 +319,17 @@ func (s *FrontendServer) fallbackIndexHTML(ctx context.Context) []byte {
 	} else {
 		logo = safeImageURL(logo)
 	}
+	siteName := strings.TrimSpace(tenant.SiteName)
+	if siteName == "" || strings.EqualFold(siteName, "Sub2API") {
+		siteName = strings.TrimSpace(tenant.Domain)
+	}
+	if siteName == "" {
+		siteName = "AI API Gateway"
+	}
 	fallbackCfg, err := json.Marshal(map[string]any{
-		"site_name":      strings.TrimSpace(tenant.SiteName),
-		"site_logo":      logo,
-		"subsite_id":     tenant.ID,
-		"subsite_domain": strings.TrimSpace(tenant.Domain),
+		"site_name":       siteName,
+		"site_logo":       logo,
+		"tenant_isolated": true,
 	})
 	if err != nil {
 		return s.baseHTML
@@ -365,12 +371,20 @@ func normalizeInjectedSettings(settingsJSON []byte) []byte {
 
 	var logo string
 	if raw, ok := settings["site_logo"]; ok && json.Unmarshal(raw, &logo) == nil {
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(logo)), "data:image/") {
+		lowerLogo := strings.ToLower(strings.TrimSpace(logo))
+		if strings.HasPrefix(lowerLogo, "data:image/svg+xml") {
+			settings["site_logo"] = json.RawMessage(`""`)
+			changed = true
+		} else if strings.HasPrefix(lowerLogo, "data:image/") {
 			settings["site_logo"] = json.RawMessage(`"/site-logo"`)
 			changed = true
 		}
 	}
 
+	var tenantIsolated bool
+	if raw, ok := settings["tenant_isolated"]; ok {
+		_ = json.Unmarshal(raw, &tenantIsolated)
+	}
 	var subsiteID int64
 	if raw, ok := settings["subsite_id"]; ok {
 		_ = json.Unmarshal(raw, &subsiteID)
@@ -380,8 +394,27 @@ func normalizeInjectedSettings(settingsJSON []byte) []byte {
 		_ = json.Unmarshal(raw, &subsiteDomain)
 		subsiteDomain = strings.TrimSpace(subsiteDomain)
 	}
-	isSubsite := subsiteID > 0 || subsiteDomain != ""
+	isSubsite := tenantIsolated || subsiteID > 0 || subsiteDomain != ""
 	if isSubsite {
+		if !tenantIsolated {
+			settings["tenant_isolated"] = json.RawMessage(`true`)
+			changed = true
+		}
+		// Migrate any legacy subsite-prefixed keys into neutral keys before stripping.
+		for _, pair := range [][2]string{
+			{"subsite_footer_text", "site_footer_text"},
+			{"subsite_contact_url", "site_contact_url"},
+			{"oauth_custom_providers", "oauth_providers"},
+		} {
+			if raw, ok := settings[pair[0]]; ok {
+				if _, hasNeutral := settings[pair[1]]; !hasNeutral {
+					trimmed := bytes.TrimSpace(raw)
+					if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte(`""`)) && !bytes.Equal(trimmed, []byte(`null`)) && !bytes.Equal(trimmed, []byte(`[]`)) {
+						settings[pair[1]] = raw
+					}
+				}
+			}
+		}
 		var siteName string
 		if raw, ok := settings["site_name"]; ok {
 			_ = json.Unmarshal(raw, &siteName)
@@ -394,6 +427,29 @@ func normalizeInjectedSettings(settingsJSON []byte) []byte {
 			}
 			if encoded, err := json.Marshal(fallbackName); err == nil {
 				settings["site_name"] = encoded
+				changed = true
+			}
+		}
+
+		// Defense-in-depth: strip all subsite_* / oauth_custom_providers / platform version keys.
+		for _, stripKey := range []string{
+			"subsite_id",
+			"subsite_domain",
+			"subsite_footer_text",
+			"subsite_contact_url",
+			"subsite_self_apply_enabled",
+			"oauth_custom_providers",
+			"version",
+		} {
+			if _, ok := settings[stripKey]; ok {
+				delete(settings, stripKey)
+				changed = true
+			}
+		}
+		if raw, ok := settings["oauth_broker_origin"]; ok {
+			trimmed := bytes.TrimSpace(raw)
+			if len(trimmed) == 0 || bytes.Equal(trimmed, []byte(`""`)) || bytes.Equal(trimmed, []byte(`null`)) {
+				delete(settings, "oauth_broker_origin")
 				changed = true
 			}
 		}
@@ -412,7 +468,6 @@ func normalizeInjectedSettings(settingsJSON []byte) []byte {
 		}
 		for _, boolKey := range []string{
 			"purchase_subscription_enabled",
-			"subsite_self_apply_enabled",
 		} {
 			if raw, ok := settings[boolKey]; ok && !bytes.Equal(bytes.TrimSpace(raw), []byte(`false`)) {
 				settings[boolKey] = json.RawMessage(`false`)
@@ -570,21 +625,8 @@ func (s *FrontendServer) cachedSiteLogo(reqCtx context.Context) *siteLogoAsset {
 }
 
 func decodeSiteLogoDataURL(value string) (string, []byte, bool) {
-	trimmed := strings.TrimSpace(value)
-	if !strings.HasPrefix(strings.ToLower(trimmed), "data:image/") {
-		return "", nil, false
-	}
-	comma := strings.IndexByte(trimmed, ',')
-	if comma <= len("data:") || !strings.Contains(strings.ToLower(trimmed[:comma]), ";base64") {
-		return "", nil, false
-	}
-	metadata := strings.TrimSpace(trimmed[len("data:"):comma])
-	contentType := strings.ToLower(strings.TrimSpace(strings.SplitN(metadata, ";", 2)[0]))
-	if !strings.HasPrefix(strings.ToLower(contentType), "image/") {
-		return "", nil, false
-	}
-	content, err := base64.StdEncoding.DecodeString(strings.TrimSpace(trimmed[comma+1:]))
-	if err != nil || len(content) == 0 || len(content) > 2*1024*1024 {
+	contentType, content, err := service.DecodeAndValidateRasterDataURLCanonical(value, 2*1024*1024)
+	if err != nil {
 		return "", nil, false
 	}
 	return contentType, content, true
@@ -595,16 +637,17 @@ func decodeSiteLogoDataURL(value string) (string, []byte, bool) {
 // neutral white-label SVG data URI so main-site branding never appears in the browser tab.
 func injectSiteFavicon(html, settingsJSON []byte) []byte {
 	var cfg struct {
-		SiteLogo      string `json:"site_logo"`
-		SiteName      string `json:"site_name"`
-		SubsiteID     *int64 `json:"subsite_id"`
-		SubsiteDomain string `json:"subsite_domain"`
+		SiteLogo       string `json:"site_logo"`
+		SiteName       string `json:"site_name"`
+		TenantIsolated bool   `json:"tenant_isolated"`
+		SubsiteID      *int64 `json:"subsite_id"`
+		SubsiteDomain  string `json:"subsite_domain"`
 	}
 	if err := json.Unmarshal(settingsJSON, &cfg); err != nil {
 		return html
 	}
 
-	isSubsite := (cfg.SubsiteID != nil && *cfg.SubsiteID > 0) || strings.TrimSpace(cfg.SubsiteDomain) != ""
+	isSubsite := cfg.TenantIsolated || (cfg.SubsiteID != nil && *cfg.SubsiteID > 0) || strings.TrimSpace(cfg.SubsiteDomain) != ""
 	logoURL := safeImageURL(cfg.SiteLogo)
 	var replacement []byte
 	switch {
@@ -641,8 +684,11 @@ func safeImageURL(value string) string {
 	if strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "//") {
 		return trimmed
 	}
-	if strings.HasPrefix(strings.ToLower(trimmed), "data:image/") {
-		return trimmed
+	lower := strings.ToLower(trimmed)
+	for _, prefix := range []string{"data:image/png;", "data:image/jpeg;", "data:image/webp;", "data:image/gif;"} {
+		if strings.HasPrefix(lower, prefix) {
+			return trimmed
+		}
 	}
 
 	parsed, err := url.Parse(trimmed)
@@ -657,15 +703,16 @@ func safeImageURL(value string) string {
 // On subsites, it never allows a "Sub2API" fallback title to survive.
 func injectSiteTitle(html, settingsJSON []byte) []byte {
 	var cfg struct {
-		SiteName      string `json:"site_name"`
-		SubsiteID     *int64 `json:"subsite_id"`
-		SubsiteDomain string `json:"subsite_domain"`
+		SiteName       string `json:"site_name"`
+		TenantIsolated bool   `json:"tenant_isolated"`
+		SubsiteID      *int64 `json:"subsite_id"`
+		SubsiteDomain  string `json:"subsite_domain"`
 	}
 	if err := json.Unmarshal(settingsJSON, &cfg); err != nil {
 		return html
 	}
 
-	isSubsite := (cfg.SubsiteID != nil && *cfg.SubsiteID > 0) || strings.TrimSpace(cfg.SubsiteDomain) != ""
+	isSubsite := cfg.TenantIsolated || (cfg.SubsiteID != nil && *cfg.SubsiteID > 0) || strings.TrimSpace(cfg.SubsiteDomain) != ""
 	siteName := strings.TrimSpace(cfg.SiteName)
 	if isSubsite && (siteName == "" || strings.EqualFold(siteName, "Sub2API")) {
 		siteName = strings.TrimSpace(cfg.SubsiteDomain)
@@ -778,6 +825,8 @@ func shouldBypassEmbeddedFrontend(path string) bool {
 		trimmed == "/health" ||
 		trimmed == "/readyz" ||
 		trimmed == "/models" ||
+		strings.HasPrefix(trimmed, "/models/") ||
+		strings.HasPrefix(trimmed, "/openai/") ||
 		trimmed == "/responses" ||
 		strings.HasPrefix(trimmed, "/responses/") ||
 		trimmed == "/alpha/search" ||

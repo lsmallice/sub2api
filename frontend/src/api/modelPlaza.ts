@@ -18,6 +18,8 @@ export interface PlazaOfficialPricing {
   /** OpenAI 12h 缓存写入（管理员配置或 GPT-5.6/GPT-6 目录兜底），未配置时缺失。 */
   cache_write_12h_price?: number | null
   cache_read_price: number | null
+  /** 非 token 模型的同单位官方参考价（如 DeepSeek 工具端点官方单价）。 */
+  per_request_price?: number | null
   /** 官方长上下文阶梯（多档模型才有），不受分组开关影响。 */
   intervals?: UserPricingInterval[]
   /** true 表示起步价来自该分组的自定义价卡，而不是官方目录价。 */
@@ -104,15 +106,18 @@ export interface ModelPlazaGroup {
   tool_rate_multiplier?: number
   /** 分组是否启用长上下文阶梯计费；false 时实付列只展示最低档，官方阶梯仅供参考。 */
   long_context_pricing_enabled: boolean
+  wallet_mode?: 'bonus_only' | null
   models: PlazaModel[]
   /** 降智检测状态；未开启检测的分组省略。'healthy' | 'suspect' */
   quality_status?: 'healthy' | 'suspect'
 }
 
 export interface ModelPlazaResponse {
-  /** 管理员配置的全局价格说明或分站自定义价格说明（Markdown）。 */
+  /** 管理员配置的全局价格说明或自定义价格说明（Markdown）。 */
   description: string
-  /** 为 true 时表示当前价格说明来自分站站长自定义内容，前端渲染需禁用外链图片。 */
+  /** 为 true 时表示当前价格说明来自站点自定义内容，前端渲染需禁用外链图片。 */
+  custom_description?: boolean
+  /** 兼容字段 */
   description_is_subsite?: boolean
   groups: ModelPlazaGroup[]
 }

@@ -545,7 +545,7 @@
   
               <div
                 v-if="!geminiAIStudioOAuthEnabled"
-                class="pointer-events-none absolute right-0 top-full z-50 mt-2 w-80 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning opacity-0 shadow-lg transition-opacity group-hover:opacity-100"
+                class="pointer-events-none absolute right-0 top-full z-50 mt-2 w-80 max-w-[calc(100vw-2rem)] rounded-lg border border-warning/40 bg-default px-3 py-2 text-xs text-warning opacity-0 shadow-lg transition-opacity group-hover:opacity-100"
               >
                 {{ t('admin.accounts.oauth.gemini.aiStudioNotConfiguredTip') }}
               </div>
@@ -1864,7 +1864,6 @@
         <div>
           <div class="mb-1 flex items-center gap-2">
             <label class="block text-sm font-medium text-default">{{ t('admin.accounts.proxy') }}</label>
-            <ProxyAdBanner />
           </div>
           <ProxySelector v-model="form.proxy_id" :proxies="proxies" allow-ipv6 inherit-default :platform="form.type === 'oauth' ? form.platform : undefined" />
         </div>
@@ -2913,7 +2912,6 @@ import {
 import PlatformIcon from '@/components/common/PlatformIcon.vue'
 import Icon from '@/components/icons/Icon.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
-import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
 import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'

@@ -284,12 +284,14 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 	goneOutputTokens := 0
 	var estimatedInputTokens int
 	var hasEstimatedInputTokens bool
+	var requestedMaxOutputTokens int
 	hasFinalOutput := false
 	if clientStream {
 		var popRelease func()
 		ctx, popRelease = PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 			if len(originalChatBody) > 0 {
 				estimatedInputTokens = estimateRequestInputTokens(originalChatBody)
+				requestedMaxOutputTokens = extractRequestedMaxOutputTokens(originalChatBody)
 				hasEstimatedInputTokens = true
 			}
 			originalChatBody = nil
@@ -361,7 +363,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 		if balanceAborted {
 			event = "gemini_usage.balance_abort_estimated"
 		}
-		applyIncompleteGeminiUsageWithEstimate(event, account, mappedModel, usage, goneOutputTokens, originalChatBody, estimatedInputTokens, hasEstimatedInputTokens, hasFinalOutput)
+		applyIncompleteGeminiUsageWithCap(event, account, mappedModel, usage, goneOutputTokens, originalChatBody, estimatedInputTokens, hasEstimatedInputTokens, requestedMaxOutputTokens, hasFinalOutput, originalModel)
 	}
 
 	imageCount := 0
@@ -718,7 +720,7 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 		if geminiClientGone(c) {
 			return disconnectedResult(), nil
 		}
-		line, err := reader.ReadString('\n')
+		line, err := readSSELineStringLimited(reader, sseScannerTokenMax)
 		if len(line) > 0 {
 			trimmed := strings.TrimRight(line, "\r\n")
 			if strings.HasPrefix(trimmed, "data:") {

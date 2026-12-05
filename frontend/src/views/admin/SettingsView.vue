@@ -41,8 +41,8 @@
         </div>
 
         <div class="mx-auto flex w-full max-w-3xl flex-col gap-4 sm:gap-6 lg:gap-12">
-        <!-- Tab: Security — Admin API Key -->
-        <div v-show="activeTab === 'security'" class="flex flex-col gap-4 sm:gap-6 lg:gap-12">
+        <!-- Tab: Security -->
+        <div v-if="visitedTabs.has('security')" v-show="activeTab === 'security'" class="flex flex-col gap-4 sm:gap-6 lg:gap-12">
           <GatewayIPNoticeSettings />
           <KeyRotationRiskAckSettings />
           <!-- 分权管理密钥：多 key、范围/过期/IP 白名单/撤销审计 -->
@@ -138,778 +138,7 @@
               </SettingGroup>
             </SettingPanel>
           </SettingsSection>
-        </div>
-        <!-- /Tab: Security — Admin API Key -->
 
-        <!-- Tab: Gateway -->
-        <div v-show="activeTab === 'gateway'" class="flex flex-col gap-4 sm:gap-6 lg:gap-12">
-          <!-- Overload Cooldown (529) Settings -->
-          <SettingsSection
-            :title="t('admin.settings.overloadCooldown.title')"
-            :description="t('admin.settings.overloadCooldown.description')"
-            :loading="overloadCooldownLoading"
-          >
-            <template #actions>
-              <UButton
-                :loading="overloadCooldownSaving"
-                @click="saveOverloadCooldownSettings"
-                :disabled="overloadCooldownSaving"
-              >
-                {{ overloadCooldownSaving ? t("common.saving") : t("common.save") }}
-              </UButton>
-            </template>
-            <SettingPanel hide-summary>
-              <SettingGroup flush>
-                <SettingRow
-                  :label="t('admin.settings.overloadCooldown.enabled')"
-                  :hint="t('admin.settings.overloadCooldown.enabledHint')"
-                  :on="overloadCooldownForm.enabled">
-                  <template #control>
-                    <Toggle v-model="overloadCooldownForm.enabled" />
-                  </template>
-                </SettingRow>
-                <template v-if="overloadCooldownForm.enabled">
-                  <SettingRow
-                    :label="t('admin.settings.overloadCooldown.cooldownMinutes')"
-                    :hint="t('admin.settings.overloadCooldown.cooldownMinutesHint')"
-                    :on="true"
-                    :in-summary="false">
-                    <template #control>
-                      <UInput
-                        v-model.number="overloadCooldownForm.cooldown_minutes"
-                        type="number"
-                        min="1"
-                        max="120"
-                        class="w-28"
-                      />
-                    </template>
-                  </SettingRow>
-                </template>
-              </SettingGroup>
-            </SettingPanel>
-          </SettingsSection>
-
-          <!-- Rate Limit Cooldown (429) Settings -->
-          <SettingsSection
-            :title="t('admin.settings.rateLimit429Cooldown.title')"
-            :description="t('admin.settings.rateLimit429Cooldown.description')"
-            :loading="rateLimit429CooldownLoading"
-          >
-            <template #actions>
-              <UButton
-                :loading="rateLimit429CooldownSaving"
-                @click="saveRateLimit429CooldownSettings"
-                :disabled="rateLimit429CooldownSaving"
-              >
-                {{ rateLimit429CooldownSaving ? t("common.saving") : t("common.save") }}
-              </UButton>
-            </template>
-            <SettingPanel hide-summary>
-              <SettingGroup flush>
-                <SettingRow
-                  :label="t('admin.settings.rateLimit429Cooldown.enabled')"
-                  :hint="t('admin.settings.rateLimit429Cooldown.enabledHint')"
-                  :on="rateLimit429CooldownForm.enabled">
-                  <template #control>
-                    <Toggle v-model="rateLimit429CooldownForm.enabled" />
-                  </template>
-                </SettingRow>
-                <template v-if="rateLimit429CooldownForm.enabled">
-                  <SettingRow
-                    :label="t('admin.settings.rateLimit429Cooldown.cooldownSeconds')"
-                    :hint="t('admin.settings.rateLimit429Cooldown.cooldownSecondsHint')"
-                    :on="true"
-                    :in-summary="false">
-                    <template #control>
-                      <UInput
-                        v-model.number="rateLimit429CooldownForm.cooldown_seconds"
-                        type="number"
-                        min="1"
-                        max="7200"
-                        class="w-28"
-                      />
-                    </template>
-                  </SettingRow>
-                </template>
-              </SettingGroup>
-            </SettingPanel>
-          </SettingsSection>
-
-          <!-- Stream Timeout Settings -->
-          <SettingsSection
-            :title="t('admin.settings.streamTimeout.title')"
-            :description="t('admin.settings.streamTimeout.description')"
-            :loading="streamTimeoutLoading"
-          >
-            <template #actions>
-              <UButton
-                :loading="streamTimeoutSaving"
-                @click="saveStreamTimeoutSettings"
-                :disabled="streamTimeoutSaving"
-              >
-                {{ streamTimeoutSaving ? t("common.saving") : t("common.save") }}
-              </UButton>
-            </template>
-            <SettingPanel hide-summary>
-              <!-- Loading State -->
-              <!-- Enable Stream Timeout -->
-              <SettingGroup flush>
-                <SettingRow
-                  :label="t('admin.settings.streamTimeout.enabled')"
-                  :hint="t('admin.settings.streamTimeout.enabledHint')"
-                  :on="streamTimeoutForm.enabled">
-                  <template #control>
-                    <Toggle v-model="streamTimeoutForm.enabled" />
-                  </template>
-                </SettingRow>
-                <template v-if="streamTimeoutForm.enabled">
-                  <!-- Action -->
-                  <SettingRow
-                    :label="t('admin.settings.streamTimeout.action')"
-                    :hint="t('admin.settings.streamTimeout.actionHint')"
-                    :on="true"
-                    :in-summary="false">
-                    <template #control>
-                      <Select
-                        v-model="streamTimeoutForm.action"
-                        :options="[{ value: 'temp_unsched', label: t('admin.settings.streamTimeout.actionTempUnsched') }, { value: 'error', label: t('admin.settings.streamTimeout.actionError') }, { value: 'none', label: t('admin.settings.streamTimeout.actionNone') }]"
-                        class="w-36 sm:w-56"
-                      />
-                    </template>
-                  </SettingRow>
-                  <!-- Temp Unsched Minutes (only show when action is temp_unsched) -->
-                  <SettingRow
-                    v-if="streamTimeoutForm.action === 'temp_unsched'"
-                    :label="t('admin.settings.streamTimeout.tempUnschedMinutes')"
-                    :hint="t('admin.settings.streamTimeout.tempUnschedMinutesHint')"
-                    :on="true"
-                    :in-summary="false">
-                    <template #control>
-                      <UInput
-                        v-model.number="streamTimeoutForm.temp_unsched_minutes"
-                        type="number"
-                        min="1"
-                        max="60"
-                        class="w-28"
-                      />
-                    </template>
-                  </SettingRow>
-                  <!-- Threshold Count -->
-                  <SettingRow
-                    :label="t('admin.settings.streamTimeout.thresholdCount')"
-                    :hint="t('admin.settings.streamTimeout.thresholdCountHint')"
-                    :on="true"
-                    :in-summary="false">
-                    <template #control>
-                      <UInput
-                        v-model.number="streamTimeoutForm.threshold_count"
-                        type="number"
-                        min="1"
-                        max="10"
-                        class="w-28"
-                      />
-                    </template>
-                  </SettingRow>
-                  <!-- Threshold Window Minutes -->
-                  <SettingRow
-                    :label="t('admin.settings.streamTimeout.thresholdWindowMinutes')"
-                    :hint="t('admin.settings.streamTimeout.thresholdWindowMinutesHint')"
-                    :on="true"
-                    :in-summary="false">
-                    <template #control>
-                      <UInput
-                        v-model.number="streamTimeoutForm.threshold_window_minutes"
-                        type="number"
-                        min="1"
-                        max="60"
-                        class="w-28"
-                      />
-                    </template>
-                  </SettingRow>
-                </template>
-              </SettingGroup>
-              <!-- Save Button -->
-            </SettingPanel>
-          </SettingsSection>
-
-          <!-- Request Rectifier Settings -->
-          <SettingsSection
-            :title="t('admin.settings.rectifier.title')"
-            :description="t('admin.settings.rectifier.description')"
-            :loading="rectifierLoading"
-          >
-            <template #actions>
-              <UButton
-                :loading="rectifierSaving"
-                @click="saveRectifierSettings"
-                :disabled="rectifierSaving"
-              >
-                {{ rectifierSaving ? t("common.saving") : t("common.save") }}
-              </UButton>
-            </template>
-            <SettingPanel>
-              <!-- Loading State -->
-              <!-- Master Toggle -->
-              <SettingGroup flush>
-                <SettingRow
-                  :label="t('admin.settings.rectifier.enabled')"
-                  :hint="t('admin.settings.rectifier.enabledHint')"
-                  :on="rectifierForm.enabled">
-                  <template #control>
-                    <Toggle v-model="rectifierForm.enabled" />
-                  </template>
-                </SettingRow>
-                <!-- Anthropic thinking rewrite: default off = verbatim passthrough.
-                     Kept outside the master-switch block so it stays visible and
-                     independently controllable. -->
-                <SettingRow
-                  :label="t('admin.settings.rectifier.anthropicThinkingRewrite')"
-                  :hint="t('admin.settings.rectifier.anthropicThinkingRewriteHint')"
-                  :on="rectifierForm.anthropic_thinking_rewrite_enabled">
-                  <template #control>
-                    <Toggle
-                      v-model="rectifierForm.anthropic_thinking_rewrite_enabled"
-                      data-testid="rectifier-anthropic-thinking-rewrite" />
-                  </template>
-                </SettingRow>
-                <!-- Sub-toggles (only show when master is enabled) -->
-                <template v-if="rectifierForm.enabled">
-                  <!-- Thinking Signature Rectifier -->
-                  <SettingRow
-                    :label="t('admin.settings.rectifier.thinkingSignature')"
-                    :hint="t('admin.settings.rectifier.thinkingSignatureHint')"
-                    :on="rectifierForm.thinking_signature_enabled">
-                    <template #control>
-                      <Toggle v-model="rectifierForm.thinking_signature_enabled" />
-                    </template>
-                  </SettingRow>
-                  <!-- Thinking Budget Rectifier -->
-                  <SettingRow
-                    :label="t('admin.settings.rectifier.thinkingBudget')"
-                    :hint="t('admin.settings.rectifier.thinkingBudgetHint')"
-                    :on="rectifierForm.thinking_budget_enabled">
-                    <template #control>
-                      <Toggle v-model="rectifierForm.thinking_budget_enabled" />
-                    </template>
-                  </SettingRow>
-                  <!-- API Key Signature Rectifier -->
-                  <SettingRow
-                    :label="t('admin.settings.rectifier.apikeySignature')"
-                    :hint="t('admin.settings.rectifier.apikeySignatureHint')"
-                    :on="rectifierForm.apikey_signature_enabled"
-                    :summary="rectifierForm.apikey_signature_patterns.filter(Boolean).join(', ')">
-                    <template #control>
-                      <Toggle v-model="rectifierForm.apikey_signature_enabled" />
-                    </template>
-                    <template #fields>
-                      <UFormField
-                        v-if="rectifierForm.apikey_signature_enabled"
-                        :label="t('admin.settings.rectifier.apikeyPatterns')"
-                        :description="t('admin.settings.rectifier.apikeyPatternsHint')"
-                        :ui="{ container: 'grid gap-2 w-full' }"
-                      >
-                        <div
-                          v-for="(
-                            _, index
-                          ) in rectifierForm.apikey_signature_patterns"
-                          :key="index"
-                          class="flex items-center gap-2"
-                        >
-                          <UInput
-                            v-model="rectifierForm.apikey_signature_patterns[index]"
-                            type="text"
-                            :placeholder="
-                              t('admin.settings.rectifier.apikeyPatternPlaceholder')
-                            "
-                            size="sm"
-                            class="min-w-0 flex-1 font-mono"
-                          />
-                          <UButton
-                            icon="i-lucide-x"
-                            square
-                            @click="
-                              rectifierForm.apikey_signature_patterns.splice(
-                                index,
-                                1,
-                              )
-                            "
-                            color="error"
-                            variant="ghost"
-                            size="xs"
-                            class="shrink-0"
-                          />
-                        </div>
-                        <UButton
-                          @click="rectifierForm.apikey_signature_patterns.push('')"
-                          icon="i-lucide-plus"
-                          color="neutral"
-                          variant="outline"
-                          size="xs"
-                          class="w-fit"
-                        >
-                          {{ t("admin.settings.rectifier.addPattern") }}
-                        </UButton>
-                      </UFormField>
-                    </template>
-                  </SettingRow>
-                </template>
-              </SettingGroup>
-              <!-- Save Button -->
-            </SettingPanel>
-          </SettingsSection>
-          <!-- Beta Policy Settings -->
-          <SettingsSection
-            :title="t('admin.settings.betaPolicy.title')"
-            :description="t('admin.settings.betaPolicy.description')"
-            :loading="betaPolicyLoading"
-          >
-            <template #actions>
-              <UButton
-                :loading="betaPolicySaving"
-                @click="saveBetaPolicySettings"
-                :disabled="betaPolicySaving"
-              >
-                {{ betaPolicySaving ? t("common.saving") : t("common.save") }}
-              </UButton>
-            </template>
-            <!-- Loading State -->
-            <!-- Rule Rows: one row per Beta token; the action is the row's control, everything else unfolds. -->
-            <SettingPanel hide-summary>
-              <SettingGroup flush>
-                <!-- Shown only while the list below renders no row (only-child ignores the v-for comment nodes). -->
-                <p class="hidden rounded-lg border border-dashed border-default px-4 py-6 text-center text-sm text-muted only:block">
-                  {{ t("admin.settings.betaPolicy.empty") }}
-                </p>
-                <SettingRow
-                  v-for="rule in betaPolicyForm.rules"
-                  :key="rule.beta_token"
-                  :label="getBetaDisplayName(rule.beta_token)"
-                  :on="rule.action !== 'pass'"
-                  :in-summary="false"
-                  persistent-summary
-                  :summary="[
-                    betaPolicyScopeOptions.find((o) => o.value === rule.scope)?.label,
-                    (rule.model_whitelist || []).some((p) => p.trim() !== '') ? `${t('admin.settings.betaPolicy.modelWhitelist')} ${(rule.model_whitelist || []).filter((p) => p.trim() !== '').length}` : '',
-                  ].filter(Boolean).join(' · ')"
-                >
-                  <template #title>
-                    <span class="min-w-0 truncate">{{ getBetaDisplayName(rule.beta_token) }}</span>
-                    <!-- The raw token, when the name above is a friendlier alias of it. -->
-                    <span
-                      :class="getBetaDisplayName(rule.beta_token) === rule.beta_token ? 'hidden' : 'hidden sm:inline'"
-                      class="truncate rounded-sm bg-elevated px-1.5 font-mono text-[11px] leading-5 font-normal text-muted"
-                    >{{ rule.beta_token }}</span>
-                  </template>
-                  <template #control>
-                    <Select
-                      :modelValue="rule.action"
-                      @update:modelValue="rule.action = $event as any"
-                      :options="betaPolicyActionOptions"
-                      :aria-label="t('admin.settings.betaPolicy.action')"
-                      class="w-40 sm:w-48"
-                    />
-                  </template>
-                  <template #fields>
-                    <div class="grid gap-4 sm:grid-cols-2">
-                      <!-- Scope -->
-                      <UFormField :label="t('admin.settings.betaPolicy.scope')">
-                        <Select
-                          :modelValue="rule.scope"
-                          @update:modelValue="rule.scope = $event as any"
-                          :options="betaPolicyScopeOptions"
-                          class="w-full"
-                        />
-                      </UFormField>
-
-                      <!-- Error Message (only when action=block) -->
-                      <UFormField
-                        v-if="rule.action === 'block'"
-                        :label="t('admin.settings.betaPolicy.errorMessage')"
-                        :description="t('admin.settings.betaPolicy.errorMessageHint')"
-                      >
-                        <UInput
-                          v-model="rule.error_message"
-                          type="text"
-                          :placeholder="
-                            t('admin.settings.betaPolicy.errorMessagePlaceholder')
-                          "
-                          class="w-full"
-                        />
-                      </UFormField>
-                    </div>
-
-                    <!-- Quick Presets (only for tokens with presets) -->
-                    <UFormField
-                      v-if="betaPresets[rule.beta_token]?.length"
-                      :label="t('admin.settings.betaPolicy.quickPresets')"
-                    >
-                      <div class="flex flex-wrap gap-2">
-                        <UButton
-                          v-for="preset in betaPresets[rule.beta_token]"
-                          :key="preset.label"
-                          @click="applyBetaPreset(rule, preset)"
-                          :title="preset.description"
-                          color="neutral"
-                          variant="outline"
-                          size="sm"
-                        >
-                          {{ preset.label }}
-                        </UButton>
-                      </div>
-                    </UFormField>
-
-                    <!-- Model Whitelist -->
-                    <UFormField
-                      :label="t('admin.settings.betaPolicy.modelWhitelist')"
-                      :description="t('admin.settings.betaPolicy.modelWhitelistHint')"
-                      :ui="{ container: 'grid gap-1.5 w-full' }"
-                    >
-                      <div
-                        v-for="(_, index) in rule.model_whitelist || []"
-                        :key="index"
-                        class="flex items-center gap-2"
-                      >
-                        <UInput
-                          v-model="rule.model_whitelist![index]"
-                          type="text"
-                          :placeholder="
-                            t('admin.settings.betaPolicy.modelPatternPlaceholder')
-                          "
-                          size="sm"
-                          class="min-w-0 flex-1 font-mono"
-                        />
-                        <UButton
-                          icon="i-lucide-x"
-                          square
-                          @click="rule.model_whitelist!.splice(index, 1)"
-                          color="error"
-                          variant="ghost"
-                          size="xs"
-                          class="shrink-0"
-                        />
-                      </div>
-                      <div class="flex flex-wrap items-center gap-1.5">
-                        <UButton
-                          icon="i-lucide-plus"
-                          @click="
-                            if (!rule.model_whitelist) rule.model_whitelist = [];
-                            rule.model_whitelist.push('');
-                          "
-                          color="neutral"
-                          variant="outline"
-                          size="xs"
-                        >
-                          {{ t("admin.settings.betaPolicy.addModelPattern") }}
-                        </UButton>
-                        <span class="ms-2 text-xs text-dimmed">{{ t("admin.settings.betaPolicy.commonPatterns") }}:</span>
-                        <UButton
-                          v-for="pattern in commonModelPatterns"
-                          :key="pattern"
-                          @click="addQuickPattern(rule, pattern)"
-                          color="neutral"
-                          variant="soft"
-                          size="xs"
-                          class="font-mono"
-                        >
-                          {{ pattern }}
-                        </UButton>
-                      </div>
-                    </UFormField>
-
-                    <!-- Fallback Action (only when model_whitelist is non-empty) -->
-                    <UFormField
-                      v-if="
-                        rule.model_whitelist && rule.model_whitelist.length > 0
-                      "
-                      :label="t('admin.settings.betaPolicy.fallbackAction')"
-                      :description="t('admin.settings.betaPolicy.fallbackActionHint')"
-                    >
-                      <Select
-                        :modelValue="rule.fallback_action || 'pass'"
-                        @update:modelValue="rule.fallback_action = $event as any"
-                        :options="betaPolicyActionOptions"
-                        class="w-full sm:w-56"
-                      />
-                      <div v-if="rule.fallback_action === 'block'" class="mt-2">
-                        <UInput
-                          v-model="rule.fallback_error_message"
-                          type="text"
-                          :placeholder="
-                            t(
-                              'admin.settings.betaPolicy.fallbackErrorMessagePlaceholder',
-                            )
-                          "
-                          class="w-full"
-                        />
-                        <p class="mt-1 text-xs text-dimmed">
-                          {{ t("admin.settings.betaPolicy.errorMessageHint") }}
-                        </p>
-                      </div>
-                    </UFormField>
-                  </template>
-                </SettingRow>
-              </SettingGroup>
-            </SettingPanel>
-            <!-- Save Button -->
-          </SettingsSection>
-          <!-- OpenAI Fast/Flex Policy Settings -->
-          <SettingsSection
-            :title="t('admin.settings.openaiFastPolicy.title')"
-            :description="t('admin.settings.openaiFastPolicy.description')"
-          >
-            <SettingPanel hide-summary>
-              <!-- Empty state -->
-              <div
-                v-if="openaiFastPolicyForm.rules.length === 0"
-                class="flex flex-col items-center gap-1 rounded-lg border border-dashed border-default px-4 py-6 text-center"
-              >
-                <UIcon name="i-lucide-list-filter" class="size-5 text-dimmed" />
-                <p class="text-sm text-muted">{{ t("admin.settings.openaiFastPolicy.empty") }}</p>
-              </div>
-              <!-- Rule Rows: the row line carries the rule's own summary; tier / action / scope and the rest unfold. -->
-              <SettingGroup flush>
-                <SettingRow
-                  v-for="(rule, ruleIndex) in openaiFastPolicyForm.rules"
-                  :key="ruleIndex"
-                  :label="t('admin.settings.openaiFastPolicy.ruleHeader', { index: ruleIndex + 1, })"
-                  :on="rule.action !== 'pass'"
-                  :in-summary="false"
-                >
-                  <template #title>
-                    <span class="shrink-0">{{ t("admin.settings.openaiFastPolicy.ruleHeader", { index: ruleIndex + 1, }) }}</span>
-                    <span
-                      class="flex min-w-0 items-center gap-x-1.5 overflow-hidden text-xs font-normal text-muted max-sm:[mask-image:linear-gradient(to_right,black_80%,transparent)]"
-                      :data-testid="`openai-fast-policy-summary-${ruleIndex}`"
-                    >
-                      <span class="shrink-0 rounded-sm bg-elevated px-1.5 font-mono leading-5 text-toned">
-                        {{ openaiFastPolicyTierOptions.find((o) => o.value === rule.service_tier)?.label ?? rule.service_tier }}
-                      </span>
-                      <span class="shrink-0 text-toned">
-                        {{
-                          t(
-                            hasOpenAIFastPolicyTargetModels(rule)
-                              ? "admin.settings.openaiFastPolicy.summaryTargetModels"
-                              : "admin.settings.openaiFastPolicy.summaryAllModels",
-                          )
-                        }}
-                      </span>
-                      <span aria-hidden="true">→</span>
-                      <span class="shrink-0 rounded-sm bg-primary/10 px-1.5 leading-5 font-medium text-primary">
-                        {{ openaiFastPolicyActionSummary(rule.action) }}
-                      </span>
-                      <template v-if="hasOpenAIFastPolicyTargetModels(rule)">
-                        <span aria-hidden="true">·</span>
-                        <span class="truncate text-toned">
-                          {{ t( "admin.settings.openaiFastPolicy.summaryOtherModels", ) }}
-                        </span>
-                        <span aria-hidden="true">→</span>
-                        <span class="shrink-0 rounded-sm bg-elevated px-1.5 leading-5 font-medium text-toned">
-                          {{ openaiFastPolicyActionSummary( rule.fallback_action || "pass", ) }}
-                        </span>
-                      </template>
-                    </span>
-                  </template>
-                  <template #control>
-                    <UButton
-                      icon="i-lucide-trash-2"
-                      square
-                      :aria-label="t('admin.settings.openaiFastPolicy.removeRule')"
-                      @click="removeOpenAIFastPolicyRule(ruleIndex)"
-                      :title="t('admin.settings.openaiFastPolicy.removeRule')"
-                      color="error"
-                      variant="ghost"
-                      size="sm"
-                    />
-                  </template>
-                  <template #fields>
-                    <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                      <!-- Service Tier -->
-                      <UFormField :label="t('admin.settings.openaiFastPolicy.serviceTier')">
-                        <Select
-                          :modelValue="rule.service_tier"
-                          @update:modelValue="
-                            rule.service_tier = $event as
-                              | 'all'
-                              | 'priority'
-                              | 'flex'
-                              | 'missing'
-                          "
-                          :options="openaiFastPolicyTierOptions"
-                          class="w-full"
-                        />
-                      </UFormField>
-
-                      <!-- Action -->
-                      <UFormField :label="t('admin.settings.openaiFastPolicy.action')">
-                        <Select
-                          :modelValue="rule.action"
-                          @update:modelValue="
-                            rule.action = $event as
-                              | 'pass'
-                              | 'filter'
-                              | 'block'
-                              | 'force_priority'
-                          "
-                          :options="openaiFastPolicyActionOptions"
-                          class="w-full"
-                        />
-                      </UFormField>
-
-                      <!-- Scope -->
-                      <UFormField :label="t('admin.settings.openaiFastPolicy.scope')">
-                        <Select
-                          :modelValue="rule.scope"
-                          @update:modelValue="
-                            rule.scope = $event as
-                              | 'all'
-                              | 'oauth'
-                              | 'apikey'
-                              | 'bedrock'
-                          "
-                          :options="openaiFastPolicyScopeOptions"
-                          class="w-full"
-                        />
-                      </UFormField>
-                    </div>
-
-                    <!-- Error Message (only when action=block) -->
-                    <UFormField
-                      v-if="rule.action === 'block'"
-                      :label="t('admin.settings.openaiFastPolicy.errorMessage')"
-                      :description="t('admin.settings.openaiFastPolicy.errorMessageHint')"
-                    >
-                      <UInput
-                        v-model="rule.error_message"
-                        type="text"
-                        :placeholder="
-                          t(
-                            'admin.settings.openaiFastPolicy.errorMessagePlaceholder',
-                          )
-                        "
-                        class="w-full"
-                      />
-                    </UFormField>
-
-                    <!-- User Scope -->
-                    <UFormField
-                      :label="t('admin.settings.openaiFastPolicy.userIds')"
-                      :description="t('admin.settings.openaiFastPolicy.userIdsHint')"
-                    >
-                      <OpenAIFastPolicyUserSelector
-                        :model-value="rule.user_ids || []"
-                        @update:model-value="rule.user_ids = $event"
-                      />
-                    </UFormField>
-
-                    <!-- Target Models -->
-                    <UFormField
-                      role="group"
-                      :aria-labelledby="`openai-fast-policy-models-label-${ruleIndex}`"
-                      :aria-describedby="`openai-fast-policy-models-hint-${ruleIndex}`"
-                      :ui="{ container: 'grid gap-1.5 w-full' }"
-                    >
-                      <template #label>
-                        <span :id="`openai-fast-policy-models-label-${ruleIndex}`">{{ t("admin.settings.openaiFastPolicy.modelWhitelist") }}</span>
-                      </template>
-                      <template #description>
-                        <span :id="`openai-fast-policy-models-hint-${ruleIndex}`">{{ t("admin.settings.openaiFastPolicy.modelWhitelistHint") }}</span>
-                      </template>
-                      <div
-                        v-for="(_, patternIdx) in rule.model_whitelist || []"
-                        :key="patternIdx"
-                        class="flex items-center gap-2"
-                      >
-                        <UInput
-                          v-model="rule.model_whitelist![patternIdx]"
-                          type="text"
-                          :placeholder="
-                            t(
-                              'admin.settings.openaiFastPolicy.modelPatternPlaceholder',
-                            )
-                          "
-                          size="sm"
-                          class="min-w-0 flex-1 font-mono"
-                        />
-                        <UButton
-                          icon="i-lucide-x"
-                          square
-                          @click="
-                            removeOpenAIFastPolicyModelPattern(rule, patternIdx)
-                          "
-                          color="error"
-                          variant="ghost"
-                          size="xs"
-                          class="shrink-0"
-                        />
-                      </div>
-                      <UButton
-                        icon="i-lucide-plus"
-                        @click="addOpenAIFastPolicyModelPattern(rule)"
-                        color="neutral"
-                        variant="outline"
-                        size="xs"
-                        class="w-fit"
-                      >
-                        {{ t("admin.settings.openaiFastPolicy.addModelPattern") }}
-                      </UButton>
-                    </UFormField>
-
-                    <!-- Other Models Action (only when target models are non-empty) -->
-                    <UFormField
-                      v-if="hasOpenAIFastPolicyTargetModels(rule)"
-                      :label="t('admin.settings.openaiFastPolicy.fallbackAction')"
-                      :description="t('admin.settings.openaiFastPolicy.fallbackActionHint')"
-                    >
-                      <Select
-                        :modelValue="rule.fallback_action || 'pass'"
-                        @update:modelValue="
-                          rule.fallback_action = $event as
-                            | 'pass'
-                            | 'filter'
-                            | 'block'
-                            | 'force_priority'
-                        "
-                        :options="openaiFastPolicyActionOptions"
-                        class="w-full sm:w-56"
-                      />
-                      <div v-if="rule.fallback_action === 'block'" class="mt-2">
-                        <UInput
-                          v-model="rule.fallback_error_message"
-                          type="text"
-                          :placeholder="
-                            t(
-                              'admin.settings.openaiFastPolicy.fallbackErrorMessagePlaceholder',
-                            )
-                          "
-                          class="w-full"
-                        />
-                      </div>
-                    </UFormField>
-                  </template>
-                </SettingRow>
-              </SettingGroup>
-              <!-- Add Rule Button -->
-              <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
-                <UButton
-                  icon="i-lucide-plus"
-                  @click="addOpenAIFastPolicyRule"
-                  color="neutral"
-                  variant="outline"
-                  size="sm"
-                >
-                  {{ t("admin.settings.openaiFastPolicy.addRule") }}
-                </UButton>
-                <p class="text-xs text-dimmed">
-                  {{ t("admin.settings.openaiFastPolicy.saveHint") }}
-                </p>
-              </div>
-            </SettingPanel>
-          </SettingsSection>
-        </div>
-        <!-- /Tab: Gateway -->
-
-        <!-- Tab: Security — Registration, Turnstile, LinuxDo -->
-        <div v-show="activeTab === 'security'" class="flex flex-col gap-4 sm:gap-6 lg:gap-12">
           <!-- Registration Settings -->
           <SettingsSection
             id="settings-registration"
@@ -3136,501 +2365,773 @@
             </SettingPanel>
           </SettingsSection>
         </div>
-        <!-- /Tab: Security — Registration, Turnstile, LinuxDo, OIDC -->
+        <!-- /Tab: Security -->
 
-        <!-- Tab: Users -->
-        <div v-show="activeTab === 'users'" class="flex flex-col gap-4 sm:gap-6 lg:gap-12">
-          <!-- Default Settings -->
+        <!-- Tab: Gateway -->
+        <div v-if="visitedTabs.has('gateway')" v-show="activeTab === 'gateway'" class="flex flex-col gap-4 sm:gap-6 lg:gap-12">
+          <!-- Overload Cooldown (529) Settings -->
           <SettingsSection
-            id="settings-defaults"
-            :title="t('admin.settings.defaults.title')"
-            :description="t('admin.settings.defaults.description')"
+            :title="t('admin.settings.overloadCooldown.title')"
+            :description="t('admin.settings.overloadCooldown.description')"
+            :loading="overloadCooldownLoading"
           >
-            <SettingPanel hide-summary>
-              <SettingGroup>
-                <div class="grid">
-                  <SettingRow
-                    :label="t('admin.settings.defaults.defaultBalance')"
-                    :hint="t('admin.settings.defaults.defaultBalanceHint')"
-                    :on="true"
-                    :in-summary="false">
-                    <template #control>
-                      <UInput
-                        v-model.number="form.default_balance"
-                        type="number"
-                        step="0.01"
-                        min="0"
-                        placeholder="0.00"
-                        class="w-full"
-                      />
-                    </template>
-                  </SettingRow>
-                  <SettingRow
-                    :label="t('admin.settings.defaults.defaultConcurrency')"
-                    :hint="t('admin.settings.defaults.defaultConcurrencyHint')"
-                    :on="true"
-                    :in-summary="false">
-                    <template #control>
-                      <UInput v-model.number="form.default_concurrency" type="number" min="1" placeholder="1" class="w-full" />
-                    </template>
-                  </SettingRow>
-                  <SettingRow
-                    :label="t('admin.settings.defaults.defaultUserRpmLimit')"
-                    :hint="t('admin.settings.defaults.defaultUserRpmLimitHint')"
-                    :on="true"
-                    :in-summary="false">
-                    <template #control>
-                      <UInput
-                        v-model.number="form.default_user_rpm_limit"
-                        type="number"
-                        min="0"
-                        step="1"
-                        placeholder="0"
-                        class="w-full"
-                      />
-                    </template>
-                  </SettingRow>
-                </div>
-                <SettingRow
-                  :label="t('admin.settings.defaults.defaultSubscriptions')"
-                  :hint="t('admin.settings.defaults.defaultSubscriptionsHint')"
-                  :on="true"
-                  :in-summary="false"
-                  persistent-summary
-                  :summary="t('common.settingsSummary.itemCount', { count: form.default_subscriptions.length })">
-                  <template #fields>
-                    <UButton
-                      @click="addDefaultSubscription"
-                      :disabled="subscriptionGroups.length === 0"
-                      color="neutral"
-                      variant="outline"
-                      size="sm"
-                    >
-                      {{ t("admin.settings.defaults.addDefaultSubscription") }}
-                    </UButton>
-                  </template>
-                </SettingRow>
-              </SettingGroup>
-              <div
-                v-if="form.default_subscriptions.length === 0"
-                class="settings-row-status ps-4 pt-2 text-muted"
+            <template #actions>
+              <UButton
+                :loading="overloadCooldownSaving"
+                @click="saveOverloadCooldownSettings"
+                :disabled="overloadCooldownSaving"
               >
-                {{ t("admin.settings.defaults.defaultSubscriptionsEmpty") }}
-              </div>
-              <template v-else>
-                <div
-                  v-for="(item, index) in form.default_subscriptions"
-                  :key="`default-sub-${index}`"
-                  class="grid"
-                >
+                {{ overloadCooldownSaving ? t("common.saving") : t("common.save") }}
+              </UButton>
+            </template>
+            <SettingPanel hide-summary>
+              <SettingGroup flush>
+                <SettingRow
+                  :label="t('admin.settings.overloadCooldown.enabled')"
+                  :hint="t('admin.settings.overloadCooldown.enabledHint')"
+                  :on="overloadCooldownForm.enabled">
+                  <template #control>
+                    <Toggle v-model="overloadCooldownForm.enabled" />
+                  </template>
+                </SettingRow>
+                <template v-if="overloadCooldownForm.enabled">
                   <SettingRow
-                    :label="t('admin.settings.defaults.subscriptionGroup')"
-                    :on="true"
-                    :in-summary="false"
-                    persistent-summary
-                    :summary="item.group_id == null ? '' : String(item.group_id)">
-                    <template #fields>
-                      <Select
-                        v-model="item.group_id"
-                        class="default-sub-group-select"
-                        :options="defaultSubscriptionGroupOptions"
-                        :placeholder="
-                          t('admin.settings.defaults.subscriptionGroup')
-                        "
-                      >
-                        <template #selected="{ option }">
-                          <GroupBadge
-                            v-if="option"
-                            :name="
-                              (
-                                option as unknown as DefaultSubscriptionGroupOption
-                              ).label
-                            "
-                            :platform="
-                              (
-                                option as unknown as DefaultSubscriptionGroupOption
-                              ).platform
-                            "
-                            :subscription-type="
-                              (
-                                option as unknown as DefaultSubscriptionGroupOption
-                              ).subscriptionType
-                            "
-                            :rate-multiplier="
-                              (
-                                option as unknown as DefaultSubscriptionGroupOption
-                              ).rate
-                            "
-                          />
-                          <span v-else class="text-dimmed">
-                            {{ t("admin.settings.defaults.subscriptionGroup") }}
-                          </span>
-                        </template>
-                        <template #option="{ option, selected }">
-                          <GroupOptionItem
-                            :name="
-                              (
-                                option as unknown as DefaultSubscriptionGroupOption
-                              ).label
-                            "
-                            :platform="
-                              (
-                                option as unknown as DefaultSubscriptionGroupOption
-                              ).platform
-                            "
-                            :subscription-type="
-                              (
-                                option as unknown as DefaultSubscriptionGroupOption
-                              ).subscriptionType
-                            "
-                            :rate-multiplier="
-                              (
-                                option as unknown as DefaultSubscriptionGroupOption
-                              ).rate
-                            "
-                            :description="
-                              (
-                                option as unknown as DefaultSubscriptionGroupOption
-                              ).description
-                            "
-                            :selected="selected"
-                          />
-                        </template>
-                      </Select>
-                    </template>
-                  </SettingRow>
-                  <SettingRow
-                    :label="t('admin.settings.defaults.subscriptionValidityDays')"
+                    :label="t('admin.settings.overloadCooldown.cooldownMinutes')"
+                    :hint="t('admin.settings.overloadCooldown.cooldownMinutesHint')"
                     :on="true"
                     :in-summary="false">
                     <template #control>
-                      <UInput v-model.number="item.validity_days" type="number" min="1" max="36500" class="w-full" />
+                      <UInput
+                        v-model.number="overloadCooldownForm.cooldown_minutes"
+                        type="number"
+                        min="1"
+                        max="120"
+                        class="w-28"
+                      />
                     </template>
                   </SettingRow>
-                  <div class="flex items-end">
-                    <UButton @click="removeDefaultSubscription(index)" color="error" variant="soft" class="w-full">
-                      {{ t("common.delete") }}
-                    </UButton>
-                  </div>
-                </div>
-              </template>
-              <!-- ★ 新增：系统全局默认平台限额矩阵 -->
-              <SettingGroup>
-                <SettingRow
-                  :label="t('admin.settings.defaults.defaultPlatformQuotas')"
-                  :hint="t('admin.settings.defaults.defaultPlatformQuotasHint')"
-                  :on="true"
-                  :in-summary="false"
-                  persistent-summary
-                  :summary="t('common.settingsSummary.configured')">
-                  <template #fields>
-                    <UTable
-                      :data="platformQuotaRows"
-                      :columns="platformQuotaColumns"
-                      :ui="{ th: 'px-2 py-2 text-xs', td: 'px-2 py-1.5' }"
-                    >
-                      <template #platform-cell="{ row: { original: { platform: p } } }">
-                        <span class="font-mono text-xs text-toned">{{ p }}</span>
-                      </template>
-                      <template #daily-cell="{ row: { original: { platform: p } } }">
-                        <UInput v-model.number="form.default_platform_quotas[p as keyof DefaultPlatformQuotasMap]!.daily" type="number" step="0.01" min="0" :placeholder="t('admin.settings.platformQuota.placeholder')" size="sm" class="w-28" />
-                      </template>
-                      <template #weekly-cell="{ row: { original: { platform: p } } }">
-                        <UInput v-model.number="form.default_platform_quotas[p as keyof DefaultPlatformQuotasMap]!.weekly" type="number" step="0.01" min="0" :placeholder="t('admin.settings.platformQuota.placeholder')" size="sm" class="w-28" />
-                      </template>
-                      <template #monthly-cell="{ row: { original: { platform: p } } }">
-                        <UInput v-model.number="form.default_platform_quotas[p as keyof DefaultPlatformQuotasMap]!.monthly" type="number" step="0.01" min="0" :placeholder="t('admin.settings.platformQuota.placeholder')" size="sm" class="w-28" />
-                      </template>
-                    </UTable>
-                    <p class="text-xs text-warning mt-2">
-                      {{ t("admin.settings.defaults.platformQuotaNotice") }}
-                    </p>
-                  </template>
-                </SettingRow>
+                </template>
               </SettingGroup>
-              <!-- /全局平台限额矩阵 -->
             </SettingPanel>
           </SettingsSection>
 
+          <!-- Rate Limit Cooldown (429) Settings -->
           <SettingsSection
-            :title="t('admin.settings.authSourceDefaults.title')"
-            :description="t('admin.settings.authSourceDefaults.description')"
+            :title="t('admin.settings.rateLimit429Cooldown.title')"
+            :description="t('admin.settings.rateLimit429Cooldown.description')"
+            :loading="rateLimit429CooldownLoading"
           >
+            <template #actions>
+              <UButton
+                :loading="rateLimit429CooldownSaving"
+                @click="saveRateLimit429CooldownSettings"
+                :disabled="rateLimit429CooldownSaving"
+              >
+                {{ rateLimit429CooldownSaving ? t("common.saving") : t("common.save") }}
+              </UButton>
+            </template>
             <SettingPanel hide-summary>
-              <SettingGroup>
+              <SettingGroup flush>
                 <SettingRow
-                  :label="t('admin.settings.authSourceDefaults.requireEmailLabel')"
-                  :hint="t('admin.settings.authSourceDefaults.requireEmailHint')"
-                  :on="form.force_email_on_third_party_signup">
+                  :label="t('admin.settings.rateLimit429Cooldown.enabled')"
+                  :hint="t('admin.settings.rateLimit429Cooldown.enabledHint')"
+                  :on="rateLimit429CooldownForm.enabled">
                   <template #control>
-                    <Toggle v-model="form.force_email_on_third_party_signup" />
+                    <Toggle v-model="rateLimit429CooldownForm.enabled" />
                   </template>
                 </SettingRow>
-              <div
-                v-for="authSource in authSourceDefaultsMeta"
-                :key="authSource.source"
-                class="grid"
+                <template v-if="rateLimit429CooldownForm.enabled">
+                  <SettingRow
+                    :label="t('admin.settings.rateLimit429Cooldown.cooldownSeconds')"
+                    :hint="t('admin.settings.rateLimit429Cooldown.cooldownSecondsHint')"
+                    :on="true"
+                    :in-summary="false">
+                    <template #control>
+                      <UInput
+                        v-model.number="rateLimit429CooldownForm.cooldown_seconds"
+                        type="number"
+                        min="1"
+                        max="7200"
+                        class="w-28"
+                      />
+                    </template>
+                  </SettingRow>
+                </template>
+              </SettingGroup>
+            </SettingPanel>
+          </SettingsSection>
+
+          <!-- Stream Timeout Settings -->
+          <SettingsSection
+            :title="t('admin.settings.streamTimeout.title')"
+            :description="t('admin.settings.streamTimeout.description')"
+            :loading="streamTimeoutLoading"
+          >
+            <template #actions>
+              <UButton
+                :loading="streamTimeoutSaving"
+                @click="saveStreamTimeoutSettings"
+                :disabled="streamTimeoutSaving"
               >
+                {{ streamTimeoutSaving ? t("common.saving") : t("common.save") }}
+              </UButton>
+            </template>
+            <SettingPanel hide-summary>
+              <!-- Loading State -->
+              <!-- Enable Stream Timeout -->
+              <SettingGroup flush>
                 <SettingRow
-                  :label="authSource.title"
-                  :hint="authSource.description"
-                  :on="authSourceDefaults[authSource.source].grant_on_signup">
+                  :label="t('admin.settings.streamTimeout.enabled')"
+                  :hint="t('admin.settings.streamTimeout.enabledHint')"
+                  :on="streamTimeoutForm.enabled">
+                  <template #control>
+                    <Toggle v-model="streamTimeoutForm.enabled" />
+                  </template>
+                </SettingRow>
+                <template v-if="streamTimeoutForm.enabled">
+                  <!-- Action -->
+                  <SettingRow
+                    :label="t('admin.settings.streamTimeout.action')"
+                    :hint="t('admin.settings.streamTimeout.actionHint')"
+                    :on="true"
+                    :in-summary="false">
+                    <template #control>
+                      <Select
+                        v-model="streamTimeoutForm.action"
+                        :options="[{ value: 'temp_unsched', label: t('admin.settings.streamTimeout.actionTempUnsched') }, { value: 'error', label: t('admin.settings.streamTimeout.actionError') }, { value: 'none', label: t('admin.settings.streamTimeout.actionNone') }]"
+                        class="w-36 sm:w-56"
+                      />
+                    </template>
+                  </SettingRow>
+                  <!-- Temp Unsched Minutes (only show when action is temp_unsched) -->
+                  <SettingRow
+                    v-if="streamTimeoutForm.action === 'temp_unsched'"
+                    :label="t('admin.settings.streamTimeout.tempUnschedMinutes')"
+                    :hint="t('admin.settings.streamTimeout.tempUnschedMinutesHint')"
+                    :on="true"
+                    :in-summary="false">
+                    <template #control>
+                      <UInput
+                        v-model.number="streamTimeoutForm.temp_unsched_minutes"
+                        type="number"
+                        min="1"
+                        max="60"
+                        class="w-28"
+                      />
+                    </template>
+                  </SettingRow>
+                  <!-- Threshold Count -->
+                  <SettingRow
+                    :label="t('admin.settings.streamTimeout.thresholdCount')"
+                    :hint="t('admin.settings.streamTimeout.thresholdCountHint')"
+                    :on="true"
+                    :in-summary="false">
+                    <template #control>
+                      <UInput
+                        v-model.number="streamTimeoutForm.threshold_count"
+                        type="number"
+                        min="1"
+                        max="10"
+                        class="w-28"
+                      />
+                    </template>
+                  </SettingRow>
+                  <!-- Threshold Window Minutes -->
+                  <SettingRow
+                    :label="t('admin.settings.streamTimeout.thresholdWindowMinutes')"
+                    :hint="t('admin.settings.streamTimeout.thresholdWindowMinutesHint')"
+                    :on="true"
+                    :in-summary="false">
+                    <template #control>
+                      <UInput
+                        v-model.number="streamTimeoutForm.threshold_window_minutes"
+                        type="number"
+                        min="1"
+                        max="60"
+                        class="w-28"
+                      />
+                    </template>
+                  </SettingRow>
+                </template>
+              </SettingGroup>
+              <!-- Save Button -->
+            </SettingPanel>
+          </SettingsSection>
+
+          <!-- Request Rectifier Settings -->
+          <SettingsSection
+            :title="t('admin.settings.rectifier.title')"
+            :description="t('admin.settings.rectifier.description')"
+            :loading="rectifierLoading"
+          >
+            <template #actions>
+              <UButton
+                :loading="rectifierSaving"
+                @click="saveRectifierSettings"
+                :disabled="rectifierSaving"
+              >
+                {{ rectifierSaving ? t("common.saving") : t("common.save") }}
+              </UButton>
+            </template>
+            <SettingPanel>
+              <!-- Loading State -->
+              <!-- Master Toggle -->
+              <SettingGroup flush>
+                <SettingRow
+                  :label="t('admin.settings.rectifier.enabled')"
+                  :hint="t('admin.settings.rectifier.enabledHint')"
+                  :on="rectifierForm.enabled">
+                  <template #control>
+                    <Toggle v-model="rectifierForm.enabled" />
+                  </template>
+                </SettingRow>
+                <!-- Anthropic thinking rewrite: default off = verbatim passthrough.
+                     Kept outside the master-switch block so it stays visible and
+                     independently controllable. -->
+                <SettingRow
+                  :label="t('admin.settings.rectifier.anthropicThinkingRewrite')"
+                  :hint="t('admin.settings.rectifier.anthropicThinkingRewriteHint')"
+                  :on="rectifierForm.anthropic_thinking_rewrite_enabled">
                   <template #control>
                     <Toggle
-                      v-model="
-                        authSourceDefaults[authSource.source].grant_on_signup
-                      "
-                      :data-testid="`auth-source-${authSource.source}-enabled`"
-                    />
+                      v-model="rectifierForm.anthropic_thinking_rewrite_enabled"
+                      data-testid="rectifier-anthropic-thinking-rewrite" />
                   </template>
                 </SettingRow>
-
-                <div
-                  v-if="authSourceDefaults[authSource.source].grant_on_signup"
-                  :data-testid="`auth-source-${authSource.source}-panel`"
-                  class="mb-3 ms-4 space-y-3 border-s border-default ps-4"
-                >
-                  <p class="text-sm text-muted">
-                    {{ t("admin.settings.authSourceDefaults.enabledHint") }}
-                  </p>
-
-                  <div class="grid">
-                    <SettingRow
-                      :label="t('admin.settings.defaults.defaultBalance')"
-                      :on="true"
-                      :in-summary="false">
-                      <template #control>
-                        <UInput
-                          v-model.number="
-                            authSourceDefaults[authSource.source].balance
-                          "
-                          type="number"
-                          step="0.01"
-                          min="0"
-                          placeholder="0.00"
-                          class="w-full"
-                        />
-                      </template>
-                    </SettingRow>
-                    <SettingRow
-                      :label="t('admin.settings.defaults.defaultConcurrency')"
-                      :on="true"
-                      :in-summary="false">
-                      <template #control>
-                        <UInput
-                          v-model.number="
-                            authSourceDefaults[authSource.source].concurrency
-                          "
-                          type="number"
-                          min="1"
-                          placeholder="5"
-                          class="w-full"
-                        />
-                      </template>
-                    </SettingRow>
-                  </div>
-
+                <!-- Sub-toggles (only show when master is enabled) -->
+                <template v-if="rectifierForm.enabled">
+                  <!-- Thinking Signature Rectifier -->
                   <SettingRow
-                    :label="t('admin.settings.authSourceDefaults.grantOnFirstBindLabel')"
-                    :hint="t('admin.settings.authSourceDefaults.grantOnFirstBindHint')"
-                    :on="
-                        authSourceDefaults[authSource.source]
-                          .grant_on_first_bind
-                      ">
+                    :label="t('admin.settings.rectifier.thinkingSignature')"
+                    :hint="t('admin.settings.rectifier.thinkingSignatureHint')"
+                    :on="rectifierForm.thinking_signature_enabled">
                     <template #control>
-                      <Toggle
-                        v-model="
-                          authSourceDefaults[authSource.source]
-                            .grant_on_first_bind
-                        "
-                      />
+                      <Toggle v-model="rectifierForm.thinking_signature_enabled" />
                     </template>
                   </SettingRow>
-
+                  <!-- Thinking Budget Rectifier -->
                   <SettingRow
-                    :label="t('admin.settings.authSourceDefaults.defaultSubscriptionsLabel')"
-                    :hint="t('admin.settings.authSourceDefaults.defaultSubscriptionsHint')"
-                    :on="true"
-                    :in-summary="false"
-                    persistent-summary
-                    :summary="t('common.settingsSummary.configured')">
-                    <template #fields>
-                      <UButton
-                        @click="
-                          addAuthSourceDefaultSubscription(authSource.source)
-                        "
-                        :disabled="subscriptionGroups.length === 0"
-                        color="neutral"
-                        variant="outline"
-                        size="sm"
-                      >
-                        {{ t("admin.settings.defaults.addDefaultSubscription") }}
-                      </UButton>
+                    :label="t('admin.settings.rectifier.thinkingBudget')"
+                    :hint="t('admin.settings.rectifier.thinkingBudgetHint')"
+                    :on="rectifierForm.thinking_budget_enabled">
+                    <template #control>
+                      <Toggle v-model="rectifierForm.thinking_budget_enabled" />
                     </template>
                   </SettingRow>
-
-                  <div
-                    v-if="
-                      authSourceDefaults[authSource.source].subscriptions
-                        .length === 0
-                    "
-                    class="py-2 text-sm text-muted"
-                  >
-                    {{ t("admin.settings.authSourceDefaults.noSourceSubscriptions") }}
-                  </div>
-
-                  <div v-else class="space-y-3">
-                    <div
-                      v-for="(item, index) in authSourceDefaults[
-                        authSource.source
-                      ].subscriptions"
-                      :key="`${authSource.source}-sub-${index}`"
-                      class="grid grid-cols-1 gap-3 md:grid-cols-[1fr_160px_auto] border-t border-default pt-4 first:border-t-0 first:pt-0"
-                    >
-                      <SettingRow
-                        :label="t('admin.settings.defaults.subscriptionGroup')"
-                        :on="true"
-                        :in-summary="false"
-                        persistent-summary
-                        :summary="item.group_id == null ? '' : String(item.group_id)">
-                        <template #fields>
-                          <Select
-                            v-model="item.group_id"
-                            class="default-sub-group-select"
-                            :options="defaultSubscriptionGroupOptions"
-                            :placeholder="
-                              t('admin.settings.defaults.subscriptionGroup')
-                            "
-                          >
-                            <template #selected="{ option }">
-                              <GroupBadge
-                                v-if="option"
-                                :name="
-                                  (
-                                    option as unknown as DefaultSubscriptionGroupOption
-                                  ).label
-                                "
-                                :platform="
-                                  (
-                                    option as unknown as DefaultSubscriptionGroupOption
-                                  ).platform
-                                "
-                                :subscription-type="
-                                  (
-                                    option as unknown as DefaultSubscriptionGroupOption
-                                  ).subscriptionType
-                                "
-                                :rate-multiplier="
-                                  (
-                                    option as unknown as DefaultSubscriptionGroupOption
-                                  ).rate
-                                "
-                              />
-                              <span v-else class="text-dimmed">
-                                {{ t("admin.settings.defaults.subscriptionGroup") }}
-                              </span>
-                            </template>
-                            <template #option="{ option, selected }">
-                              <GroupOptionItem
-                                :name="
-                                  (
-                                    option as unknown as DefaultSubscriptionGroupOption
-                                  ).label
-                                "
-                                :platform="
-                                  (
-                                    option as unknown as DefaultSubscriptionGroupOption
-                                  ).platform
-                                "
-                                :subscription-type="
-                                  (
-                                    option as unknown as DefaultSubscriptionGroupOption
-                                  ).subscriptionType
-                                "
-                                :rate-multiplier="
-                                  (
-                                    option as unknown as DefaultSubscriptionGroupOption
-                                  ).rate
-                                "
-                                :description="
-                                  (
-                                    option as unknown as DefaultSubscriptionGroupOption
-                                  ).description
-                                "
-                                :selected="selected"
-                              />
-                            </template>
-                          </Select>
-                        </template>
-                      </SettingRow>
-                      <SettingRow
-                        :label="t(
-                              'admin.settings.defaults.subscriptionValidityDays',
-                            )"
-                        :on="true"
-                        :in-summary="false">
-                        <template #control>
-                          <UInput v-model.number="item.validity_days" type="number" min="1" max="36500" class="w-full" />
-                        </template>
-                      </SettingRow>
-                      <div class="flex items-end">
-                        <UButton
-                          @click="
-                            removeAuthSourceDefaultSubscription(
-                              authSource.source,
-                              index,
-                            )
-                          "
-                          color="error"
-                          variant="soft"
-                          class="w-full"
+                  <!-- API Key Signature Rectifier -->
+                  <SettingRow
+                    :label="t('admin.settings.rectifier.apikeySignature')"
+                    :hint="t('admin.settings.rectifier.apikeySignatureHint')"
+                    :on="rectifierForm.apikey_signature_enabled"
+                    :summary="rectifierForm.apikey_signature_patterns.filter(Boolean).join(', ')">
+                    <template #control>
+                      <Toggle v-model="rectifierForm.apikey_signature_enabled" />
+                    </template>
+                    <template #fields>
+                      <UFormField
+                        v-if="rectifierForm.apikey_signature_enabled"
+                        :label="t('admin.settings.rectifier.apikeyPatterns')"
+                        :description="t('admin.settings.rectifier.apikeyPatternsHint')"
+                        :ui="{ container: 'grid gap-2 w-full' }"
+                      >
+                        <div
+                          v-for="(
+                            _, index
+                          ) in rectifierForm.apikey_signature_patterns"
+                          :key="index"
+                          class="flex items-center gap-2"
                         >
-                          {{ t("common.delete") }}
+                          <UInput
+                            v-model="rectifierForm.apikey_signature_patterns[index]"
+                            type="text"
+                            :placeholder="
+                              t('admin.settings.rectifier.apikeyPatternPlaceholder')
+                            "
+                            size="sm"
+                            class="min-w-0 flex-1 font-mono"
+                          />
+                          <UButton
+                            icon="i-lucide-x"
+                            square
+                            @click="
+                              rectifierForm.apikey_signature_patterns.splice(
+                                index,
+                                1,
+                              )
+                            "
+                            color="error"
+                            variant="ghost"
+                            size="xs"
+                            class="shrink-0"
+                          />
+                        </div>
+                        <UButton
+                          @click="rectifierForm.apikey_signature_patterns.push('')"
+                          icon="i-lucide-plus"
+                          color="neutral"
+                          variant="outline"
+                          size="xs"
+                          class="w-fit"
+                        >
+                          {{ t("admin.settings.rectifier.addPattern") }}
                         </UButton>
-                      </div>
-                    </div>
-                  </div>
-
-                  <!-- ★ 新增：auth source 平台限额覆盖区块 -->
-                  <SettingRow
-                    :label="t('admin.settings.authSourceDefaults.platformQuotasOverride')"
-                    :hint="t('admin.settings.authSourceDefaults.platformQuotasOverrideHint')"
-                    :on="true"
-                    :in-summary="false"
-                    persistent-summary
-                    :summary="t('common.settingsSummary.configured')">
-                    <template #fields>
-                      <UTable
-                        :data="platformQuotaRows"
-                        :columns="platformQuotaColumns"
-                        :ui="{ th: 'px-2 py-2 text-xs', td: 'px-2 py-1.5' }"
-                      >
-                        <template #platform-cell="{ row: { original: { platform: p } } }">
-                          <span class="font-mono text-xs text-toned">{{ p }}</span>
-                        </template>
-                        <template #daily-cell="{ row: { original: { platform: p } } }">
-                          <UInput v-model.number="authSourceDefaults[authSource.source].platform_quotas[p as keyof DefaultPlatformQuotasMap]!.daily" type="number" step="0.01" min="0" :placeholder="t('admin.settings.platformQuota.placeholder')" size="sm" class="w-28" />
-                        </template>
-                        <template #weekly-cell="{ row: { original: { platform: p } } }">
-                          <UInput v-model.number="authSourceDefaults[authSource.source].platform_quotas[p as keyof DefaultPlatformQuotasMap]!.weekly" type="number" step="0.01" min="0" :placeholder="t('admin.settings.platformQuota.placeholder')" size="sm" class="w-28" />
-                        </template>
-                        <template #monthly-cell="{ row: { original: { platform: p } } }">
-                          <UInput v-model.number="authSourceDefaults[authSource.source].platform_quotas[p as keyof DefaultPlatformQuotasMap]!.monthly" type="number" step="0.01" min="0" :placeholder="t('admin.settings.platformQuota.placeholder')" size="sm" class="w-28" />
-                        </template>
-                      </UTable>
+                      </UFormField>
                     </template>
                   </SettingRow>
-                  <!-- /auth source 平台限额覆盖区块 -->
-                </div>
-              </div>
+                </template>
               </SettingGroup>
+              <!-- Save Button -->
             </SettingPanel>
           </SettingsSection>
-        </div>
-        <!-- /Tab: Users -->
+          <!-- Beta Policy Settings -->
+          <SettingsSection
+            :title="t('admin.settings.betaPolicy.title')"
+            :description="t('admin.settings.betaPolicy.description')"
+            :loading="betaPolicyLoading"
+          >
+            <template #actions>
+              <UButton
+                :loading="betaPolicySaving"
+                @click="saveBetaPolicySettings"
+                :disabled="betaPolicySaving"
+              >
+                {{ betaPolicySaving ? t("common.saving") : t("common.save") }}
+              </UButton>
+            </template>
+            <!-- Loading State -->
+            <!-- Rule Rows: one row per Beta token; the action is the row's control, everything else unfolds. -->
+            <SettingPanel hide-summary>
+              <SettingGroup flush>
+                <!-- Shown only while the list below renders no row (only-child ignores the v-for comment nodes). -->
+                <p class="hidden rounded-lg border border-dashed border-default px-4 py-6 text-center text-sm text-muted only:block">
+                  {{ t("admin.settings.betaPolicy.empty") }}
+                </p>
+                <SettingRow
+                  v-for="rule in betaPolicyForm.rules"
+                  :key="rule.beta_token"
+                  :label="getBetaDisplayName(rule.beta_token)"
+                  :on="rule.action !== 'pass'"
+                  :in-summary="false"
+                  persistent-summary
+                  :summary="[
+                    betaPolicyScopeOptions.find((o) => o.value === rule.scope)?.label,
+                    (rule.model_whitelist || []).some((p) => p.trim() !== '') ? `${t('admin.settings.betaPolicy.modelWhitelist')} ${(rule.model_whitelist || []).filter((p) => p.trim() !== '').length}` : '',
+                  ].filter(Boolean).join(' · ')"
+                >
+                  <template #title>
+                    <span class="min-w-0 truncate">{{ getBetaDisplayName(rule.beta_token) }}</span>
+                    <!-- The raw token, when the name above is a friendlier alias of it. -->
+                    <span
+                      :class="getBetaDisplayName(rule.beta_token) === rule.beta_token ? 'hidden' : 'hidden sm:inline'"
+                      class="truncate rounded-sm bg-elevated px-1.5 font-mono text-[11px] leading-5 font-normal text-muted"
+                    >{{ rule.beta_token }}</span>
+                  </template>
+                  <template #control>
+                    <Select
+                      :modelValue="rule.action"
+                      @update:modelValue="rule.action = $event as any"
+                      :options="betaPolicyActionOptions"
+                      :aria-label="t('admin.settings.betaPolicy.action')"
+                      class="w-40 sm:w-48"
+                    />
+                  </template>
+                  <template #fields>
+                    <div class="grid gap-4 sm:grid-cols-2">
+                      <!-- Scope -->
+                      <UFormField :label="t('admin.settings.betaPolicy.scope')">
+                        <Select
+                          :modelValue="rule.scope"
+                          @update:modelValue="rule.scope = $event as any"
+                          :options="betaPolicyScopeOptions"
+                          class="w-full"
+                        />
+                      </UFormField>
 
-        <!-- Tab: Gateway — Claude Code, Scheduling -->
-        <div v-show="activeTab === 'gateway'" class="flex flex-col gap-4 sm:gap-6 lg:gap-12">
+                      <!-- Error Message (only when action=block) -->
+                      <UFormField
+                        v-if="rule.action === 'block'"
+                        :label="t('admin.settings.betaPolicy.errorMessage')"
+                        :description="t('admin.settings.betaPolicy.errorMessageHint')"
+                      >
+                        <UInput
+                          v-model="rule.error_message"
+                          type="text"
+                          :placeholder="
+                            t('admin.settings.betaPolicy.errorMessagePlaceholder')
+                          "
+                          class="w-full"
+                        />
+                      </UFormField>
+                    </div>
+
+                    <!-- Quick Presets (only for tokens with presets) -->
+                    <UFormField
+                      v-if="betaPresets[rule.beta_token]?.length"
+                      :label="t('admin.settings.betaPolicy.quickPresets')"
+                    >
+                      <div class="flex flex-wrap gap-2">
+                        <UButton
+                          v-for="preset in betaPresets[rule.beta_token]"
+                          :key="preset.label"
+                          @click="applyBetaPreset(rule, preset)"
+                          :title="preset.description"
+                          color="neutral"
+                          variant="outline"
+                          size="sm"
+                        >
+                          {{ preset.label }}
+                        </UButton>
+                      </div>
+                    </UFormField>
+
+                    <!-- Model Whitelist -->
+                    <UFormField
+                      :label="t('admin.settings.betaPolicy.modelWhitelist')"
+                      :description="t('admin.settings.betaPolicy.modelWhitelistHint')"
+                      :ui="{ container: 'grid gap-1.5 w-full' }"
+                    >
+                      <div
+                        v-for="(_, index) in rule.model_whitelist || []"
+                        :key="index"
+                        class="flex items-center gap-2"
+                      >
+                        <UInput
+                          v-model="rule.model_whitelist![index]"
+                          type="text"
+                          :placeholder="
+                            t('admin.settings.betaPolicy.modelPatternPlaceholder')
+                          "
+                          size="sm"
+                          class="min-w-0 flex-1 font-mono"
+                        />
+                        <UButton
+                          icon="i-lucide-x"
+                          square
+                          @click="rule.model_whitelist!.splice(index, 1)"
+                          color="error"
+                          variant="ghost"
+                          size="xs"
+                          class="shrink-0"
+                        />
+                      </div>
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <UButton
+                          icon="i-lucide-plus"
+                          @click="
+                            if (!rule.model_whitelist) rule.model_whitelist = [];
+                            rule.model_whitelist.push('');
+                          "
+                          color="neutral"
+                          variant="outline"
+                          size="xs"
+                        >
+                          {{ t("admin.settings.betaPolicy.addModelPattern") }}
+                        </UButton>
+                        <span class="ms-2 text-xs text-dimmed">{{ t("admin.settings.betaPolicy.commonPatterns") }}:</span>
+                        <UButton
+                          v-for="pattern in commonModelPatterns"
+                          :key="pattern"
+                          @click="addQuickPattern(rule, pattern)"
+                          color="neutral"
+                          variant="soft"
+                          size="xs"
+                          class="font-mono"
+                        >
+                          {{ pattern }}
+                        </UButton>
+                      </div>
+                    </UFormField>
+
+                    <!-- Fallback Action (only when model_whitelist is non-empty) -->
+                    <UFormField
+                      v-if="
+                        rule.model_whitelist && rule.model_whitelist.length > 0
+                      "
+                      :label="t('admin.settings.betaPolicy.fallbackAction')"
+                      :description="t('admin.settings.betaPolicy.fallbackActionHint')"
+                    >
+                      <Select
+                        :modelValue="rule.fallback_action || 'pass'"
+                        @update:modelValue="rule.fallback_action = $event as any"
+                        :options="betaPolicyActionOptions"
+                        class="w-full sm:w-56"
+                      />
+                      <div v-if="rule.fallback_action === 'block'" class="mt-2">
+                        <UInput
+                          v-model="rule.fallback_error_message"
+                          type="text"
+                          :placeholder="
+                            t(
+                              'admin.settings.betaPolicy.fallbackErrorMessagePlaceholder',
+                            )
+                          "
+                          class="w-full"
+                        />
+                        <p class="mt-1 text-xs text-dimmed">
+                          {{ t("admin.settings.betaPolicy.errorMessageHint") }}
+                        </p>
+                      </div>
+                    </UFormField>
+                  </template>
+                </SettingRow>
+              </SettingGroup>
+            </SettingPanel>
+            <!-- Save Button -->
+          </SettingsSection>
+          <!-- OpenAI Fast/Flex Policy Settings -->
+          <SettingsSection
+            :title="t('admin.settings.openaiFastPolicy.title')"
+            :description="t('admin.settings.openaiFastPolicy.description')"
+          >
+            <SettingPanel hide-summary>
+              <!-- Empty state -->
+              <div
+                v-if="openaiFastPolicyForm.rules.length === 0"
+                class="flex flex-col items-center gap-1 rounded-lg border border-dashed border-default px-4 py-6 text-center"
+              >
+                <UIcon name="i-lucide-list-filter" class="size-5 text-dimmed" />
+                <p class="text-sm text-muted">{{ t("admin.settings.openaiFastPolicy.empty") }}</p>
+              </div>
+              <!-- Rule Rows: the row line carries the rule's own summary; tier / action / scope and the rest unfold. -->
+              <SettingGroup flush>
+                <SettingRow
+                  v-for="(rule, ruleIndex) in openaiFastPolicyForm.rules"
+                  :key="ruleIndex"
+                  :label="t('admin.settings.openaiFastPolicy.ruleHeader', { index: ruleIndex + 1, })"
+                  :on="rule.action !== 'pass'"
+                  :in-summary="false"
+                >
+                  <template #title>
+                    <span class="shrink-0">{{ t("admin.settings.openaiFastPolicy.ruleHeader", { index: ruleIndex + 1, }) }}</span>
+                    <span
+                      class="flex min-w-0 items-center gap-x-1.5 overflow-hidden text-xs font-normal text-muted max-sm:[mask-image:linear-gradient(to_right,black_80%,transparent)]"
+                      :data-testid="`openai-fast-policy-summary-${ruleIndex}`"
+                    >
+                      <span class="shrink-0 rounded-sm bg-elevated px-1.5 font-mono leading-5 text-toned">
+                        {{ openaiFastPolicyTierOptions.find((o) => o.value === rule.service_tier)?.label ?? rule.service_tier }}
+                      </span>
+                      <span class="shrink-0 text-toned">
+                        {{
+                          t(
+                            hasOpenAIFastPolicyTargetModels(rule)
+                              ? "admin.settings.openaiFastPolicy.summaryTargetModels"
+                              : "admin.settings.openaiFastPolicy.summaryAllModels",
+                          )
+                        }}
+                      </span>
+                      <span aria-hidden="true">→</span>
+                      <span class="shrink-0 rounded-sm bg-primary/10 px-1.5 leading-5 font-medium text-primary">
+                        {{ openaiFastPolicyActionSummary(rule.action) }}
+                      </span>
+                      <template v-if="hasOpenAIFastPolicyTargetModels(rule)">
+                        <span aria-hidden="true">·</span>
+                        <span class="truncate text-toned">
+                          {{ t( "admin.settings.openaiFastPolicy.summaryOtherModels", ) }}
+                        </span>
+                        <span aria-hidden="true">→</span>
+                        <span class="shrink-0 rounded-sm bg-elevated px-1.5 leading-5 font-medium text-toned">
+                          {{ openaiFastPolicyActionSummary( rule.fallback_action || "pass", ) }}
+                        </span>
+                      </template>
+                    </span>
+                  </template>
+                  <template #control>
+                    <UButton
+                      icon="i-lucide-trash-2"
+                      square
+                      :aria-label="t('admin.settings.openaiFastPolicy.removeRule')"
+                      @click="removeOpenAIFastPolicyRule(ruleIndex)"
+                      :title="t('admin.settings.openaiFastPolicy.removeRule')"
+                      color="error"
+                      variant="ghost"
+                      size="sm"
+                    />
+                  </template>
+                  <template #fields>
+                    <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                      <!-- Service Tier -->
+                      <UFormField :label="t('admin.settings.openaiFastPolicy.serviceTier')">
+                        <Select
+                          :modelValue="rule.service_tier"
+                          @update:modelValue="
+                            rule.service_tier = $event as
+                              | 'all'
+                              | 'priority'
+                              | 'flex'
+                              | 'missing'
+                          "
+                          :options="openaiFastPolicyTierOptions"
+                          class="w-full"
+                        />
+                      </UFormField>
+
+                      <!-- Action -->
+                      <UFormField :label="t('admin.settings.openaiFastPolicy.action')">
+                        <Select
+                          :modelValue="rule.action"
+                          @update:modelValue="
+                            rule.action = $event as
+                              | 'pass'
+                              | 'filter'
+                              | 'block'
+                              | 'force_priority'
+                          "
+                          :options="openaiFastPolicyActionOptions"
+                          class="w-full"
+                        />
+                      </UFormField>
+
+                      <!-- Scope -->
+                      <UFormField :label="t('admin.settings.openaiFastPolicy.scope')">
+                        <Select
+                          :modelValue="rule.scope"
+                          @update:modelValue="
+                            rule.scope = $event as
+                              | 'all'
+                              | 'oauth'
+                              | 'apikey'
+                              | 'bedrock'
+                          "
+                          :options="openaiFastPolicyScopeOptions"
+                          class="w-full"
+                        />
+                      </UFormField>
+                    </div>
+
+                    <!-- Error Message (only when action=block) -->
+                    <UFormField
+                      v-if="rule.action === 'block'"
+                      :label="t('admin.settings.openaiFastPolicy.errorMessage')"
+                      :description="t('admin.settings.openaiFastPolicy.errorMessageHint')"
+                    >
+                      <UInput
+                        v-model="rule.error_message"
+                        type="text"
+                        :placeholder="
+                          t(
+                            'admin.settings.openaiFastPolicy.errorMessagePlaceholder',
+                          )
+                        "
+                        class="w-full"
+                      />
+                    </UFormField>
+
+                    <!-- User Scope -->
+                    <UFormField
+                      :label="t('admin.settings.openaiFastPolicy.userIds')"
+                      :description="t('admin.settings.openaiFastPolicy.userIdsHint')"
+                    >
+                      <OpenAIFastPolicyUserSelector
+                        :model-value="rule.user_ids || []"
+                        @update:model-value="rule.user_ids = $event"
+                      />
+                    </UFormField>
+
+                    <!-- Target Models -->
+                    <UFormField
+                      role="group"
+                      :aria-labelledby="`openai-fast-policy-models-label-${ruleIndex}`"
+                      :aria-describedby="`openai-fast-policy-models-hint-${ruleIndex}`"
+                      :ui="{ container: 'grid gap-1.5 w-full' }"
+                    >
+                      <template #label>
+                        <span :id="`openai-fast-policy-models-label-${ruleIndex}`">{{ t("admin.settings.openaiFastPolicy.modelWhitelist") }}</span>
+                      </template>
+                      <template #description>
+                        <span :id="`openai-fast-policy-models-hint-${ruleIndex}`">{{ t("admin.settings.openaiFastPolicy.modelWhitelistHint") }}</span>
+                      </template>
+                      <div
+                        v-for="(_, patternIdx) in rule.model_whitelist || []"
+                        :key="patternIdx"
+                        class="flex items-center gap-2"
+                      >
+                        <UInput
+                          v-model="rule.model_whitelist![patternIdx]"
+                          type="text"
+                          :placeholder="
+                            t(
+                              'admin.settings.openaiFastPolicy.modelPatternPlaceholder',
+                            )
+                          "
+                          size="sm"
+                          class="min-w-0 flex-1 font-mono"
+                        />
+                        <UButton
+                          icon="i-lucide-x"
+                          square
+                          @click="
+                            removeOpenAIFastPolicyModelPattern(rule, patternIdx)
+                          "
+                          color="error"
+                          variant="ghost"
+                          size="xs"
+                          class="shrink-0"
+                        />
+                      </div>
+                      <UButton
+                        icon="i-lucide-plus"
+                        @click="addOpenAIFastPolicyModelPattern(rule)"
+                        color="neutral"
+                        variant="outline"
+                        size="xs"
+                        class="w-fit"
+                      >
+                        {{ t("admin.settings.openaiFastPolicy.addModelPattern") }}
+                      </UButton>
+                    </UFormField>
+
+                    <!-- Other Models Action (only when target models are non-empty) -->
+                    <UFormField
+                      v-if="hasOpenAIFastPolicyTargetModels(rule)"
+                      :label="t('admin.settings.openaiFastPolicy.fallbackAction')"
+                      :description="t('admin.settings.openaiFastPolicy.fallbackActionHint')"
+                    >
+                      <Select
+                        :modelValue="rule.fallback_action || 'pass'"
+                        @update:modelValue="
+                          rule.fallback_action = $event as
+                            | 'pass'
+                            | 'filter'
+                            | 'block'
+                            | 'force_priority'
+                        "
+                        :options="openaiFastPolicyActionOptions"
+                        class="w-full sm:w-56"
+                      />
+                      <div v-if="rule.fallback_action === 'block'" class="mt-2">
+                        <UInput
+                          v-model="rule.fallback_error_message"
+                          type="text"
+                          :placeholder="
+                            t(
+                              'admin.settings.openaiFastPolicy.fallbackErrorMessagePlaceholder',
+                            )
+                          "
+                          class="w-full"
+                        />
+                      </div>
+                    </UFormField>
+                  </template>
+                </SettingRow>
+              </SettingGroup>
+              <!-- Add Rule Button -->
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <UButton
+                  icon="i-lucide-plus"
+                  @click="addOpenAIFastPolicyRule"
+                  color="neutral"
+                  variant="outline"
+                  size="sm"
+                >
+                  {{ t("admin.settings.openaiFastPolicy.addRule") }}
+                </UButton>
+                <p class="text-xs text-dimmed">
+                  {{ t("admin.settings.openaiFastPolicy.saveHint") }}
+                </p>
+              </div>
+            </SettingPanel>
+          </SettingsSection>
+
           <!-- Claude Code Settings -->
           <SettingsSection
             :title="t('admin.settings.claudeCode.title')"
@@ -5014,10 +4515,501 @@
           </SettingPanel>
         </SettingsSection>
         </div>
-        <!-- /Tab: Gateway — Claude Code, Scheduling -->
+        <!-- /Tab: Gateway -->
+
+        <!-- Tab: Users -->
+        <div v-if="visitedTabs.has('users')" v-show="activeTab === 'users'" class="flex flex-col gap-4 sm:gap-6 lg:gap-12">
+          <!-- Default Settings -->
+          <SettingsSection
+            id="settings-defaults"
+            :title="t('admin.settings.defaults.title')"
+            :description="t('admin.settings.defaults.description')"
+          >
+            <SettingPanel hide-summary>
+              <SettingGroup>
+                <div class="grid">
+                  <SettingRow
+                    :label="t('admin.settings.defaults.defaultBalance')"
+                    :hint="t('admin.settings.defaults.defaultBalanceHint')"
+                    :on="true"
+                    :in-summary="false">
+                    <template #control>
+                      <UInput
+                        v-model.number="form.default_balance"
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        placeholder="0.00"
+                        class="w-full"
+                      />
+                    </template>
+                  </SettingRow>
+                  <SettingRow
+                    :label="t('admin.settings.defaults.defaultConcurrency')"
+                    :hint="t('admin.settings.defaults.defaultConcurrencyHint')"
+                    :on="true"
+                    :in-summary="false">
+                    <template #control>
+                      <UInput v-model.number="form.default_concurrency" type="number" min="1" placeholder="1" class="w-full" />
+                    </template>
+                  </SettingRow>
+                  <SettingRow
+                    :label="t('admin.settings.defaults.defaultUserRpmLimit')"
+                    :hint="t('admin.settings.defaults.defaultUserRpmLimitHint')"
+                    :on="true"
+                    :in-summary="false">
+                    <template #control>
+                      <UInput
+                        v-model.number="form.default_user_rpm_limit"
+                        type="number"
+                        min="0"
+                        step="1"
+                        placeholder="0"
+                        class="w-full"
+                      />
+                    </template>
+                  </SettingRow>
+                </div>
+                <SettingRow
+                  :label="t('admin.settings.defaults.defaultSubscriptions')"
+                  :hint="t('admin.settings.defaults.defaultSubscriptionsHint')"
+                  :on="true"
+                  :in-summary="false"
+                  persistent-summary
+                  :summary="t('common.settingsSummary.itemCount', { count: form.default_subscriptions.length })">
+                  <template #fields>
+                    <UButton
+                      @click="addDefaultSubscription"
+                      :disabled="subscriptionGroups.length === 0"
+                      color="neutral"
+                      variant="outline"
+                      size="sm"
+                    >
+                      {{ t("admin.settings.defaults.addDefaultSubscription") }}
+                    </UButton>
+                  </template>
+                </SettingRow>
+              </SettingGroup>
+              <div
+                v-if="form.default_subscriptions.length === 0"
+                class="settings-row-status ps-4 pt-2 text-muted"
+              >
+                {{ t("admin.settings.defaults.defaultSubscriptionsEmpty") }}
+              </div>
+              <template v-else>
+                <div
+                  v-for="(item, index) in form.default_subscriptions"
+                  :key="`default-sub-${index}`"
+                  class="grid"
+                >
+                  <SettingRow
+                    :label="t('admin.settings.defaults.subscriptionGroup')"
+                    :on="true"
+                    :in-summary="false"
+                    persistent-summary
+                    :summary="item.group_id == null ? '' : String(item.group_id)">
+                    <template #fields>
+                      <Select
+                        v-model="item.group_id"
+                        class="default-sub-group-select"
+                        :options="defaultSubscriptionGroupOptions"
+                        :placeholder="
+                          t('admin.settings.defaults.subscriptionGroup')
+                        "
+                      >
+                        <template #selected="{ option }">
+                          <GroupBadge
+                            v-if="option"
+                            :name="
+                              (
+                                option as unknown as DefaultSubscriptionGroupOption
+                              ).label
+                            "
+                            :platform="
+                              (
+                                option as unknown as DefaultSubscriptionGroupOption
+                              ).platform
+                            "
+                            :subscription-type="
+                              (
+                                option as unknown as DefaultSubscriptionGroupOption
+                              ).subscriptionType
+                            "
+                            :rate-multiplier="
+                              (
+                                option as unknown as DefaultSubscriptionGroupOption
+                              ).rate
+                            "
+                          />
+                          <span v-else class="text-dimmed">
+                            {{ t("admin.settings.defaults.subscriptionGroup") }}
+                          </span>
+                        </template>
+                        <template #option="{ option, selected }">
+                          <GroupOptionItem
+                            :name="
+                              (
+                                option as unknown as DefaultSubscriptionGroupOption
+                              ).label
+                            "
+                            :platform="
+                              (
+                                option as unknown as DefaultSubscriptionGroupOption
+                              ).platform
+                            "
+                            :subscription-type="
+                              (
+                                option as unknown as DefaultSubscriptionGroupOption
+                              ).subscriptionType
+                            "
+                            :rate-multiplier="
+                              (
+                                option as unknown as DefaultSubscriptionGroupOption
+                              ).rate
+                            "
+                            :description="
+                              (
+                                option as unknown as DefaultSubscriptionGroupOption
+                              ).description
+                            "
+                            :selected="selected"
+                          />
+                        </template>
+                      </Select>
+                    </template>
+                  </SettingRow>
+                  <SettingRow
+                    :label="t('admin.settings.defaults.subscriptionValidityDays')"
+                    :on="true"
+                    :in-summary="false">
+                    <template #control>
+                      <UInput v-model.number="item.validity_days" type="number" min="1" max="36500" class="w-full" />
+                    </template>
+                  </SettingRow>
+                  <div class="flex items-end">
+                    <UButton @click="removeDefaultSubscription(index)" color="error" variant="soft" class="w-full">
+                      {{ t("common.delete") }}
+                    </UButton>
+                  </div>
+                </div>
+              </template>
+              <!-- ★ 新增：系统全局默认平台限额矩阵 -->
+              <SettingGroup>
+                <SettingRow
+                  :label="t('admin.settings.defaults.defaultPlatformQuotas')"
+                  :hint="t('admin.settings.defaults.defaultPlatformQuotasHint')"
+                  :on="true"
+                  :in-summary="false"
+                  persistent-summary
+                  :summary="t('common.settingsSummary.configured')">
+                  <template #fields>
+                    <UTable
+                      :data="platformQuotaRows"
+                      :columns="platformQuotaColumns"
+                      :ui="{ th: 'px-2 py-2 text-xs', td: 'px-2 py-1.5' }"
+                    >
+                      <template #platform-cell="{ row: { original: { platform: p } } }">
+                        <span class="font-mono text-xs text-toned">{{ p }}</span>
+                      </template>
+                      <template #daily-cell="{ row: { original: { platform: p } } }">
+                        <UInput v-model.number="form.default_platform_quotas[p as keyof DefaultPlatformQuotasMap]!.daily" type="number" step="0.01" min="0" :placeholder="t('admin.settings.platformQuota.placeholder')" size="sm" class="w-28" />
+                      </template>
+                      <template #weekly-cell="{ row: { original: { platform: p } } }">
+                        <UInput v-model.number="form.default_platform_quotas[p as keyof DefaultPlatformQuotasMap]!.weekly" type="number" step="0.01" min="0" :placeholder="t('admin.settings.platformQuota.placeholder')" size="sm" class="w-28" />
+                      </template>
+                      <template #monthly-cell="{ row: { original: { platform: p } } }">
+                        <UInput v-model.number="form.default_platform_quotas[p as keyof DefaultPlatformQuotasMap]!.monthly" type="number" step="0.01" min="0" :placeholder="t('admin.settings.platformQuota.placeholder')" size="sm" class="w-28" />
+                      </template>
+                    </UTable>
+                    <p class="text-xs text-warning mt-2">
+                      {{ t("admin.settings.defaults.platformQuotaNotice") }}
+                    </p>
+                  </template>
+                </SettingRow>
+              </SettingGroup>
+              <!-- /全局平台限额矩阵 -->
+            </SettingPanel>
+          </SettingsSection>
+
+          <SettingsSection
+            :title="t('admin.settings.authSourceDefaults.title')"
+            :description="t('admin.settings.authSourceDefaults.description')"
+          >
+            <SettingPanel hide-summary>
+              <SettingGroup>
+                <SettingRow
+                  :label="t('admin.settings.authSourceDefaults.requireEmailLabel')"
+                  :hint="t('admin.settings.authSourceDefaults.requireEmailHint')"
+                  :on="form.force_email_on_third_party_signup">
+                  <template #control>
+                    <Toggle v-model="form.force_email_on_third_party_signup" />
+                  </template>
+                </SettingRow>
+              <div
+                v-for="authSource in authSourceDefaultsMeta"
+                :key="authSource.source"
+                class="grid"
+              >
+                <SettingRow
+                  :label="authSource.title"
+                  :hint="authSource.description"
+                  :on="authSourceDefaults[authSource.source].grant_on_signup">
+                  <template #control>
+                    <Toggle
+                      v-model="
+                        authSourceDefaults[authSource.source].grant_on_signup
+                      "
+                      :data-testid="`auth-source-${authSource.source}-enabled`"
+                    />
+                  </template>
+                </SettingRow>
+
+                <div
+                  v-if="authSourceDefaults[authSource.source].grant_on_signup"
+                  :data-testid="`auth-source-${authSource.source}-panel`"
+                  class="mb-3 ms-4 space-y-3 border-s border-default ps-4"
+                >
+                  <p class="text-sm text-muted">
+                    {{ t("admin.settings.authSourceDefaults.enabledHint") }}
+                  </p>
+
+                  <div class="grid">
+                    <SettingRow
+                      :label="t('admin.settings.defaults.defaultBalance')"
+                      :on="true"
+                      :in-summary="false">
+                      <template #control>
+                        <UInput
+                          v-model.number="
+                            authSourceDefaults[authSource.source].balance
+                          "
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          placeholder="0.00"
+                          class="w-full"
+                        />
+                      </template>
+                    </SettingRow>
+                    <SettingRow
+                      :label="t('admin.settings.defaults.defaultConcurrency')"
+                      :on="true"
+                      :in-summary="false">
+                      <template #control>
+                        <UInput
+                          v-model.number="
+                            authSourceDefaults[authSource.source].concurrency
+                          "
+                          type="number"
+                          min="1"
+                          placeholder="5"
+                          class="w-full"
+                        />
+                      </template>
+                    </SettingRow>
+                  </div>
+
+                  <SettingRow
+                    :label="t('admin.settings.authSourceDefaults.grantOnFirstBindLabel')"
+                    :hint="t('admin.settings.authSourceDefaults.grantOnFirstBindHint')"
+                    :on="
+                        authSourceDefaults[authSource.source]
+                          .grant_on_first_bind
+                      ">
+                    <template #control>
+                      <Toggle
+                        v-model="
+                          authSourceDefaults[authSource.source]
+                            .grant_on_first_bind
+                        "
+                      />
+                    </template>
+                  </SettingRow>
+
+                  <SettingRow
+                    :label="t('admin.settings.authSourceDefaults.defaultSubscriptionsLabel')"
+                    :hint="t('admin.settings.authSourceDefaults.defaultSubscriptionsHint')"
+                    :on="true"
+                    :in-summary="false"
+                    persistent-summary
+                    :summary="t('common.settingsSummary.configured')">
+                    <template #fields>
+                      <UButton
+                        @click="
+                          addAuthSourceDefaultSubscription(authSource.source)
+                        "
+                        :disabled="subscriptionGroups.length === 0"
+                        color="neutral"
+                        variant="outline"
+                        size="sm"
+                      >
+                        {{ t("admin.settings.defaults.addDefaultSubscription") }}
+                      </UButton>
+                    </template>
+                  </SettingRow>
+
+                  <div
+                    v-if="
+                      authSourceDefaults[authSource.source].subscriptions
+                        .length === 0
+                    "
+                    class="py-2 text-sm text-muted"
+                  >
+                    {{ t("admin.settings.authSourceDefaults.noSourceSubscriptions") }}
+                  </div>
+
+                  <div v-else class="space-y-3">
+                    <div
+                      v-for="(item, index) in authSourceDefaults[
+                        authSource.source
+                      ].subscriptions"
+                      :key="`${authSource.source}-sub-${index}`"
+                      class="grid grid-cols-1 gap-3 md:grid-cols-[1fr_160px_auto] border-t border-default pt-4 first:border-t-0 first:pt-0"
+                    >
+                      <SettingRow
+                        :label="t('admin.settings.defaults.subscriptionGroup')"
+                        :on="true"
+                        :in-summary="false"
+                        persistent-summary
+                        :summary="item.group_id == null ? '' : String(item.group_id)">
+                        <template #fields>
+                          <Select
+                            v-model="item.group_id"
+                            class="default-sub-group-select"
+                            :options="defaultSubscriptionGroupOptions"
+                            :placeholder="
+                              t('admin.settings.defaults.subscriptionGroup')
+                            "
+                          >
+                            <template #selected="{ option }">
+                              <GroupBadge
+                                v-if="option"
+                                :name="
+                                  (
+                                    option as unknown as DefaultSubscriptionGroupOption
+                                  ).label
+                                "
+                                :platform="
+                                  (
+                                    option as unknown as DefaultSubscriptionGroupOption
+                                  ).platform
+                                "
+                                :subscription-type="
+                                  (
+                                    option as unknown as DefaultSubscriptionGroupOption
+                                  ).subscriptionType
+                                "
+                                :rate-multiplier="
+                                  (
+                                    option as unknown as DefaultSubscriptionGroupOption
+                                  ).rate
+                                "
+                              />
+                              <span v-else class="text-dimmed">
+                                {{ t("admin.settings.defaults.subscriptionGroup") }}
+                              </span>
+                            </template>
+                            <template #option="{ option, selected }">
+                              <GroupOptionItem
+                                :name="
+                                  (
+                                    option as unknown as DefaultSubscriptionGroupOption
+                                  ).label
+                                "
+                                :platform="
+                                  (
+                                    option as unknown as DefaultSubscriptionGroupOption
+                                  ).platform
+                                "
+                                :subscription-type="
+                                  (
+                                    option as unknown as DefaultSubscriptionGroupOption
+                                  ).subscriptionType
+                                "
+                                :rate-multiplier="
+                                  (
+                                    option as unknown as DefaultSubscriptionGroupOption
+                                  ).rate
+                                "
+                                :description="
+                                  (
+                                    option as unknown as DefaultSubscriptionGroupOption
+                                  ).description
+                                "
+                                :selected="selected"
+                              />
+                            </template>
+                          </Select>
+                        </template>
+                      </SettingRow>
+                      <SettingRow
+                        :label="t(
+                              'admin.settings.defaults.subscriptionValidityDays',
+                            )"
+                        :on="true"
+                        :in-summary="false">
+                        <template #control>
+                          <UInput v-model.number="item.validity_days" type="number" min="1" max="36500" class="w-full" />
+                        </template>
+                      </SettingRow>
+                      <div class="flex items-end">
+                        <UButton
+                          @click="
+                            removeAuthSourceDefaultSubscription(
+                              authSource.source,
+                              index,
+                            )
+                          "
+                          color="error"
+                          variant="soft"
+                          class="w-full"
+                        >
+                          {{ t("common.delete") }}
+                        </UButton>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- ★ 新增：auth source 平台限额覆盖区块 -->
+                  <SettingRow
+                    :label="t('admin.settings.authSourceDefaults.platformQuotasOverride')"
+                    :hint="t('admin.settings.authSourceDefaults.platformQuotasOverrideHint')"
+                    :on="true"
+                    :in-summary="false"
+                    persistent-summary
+                    :summary="t('common.settingsSummary.configured')">
+                    <template #fields>
+                      <UTable
+                        :data="platformQuotaRows"
+                        :columns="platformQuotaColumns"
+                        :ui="{ th: 'px-2 py-2 text-xs', td: 'px-2 py-1.5' }"
+                      >
+                        <template #platform-cell="{ row: { original: { platform: p } } }">
+                          <span class="font-mono text-xs text-toned">{{ p }}</span>
+                        </template>
+                        <template #daily-cell="{ row: { original: { platform: p } } }">
+                          <UInput v-model.number="authSourceDefaults[authSource.source].platform_quotas[p as keyof DefaultPlatformQuotasMap]!.daily" type="number" step="0.01" min="0" :placeholder="t('admin.settings.platformQuota.placeholder')" size="sm" class="w-28" />
+                        </template>
+                        <template #weekly-cell="{ row: { original: { platform: p } } }">
+                          <UInput v-model.number="authSourceDefaults[authSource.source].platform_quotas[p as keyof DefaultPlatformQuotasMap]!.weekly" type="number" step="0.01" min="0" :placeholder="t('admin.settings.platformQuota.placeholder')" size="sm" class="w-28" />
+                        </template>
+                        <template #monthly-cell="{ row: { original: { platform: p } } }">
+                          <UInput v-model.number="authSourceDefaults[authSource.source].platform_quotas[p as keyof DefaultPlatformQuotasMap]!.monthly" type="number" step="0.01" min="0" :placeholder="t('admin.settings.platformQuota.placeholder')" size="sm" class="w-28" />
+                        </template>
+                      </UTable>
+                    </template>
+                  </SettingRow>
+                  <!-- /auth source 平台限额覆盖区块 -->
+                </div>
+              </div>
+              </SettingGroup>
+            </SettingPanel>
+          </SettingsSection>
+        </div>
+        <!-- /Tab: Users -->
 
         <!-- Tab: General -->
-        <div v-show="activeTab === 'general'" class="flex flex-col gap-4 sm:gap-6 lg:gap-12">
+        <div v-if="visitedTabs.has('general')" v-show="activeTab === 'general'" class="flex flex-col gap-4 sm:gap-6 lg:gap-12">
           <!-- Site Settings -->
           <SettingsSection id="settings-site" :title="t('admin.settings.site.title')" :description="t('admin.settings.site.description')">
             <SettingPanel>
@@ -5498,7 +5490,7 @@
         <!-- /Tab: General -->
 
         <!-- Tab: Login Agreement -->
-        <div v-show="activeTab === 'agreement'" id="settings-agreement" class="flex flex-col gap-4 sm:gap-6 lg:gap-12">
+        <div v-if="visitedTabs.has('agreement')" v-show="activeTab === 'agreement'" id="settings-agreement" class="flex flex-col gap-4 sm:gap-6 lg:gap-12">
           <SettingsSection>
             <SettingPanel hide-summary>
               <SettingGroup>
@@ -5669,7 +5661,7 @@
         <!-- /Tab: Login Agreement -->
 
         <!-- Tab: Features (功能开关) -->
-        <div v-show="activeTab === 'features'" class="flex flex-col gap-4 sm:gap-6 lg:gap-12">
+        <div v-if="visitedTabs.has('features')" v-show="activeTab === 'features'" class="flex flex-col gap-4 sm:gap-6 lg:gap-12">
         <SettingsSection id="settings-features-channel-monitor" :title="t('admin.settings.features.channelMonitor.title')">
           <template #description>
             <span class="block">
@@ -6424,9 +6416,8 @@
         </BaseDialog>
         </div><!-- /Tab: Features -->
 
-        <!-- Tab: Email -->
         <!-- Tab: Payment -->
-        <div v-show="activeTab === 'payment'" class="flex flex-col gap-4 sm:gap-6 lg:gap-12">
+        <div v-if="visitedTabs.has('payment')" v-show="activeTab === 'payment'" class="flex flex-col gap-4 sm:gap-6 lg:gap-12">
           <!-- Payment System Settings -->
           <SettingsSection id="settings-payment" :title="t('admin.settings.payment.title')">
             <template #description>
@@ -6769,9 +6760,21 @@
             @toggle-type="handleToggleType"
             @reorder="handleReorderProviders"
           />
+
+          <!-- Invoice Integration Settings -->
+          <InvoiceSettingsSection
+            v-model="invoiceFormModel"
+            :api-key-configured="Boolean(form.invoice_api_key_configured)"
+            :webhook-secret-configured="Boolean(form.invoice_webhook_secret_configured)"
+            :webhook-url="String(form.invoice_webhook_url || '')"
+            :frontend-url="form.frontend_url"
+            :disabled="loadFailed"
+            @webhook-synced="handleInvoiceWebhookSynced"
+          />
         </div>
 
-        <div v-show="activeTab === 'email'" class="flex flex-col gap-4 sm:gap-6 lg:gap-12">
+        <!-- Tab: Email -->
+        <div v-if="visitedTabs.has('email')" v-show="activeTab === 'email'" class="flex flex-col gap-4 sm:gap-6 lg:gap-12">
           <!-- SMTP Settings (independent of registration email_verify_enabled so balance/ticket/expiry notifications work with email verification off) -->
           <SettingsSection
             id="settings-smtp"
@@ -6935,39 +6938,58 @@
             :description="t('admin.settings.testEmail.description')"
           >
             <SettingPanel hide-summary>
-              <div class="flex flex-wrap items-center gap-x-4 gap-y-2 [&>.setting-row]:min-w-0 [&>.setting-row]:flex-1">
+              <SettingGroup>
                 <SettingRow
+                  v-if="smtpRelayItems.length > 0"
                   wide-control
-                  :label="t('admin.settings.testEmail.recipientEmail')"
+                  :label="t('admin.settings.testEmail.channel')"
                   :on="true"
-                  :in-summary="false">
+                  :in-summary="false"
+                >
                   <template #control>
-                    <UInput
-                      v-model="testEmailAddress"
-                      type="email"
-                      :placeholder="
-                        t('admin.settings.testEmail.recipientEmailPlaceholder')
-                      "
-                      class="w-full"
+                    <Select
+                      v-model="testEmailChannel"
+                      :options="testEmailChannelOptions"
+                      :searchable="false"
+                      class="w-full sm:w-96"
+                      data-testid="test-email-channel-select"
                     />
                   </template>
                 </SettingRow>
-                <UButton
-                  :loading="sendingTestEmail"
-                  @click="sendTestEmail"
-                  :disabled="
-                    sendingTestEmail || !testEmailAddress || loadFailed
-                  "
-                  color="neutral"
-                  variant="outline"
-                >
-                  {{
-                    sendingTestEmail
-                      ? t("admin.settings.testEmail.sending")
-                      : t("admin.settings.testEmail.sendTestEmail")
-                  }}
-                </UButton>
-              </div>
+                <div class="flex flex-wrap items-center gap-x-4 gap-y-2 [&>.setting-row]:min-w-0 [&>.setting-row]:flex-1">
+                  <SettingRow
+                    wide-control
+                    :label="t('admin.settings.testEmail.recipientEmail')"
+                    :on="true"
+                    :in-summary="false">
+                    <template #control>
+                      <UInput
+                        v-model="testEmailAddress"
+                        type="email"
+                        :placeholder="
+                          t('admin.settings.testEmail.recipientEmailPlaceholder')
+                        "
+                        class="w-full"
+                      />
+                    </template>
+                  </SettingRow>
+                  <UButton
+                    :loading="sendingTestEmail"
+                    @click="sendTestEmail"
+                    :disabled="
+                      sendingTestEmail || !testEmailAddress || loadFailed
+                    "
+                    color="neutral"
+                    variant="outline"
+                  >
+                    {{
+                      sendingTestEmail
+                        ? t("admin.settings.testEmail.sending")
+                        : t("admin.settings.testEmail.sendTestEmail")
+                    }}
+                  </UButton>
+                </div>
+              </SettingGroup>
             </SettingPanel>
           </SettingsSection>
 
@@ -7105,12 +7127,13 @@
         <!-- /Tab: Email -->
 
         <!-- Tab: Backup -->
-        <div v-show="activeTab === 'backup'" id="settings-backup">
+        <div v-if="visitedTabs.has('backup')" v-show="activeTab === 'backup'" id="settings-backup">
           <BackupSettings />
         </div>
 
+
         <!-- Tab: Appearance (site theme; the panel loads and saves on its own) -->
-        <div v-if="activeTab === 'appearance'" data-testid="settings-appearance">
+        <div v-if="visitedTabs.has('appearance')" v-show="activeTab === 'appearance'" data-testid="settings-appearance">
           <ThemeCustomizer />
         </div>
         </div>
@@ -7196,6 +7219,7 @@ import Select from "@/components/common/Select.vue";
 import ConfirmDialog from "@/components/common/ConfirmDialog.vue";
 import BaseDialog from "@/components/common/BaseDialog.vue";
 import PaymentProviderList from "@/components/payment/PaymentProviderList.vue";
+import InvoiceSettingsSection, { type InvoiceSettingsFormModel } from "@/components/admin/settings/InvoiceSettingsSection.vue";
 import PaymentProviderDialog from "@/components/payment/PaymentProviderDialog.vue";
 import GroupBadge from "@/components/common/GroupBadge.vue";
 import GroupOptionItem from "@/components/common/GroupOptionItem.vue";
@@ -7220,6 +7244,7 @@ import KeyRotationRiskAckSettings from "@/views/admin/settings/KeyRotationRiskAc
 import RegistrationEmailBlacklistEditor from "@/components/admin/settings/RegistrationEmailBlacklistEditor.vue";
 import OpenAIFastPolicyUserSelector from "@/views/admin/settings/OpenAIFastPolicyUserSelector.vue";
 import { useClipboard } from "@/composables/useClipboard";
+import { confirm } from "@/composables/useConfirmation";
 import {
   useStepUp,
   isStepUpCancelled,
@@ -7292,6 +7317,14 @@ type SettingsTab =
   | "email"
   | "backup";
 const activeTab = ref<SettingsTab>("general");
+const visitedTabs = reactive(new Set<SettingsTab>([activeTab.value]));
+watch(
+  activeTab,
+  (tab) => {
+    visitedTabs.add(tab);
+  },
+  { immediate: true, flush: "sync" },
+);
 const settingsTabs = [
   { key: "general" as SettingsTab, icon: "i-lucide-house" },
   { key: "appearance" as SettingsTab, icon: "i-lucide-palette" },
@@ -7390,38 +7423,47 @@ function mapSmtpRelaysToFormItems(
   relays: import("@/api/admin/settings").SmtpRelayConfig[] | undefined,
 ): SmtpRelayFormItem[] {
   if (!Array.isArray(relays)) return [];
-  return relays.map((r) => ({
-    id: r.id,
-    name: r.name || "",
-    enabled: Boolean(r.enabled),
-    priority: typeof r.priority === "number" ? r.priority : 10,
-    weight: typeof r.weight === "number" && r.weight > 0 ? r.weight : 1,
-    host: r.host || "",
-    port: typeof r.port === "number" && r.port > 0 ? r.port : 587,
-    username: r.username || "",
-    password: "",
-    password_configured: Boolean(r.password_configured),
-    password_dirty: false,
-    saved_host: r.host || "",
-    saved_port: typeof r.port === "number" && r.port > 0 ? r.port : 587,
-    from: r.from || "",
-    from_name: r.from_name || "",
-    use_tls: Boolean(r.use_tls),
-    max_per_minute: typeof r.max_per_minute === "number" ? r.max_per_minute : 0,
-    max_per_hour: typeof r.max_per_hour === "number" ? r.max_per_hour : 0,
-  }));
+  return relays.map((r) => {
+    const provider = r.provider === "cloudflare" ? "cloudflare" : "smtp";
+    return {
+      id: r.id,
+      name: r.name || "",
+      provider,
+      account_id: r.account_id || "",
+      enabled: Boolean(r.enabled),
+      priority: typeof r.priority === "number" ? r.priority : 10,
+      weight: typeof r.weight === "number" && r.weight > 0 ? r.weight : 1,
+      host: r.host || "",
+      port: typeof r.port === "number" && r.port > 0 ? r.port : 587,
+      username: r.username || "",
+      password: "",
+      password_configured: Boolean(r.password_configured),
+      password_dirty: false,
+      saved_provider: provider,
+      saved_account_id: r.account_id || "",
+      saved_host: r.host || "",
+      saved_port: typeof r.port === "number" && r.port > 0 ? r.port : 587,
+      from: r.from || "",
+      from_name: r.from_name || "",
+      use_tls: Boolean(r.use_tls),
+      max_per_minute: typeof r.max_per_minute === "number" ? r.max_per_minute : 0,
+      max_per_hour: typeof r.max_per_hour === "number" ? r.max_per_hour : 0,
+    };
+  });
 }
 
 function serializeSmtpRelaysForSave(): import("@/api/admin/settings").SmtpRelayInput[] {
   return smtpRelayItems.value.map((r) => ({
     id: r.id,
     name: r.name.trim(),
+    provider: r.provider === "cloudflare" ? "cloudflare" : "smtp",
+    account_id: r.provider === "cloudflare" ? r.account_id.trim() : "",
     enabled: Boolean(r.enabled),
     priority: Number.isFinite(r.priority) ? r.priority : 10,
     weight: Number.isFinite(r.weight) && r.weight > 0 ? r.weight : 1,
-    host: r.host.trim(),
+    host: r.provider === "cloudflare" ? "" : r.host.trim(),
     port: Number.isFinite(r.port) && r.port > 0 ? r.port : 587,
-    username: r.username.trim(),
+    username: r.provider === "cloudflare" ? "" : r.username.trim(),
     password: r.password_dirty && r.password ? r.password : undefined,
     from: r.from.trim(),
     from_name: r.from_name.trim(),
@@ -7433,6 +7475,47 @@ function serializeSmtpRelaysForSave(): import("@/api/admin/settings").SmtpRelayI
 const sendingTestEmail = ref(false);
 const smtpPasswordManuallyEdited = ref(false);
 const testEmailAddress = ref("");
+const testEmailChannel = ref("primary");
+
+const testEmailChannelOptions = computed(() => {
+  const primaryLabel = form.smtp_host.trim()
+    ? `${t("admin.settings.testEmail.primarySmtpOption")} (${form.smtp_host.trim()})`
+    : t("admin.settings.testEmail.primarySmtpOption");
+  const options = [{ value: "primary", label: primaryLabel }];
+  for (let i = 0; i < smtpRelayItems.value.length; i += 1) {
+    const relay = smtpRelayItems.value[i];
+    const badge =
+      relay.provider === "cloudflare"
+        ? t("admin.settings.smtp.relays.providerBadgeCloudflare")
+        : t("admin.settings.smtp.relays.providerBadgeSmtp");
+    const name =
+      relay.name.trim() ||
+      t(
+        relay.provider === "cloudflare"
+          ? "admin.settings.smtp.relays.defaultCloudflareName"
+          : "admin.settings.smtp.relays.defaultName",
+        { index: i + 1 },
+      );
+    options.push({
+      value: relay.id,
+      label: `[${badge}] ${name}`,
+    });
+  }
+  return options;
+});
+
+watch(
+  smtpRelayItems,
+  (items) => {
+    if (
+      testEmailChannel.value !== "primary" &&
+      !items.some((r) => r.id === testEmailChannel.value)
+    ) {
+      testEmailChannel.value = "primary";
+    }
+  },
+  { deep: false },
+);
 const registrationEmailSuffixWhitelistTags = ref<string[]>([]);
 const registrationEmailSuffixWhitelistDraft = ref("");
 const forwardedClientIpHeaderDraft = ref("");
@@ -7980,6 +8063,17 @@ type SettingsForm = Omit<
   channel_monitor_show_quota: boolean;
   channel_monitor_hide_user_ranking: boolean;
   payment_recharge_center_enabled: boolean;
+  invoice_enabled: boolean;
+  invoice_api_base_url: string;
+  invoice_api_key: string;
+  invoice_clear_api_key: boolean;
+  invoice_api_key_configured: boolean;
+  invoice_fee_surcharge_percent: number;
+  invoice_cny_to_balance_rate: number;
+  invoice_default_item: string;
+  invoice_min_amount_cny: number;
+  invoice_webhook_url: string;
+  invoice_webhook_secret_configured: boolean;
   smtp_password: string;
   turnstile_secret_key: string;
   tencent_captcha_app_secret_key: string;
@@ -8098,6 +8192,17 @@ const form = reactive<SettingsForm>({
   payment_cancel_rate_limit_window_mode: "rolling",
   payment_alipay_force_qrcode: false,
   payment_alipay_mobile_precreate_deep_link: false,
+  invoice_enabled: false,
+  invoice_api_base_url: "",
+  invoice_api_key: "",
+  invoice_clear_api_key: false,
+  invoice_api_key_configured: false,
+  invoice_fee_surcharge_percent: 1,
+  invoice_cny_to_balance_rate: 0,
+  invoice_default_item: "技术服务费",
+  invoice_min_amount_cny: 0.01,
+  invoice_webhook_url: "",
+  invoice_webhook_secret_configured: false,
   table_default_page_size: tablePageSizeDefault,
   table_page_size_options: [10, 20, 50, 100],
   custom_menu_items: [] as Array<{
@@ -8642,7 +8747,7 @@ function webSearchQuotaSummary(provider: WebSearchProviderConfig): string {
 async function resetWebSearchUsage(idx: number) {
   const provider = webSearchConfig.providers[idx];
   if (!provider) return;
-  if (!confirm(t("admin.settings.webSearchEmulation.resetUsageConfirm")))
+  if (!(await confirm(t("admin.settings.webSearchEmulation.resetUsageConfirm"))))
     return;
   try {
     await adminAPI.settings.resetWebSearchUsage({
@@ -9455,6 +9560,13 @@ async function loadSettings() {
     smtpRelayStatuses.value = Array.isArray(settings.smtp_relay_statuses)
       ? settings.smtp_relay_statuses
       : [];
+    if (!form.smtp_host.trim() && smtpRelayItems.value.length > 0) {
+      const preferred =
+        smtpRelayItems.value.find((r) => r.enabled) || smtpRelayItems.value[0];
+      testEmailChannel.value = preferred.id;
+    } else {
+      testEmailChannel.value = "primary";
+    }
     form.turnstile_secret_key = "";
     form.tencent_captcha_app_secret_key = "";
     form.tencent_captcha_cloud_secret_id = "";
@@ -9520,6 +9632,8 @@ async function loadSettings() {
       form.wechat_connect_mode,
     );
     form.oidc_connect_client_secret = "";
+    form.invoice_api_key = "";
+    form.invoice_clear_api_key = false;
 
     // Load OpenAI fast/flex policy rules from bulk settings.
     // 仅当 payload 真的包含该字段时填充并标记为已加载；否则保持表单空值，
@@ -9904,6 +10018,23 @@ function buildSettingsPayload(): UpdateSettingsRequest {
       payment_alipay_force_qrcode: form.payment_alipay_force_qrcode,
       payment_alipay_mobile_precreate_deep_link:
         form.payment_alipay_mobile_precreate_deep_link,
+      // Invoice integration configuration
+      invoice_enabled: form.invoice_enabled,
+      invoice_api_base_url: form.invoice_api_base_url.trim(),
+      ...(form.invoice_api_key.trim()
+        ? { invoice_api_key: form.invoice_api_key.trim() }
+        : form.invoice_clear_api_key
+          ? { invoice_clear_api_key: true }
+          : {}),
+      invoice_fee_surcharge_percent:
+        Number(form.invoice_fee_surcharge_percent) || 0,
+      invoice_cny_to_balance_rate:
+        Number(form.invoice_cny_to_balance_rate) || 0,
+      invoice_default_item: form.invoice_default_item.trim() || "技术服务费",
+      invoice_min_amount_cny: Math.max(
+        0.01,
+        Number(form.invoice_min_amount_cny) || 0.01,
+      ),
       openai_low_upstream_rate_priority_enabled:
         form.openai_low_upstream_rate_priority_enabled,
       openai_oauth_scheduling_rate_multiplier:
@@ -10233,6 +10364,9 @@ async function saveSettings() {
       form.wechat_connect_mode,
     );
     form.oidc_connect_client_secret = "";
+    form.invoice_api_key = "";
+    form.invoice_clear_api_key = false;
+    form.invoice_api_key_configured = Boolean(updated.invoice_api_key_configured);
     // Refresh OpenAI fast/flex policy from server response
     if (
       updated.openai_fast_policy_settings &&
@@ -10340,19 +10474,57 @@ async function sendTestEmail() {
 
   sendingTestEmail.value = true;
   try {
-    const smtpPasswordForSend = smtpPasswordManuallyEdited.value
-      ? form.smtp_password
-      : "";
-    const result = await adminAPI.settings.sendTestEmail({
-      email: testEmailAddress.value,
-      smtp_host: form.smtp_host,
-      smtp_port: form.smtp_port,
-      smtp_username: form.smtp_username,
-      smtp_password: smtpPasswordForSend,
-      smtp_from_email: form.smtp_from_email,
-      smtp_from_name: form.smtp_from_name,
-      smtp_use_tls: form.smtp_use_tls,
-    });
+    const selectedRelay =
+      testEmailChannel.value !== "primary"
+        ? smtpRelayItems.value.find((r) => r.id === testEmailChannel.value)
+        : undefined;
+    let result: { message: string };
+    if (selectedRelay) {
+      if (selectedRelay.provider === "cloudflare") {
+        result = await adminAPI.settings.sendTestEmail({
+          email: testEmailAddress.value,
+          relay_id: selectedRelay.id,
+          provider: "cloudflare",
+          cloudflare_account_id: selectedRelay.account_id.trim(),
+          smtp_password: selectedRelay.password_dirty
+            ? selectedRelay.password
+            : "",
+          smtp_from_email: selectedRelay.from.trim(),
+          smtp_from_name: selectedRelay.from_name.trim(),
+        });
+      } else {
+        result = await adminAPI.settings.sendTestEmail({
+          email: testEmailAddress.value,
+          relay_id: selectedRelay.id,
+          provider: "smtp",
+          smtp_host: selectedRelay.host.trim(),
+          smtp_port: selectedRelay.port || 587,
+          smtp_username: selectedRelay.username.trim(),
+          smtp_password: selectedRelay.password_dirty
+            ? selectedRelay.password
+            : "",
+          smtp_from_email:
+            selectedRelay.from.trim() || form.smtp_from_email.trim(),
+          smtp_from_name:
+            selectedRelay.from_name.trim() || form.smtp_from_name.trim(),
+          smtp_use_tls: selectedRelay.use_tls,
+        });
+      }
+    } else {
+      const smtpPasswordForSend = smtpPasswordManuallyEdited.value
+        ? form.smtp_password
+        : "";
+      result = await adminAPI.settings.sendTestEmail({
+        email: testEmailAddress.value,
+        smtp_host: form.smtp_host,
+        smtp_port: form.smtp_port,
+        smtp_username: form.smtp_username,
+        smtp_password: smtpPasswordForSend,
+        smtp_from_email: form.smtp_from_email,
+        smtp_from_name: form.smtp_from_name,
+        smtp_use_tls: form.smtp_use_tls,
+      });
+    }
     // API returns { message: "..." } on success, errors are thrown as exceptions
     appStore.showSuccess(result.message || t("admin.settings.testEmailSent"));
   } catch (error: unknown) {
@@ -10379,7 +10551,7 @@ async function loadAdminApiKey() {
 }
 
 async function deleteAdminApiKey() {
-  if (!confirm(t("admin.settings.adminApiKey.deleteConfirm"))) return;
+  if (!(await confirm(t("admin.settings.adminApiKey.deleteConfirm")))) return;
   adminApiKeyOperating.value = true;
   try {
     await settingsStepUp.run(() => adminAPI.settings.deleteAdminApiKey());
@@ -10907,6 +11079,34 @@ const allPaymentTypes = computed(() => [
 
 function isPaymentTypeEnabled(type: string): boolean {
   return form.payment_enabled_types.includes(type);
+}
+
+const invoiceFormModel = computed<InvoiceSettingsFormModel>({
+  get: () => ({
+    invoice_enabled: Boolean(form.invoice_enabled),
+    invoice_api_base_url: String(form.invoice_api_base_url || ""),
+    invoice_api_key: String(form.invoice_api_key || ""),
+    invoice_clear_api_key: Boolean(form.invoice_clear_api_key),
+    invoice_fee_surcharge_percent: Number(form.invoice_fee_surcharge_percent ?? 1),
+    invoice_cny_to_balance_rate: Number(form.invoice_cny_to_balance_rate ?? 0),
+    invoice_default_item: String(form.invoice_default_item || "技术服务费"),
+    invoice_min_amount_cny: Number(form.invoice_min_amount_cny ?? 0.01),
+  }),
+  set: (next) => {
+    form.invoice_enabled = next.invoice_enabled;
+    form.invoice_api_base_url = next.invoice_api_base_url;
+    form.invoice_api_key = next.invoice_api_key;
+    form.invoice_clear_api_key = next.invoice_clear_api_key;
+    form.invoice_fee_surcharge_percent = next.invoice_fee_surcharge_percent;
+    form.invoice_cny_to_balance_rate = next.invoice_cny_to_balance_rate;
+    form.invoice_default_item = next.invoice_default_item;
+    form.invoice_min_amount_cny = next.invoice_min_amount_cny;
+  },
+});
+
+function handleInvoiceWebhookSynced(url: string) {
+  form.invoice_webhook_url = url;
+  form.invoice_webhook_secret_configured = true;
 }
 
 const hasAnyPaymentTypeEnabled = computed(

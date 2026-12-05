@@ -5,7 +5,9 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/stretchr/testify/require"
@@ -954,4 +956,398 @@ func TestListGroups_DeepSeekToolPricingAndOverrides(t *testing.T) {
 	require.InDelta(t, 0.002, *m20[DeepSeekToolsLabelOCR].Pricing.PerRequestPrice, 1e-12, "channel OCR card overrides official default")
 	require.InDelta(t, 300.0, *m20[DeepSeekToolsLabelTTS].Pricing.PerRequestPrice, 1e-12)
 	require.InDelta(t, 0.78, *m20[DeepSeekToolsLabelASR].Pricing.PerRequestPrice, 1e-12)
+}
+
+type stubListedModelCatalog struct {
+	byKey map[string][]string
+}
+
+func (s *stubListedModelCatalog) GetAvailableModels(_ context.Context, groupID *int64, platform string) []string {
+	if s == nil || groupID == nil {
+		return nil
+	}
+	return s.byKey[plazaModelKey(platform, fmt.Sprintf("%d", *groupID))]
+}
+
+func TestListGroups_DeepSeekToolAliasesFilteredAndOfficialPricingSafe(t *testing.T) {
+	// 复现线上 #99 场景：
+	// - 上游中转把 deepseek-{tts,ocr,asr,search,fetch} 写进账号 model_mapping；
+	// - 渠道按次规则同时配了 deepseek-search/deepseek-fetch/deepseek-tools-*，还带旧 token 价；
+	// - 非 DeepSeek 按次模型命中了 token 目录（如 claude-sonnet 按次计费）。
+	catalog := newStubPricingServiceFromMap(map[string]*LiteLLMModelPricing{
+		"deepseek-v4.1-flash": {Mode: "chat", LiteLLMProvider: "deepseek", InputCostPerToken: 0.22e-6, OutputCostPerToken: 0.66e-6, CacheReadInputTokenCost: 0.007e-6},
+		"deepseek-chat":       {Mode: "chat", LiteLLMProvider: "deepseek", InputCostPerToken: 0.22e-6, OutputCostPerToken: 0.66e-6, CacheReadInputTokenCost: 0.007e-6},
+		"claude-sonnet":       {Mode: "chat", LiteLLMProvider: "anthropic", InputCostPerToken: 3e-6, OutputCostPerToken: 15e-6},
+	})
+	channels := []Channel{
+		{
+			ID: 8, Name: "峰谷", Status: StatusActive, GroupIDs: []int64{99, 101},
+			ModelPricing: []ChannelModelPricing{
+				{
+					Platform:       PlatformDeepseek,
+					Models:         []string{"deepseek-v4.1-flash"},
+					BillingMode:    BillingModeToken,
+					InputPrice:     testPtrFloat64(1e-6),
+					OutputPrice:    testPtrFloat64(4e-6),
+					CacheReadPrice: testPtrFloat64(0.02e-6),
+				},
+				{
+					Platform:        PlatformDeepseek,
+					Models:          []string{"deepseek-search", "deepseek-fetch", DeepSeekToolsLabelSearch, DeepSeekToolsLabelFetch},
+					BillingMode:     BillingModePerRequest,
+					InputPrice:      testPtrFloat64(0.22e-6),
+					OutputPrice:     testPtrFloat64(0.66e-6),
+					PerRequestPrice: testPtrFloat64(0.005),
+				},
+			},
+		},
+		{
+			ID: 12, Name: "non-token-ch", Status: StatusActive, GroupIDs: []int64{102},
+			ModelPricing: []ChannelModelPricing{
+				{
+					Platform:        PlatformAnthropic,
+					Models:          []string{"claude-sonnet"},
+					BillingMode:     BillingModePerRequest,
+					PerRequestPrice: testPtrFloat64(0.05),
+				},
+			},
+		},
+	}
+	groups := []Group{
+		{ID: 99, Name: "DeepSeek 官key", Platform: PlatformDeepseek, RateMultiplier: 0.3},
+		{ID: 101, Name: "Composite Mix", Platform: PlatformComposite, RateMultiplier: 0.5},
+		{ID: 102, Name: "Anthropic Fixed", Platform: PlatformAnthropic, RateMultiplier: 1.0},
+	}
+
+	svc := newPlazaServiceWithBilling(channels, groups, map[int64]string{
+		99:  PlatformDeepseek,
+		101: PlatformComposite,
+		102: PlatformAnthropic,
+	}, catalog)
+	svc.SetListedModelCatalog(&stubListedModelCatalog{
+		byKey: map[string][]string{
+			plazaModelKey(PlatformDeepseek, "99"): {
+				"deepseek-v4.1-flash",
+				"deepseek-tts",
+				"deepseek-ocr",
+				"deepseek-asr",
+				"deepseek-search",
+				"deepseek-fetch",
+			},
+			plazaModelKey(PlatformDeepseek, "101"): {
+				"deepseek-v4.1-flash",
+				"deepseek-tts",
+				"deepseek-ocr",
+			},
+		},
+	})
+
+	byID := plazaGroupsByID(t, svc)
+
+	// 1. DeepSeek 分组：仅保留真实对话模型 + 5 个规范工具行；5 个假短别名全部过滤。
+	dsModels := plazaModelsByName(byID[99].Models)
+	for _, alias := range []string{"deepseek-search", "deepseek-fetch", "deepseek-ocr", "deepseek-tts", "deepseek-asr"} {
+		_, leaked := dsModels[alias]
+		require.Falsef(t, leaked, "DeepSeek group must not expose fake tool alias %s", alias)
+	}
+	require.Contains(t, dsModels, "deepseek-v4.1-flash")
+
+	wantOfficial := map[string]float64{
+		DeepSeekToolsLabelSearch: 0.005,
+		DeepSeekToolsLabelFetch:  0.005,
+		DeepSeekToolsLabelOCR:    0.0015,
+		DeepSeekToolsLabelTTS:    300.0,
+		DeepSeekToolsLabelASR:    0.78,
+	}
+	for toolName, wantPrice := range wantOfficial {
+		tm, ok := dsModels[toolName]
+		require.Truef(t, ok, "DeepSeek group must keep canonical tool %s", toolName)
+		require.NotNil(t, tm.Pricing)
+		require.Equal(t, BillingModePerRequest, tm.Pricing.BillingMode)
+		require.NotNil(t, tm.OfficialPricing, "tool %s must expose same-unit official reference price", toolName)
+		require.NotNil(t, tm.OfficialPricing.PerRequestPrice)
+		require.InDelta(t, wantPrice, *tm.OfficialPricing.PerRequestPrice, 1e-12)
+		require.Nil(t, tm.OfficialPricing.InputPrice)
+		require.Nil(t, tm.OfficialPricing.OutputPrice)
+		require.Nil(t, tm.OfficialPricing.CacheWritePrice)
+		require.Nil(t, tm.OfficialPricing.CacheReadPrice)
+	}
+
+	// 2. Composite 分组同样不得泄漏 DeepSeek 假短别名。
+	compModels := plazaModelsByName(byID[101].Models)
+	for _, alias := range []string{"deepseek-search", "deepseek-fetch", "deepseek-ocr", "deepseek-tts", "deepseek-asr"} {
+		_, leaked := compModels[alias]
+		require.Falsef(t, leaked, "Composite group must not expose fake DeepSeek tool alias %s", alias)
+	}
+	require.Contains(t, compModels, "deepseek-v4.1-flash")
+
+	// 3. 普通非 token（per_request）模型即使命中 token 目录，也不得在 OfficialPricing 里泄漏 token 参考价。
+	fixed := plazaModelsByName(byID[102].Models)["claude-sonnet"]
+	require.NotNil(t, fixed.Pricing)
+	require.Equal(t, BillingModePerRequest, fixed.Pricing.BillingMode)
+	require.Nil(t, fixed.OfficialPricing, "non-token model must never leak per-million-token official reference pricing")
+}
+
+func TestModelsFromSchedulableAccounts_FiltersDeepSeekToolAliases(t *testing.T) {
+	accounts := []Account{
+		{
+			ID:       1,
+			Platform: PlatformDeepseek,
+			Credentials: map[string]any{
+				"model_mapping": map[string]any{
+					"deepseek-v4.1-flash":   "deepseek-v4.1-flash",
+					"deepseek-v4-pro":       "deepseek-v4-pro",
+					"deepseek-tts":          "deepseek-tts",
+					"deepseek-ocr":          "deepseek-ocr",
+					"deepseek-asr":          "deepseek-asr",
+					"deepseek-search":       "deepseek-search",
+					"deepseek-fetch":        "deepseek-fetch",
+					"deepseek-tools-search": "deepseek-tools-search",
+				},
+			},
+		},
+		{
+			ID:       2,
+			Platform: PlatformOpenAI,
+			Credentials: map[string]any{
+				"model_mapping": map[string]any{
+					"gpt-5":        "gpt-5",
+					"deepseek-tts": "deepseek-tts", // 非 DeepSeek 平台不受该过滤影响
+				},
+			},
+		},
+	}
+
+	dsModels := modelsFromSchedulableAccounts(accounts, PlatformDeepseek)
+	require.Equal(t, []string{"deepseek-v4-pro", "deepseek-v4.1-flash"}, dsModels)
+
+	allModels := modelsFromSchedulableAccounts(accounts, "")
+	require.Contains(t, allModels, "deepseek-v4.1-flash")
+	require.Contains(t, allModels, "gpt-5")
+	require.NotContains(t, allModels, "deepseek-ocr")
+	require.NotContains(t, allModels, "deepseek-tools-search")
+}
+
+type stubClosedPlazaCatalog struct {
+	listed map[string][]string
+	closed map[string]bool
+}
+
+func (s *stubClosedPlazaCatalog) GetAvailableModels(_ context.Context, groupID *int64, platform string) []string {
+	if s == nil || groupID == nil {
+		return nil
+	}
+	return s.listed[plazaModelKey(platform, fmt.Sprintf("%d", *groupID))]
+}
+
+func (s *stubClosedPlazaCatalog) GetClosedAvailableModels(_ context.Context, groupID *int64, platform string) ([]string, bool) {
+	if s == nil || groupID == nil {
+		return nil, false
+	}
+	k := plazaModelKey(platform, fmt.Sprintf("%d", *groupID))
+	if !s.closed[k] {
+		return nil, false
+	}
+	return s.listed[k], true
+}
+
+func TestListGroups_ClosedAccountWhitelistAndGroupAllowlistFilterChannelModels(t *testing.T) {
+	channels := []Channel{
+		{
+			ID: 2, Name: "openAI", Status: StatusActive, GroupIDs: []int64{43, 77, 19},
+			ModelPricing: []ChannelModelPricing{
+				{Platform: PlatformOpenAI, Models: []string{"gpt-6.1-sol", "gpt-6.2-sol"}, BillingMode: BillingModeToken, InputPrice: testPtrFloat64(2e-6), OutputPrice: testPtrFloat64(8e-6)},
+				{Platform: PlatformOpenAI, Models: []string{"gpt-image-2", "gpt-image-2.5"}, BillingMode: BillingModeImage, PerRequestPrice: testPtrFloat64(0.04)},
+			},
+		},
+		{
+			ID: 6, Name: "国模", Status: StatusActive, GroupIDs: []int64{184, 116},
+			ModelMapping: map[string]map[string]string{
+				PlatformDeepseek: {"deepseek-flash": "deepseek-v4.1-flash"},
+			},
+			ModelPricing: []ChannelModelPricing{
+				{Platform: PlatformMiniMax, Models: []string{"MiniMax-M3", "MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-H3", "MiniMax-M2.5"}, BillingMode: BillingModeToken, InputPrice: testPtrFloat64(0.3e-6), OutputPrice: testPtrFloat64(1.2e-6)},
+				{Platform: PlatformDeepseek, Models: []string{"deepseek-v4.1-flash", "deepseek-v4-pro"}, BillingMode: BillingModeToken, InputPrice: testPtrFloat64(0.2e-6), OutputPrice: testPtrFloat64(0.6e-6)},
+			},
+		},
+	}
+	groups := []Group{
+		{ID: 184, Name: "MiniMax 官Key", Platform: PlatformMiniMax, RateMultiplier: 0.3},
+		{ID: 43, Name: "GPT 不降智", Platform: PlatformOpenAI, RateMultiplier: 0.5},
+		{ID: 19, Name: "Free 生图", Platform: PlatformOpenAI, RateMultiplier: 0.5, ModelAllowlist: GroupModelAllowlist{Enabled: true, Models: []string{"gpt-image-*"}}},
+		{ID: 77, Name: "GPT 透传", Platform: PlatformOpenAI, RateMultiplier: 0.8},
+		{ID: 116, Name: "DeepSeek 特殊渠道", Platform: PlatformDeepseek, RateMultiplier: 0.1},
+	}
+
+	svc := newPlazaServiceWithBilling(channels, groups, map[int64]string{
+		184: PlatformMiniMax,
+		43:  PlatformOpenAI,
+		19:  PlatformOpenAI,
+		77:  PlatformOpenAI,
+		116: PlatformDeepseek,
+	}, nil)
+	svc.SetListedModelCatalog(&stubClosedPlazaCatalog{
+		listed: map[string][]string{
+			plazaModelKey(PlatformMiniMax, "184"):  {"MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M4"},
+			plazaModelKey(PlatformOpenAI, "43"):    {"gpt-6.1-sol"},
+			plazaModelKey(PlatformDeepseek, "116"): {"DeepSeek-V4.1-Flash"},
+		},
+		closed: map[string]bool{
+			plazaModelKey(PlatformMiniMax, "184"):  true,
+			plazaModelKey(PlatformOpenAI, "43"):    true,
+			plazaModelKey(PlatformDeepseek, "116"): true,
+			// group 19 & 77 are open (passthrough / unmapped), so closed=false
+		},
+	})
+
+	byID := plazaGroupsByID(t, svc)
+
+	// 1. #184 MiniMax: only the 3 opened models appear, retaining channel #6 pricing; extra MiniMax-H3/M2.5 excluded.
+	m184 := plazaModelsByName(byID[184].Models)
+	require.Len(t, m184, 3)
+	require.Contains(t, m184, "MiniMax-M3")
+	require.Contains(t, m184, "MiniMax-M4")
+	require.Contains(t, m184, "MiniMax-M3.1-Flash")
+	require.NotContains(t, m184, "MiniMax-H3")
+	require.NotContains(t, m184, "MiniMax-M2.5")
+	require.NotNil(t, m184["MiniMax-M3"].Pricing)
+
+	// 2. #43 GPT text group: does NOT leak gpt-image-* or gpt-6.2-sol from shared channel #2.
+	m43 := plazaModelsByName(byID[43].Models)
+	require.Len(t, m43, 1)
+	require.Contains(t, m43, "gpt-6.1-sol")
+	require.NotContains(t, m43, "gpt-image-2")
+	require.NotContains(t, m43, "gpt-6.2-sol")
+
+	// 3. #19 open group with Group.ModelAllowlist: channel models respect group allowlist.
+	m19 := plazaModelsByName(byID[19].Models)
+	require.Len(t, m19, 2)
+	require.Contains(t, m19, "gpt-image-2")
+	require.Contains(t, m19, "gpt-image-2.5")
+	require.NotContains(t, m19, "gpt-6.1-sol")
+
+	// 4. #77 passthrough/open group without allowlist: keeps full channel catalog.
+	m77 := plazaModelsByName(byID[77].Models)
+	require.Len(t, m77, 4)
+
+	// 5. #116 DeepSeek: keeps exact case-insensitive match AND channel alias mapped to opened target, drops unopened deepseek-v4-pro.
+	m116 := plazaModelsByName(byID[116].Models)
+	require.Contains(t, m116, "deepseek-v4.1-flash")
+	require.Contains(t, m116, "deepseek-flash")
+	require.NotContains(t, m116, "deepseek-v4-pro")
+
+	// 6. Wildcard channel source alias (e.g. alias-* -> MiniMax-M3) resolves deterministically by longest prefix.
+	wildCh := &Channel{
+		ModelMapping: map[string]map[string]string{
+			PlatformMiniMax: {
+				"alias-*":     "MiniMax-M4",
+				"alias-pro-*": "MiniMax-M3",
+			},
+		},
+	}
+	require.Equal(t, "MiniMax-M3", channelMappedTargetForPlaza(wildCh, PlatformMiniMax, "alias-pro-max"))
+	require.Equal(t, "MiniMax-M4", channelMappedTargetForPlaza(wildCh, PlatformMiniMax, "alias-small"))
+	require.True(t, channelModelAllowedByClosedAccounts(wildCh, PlatformMiniMax, "alias-pro-max", []string{"MiniMax-M3"}))
+	require.False(t, channelModelAllowedByClosedAccounts(wildCh, PlatformMiniMax, "alias-small", []string{"MiniMax-M3"}))
+}
+
+func TestModelsFromSchedulableAccountsWithState_ClosedVsOpen(t *testing.T) {
+	mappedOnly := []Account{
+		{ID: 1, Platform: PlatformMiniMax, Credentials: map[string]any{"model_mapping": map[string]any{"MiniMax-M3": "MiniMax-M3", "MiniMax-M4": "MiniMax-M4"}}},
+	}
+	models, closed := modelsFromSchedulableAccountsWithState(mappedOnly, PlatformMiniMax)
+	require.True(t, closed)
+	require.Equal(t, []string{"MiniMax-M3", "MiniMax-M4"}, models)
+
+	mixedWithUnmapped := []Account{
+		{ID: 1, Platform: PlatformMiniMax, Credentials: map[string]any{"model_mapping": map[string]any{"MiniMax-M3": "MiniMax-M3"}}},
+		{ID: 2, Platform: PlatformMiniMax, Credentials: map[string]any{}},
+	}
+	models, closed = modelsFromSchedulableAccountsWithState(mixedWithUnmapped, PlatformMiniMax)
+	require.False(t, closed, "an unmapped sibling account keeps the group catalog open")
+	require.Equal(t, []string{"MiniMax-M3"}, models)
+
+	// Grok account without explicit model_mapping uses xAI default map for GetModelMapping()
+	// and passes through any grok-* model at runtime, so it must stay open (closed=false)
+	// while still retaining the xAI default model keys.
+	grokUnmapped := []Account{
+		{ID: 4, Platform: PlatformGrok, Type: AccountTypeAPIKey, Credentials: map[string]any{}},
+	}
+	models, closed = modelsFromSchedulableAccountsWithState(grokUnmapped, PlatformGrok)
+	require.False(t, closed, "unmapped Grok account must not close Model Plaza catalog")
+	require.NotEmpty(t, models, "unmapped Grok account must retain default xAI model keys")
+
+	// DeepSeek account with explicit mapping containing only filtered tool aliases remains closed (empty closed set).
+	dsToolsOnly := []Account{
+		{ID: 5, Platform: PlatformDeepseek, Credentials: map[string]any{"model_mapping": map[string]any{"deepseek-tts": "deepseek-tts"}}},
+	}
+	models, closed = modelsFromSchedulableAccountsWithState(dsToolsOnly, PlatformDeepseek)
+	require.True(t, closed, "explicitly mapped DeepSeek account with all models excluded stays closed")
+	require.Nil(t, models)
+
+	passthrough := []Account{
+		{ID: 3, Platform: PlatformOpenAI, Credentials: map[string]any{"model_mapping": map[string]any{"gpt-5": "gpt-5"}}, Extra: map[string]any{"openai_passthrough": true}},
+	}
+	models, closed = modelsFromSchedulableAccountsWithState(passthrough, PlatformOpenAI)
+	require.False(t, closed)
+	require.Nil(t, models)
+
+	models, closed = modelsFromSchedulableAccountsWithState(nil, PlatformMiniMax)
+	require.False(t, closed)
+	require.Nil(t, models)
+}
+
+func TestNewGatewayService_RegistersSnapshotBucketInvalidationListener(t *testing.T) {
+	snapshot := &SchedulerSnapshotService{}
+	svc := NewGatewayService(
+		nil, nil, nil, nil, nil, nil, nil, nil,
+		nil, snapshot, nil, nil, nil, nil, nil, nil, nil, nil,
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+	)
+	gid := int64(184)
+	svc.modelsListCache.Set(modelsListCacheKey(&gid, PlatformMiniMax), []string{"kimi-k3", "MiniMax-M3"}, time.Minute)
+	svc.modelsListCache.Set(modelsListCatalogCacheKey(&gid), groupModelsCatalog{
+		byPlatform:       map[string][]string{PlatformMiniMax: {"kimi-k3", "MiniMax-M3"}},
+		closedByPlatform: map[string]bool{PlatformMiniMax: true},
+	}, time.Minute)
+
+	snapshot.bumpSnapshotGeneration(SchedulerBucket{GroupID: gid, Platform: PlatformMiniMax})
+
+	_, stillCachedKey := svc.modelsListCache.Get(modelsListCacheKey(&gid, PlatformMiniMax))
+	_, stillCachedCat := svc.modelsListCache.Get(modelsListCatalogCacheKey(&gid))
+	require.False(t, stillCachedKey, "GatewayService modelsListCache must be invalidated on snapshot bucket bump")
+	require.False(t, stillCachedCat, "GatewayService group catalog cache must be invalidated on snapshot bucket bump")
+}
+
+func TestApplyDefaultModelWhitelistAutoSyncOnCreate(t *testing.T) {
+	creds3 := map[string]any{
+		"model_mapping": map[string]any{
+			"MiniMax-M3":         "MiniMax-M3",
+			"MiniMax-M4":         "MiniMax-M4",
+			"MiniMax-M3.1-Flash": "MiniMax-M3.1-Flash",
+		},
+	}
+	// Explicit manual model_mapping on API key account without auto-sync toggle => default disabled.
+	extra := applyDefaultModelWhitelistAutoSyncOnCreate(AccountTypeAPIKey, creds3, nil)
+	enabled, _, ok := modelWhitelistAutoSyncConfig(extra)
+	require.True(t, ok)
+	require.False(t, enabled)
+
+	// Explicit caller opt-in is respected and not overwritten.
+	optIn := map[string]any{
+		ModelWhitelistAutoSyncExtraKey: map[string]any{"enabled": true, "interval_hours": 6, "mode": "whitelist"},
+	}
+	resOptIn := applyDefaultModelWhitelistAutoSyncOnCreate(AccountTypeAPIKey, creds3, optIn)
+	enabled, interval, ok := modelWhitelistAutoSyncConfig(resOptIn)
+	require.True(t, ok)
+	require.True(t, enabled)
+	require.Equal(t, 6*time.Hour, interval)
+
+	// Empty model_mapping leaves default-on behavior untouched.
+	resEmpty := applyDefaultModelWhitelistAutoSyncOnCreate(AccountTypeAPIKey, map[string]any{}, nil)
+	require.Nil(t, resEmpty)
+
+	// Non-API-key (OAuth) accounts are untouched.
+	resOAuth := applyDefaultModelWhitelistAutoSyncOnCreate(AccountTypeOAuth, creds3, nil)
+	require.Nil(t, resOAuth)
 }

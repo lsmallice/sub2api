@@ -16,13 +16,15 @@ permissions:
 
 jobs:
 
-  # Decides whether the Go test jobs are needed. Only pull requests are
-  # filtered: pushes to main and manual runs always run everything.
+  # Decides which CI suites are needed. Only pull requests are filtered:
+  # pushes to main and manual runs always run everything.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       backend: ${{ steps.classify.outputs.backend }}
+      frontend: ${{ steps.classify.outputs.frontend }}
+      deploy: ${{ steps.classify.outputs.deploy }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -33,15 +35,19 @@ jobs:
           set -euo pipefail
           if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
             echo "backend=true" >> "$GITHUB_OUTPUT"
+            echo "frontend=true" >> "$GITHUB_OUTPUT"
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # actions/checkout checks out the PR merge commit; its first parent is the base tip.
           if [ "$(git rev-list --parents -n 1 HEAD | wc -w)" -ne 3 ]; then
             echo "HEAD is not a merge commit, running everything"
             echo "backend=true" >> "$GITHUB_OUTPUT"
+            echo "frontend=true" >> "$GITHUB_OUTPUT"
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          git diff --name-only --no-renames HEAD^1 HEAD | bash .github/ci/changed-paths.sh | tee -a "$GITHUB_OUTPUT"
+          git -c core.quotePath=false diff --name-only --no-renames -z HEAD^1 HEAD | bash .github/ci/changed-paths.sh -z | tee -a "$GITHUB_OUTPUT"
 
   account-timer-integration:
     runs-on: ubuntu-latest
@@ -159,15 +165,21 @@ jobs:
           go test -race ./internal/util/clientprivacy ./internal/util/responseheaders -count=1
           go test -race -p 1 -tags=unit ./internal/service -run '^Test(ClientErrorPrivacy|DeepSeekDirectTransportCooldown|WSHTTPBridgeClientErrorPrivacy|ForwardWSV2ClientErrorPrivacy|ToUserErrorRequest|AnthropicPassthroughForwardStreamErrors|ForwardDeepSeekTools|ForwardAlphaSearch)' -count=1
 
+  # Runs macOS-specific apple-container.sh checks (plutil, BSD stat -f, macOS
+  # /bin/bash) alongside deploy compose/Caddy checks. Gated by deploy=true on
+  # PRs so normal backend/frontend PRs do not pay macOS runner cost.
   shell:
     runs-on: macos-15-intel
     timeout-minutes: 15
+    needs: changes
+    if: needs.changes.outputs.deploy == 'true'
     steps:
       - uses: actions/checkout@v6
-      - name: Check deployment scripts
+      - name: Check deployment and CI scripts
         run: |
           /bin/bash -n deploy/apple-container.sh
           /bin/bash deploy/tests/apple-container-test.sh
+          /bin/bash .github/ci/changed-paths_test.sh
           /bin/sh deploy/tests/docker-compose-security-test.sh
           /bin/sh deploy/tests/docker-compose-gateway-env-test.sh
           /bin/sh deploy/tests/docker-runtime-resources-test.sh
@@ -372,9 +384,11 @@ jobs:
           CRYPTO_SWEEP_TEST_DSN: postgres://crypto_review@127.0.0.1:15439/postgres?sslmode=disable
         run: go test -tags=integration ./internal/cryptopay ./internal/cryptopay/sweeper -run '^TestPostgres' -count=1
 
-  frontend:
+  frontend-build:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true' || needs.changes.outputs.backend == 'true'
     env:
       NODE_OPTIONS: --max-old-space-size=4096
     steps:
@@ -392,11 +406,9 @@ jobs:
       - name: Install frontend dependencies
         working-directory: frontend
         run: pnpm install --frozen-lockfile
-      - name: Frontend typecheck and critical vitest
-        run: make test-frontend
-      - name: Operator feature frontend regression
-        working-directory: frontend
-        run: pnpm exec vitest run src/api/__tests__/groupCacheTest.spec.ts src/views/admin/__tests__/GroupCacheTestView.spec.ts src/components/account/__tests__/SchedulableTimerControl.spec.ts src/components/usage/__tests__/TrafficPanel.spec.ts src/components/account/__tests__/geminiCacheSettings.spec.ts src/components/admin/operations/__tests__ src/components/group/__tests__ src/views/admin/__tests__/OpsAutomationView.spec.ts src/views/admin/__tests__/ServerlessView.spec.ts src/views/admin/__tests__/AccountOpsView.spec.ts src/views/admin/__tests__/ChannelOperationsView.spec.ts src/views/admin/__tests__/RequestCaptureDiagnostics.spec.ts
+      - name: Frontend lint, typecheck and preview contract tests
+        if: needs.changes.outputs.frontend == 'true'
+        run: make test-frontend-checks
       - name: Verify production frontend build
         working-directory: frontend
         run: pnpm run build
@@ -414,16 +426,74 @@ jobs:
           path: backend/internal/web/dist/
           if-no-files-found: error
           retention-days: 7
-      # 原先这里逐个 python3 执行 deploy/rollout/test_rollout329..336_guard.py。
-      # 这些脚本从未被 git 跟踪（它们只存在于 .artifacts/，而 .artifacts/ 在
-      # .gitignore 里），CI 的干净检出上根本不存在对应文件，于是这一步自 2026-09-27
-      # 起每次都以 "No such file or directory" 失败，把整个 CI 拖红。
-      # 其中 329~332、334~336 连本地 .artifacts/ 里都没有。
-      # 需要这些守卫回归进 CI，先把脚本提交到未被忽略的目录（如 deploy/tests/），
-      # 再在这里按实际路径调用。
+
+  frontend-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps:
+      - uses: actions/checkout@v6
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          version: 9
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24.22'
+          cache: 'pnpm'
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+      - name: Full frontend Vitest suite (shard ${{ matrix.shard }}/3)
+        working-directory: frontend
+        run: pnpm exec vitest run --shard=${{ matrix.shard }}/3 --minWorkers=1 --maxWorkers=2 --pool=forks
+
+  # One stable check for the whole frontend pipeline (build + all sharded Vitest
+  # specs). Keeps the `frontend` check name and `build` job dependency unchanged.
+  frontend:
+    needs: [changes, frontend-build, frontend-test]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require frontend build and all vitest shards
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          BACKEND: ${{ needs.changes.outputs.backend }}
+          FRONTEND: ${{ needs.changes.outputs.frontend }}
+          R_BUILD: ${{ needs.frontend-build.result }}
+          R_TEST: ${{ needs.frontend-test.result }}
+        run: |
+          set -euo pipefail
+          if [ "$CHANGES" != success ]; then
+            echo "change detection: $CHANGES"
+            exit 1
+          fi
+          want_build=skipped
+          if [ "$FRONTEND" = true ] || [ "$BACKEND" = true ]; then
+            want_build=success
+          fi
+          want_test=skipped
+          if [ "$FRONTEND" = true ]; then
+            want_test=success
+          fi
+          if [ "$R_BUILD" != "$want_build" ] || [ "$R_TEST" != "$want_test" ]; then
+            echo "frontend-build=$R_BUILD (expected $want_build) frontend-test=$R_TEST (expected $want_test)"
+            exit 1
+          fi
 
   build:
-    needs: frontend
+    needs: [changes, frontend]
+    if: ${{ always() && !cancelled() && needs.changes.result == 'success' && needs.frontend.result == 'success' && (needs.changes.outputs.frontend == 'true' || needs.changes.outputs.backend == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -447,28 +517,6 @@ jobs:
           path: backend/bin/server
           if-no-files-found: error
           retention-days: 7
-
-  deepseek-search-probe:
-    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/fix/deepseek-search-provider'
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v6
-      - uses: ./.github/actions/go-cache
-      - name: Compile opt-in live search verification
-        working-directory: backend
-        env:
-          CGO_ENABLED: '0'
-        run: go test -c -tags=unit -o bin/deepseek-search-probe ./internal/service
-      - name: Verify search behavior before publishing probe
-        working-directory: backend
-        run: bin/deepseek-search-probe -test.run='^Test(APIKey.*(SearchProvider|ProviderSnapshot)|PrepareDeepSeek|DeepSeekHosted|ForwardDeepSeekTools|HasIndependentDeepSeek)' -test.count=1
-      - uses: actions/upload-artifact@v7
-        with:
-          name: deepseek-search-probe-linux-amd64
-          path: backend/bin/deepseek-search-probe
-          if-no-files-found: error
-          retention-days: 3
 
   golangci-lint:
     runs-on: ubuntu-latest

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -694,6 +695,7 @@ func TestBackupService_RunScheduledBackup_LeaderElection(t *testing.T) {
 	t.Run("leader runs and releases", func(t *testing.T) {
 		repo := newMockSettingRepo()
 		seedS3Config(t, repo)
+		require.NoError(t, repo.Set(context.Background(), settingKeyBackupSchedule, `{"enabled":true,"cron_expr":"0 3 * * *","retain_days":7,"retain_count":5}`))
 		store := newMockObjectStore()
 		svc := newTestBackupService(repo, &mockDumper{dumpData: []byte("-- dump\n")}, store)
 
@@ -1619,5 +1621,22 @@ func TestBackupService_SingleFileRestoreVerifiesSHA256AndSizeBeforePsql(t *testi
 		err := svc.RestoreBackup(context.Background(), "split-bad-total")
 		require.ErrorContains(t, err, "archive checksum mismatch")
 		require.Empty(t, dumper.restored)
+	})
+
+	t.Run("restoreArchive rejects gzip decompression exceeding maxRestoreBytes", func(t *testing.T) {
+		var gzBuf bytes.Buffer
+		zw := gzip.NewWriter(&gzBuf)
+		_, err := zw.Write([]byte(strings.Repeat("SELECT 1;\n", 200)))
+		require.NoError(t, err)
+		require.NoError(t, zw.Close())
+
+		archivePath := filepath.Join(t.TempDir(), "bomb.sql.gz")
+		require.NoError(t, os.WriteFile(archivePath, gzBuf.Bytes(), 0o600))
+
+		dumper := &mockDumper{}
+		svc := &BackupService{dumper: dumper, maxRestoreBytes: 512}
+		err = svc.restoreArchive(context.Background(), archivePath)
+		require.Error(t, err)
+		require.ErrorIs(t, err, errBackupDecompressLimitExceeded)
 	})
 }

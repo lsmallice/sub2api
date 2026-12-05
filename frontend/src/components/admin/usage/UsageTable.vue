@@ -39,14 +39,6 @@
 
         <template #cell-model="{ row }">
           <div class="space-y-0.5 text-xs">
-            <span
-              v-if="!row.inflight && row.failure_status_code >= 400"
-              data-testid="usage-failure-badge"
-              class="inline-flex rounded-sm bg-rose-100 px-1.5 py-0.5 text-[11px] font-medium text-rose-700 dark:bg-rose-500/15 dark:text-rose-300"
-              :title="row.actual_cost > 0 ? t('usage.failedMeteredHint') : t('usage.requestFailed')"
-            >
-              {{ row.actual_cost > 0 ? t('usage.failedMetered') : t('usage.requestFailed') }} · {{ t('usage.failureCode') }} {{ row.failure_status_code }}
-            </span>
             <div v-if="row.model_mapping_chain && row.model_mapping_chain.includes('→')" class="space-y-0.5">
               <div v-for="(step, i) in row.model_mapping_chain.split('→')" :key="i"
                    class="wrap-anywhere"
@@ -253,6 +245,13 @@
             <div v-if="showAccountBilling && row.account_rate_multiplier != null" class="mt-0.5 text-[11px] text-orange-500 dark:text-orange-400">
               A ${{ accountBilled(row).toFixed(8) }}
             </div>
+            <div
+              v-if="ownerCostLabel && typeof row.owner_cost === 'number'"
+              class="mt-0.5 text-[11px] text-orange-500 dark:text-orange-400"
+              data-testid="usage-owner-cost"
+            >
+              {{ ownerCostLabel }} ${{ row.owner_cost.toFixed(8) }}
+            </div>
           </div>
         </template>
 
@@ -277,7 +276,7 @@
                 class="font-medium tabular-nums text-violet-600 dark:text-violet-400"
                 :title="t('usage.outputRateHint')"
               >
-                {{ formatOutputRate(row.output_tokens, displayDuration(row)) }}
+                {{ formatOutputRate(row.output_tokens, row.first_token_ms, displayDuration(row)) }}
               </span>
             </div>
           </div>
@@ -610,6 +609,14 @@
             <span class="text-muted">{{ t('usage.userBilled') }}</span>
             <span class="font-semibold text-emerald-600 dark:text-green-400">${{ tooltipData?.actual_cost?.toFixed(8) || '0.00000000' }}</span>
           </div>
+          <div
+            v-if="ownerCostLabel && typeof tooltipData?.owner_cost === 'number'"
+            class="flex items-center justify-between gap-6 border-t border-default pt-1.5"
+            data-testid="usage-tooltip-owner-cost"
+          >
+            <span class="text-muted">{{ ownerCostLabel }}</span>
+            <span class="font-semibold text-orange-500 dark:text-orange-400">${{ tooltipData.owner_cost.toFixed(8) }}</span>
+          </div>
           <!-- Account billing (separated from user billing)；上游成本和账号计费一样只给管理端看（用户端传 showAccountBilling=false） -->
           <template v-if="showAccountBilling">
             <div v-if="tooltipTierPricing" data-testid="usage-upstream-cost" class="border-t border-default pt-1.5">
@@ -727,6 +734,8 @@ interface Props {
   /** 嵌入统一卡片内使用：去掉自身卡片外观 */
   flat?: boolean
   observer?: boolean
+  /** 分站后台：行内 owner_cost 的标签（空=不显示），由调用方传入，共享表格不带分站文案 */
+  ownerCostLabel?: string
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -737,7 +746,8 @@ const props = withDefaults(defineProps<Props>(), {
   showAccountBilling: true,
   showUpstreamEndpoint: true,
   flat: false,
-  observer: false
+  observer: false,
+  ownerCostLabel: ''
 })
 const emit = defineEmits<{
   requestIdClick: [requestID: string]
@@ -907,31 +917,31 @@ const formatDuration = (ms: number | null | undefined): string => {
   return `${Math.floor(totalSec / 3600)}h ${Math.floor((totalSec % 3600) / 60)}m`
 }
 
-/**
- * Average output throughput for the whole request, in output tokens/sec.
- *
- * The column tooltip promises an average, and `first_token_ms` is not a
- * consistent signal across upstreams (a Responses upstream can report a
- * semantic TTFT that is not the first byte), so the post-first-token window is
- * not a trustworthy denominator. Dividing by the full duration matches both the
- * tooltip and the ops dashboard. Requests too small or too short to say anything
- * about throughput show nothing instead of a misleading number.
- */
+/** Average generated-token throughput after the first token, in output tokens/sec. */
 const MIN_OUTPUT_TOKENS_FOR_RATE = 20
-const MIN_DURATION_MS_FOR_RATE = 500
+const MIN_GENERATION_WINDOW_MS_FOR_RATE = 500
 
 const formatOutputRate = (
   outputTokens: number | null | undefined,
+  firstTokenMs: number | null | undefined,
   durationMs: number | null | undefined,
 ): string => {
-  if (outputTokens == null || durationMs == null) return '-'
+  if (outputTokens == null || firstTokenMs == null || durationMs == null) return '-'
   const tokens = Number(outputTokens)
+  const firstToken = Number(firstTokenMs)
   const duration = Number(durationMs)
+  const generationDuration = duration - firstToken
+  const durationsRoundToSameDisplay = formatDuration(firstTokenMs) === formatDuration(durationMs)
   if (
     !Number.isFinite(tokens) || tokens < MIN_OUTPUT_TOKENS_FOR_RATE
-    || !Number.isFinite(duration) || duration < MIN_DURATION_MS_FOR_RATE
+    || !Number.isFinite(firstToken) || firstToken < 0
+    || !Number.isFinite(duration) || duration <= 0
+    || generationDuration < MIN_GENERATION_WINDOW_MS_FOR_RATE
+    || durationsRoundToSameDisplay
   ) return '-'
-  return `${(tokens * 1000 / duration).toFixed(1)} t/s`
+  const outputRate = tokens * 1000 / generationDuration
+  if (outputRate > tokens) return '-'
+  return `${outputRate.toFixed(1)} t/s`
 }
 
 const cacheHitRatePercent = (row: AdminUsageLog): number | null => {

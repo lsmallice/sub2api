@@ -16,6 +16,7 @@
   --signal-sakura: #3c7be6;
   --signal-amber: #995a19;
   --signal-hover: color-mix(in oklab, var(--ui-bg-elevated) 55%, var(--ui-bg));
+  --signal-selected: color-mix(in oklab, var(--ui-primary) 9%, var(--ui-bg));
   --signal-accent-soft: color-mix(in oklab, var(--ui-primary) 10%, transparent);
   --signal-on-accent: var(--ui-text-inverted);
   --signal-control-line: var(--ui-border-accented);
@@ -53,43 +54,44 @@
 }
 
 .dark :is(.console-signal, body:has(.console-signal) > .modal-overlay, body:has(.console-signal) > .dialog-overlay, body:has(.console-signal) > .select-dropdown-portal, body:has(.console-signal) > .account-popover) {
-  --signal-bg: #15181f;
-  --signal-surface: #1c2029;
-  --signal-raised: #212631;
-  --signal-sidebar: #181c24;
-  --signal-line: #2b313e;
-  --signal-text: #c4cbd7;
-  --signal-muted: #9fa8ba;
+  --signal-bg: #090909;
+  --signal-surface: #121213;
+  --signal-raised: #171719;
+  --signal-sidebar: #0c0c0c;
+  --signal-line: #242427;
+  --signal-text: #d1d1d6;
+  --signal-muted: #9e9ea4;
   --signal-accent: #61a3f5;
-  --signal-amber: #ddb565;
-  --signal-hover: #252b37;
-  --signal-accent-soft: rgb(97 163 245 / 0.13);
-  --signal-on-accent: #15181f;
-  --signal-control-line: #394151;
-  --signal-highlight: rgb(255 255 255 / 0.035);
-  --signal-inset: #181c24;
-  --signal-divider: #232833;
-  --signal-table-head: #191d25;
+  --signal-amber: #e0b35c;
+  --signal-hover: #1b1b1e;
+  --signal-selected: color-mix(in oklab, var(--ui-primary) 13%, var(--signal-surface));
+  --signal-accent-soft: rgb(255 255 255 / 0.08);
+  --signal-on-accent: #090909;
+  --signal-control-line: #343438;
+  --signal-highlight: rgb(255 255 255 / 0.04);
+  --signal-inset: #0e0e0f;
+  --signal-divider: #1c1c1e;
+  --signal-table-head: #141416;
   --signal-shadow: var(--app-shadow-card);
   --signal-popover-shadow: var(--app-shadow-popover);
-  --signal-command: #61a3f5;
-  --signal-command-text: #15181f;
-  --signal-command-hover: #85b8f8;
-  --signal-nav-text: #b2bac8;
-  --signal-nav-muted: #96a0b2;
-  --signal-nav-hover: #242a36;
-  --signal-nav-active: #272d3a;
-  --signal-nav-active-text: #d9dfe9;
-  --signal-nav-line: #262c38;
-  --signal-nav-strong: #d9dfe9;
-  --signal-nav-brand: #d9dfe9;
-  --signal-hero: #202530;
-  --signal-hero-text: #d9dfe9;
-  --signal-hero-muted: #9fa8ba;
-  --signal-hero-mark: #61a3f5;
-  --signal-hero-line: #323948;
-  --signal-page-surface: #1c2029;
-  --signal-sakura: #61a3f5;
+  --signal-command: #ededef;
+  --signal-command-text: #090909;
+  --signal-command-hover: #ffffff;
+  --signal-nav-text: #a8a8ae;
+  --signal-nav-muted: #8e8e93;
+  --signal-nav-hover: #17171a;
+  --signal-nav-active: #1e1e21;
+  --signal-nav-active-text: #e6e6e9;
+  --signal-nav-line: #1d1d20;
+  --signal-nav-strong: #e6e6e9;
+  --signal-nav-brand: #e6e6e9;
+  --signal-hero: #141416;
+  --signal-hero-text: #e6e6e9;
+  --signal-hero-muted: #9e9ea4;
+  --signal-hero-mark: #e6e6e9;
+  --signal-hero-line: #27272b;
+  --signal-page-surface: #121213;
+  --signal-sakura: #e6e6e9;
 }
 
 .console-signal {
@@ -163,11 +165,12 @@ body:has(.console-signal) > .select-dropdown-portal {
   min-width: 0;
 }
 
-/* Admin tables sit in a hairline box (user pages keep them flush). */
+/* Admin tables sit in a crisp matte-carbon hairline box (user pages keep them flush). */
 .console-signal.signal-admin .signal-main .table-page-layout .table-scroll-container {
   border: 1px solid var(--signal-line);
   border-radius: calc(var(--ui-radius) * 2);
-  box-shadow: none;
+  background: var(--signal-surface);
+  box-shadow: var(--app-shadow-card);
 }
 
 .console-signal.signal-admin .table-scroll-container :is(th, td) {
@@ -175,15 +178,34 @@ body:has(.console-signal) > .select-dropdown-portal {
   font-size: 13px;
 }
 
+.console-signal.signal-admin [data-data-table] > table > thead > tr > th,
+.console-signal.signal-admin .table-scroll-container thead th {
+  background-color: var(--signal-table-head);
+  color: var(--signal-muted);
+  font-size: 12px;
+  font-weight: 500;
+  border-bottom: 1px solid var(--signal-line);
+}
+
+.console-signal.signal-admin [data-data-table] > table > tbody > tr > td,
+.console-signal.signal-admin .table-scroll-container tbody td {
+  border-color: var(--signal-divider);
+  transition: background-color var(--motion-dur-fast) ease;
+}
+
 @media (hover: hover) and (pointer: fine) {
-  .console-signal.signal-admin .table-scroll-container tr:hover td {
+  .console-signal.signal-admin [data-data-table] > table > tbody > tr:hover > td,
+  .console-signal.signal-admin [data-data-table] > table > tbody > tr:hover > td.data-table-pin,
+  .console-signal.signal-admin .table-scroll-container tbody tr:hover td {
     background-color: var(--signal-hover);
   }
 }
 
+.console-signal.signal-admin [data-data-table] > table > tbody > tr[data-selected='true'] > td,
+.console-signal.signal-admin [data-data-table] > table > tbody > tr[data-selected='true'] > td.data-table-pin,
 .console-signal.signal-admin .table-scroll-container tbody tr:has(input[data-test='select-row']:checked) td,
 .console-signal.signal-admin .accounts-table-stage tbody tr:has(td:first-child > input[type='checkbox']:checked) td {
-  background-color: var(--signal-accent-soft);
+  background-color: var(--signal-selected);
 }
 
 .console-signal .accounts-table-stage > .space-y-3 > .rounded-lg {
@@ -192,7 +214,7 @@ body:has(.console-signal) > .select-dropdown-portal {
 }
 
 .console-signal .accounts-table-stage > .space-y-3 > .rounded-lg:has([data-field='select'] input:checked) {
-  background: var(--signal-accent-soft);
+  background: var(--signal-selected);
   border-color: var(--signal-accent);
 }
 
@@ -249,9 +271,14 @@ body:has(.console-signal) > .select-dropdown-portal {
   color: var(--signal-muted);
 }
 
-.console-signal.signal-admin .card {
+.console-signal.signal-admin :is(.card, .surface-card) {
   border-color: var(--signal-line);
   background-color: var(--signal-surface);
+}
+
+.console-signal.signal-admin .table-page-layout [data-test='pagination'] {
+  border-color: var(--signal-line);
+  padding-inline: 0;
 }
 
 .console-signal .admin-metric-grid > .card {
@@ -302,6 +329,8 @@ body:has(.console-signal) > .select-dropdown-portal {
   .console-signal .admin-metric-grid > .card { padding: 14px 12px; }
   .console-signal .admin-metric-grid > .card > div { flex-direction: column; gap: 8px; }
   .console-signal .admin-chart-toolbar .ml-auto { margin-left: 0; }
+  .console-signal.signal-admin .signal-main .table-page-layout .layout-section-fixed { min-width: 0; max-width: 100%; }
+  .console-signal.signal-admin [data-test='pagination'] { padding-inline: 0; }
   .console-signal.signal-admin .signal-main .table-page-layout.mobile-mode .table-scroll-container { border: 0; border-radius: 0; background: transparent; box-shadow: none; }
 }
 

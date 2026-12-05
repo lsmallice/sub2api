@@ -1,7 +1,9 @@
 package admin
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 
@@ -363,10 +365,11 @@ func pricingRequestToService(reqs []channelModelPricingRequest, allowChannelMult
 				SortOrder:            iv.SortOrder,
 			})
 		}
-		var fastMultiplier, flexMultiplier, maxReasoningEffortMultiplier *float64
+		var fastMultiplier, flexMultiplier, ultrafastMultiplier, maxReasoningEffortMultiplier *float64
 		if allowChannelMultipliers {
 			fastMultiplier = r.FastMultiplier
 			flexMultiplier = r.FlexMultiplier
+			ultrafastMultiplier = r.UltrafastMultiplier
 			maxReasoningEffortMultiplier = r.MaxReasoningEffortMultiplier
 		}
 		result = append(result, service.ChannelModelPricing{
@@ -381,6 +384,7 @@ func pricingRequestToService(reqs []channelModelPricingRequest, allowChannelMult
 			CacheReadPrice:               r.CacheReadPrice,
 			FastMultiplier:               fastMultiplier,
 			FlexMultiplier:               flexMultiplier,
+			UltrafastMultiplier:          ultrafastMultiplier,
 			MaxReasoningEffortMultiplier: maxReasoningEffortMultiplier,
 			ImageInputPrice:              r.ImageInputPrice,
 			ImageOutputPrice:             r.ImageOutputPrice,
@@ -477,29 +481,12 @@ func (h *ChannelHandler) Create(c *gin.Context) {
 		return
 	}
 
-	pricing := pricingRequestToService(req.ModelPricing, true)
-	// Main model_pricing requires a platform; default to anthropic for backward compatibility.
-	for i := range pricing {
-		if pricing[i].Platform == "" {
-			pricing[i].Platform = service.PlatformAnthropic
-		}
-	}
+	pricing := NormalizeChannelPricingPlatforms(pricingRequestToService(req.ModelPricing, true))
 
-	var statsRules []service.AccountStatsPricingRule
-	for i, r := range req.AccountStatsPricingRules {
-		if len(r.GroupIDs) == 0 && len(r.AccountIDs) == 0 {
-			response.ErrorFrom(c, infraerrors.BadRequest("PRICING_RULE_EMPTY_SCOPE",
-				fmt.Sprintf("pricing rule #%d must have at least one group or account", i+1)))
-			return
-		}
-		if len(r.Pricing) == 0 {
-			response.ErrorFrom(c, infraerrors.BadRequest("PRICING_RULE_EMPTY_PRICING",
-				fmt.Sprintf("pricing rule #%d must have at least one pricing entry", i+1)))
-			return
-		}
-		rule := accountStatsPricingRuleRequestToService(r)
-		rule.SortOrder = i
-		statsRules = append(statsRules, rule)
+	statsRules, err := ParseAccountStatsPricingRules(req.AccountStatsPricingRules, nil)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
 	}
 
 	channel, err := h.channelService.Create(c.Request.Context(), &service.CreateChannelInput{
@@ -551,30 +538,14 @@ func (h *ChannelHandler) Update(c *gin.Context) {
 		ApplyPricingToAccountStats: req.ApplyPricingToAccountStats,
 	}
 	if req.ModelPricing != nil {
-		pricing := pricingRequestToService(*req.ModelPricing, true)
-		for i := range pricing {
-			if pricing[i].Platform == "" {
-				pricing[i].Platform = service.PlatformAnthropic
-			}
-		}
+		pricing := NormalizeChannelPricingPlatforms(pricingRequestToService(*req.ModelPricing, true))
 		input.ModelPricing = &pricing
 	}
 	if req.AccountStatsPricingRules != nil {
-		statsRules := make([]service.AccountStatsPricingRule, 0, len(*req.AccountStatsPricingRules))
-		for i, r := range *req.AccountStatsPricingRules {
-			if len(r.GroupIDs) == 0 && len(r.AccountIDs) == 0 {
-				response.ErrorFrom(c, infraerrors.BadRequest("PRICING_RULE_EMPTY_SCOPE",
-					fmt.Sprintf("pricing rule #%d must have at least one group or account", i+1)))
-				return
-			}
-			if len(r.Pricing) == 0 {
-				response.ErrorFrom(c, infraerrors.BadRequest("PRICING_RULE_EMPTY_PRICING",
-					fmt.Sprintf("pricing rule #%d must have at least one pricing entry", i+1)))
-				return
-			}
-			rule := accountStatsPricingRuleRequestToService(r)
-			rule.SortOrder = i
-			statsRules = append(statsRules, rule)
+		statsRules, err := ParseAccountStatsPricingRules(*req.AccountStatsPricingRules, nil)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
 		}
 		input.AccountStatsPricingRules = &statsRules
 	}
@@ -605,9 +576,104 @@ func (h *ChannelHandler) Delete(c *gin.Context) {
 	response.Success(c, gin.H{"message": "Channel deleted successfully"})
 }
 
-// GetModelDefaultPricing 获取模型的默认定价（用于前端自动填充）
-// GET /api/v1/admin/channels/model-pricing?model=claude-sonnet-4
-func (h *ChannelHandler) GetModelDefaultPricing(c *gin.Context) {
+// Duplicate handles duplicating an existing channel (starts disabled with empty groups)
+// POST /api/v1/admin/channels/:id/duplicate
+func (h *ChannelHandler) Duplicate(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		response.ErrorFrom(c, infraerrors.BadRequest("INVALID_CHANNEL_ID", "Invalid channel ID"))
+		return
+	}
+	dupName, bindErr := BindOptionalDuplicateName(c)
+	if bindErr != nil {
+		response.ErrorFrom(c, infraerrors.BadRequest("VALIDATION_ERROR", bindErr.Error()))
+		return
+	}
+	dup, err := h.channelService.DuplicateChannel(c.Request.Context(), id, nil, dupName)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, channelToResponse(dup))
+}
+
+type CreateChannelRequest = createChannelRequest
+type UpdateChannelRequest = updateChannelRequest
+type ChannelResponse = channelResponse
+type AccountStatsPricingRuleRequest = accountStatsPricingRuleRequest
+
+func ChannelToResponse(ch *service.Channel) *ChannelResponse {
+	return channelToResponse(ch)
+}
+
+func PricingRequestToService(reqs []channelModelPricingRequest, allowChannelMultipliers bool) []service.ChannelModelPricing {
+	return pricingRequestToService(reqs, allowChannelMultipliers)
+}
+
+func AccountStatsPricingRuleRequestToService(r AccountStatsPricingRuleRequest) service.AccountStatsPricingRule {
+	return accountStatsPricingRuleRequestToService(r)
+}
+
+// NormalizeChannelPricingPlatforms ensures every channel model-pricing row has
+// a platform set, defaulting blank entries to Anthropic for backward compatibility.
+func NormalizeChannelPricingPlatforms(pricing []service.ChannelModelPricing) []service.ChannelModelPricing {
+	for i := range pricing {
+		if pricing[i].Platform == "" {
+			pricing[i].Platform = service.PlatformAnthropic
+		}
+	}
+	return pricing
+}
+
+// ParseAccountStatsPricingRules validates and converts channel account-stats
+// pricing rules for both main-site admin and subsite self-operated channels.
+func ParseAccountStatsPricingRules(
+	reqs []AccountStatsPricingRuleRequest,
+	sanitizeName func(string) string,
+) ([]service.AccountStatsPricingRule, error) {
+	if len(reqs) == 0 {
+		return []service.AccountStatsPricingRule{}, nil
+	}
+	rules := make([]service.AccountStatsPricingRule, 0, len(reqs))
+	for i, r := range reqs {
+		if len(r.GroupIDs) == 0 && len(r.AccountIDs) == 0 {
+			return nil, infraerrors.BadRequest("PRICING_RULE_EMPTY_SCOPE",
+				fmt.Sprintf("pricing rule #%d must have at least one group or account", i+1))
+		}
+		if len(r.Pricing) == 0 {
+			return nil, infraerrors.BadRequest("PRICING_RULE_EMPTY_PRICING",
+				fmt.Sprintf("pricing rule #%d must have at least one pricing entry", i+1))
+		}
+		rule := accountStatsPricingRuleRequestToService(r)
+		if sanitizeName != nil {
+			rule.Name = sanitizeName(rule.Name)
+		}
+		rule.SortOrder = i
+		rules = append(rules, rule)
+	}
+	return rules, nil
+}
+
+// BindOptionalDuplicateName binds an optional JSON payload containing {"name": "..."}
+// on duplicate endpoints, treating an empty request body (io.EOF) as no override.
+func BindOptionalDuplicateName(c *gin.Context) (string, error) {
+	var req struct {
+		Name string `json:"name"`
+	}
+	if c == nil || c.Request == nil || c.Request.Body == nil {
+		return "", nil
+	}
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	return req.Name, nil
+}
+
+func RespondChannelModelDefaultPricing(c *gin.Context, billingService *service.BillingService) {
+	if billingService == nil {
+		response.ErrorFrom(c, service.ErrServiceUnavailable)
+		return
+	}
 	model := strings.TrimSpace(c.Query("model"))
 	if model == "" {
 		response.ErrorFrom(c, infraerrors.BadRequest("MISSING_PARAMETER", "model parameter is required").
@@ -615,9 +681,8 @@ func (h *ChannelHandler) GetModelDefaultPricing(c *gin.Context) {
 		return
 	}
 
-	pricing, err := h.billingService.GetModelPricing(model)
+	pricing, err := billingService.GetModelPricing(model)
 	if err != nil {
-		// 模型不在定价列表中
 		response.Success(c, gin.H{"found": false})
 		return
 	}
@@ -629,8 +694,6 @@ func (h *ChannelHandler) GetModelDefaultPricing(c *gin.Context) {
 		}
 		cacheWrite1hPrice = &pricing.CacheCreation1hPrice
 	}
-	// 12h 价只有显式配置（或 GPT-5.6/GPT-6 的 2.5 倍兜底）时才回填；
-	// nil 表示沿用通用写入价。
 	cacheWrite12hPrice := pricing.CacheCreation12hPricePerToken
 
 	var maxEffortMultiplier *float64
@@ -651,6 +714,36 @@ func (h *ChannelHandler) GetModelDefaultPricing(c *gin.Context) {
 	})
 }
 
+func RespondChannelSyncPricingModels(c *gin.Context, pricingService *service.PricingService) {
+	if pricingService == nil {
+		response.ErrorFrom(c, service.ErrServiceUnavailable)
+		return
+	}
+	platform := strings.ToLower(strings.TrimSpace(c.Query("platform")))
+	if platform == "" {
+		response.ErrorFrom(c, infraerrors.BadRequest("MISSING_PARAMETER", "platform parameter is required").
+			WithMetadata(map[string]string{"param": "platform"}))
+		return
+	}
+
+	provider, ok := platformToLiteLLMProvider[platform]
+	if !ok {
+		response.ErrorFrom(c, infraerrors.BadRequest("UNSUPPORTED_PLATFORM",
+			fmt.Sprintf("unsupported platform: %s", platform)).
+			WithMetadata(map[string]string{"param": "platform"}))
+		return
+	}
+
+	models := pricingService.ListModelNamesByProvider(provider)
+	response.Success(c, gin.H{"models": models})
+}
+
+// GetModelDefaultPricing 获取模型的默认定价（用于前端自动填充）
+// GET /api/v1/admin/channels/model-pricing?model=claude-sonnet-4
+func (h *ChannelHandler) GetModelDefaultPricing(c *gin.Context) {
+	RespondChannelModelDefaultPricing(c, h.billingService)
+}
+
 // platformToLiteLLMProvider maps a channel platform name to the corresponding
 // LiteLLM provider string used as the key in the pricing catalog.
 var platformToLiteLLMProvider = map[string]string{
@@ -669,21 +762,5 @@ var platformToLiteLLMProvider = map[string]string{
 // SyncPricingModels 返回 LiteLLM 定价目录中指定平台的最新模型列表
 // GET /api/v1/admin/channels/pricing/sync-models?platform=anthropic
 func (h *ChannelHandler) SyncPricingModels(c *gin.Context) {
-	platform := strings.ToLower(strings.TrimSpace(c.Query("platform")))
-	if platform == "" {
-		response.ErrorFrom(c, infraerrors.BadRequest("MISSING_PARAMETER", "platform parameter is required").
-			WithMetadata(map[string]string{"param": "platform"}))
-		return
-	}
-
-	provider, ok := platformToLiteLLMProvider[platform]
-	if !ok {
-		response.ErrorFrom(c, infraerrors.BadRequest("UNSUPPORTED_PLATFORM",
-			fmt.Sprintf("unsupported platform: %s", platform)).
-			WithMetadata(map[string]string{"param": "platform"}))
-		return
-	}
-
-	models := h.pricingService.ListModelNamesByProvider(provider)
-	response.Success(c, gin.H{"models": models})
+	RespondChannelSyncPricingModels(c, h.pricingService)
 }

@@ -235,6 +235,8 @@ type Group struct {
 	LaunchedAt       *time.Time             `json:"launched_at,omitempty"`
 	LaunchRate       *float64               `json:"launch_rate,omitempty"`
 
+	WalletMode string `json:"wallet_mode,omitempty"`
+	// 内部自营标记：仅管理端/站长自营接口填充；终端用户 DTO（GroupFromServiceForUser / GroupFromServiceShallow）留空自动省略。
 	IsSelfOperated          bool    `json:"is_self_operated,omitempty"`
 	SelfOperatedFundingMode *string `json:"self_operated_funding_mode,omitempty"`
 
@@ -643,8 +645,14 @@ type RedeemCode struct {
 	Message                string   `json:"message,omitempty"`
 	SubsiteID              *int64   `json:"subsite_id,omitempty"`
 	NewBalance             *float64 `json:"new_balance,omitempty"`
+	NewBonusBalance        *float64 `json:"new_bonus_balance,omitempty"`
 	NewSubsiteBonusBalance *float64 `json:"new_subsite_bonus_balance,omitempty"`
 	NewConcurrency         *int     `json:"new_concurrency,omitempty"`
+
+	// Invoice enrichment (main-site only; omitted for subsites or when invoicing is disabled).
+	Invoice          *service.OrderInvoiceSummary `json:"invoice,omitempty"`
+	InvoiceEligible  bool                         `json:"invoice_eligible,omitempty"`
+	InvoiceAmountCNY *float64                     `json:"invoice_amount_cny,omitempty"`
 }
 
 // GeneratedRedeemCode 是「生成卡密」接口的一次性响应元素。
@@ -747,9 +755,6 @@ type UsageLog struct {
 	// features_config.expose_response_model and it differs from Model. The
 	// intermediate mapping chain is never exposed.
 	ResponseModel *string `json:"response_model,omitempty"`
-	// Associated semantic error code, not wire HTTP status or proof of delivery.
-	// Only status is exposed; raw provider errors remain in Ops.
-	FailureStatusCode *int `json:"failure_status_code,omitempty"`
 	// ServiceTier records the OpenAI service tier used for billing, e.g. "priority" / "flex".
 	ServiceTier *string `json:"service_tier,omitempty"`
 	// ServiceTierMultiplier is the multiplier applied to the customer charge of a

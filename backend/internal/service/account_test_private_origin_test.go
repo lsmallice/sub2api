@@ -55,6 +55,22 @@ func TestAccountTestPrivateOriginConfigurationRejectsBroadTargets(t *testing.T) 
 	require.Equal(t, "https://[fd00::1]:443", accountTestPrivateOrigin("https://[fd00:0:0:0:0:0:0:1]", true))
 }
 
+func TestOpenAIAccountTestPrivateOriginDoesNotAuthorizeSubsite(t *testing.T) {
+	restrictAccountTestTargets(t)
+	stubOutboundResolver(t, "172.18.0.1")
+	const origin = "http://172.18.0.1:18095"
+	svc := &AccountTestService{cfg: modelSyncConfig(config.URLAllowlistConfig{
+		AllowInsecureHTTP: true, AccountTestPrivateOrigins: []string{origin},
+	})}
+	account := &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	_, err := svc.validateOpenAIAccountTestBaseURLForAccount(account, origin)
+	require.NoError(t, err)
+	subsiteID := int64(7)
+	account.SubsiteID = &subsiteID
+	_, err = svc.validateOpenAIAccountTestBaseURLForAccount(account, origin)
+	require.ErrorIs(t, err, errTestTargetNotAllowed)
+}
+
 func TestOpenAIAccountTestPrivateOriginPreservesOutboundGuards(t *testing.T) {
 	restrictAccountTestTargets(t)
 	const origin = "http://172.18.0.1:18095"

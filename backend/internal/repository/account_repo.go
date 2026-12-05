@@ -872,6 +872,11 @@ func (r *accountRepository) updateLockedAccount(
 	if account.Status == service.StatusError {
 		schedulable = false
 	}
+	// Full-row writers (CRS sync, service updates) carry whatever schedulable
+	// they loaded; an operator-owned pause stays authoritative over them.
+	if accounttimer.HasManualOff(extra) {
+		schedulable = false
+	}
 
 	// at-rest：保持在库的封存状态。未封存行继续写完整明文以保证旧二进制可读
 	// （回滚安全）；已封存行只写结构键 + 摘要，并把密文列刷新为最新快照。
@@ -1102,7 +1107,7 @@ func lockAndMergeAccountProbeExtra(
 	}
 	extra := service.MergeOpenAICodexTicketExtra(copyJSONMap(normalizeJSONMap(account.Extra)), currentExtra)
 	// Runtime quality ownership is not editable through ordinary account forms.
-	for _, key := range []string{"local_reasoning_quality_pauses", service.LocalQualityModelPausesKey, service.OAuthAdmissionPauseKey} {
+	for _, key := range []string{"local_reasoning_quality_pauses", service.LocalQualityModelPausesKey, service.OAuthAdmissionPauseKey, accounttimer.ManualOffExtraKey} {
 		delete(extra, key)
 		if owned, exists := currentExtra[key]; exists {
 			extra[key] = owned
@@ -2454,7 +2459,8 @@ func (r *accountRepository) ClearError(ctx context.Context, id int64) error {
  UPDATE accounts SET status='active',error_message='',
  schedulable=CASE WHEN jsonb_typeof(extra->'chanshui_quality_pauses')='object'
   AND extra->'chanshui_quality_pauses'<>'{}'::jsonb THEN FALSE
-  WHEN jsonb_typeof(extra->'local_reasoning_quality_pauses')='object' AND extra->'local_reasoning_quality_pauses'<>'{}'::jsonb THEN FALSE ELSE TRUE END,
+  WHEN jsonb_typeof(extra->'local_reasoning_quality_pauses')='object' AND extra->'local_reasoning_quality_pauses'<>'{}'::jsonb THEN FALSE
+  WHEN `+accounttimer.ManualOffSQL+` THEN FALSE ELSE TRUE END,
  updated_at=NOW() WHERE id=$1 AND status='error' AND deleted_at IS NULL RETURNING id
  ) INSERT INTO scheduler_outbox(event_type,account_id,group_id,payload) SELECT $2,id,NULL,NULL FROM changed`, id, service.SchedulerOutboxEventAccountChanged)
 		if err != nil {
@@ -2464,6 +2470,11 @@ func (r *accountRepository) ClearError(ctx context.Context, id int64) error {
 		r.invalidateModelAvailabilityCacheAfterCommit(ctx)
 		return nil
 	}
+	// An operator-owned pause survives error recovery: only status clears.
+	restoreSchedulable := true
+	if current, getErr := r.client.Account.Query().Where(dbaccount.IDEQ(id)).Only(ctx); getErr == nil && accounttimer.HasManualOff(current.Extra) {
+		restoreSchedulable = false
+	}
 	_, err := r.client.Account.Update().
 		// SetError marks an errored account unschedulable. Restrict the
 		// restoration to that state so clearing a stale message on an
@@ -2471,7 +2482,7 @@ func (r *accountRepository) ClearError(ctx context.Context, id int64) error {
 		Where(dbaccount.IDEQ(id), dbaccount.StatusEQ(service.StatusError)).
 		SetStatus(service.StatusActive).
 		SetErrorMessage("").
-		SetSchedulable(true).
+		SetSchedulable(restoreSchedulable).
 		Save(ctx)
 	if err != nil {
 		return err
@@ -3443,6 +3454,12 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
 		return scoped.UpdateExtra(ctx, id, updates)
 	}
 	updates = stripCodexFingerprintSeedFromExtraUpdate(updates)
+	if _, owned := updates[accounttimer.ManualOffExtraKey]; owned {
+		// The operator-owned pause marker is written only by explicit
+		// scheduling intent, never by generic extra patches.
+		updates = copyJSONMap(updates)
+		delete(updates, accounttimer.ManualOffExtraKey)
+	}
 	if len(updates) == 0 {
 		return nil
 	}
@@ -3609,6 +3626,7 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 	if account.ProxyID != nil {
 		proxyID = *account.ProxyID
 	}
+	expectedRateMultiplier := account.BillingRateMultiplier()
 	result, err := client.ExecContext(ctx, `
 		UPDATE accounts
 		SET
@@ -3629,8 +3647,9 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 			AND COALESCE(extra -> 'upstream_billing_probe', 'null'::jsonb) = $7::jsonb
 			AND COALESCE(extra -> 'upstream_billing_probe_enabled', 'null'::jsonb) = $8::jsonb
 			AND COALESCE(extra -> 'upstream_billing_rate_sync_enabled', 'null'::jsonb) = $9::jsonb
+			AND ($10::numeric IS NULL OR rate_multiplier = $11::numeric)
 			AND deleted_at IS NULL
-	`, string(payload), account.ID, account.Platform, account.Type, string(credentials), proxyID, string(expectedSnapshotJSON), string(expectedEnabledJSON), string(expectedRateSyncEnabledJSON), rateMultiplier)
+	`, string(payload), account.ID, account.Platform, account.Type, string(credentials), proxyID, string(expectedSnapshotJSON), string(expectedEnabledJSON), string(expectedRateSyncEnabledJSON), rateMultiplier, expectedRateMultiplier)
 	if err != nil {
 		return err
 	}
@@ -3970,6 +3989,9 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 	updates.Extra = stripCodexFingerprintSeedFromExtraUpdate(updates.Extra)
 	_, manualScope := service.AccountOwnerScopeFromContext(ctx)
 	manualSchedulingOverride := manualScope && (updates.Schedulable != nil || updates.Status != nil)
+	// Explicit administrator scheduling intent (switch / bulk edit) owns the
+	// manual-off marker; every other caller is an automatic writer.
+	manualSchedulingIntent := updates.Schedulable != nil && accounttimer.ManualActor(ctx) > 0
 
 	setClauses := make([]string, 0, 8)
 	args := make([]any, 0, 8)
@@ -4024,10 +4046,15 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		idx++
 	}
 	if updates.Schedulable != nil {
+		// Automatic re-enables must never undo an operator-owned pause.
+		manualOffGuard := ""
+		if *updates.Schedulable && !manualSchedulingIntent {
+			manualOffGuard = " OR " + accounttimer.ManualOffSQL
+		}
 		if *updates.Schedulable && manualScope {
-			setClauses = append(setClauses, "schedulable = CASE WHEN jsonb_typeof(extra->'local_reasoning_quality_pauses')='object' AND extra->'local_reasoning_quality_pauses'<>'{}'::jsonb THEN FALSE ELSE $"+itoa(idx)+" END")
+			setClauses = append(setClauses, "schedulable = CASE WHEN jsonb_typeof(extra->'local_reasoning_quality_pauses')='object' AND extra->'local_reasoning_quality_pauses'<>'{}'::jsonb"+manualOffGuard+" THEN FALSE ELSE $"+itoa(idx)+" END")
 		} else if *updates.Schedulable && !manualScope {
-			setClauses = append(setClauses, "schedulable = CASE WHEN (jsonb_typeof(extra->'chanshui_quality_pauses')='object' AND extra->'chanshui_quality_pauses'<>'{}'::jsonb) OR (jsonb_typeof(extra->'local_reasoning_quality_pauses')='object' AND extra->'local_reasoning_quality_pauses'<>'{}'::jsonb) THEN FALSE ELSE $"+itoa(idx)+" END")
+			setClauses = append(setClauses, "schedulable = CASE WHEN (jsonb_typeof(extra->'chanshui_quality_pauses')='object' AND extra->'chanshui_quality_pauses'<>'{}'::jsonb) OR (jsonb_typeof(extra->'local_reasoning_quality_pauses')='object' AND extra->'local_reasoning_quality_pauses'<>'{}'::jsonb)"+manualOffGuard+" THEN FALSE ELSE $"+itoa(idx)+" END")
 		} else {
 			setClauses = append(setClauses, "schedulable = $"+itoa(idx))
 		}
@@ -4071,13 +4098,14 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 			"credentials -> 'base_url' IS DISTINCT FROM "+credentialPlaceholder+"::jsonb -> 'base_url'")
 	}
 
-	if len(updates.Extra) > 0 || len(ollamaGroupIdentityChanges) > 0 || len(apiKeyCredentialIdentityChanges) > 0 || ollamaProxyIdentityChanged != "" || updates.EnsureCodexFingerprintSeed || manualSchedulingOverride {
+	if len(updates.Extra) > 0 || len(ollamaGroupIdentityChanges) > 0 || len(apiKeyCredentialIdentityChanges) > 0 || ollamaProxyIdentityChanged != "" || updates.EnsureCodexFingerprintSeed || manualSchedulingOverride || manualSchedulingIntent {
 		extraExpression := "COALESCE(extra, '{}'::jsonb)"
 		if len(updates.Extra) > 0 {
 			patchExtra := copyJSONMap(updates.Extra)
 			delete(patchExtra, "local_reasoning_quality_pauses")
 			delete(patchExtra, service.LocalQualityModelPausesKey)
 			delete(patchExtra, service.OAuthAdmissionPauseKey)
+			delete(patchExtra, accounttimer.ManualOffExtraKey)
 			payload, err := json.Marshal(patchExtra)
 			if err != nil {
 				return 0, err
@@ -4123,6 +4151,15 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		}
 		if manualSchedulingOverride {
 			extraExpression = "(" + extraExpression + ") - 'chanshui_quality_pauses'"
+		}
+		if manualSchedulingIntent {
+			if *updates.Schedulable {
+				extraExpression = accounttimer.ManualOffClearExpr(extraExpression)
+			} else {
+				extraExpression = accounttimer.ManualOffStampExpr(extraExpression, "NOW()", "$"+itoa(idx), "manual")
+				args = append(args, accounttimer.ManualActor(ctx))
+				idx++
+			}
 		}
 		setClauses = append(setClauses, "extra = "+extraExpression)
 	}
@@ -5158,5 +5195,159 @@ func (r *accountRepository) GetByIDForSubsite(ctx context.Context, id, subsiteID
 	if err != nil {
 		return nil, translatePersistenceError(err, service.ErrAccountNotFound, nil)
 	}
-	return accountEntityToService(m)
+	out, err := accountEntityToService(m)
+	if err != nil {
+		return nil, err
+	}
+	groupsByAccount, _, accountGroupsByAccount, err := r.loadAccountGroups(ctx, []int64{out.ID})
+	if err != nil {
+		return nil, err
+	}
+	if groups, ok := groupsByAccount[out.ID]; ok {
+		ownedGroups := make([]*service.Group, 0, len(groups))
+		for _, g := range groups {
+			if g != nil && g.SubsiteID != nil && *g.SubsiteID == subsiteID {
+				ownedGroups = append(ownedGroups, g)
+			}
+		}
+		out.Groups = ownedGroups
+	}
+	if ags, ok := accountGroupsByAccount[out.ID]; ok {
+		ownedAGs := make([]service.AccountGroup, 0, len(ags))
+		ownedGIDs := make([]int64, 0, len(ags))
+		for _, ag := range ags {
+			if ag.Group != nil && ag.Group.SubsiteID != nil && *ag.Group.SubsiteID == subsiteID {
+				ownedAGs = append(ownedAGs, ag)
+				ownedGIDs = append(ownedGIDs, ag.GroupID)
+			}
+		}
+		out.AccountGroups = ownedAGs
+		out.GroupIDs = ownedGIDs
+	}
+	return out, nil
+}
+
+func (r *accountRepository) BatchUpdateForSubsite(ctx context.Context, subsiteID int64, ids []int64, action string, schedulable *bool) (*service.SubsiteBatchUpdateResult, error) {
+	if scoped := r.accountTransactionScope(ctx); scoped != r {
+		return scoped.BatchUpdateForSubsite(ctx, subsiteID, ids, action, schedulable)
+	}
+	res := &service.SubsiteBatchUpdateResult{
+		Total:      len(ids),
+		SuccessIDs: make([]int64, 0, len(ids)),
+		FailedIDs:  make([]int64, 0),
+		Results:    make([]service.SubsiteBatchItemResult, 0, len(ids)),
+	}
+	if subsiteID <= 0 || len(ids) == 0 {
+		return res, nil
+	}
+
+	tx, err := r.client.Tx(ctx)
+	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+		return nil, err
+	}
+	var txClient *dbent.Client
+	if err == nil {
+		defer func() { _ = tx.Rollback() }()
+		txClient = tx.Client()
+	} else {
+		txClient = r.client
+	}
+
+	for _, id := range ids {
+		owned, qErr := txClient.Account.Query().
+			Where(dbaccount.IDEQ(id), dbaccount.SubsiteIDEQ(subsiteID)).
+			Exist(ctx)
+		if qErr != nil {
+			return nil, qErr
+		}
+		if !owned {
+			res.FailedCount++
+			res.FailedIDs = append(res.FailedIDs, id)
+			res.Results = append(res.Results, service.SubsiteBatchItemResult{ID: id, Success: false, Error: "account not found"})
+			continue
+		}
+
+		switch action {
+		case "enable":
+			if _, err := txClient.Account.Update().
+				Where(dbaccount.IDEQ(id), dbaccount.SubsiteIDEQ(subsiteID)).
+				SetStatus(service.StatusActive).
+				Save(ctx); err != nil {
+				return nil, err
+			}
+		case "disable":
+			if _, err := txClient.Account.Update().
+				Where(dbaccount.IDEQ(id), dbaccount.SubsiteIDEQ(subsiteID)).
+				SetStatus(service.StatusDisabled).
+				Save(ctx); err != nil {
+				return nil, err
+			}
+		case "set_schedulable":
+			if schedulable == nil {
+				return nil, errors.New("schedulable is required")
+			}
+			if _, err := txClient.Account.Update().
+				Where(dbaccount.IDEQ(id), dbaccount.SubsiteIDEQ(subsiteID)).
+				SetSchedulable(*schedulable).
+				Save(ctx); err != nil {
+				return nil, err
+			}
+		case "clear_error":
+			if _, err := txClient.Account.Update().
+				Where(dbaccount.IDEQ(id), dbaccount.SubsiteIDEQ(subsiteID)).
+				SetStatus(service.StatusActive).
+				SetErrorMessage("").
+				SetSchedulable(true).
+				ClearRateLimitedAt().
+				ClearRateLimitResetAt().
+				ClearOverloadUntil().
+				ClearTempUnschedulableUntil().
+				ClearTempUnschedulableReason().
+				Save(ctx); err != nil {
+				return nil, err
+			}
+		case "delete":
+			if _, err := txClient.AccountGroup.Delete().Where(dbaccountgroup.AccountIDEQ(id)).Exec(ctx); err != nil {
+				return nil, err
+			}
+			if _, err := txClient.ExecContext(ctx, "DELETE FROM scheduled_test_plans WHERE account_id = $1", id); err != nil && !isMissingRelationError(err) {
+				return nil, err
+			}
+			if _, err := txClient.Account.Delete().Where(dbaccount.IDEQ(id), dbaccount.SubsiteIDEQ(subsiteID)).Exec(ctx); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, fmt.Errorf("unsupported batch account action: %q", action)
+		}
+
+		res.SuccessCount++
+		res.SuccessIDs = append(res.SuccessIDs, id)
+		res.Results = append(res.Results, service.SubsiteBatchItemResult{ID: id, Success: true})
+	}
+
+	if r.sql != nil {
+		for _, aid := range res.SuccessIDs {
+			a := aid
+			if err := enqueueSchedulerOutbox(ctx, txClient, service.SchedulerOutboxEventAccountChanged, &a, nil, nil); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+	}
+	if len(res.SuccessIDs) > 0 {
+		if action == "delete" {
+			for _, aid := range res.SuccessIDs {
+				r.deleteSchedulerAccountSnapshot(ctx, aid)
+			}
+		} else {
+			r.syncSchedulerAccountSnapshots(ctx, res.SuccessIDs)
+		}
+		r.invalidateModelAvailabilityCacheAfterCommit(ctx)
+	}
+	return res, nil
 }

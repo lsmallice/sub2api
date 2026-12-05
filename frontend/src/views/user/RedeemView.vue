@@ -20,7 +20,7 @@
         <div v-if="showSubsiteBonusCard" class="px-5 py-4 sm:px-6" data-testid="redeem-subsite-bonus-balance">
           <p class="text-sm text-muted">{{ t('redeem.subsiteBonusBalance') }}</p>
           <p class="mt-1 text-2xl font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
-            ${{ Number(user?.subsite_bonus_balance || 0).toFixed(2) }}
+            ${{ Number(user?.bonus_balance ?? user?.subsite_bonus_balance ?? 0).toFixed(2) }}
           </p>
         </div>
         <div class="px-5 py-4 sm:px-6">
@@ -295,6 +295,7 @@
       v-model:open="showRedeemResult"
       :title="t('redeem.redeemSuccess')"
       :description="t('redeem.resultDescription')"
+      :ui="{ header: 'pe-14 sm:pe-14', wrapper: 'min-w-0 flex-1' }"
       data-testid="redeem-result-modal"
     >
       <template #body>
@@ -333,7 +334,7 @@
                   {{ t(redeemSubscriptionDays < 0 ? 'redeem.subscriptionDaysReduced' : 'redeem.subscriptionDays', { days: Math.abs(redeemSubscriptionDays) }) }}
                 </p>
               </div>
-              <div v-else-if="redeemResult.type === 'subsite_bonus'" class="space-y-2">
+              <div v-else-if="isBonusRedeemType(redeemResult.type)" class="space-y-2">
                 <p class="font-semibold tabular-nums">
                   {{ t('redeem.subsiteBonusAdded') }}:
                   {{ formatSignedCurrency(redeemResult.value) }}
@@ -403,11 +404,14 @@ const riskAckActive = computed(
   () => !keyRotationRequired.value && Boolean(keyRotationStatus.value?.risk_ack_expires_at)
 )
 
+const isBonusRedeemType = (type: string | undefined): boolean =>
+  type === 'bonus' || type === 'subsite_bonus'
+
 const user = computed(() => authStore.user)
-const hasSubsiteBonusHistory = computed(() => history.value.some((item) => item.type === 'subsite_bonus'))
+const hasSubsiteBonusHistory = computed(() => history.value.some((item) => isBonusRedeemType(item.type)))
 const showSubsiteBonusCard = computed(
   () =>
-    (user.value?.subsite_bonus_balance ?? 0) > 0 ||
+    (user.value?.bonus_balance ?? user.value?.subsite_bonus_balance ?? 0) > 0 ||
     (redeemSubsiteBonusAfter.value ?? 0) > 0 ||
     hasSubsiteBonusHistory.value
 )
@@ -446,8 +450,8 @@ const contactInfo = ref('')
 
 // Helper functions for history display
 const isBalanceType = (type: string) => {
-  // crypto_revoke 是链上充值回滚时补写的负向余额流水，展示口径与余额一致。
-  return type === 'balance' || type === 'admin_balance' || type === 'payment_balance' || type === 'affiliate_balance' || type === 'crypto_revoke' || type === 'subsite_bonus'
+  // crypto_revoke / invoice_fee / invoice_fee_refund 是服务端合成的余额流水，展示口径与余额一致。
+  return type === 'balance' || type === 'admin_balance' || type === 'payment_balance' || type === 'affiliate_balance' || type === 'crypto_revoke' || type === 'invoice_fee' || type === 'invoice_fee_refund' || isBonusRedeemType(type)
 }
 
 const isSubscriptionType = (type: string) => {
@@ -463,7 +467,7 @@ const isRevokeType = (type: string) => type === 'crypto_revoke'
 const getHistoryItemTitle = (item: RedeemHistoryItem) => {
   if (item.type === 'balance' || item.type === 'payment_balance') {
     return t(balanceRechargeTitle(item))
-  } else if (item.type === 'subsite_bonus') {
+  } else if (isBonusRedeemType(item.type)) {
     return t('redeem.subsiteBonusAdded')
   } else if (item.type === 'affiliate_balance') {
     return t('redeem.balanceAddedAffiliate')
@@ -471,6 +475,10 @@ const getHistoryItemTitle = (item: RedeemHistoryItem) => {
     return item.value >= 0 ? t('redeem.balanceAddedAdmin') : t('redeem.balanceDeductedAdmin')
   } else if (item.type === 'crypto_revoke') {
     return t('redeem.balanceRevokedCrypto')
+  } else if (item.type === 'invoice_fee') {
+    return t('redeem.invoiceFeeDeducted')
+  } else if (item.type === 'invoice_fee_refund') {
+    return t('redeem.invoiceFeeRefunded')
   } else if (item.type === 'concurrency') {
     return t('redeem.concurrencyAddedRedeem')
   } else if (item.type === 'admin_concurrency') {
@@ -508,8 +516,9 @@ const refreshAccountAfterRedeem = async (type: RedeemCode['type']) => {
     const refreshed = await authStore.refreshUser({ force: true, bypassInflight: true })
     if (type === 'balance' && Number.isFinite(refreshed.balance)) redeemBalanceAfter.value = refreshed.balance
     if (type === 'concurrency' && Number.isFinite(refreshed.concurrency)) redeemConcurrencyAfter.value = refreshed.concurrency
-    if (type === 'subsite_bonus' && Number.isFinite(refreshed.subsite_bonus_balance)) {
-      redeemSubsiteBonusAfter.value = Number(refreshed.subsite_bonus_balance)
+    const refreshedBonus = refreshed.bonus_balance ?? refreshed.subsite_bonus_balance
+    if (isBonusRedeemType(type) && Number.isFinite(refreshedBonus)) {
+      redeemSubsiteBonusAfter.value = Number(refreshedBonus)
     }
   } catch (error) {
     console.error('Failed to refresh user after redeem:', error)
@@ -598,15 +607,16 @@ const handleRedeem = async () => {
   if (result.type === 'concurrency' && typeof result.new_concurrency === 'number' && Number.isFinite(result.new_concurrency)) {
     redeemConcurrencyAfter.value = result.new_concurrency
   }
-  if (result.type === 'subsite_bonus' && typeof result.new_subsite_bonus_balance === 'number' && Number.isFinite(result.new_subsite_bonus_balance)) {
-    redeemSubsiteBonusAfter.value = result.new_subsite_bonus_balance
+  const authoritativeBonus = result.new_bonus_balance ?? result.new_subsite_bonus_balance
+  if (isBonusRedeemType(result.type) && typeof authoritativeBonus === 'number' && Number.isFinite(authoritativeBonus)) {
+    redeemSubsiteBonusAfter.value = authoritativeBonus
   }
   redeemCode.value = ''
   showRedeemResult.value = true
   appStore.showSuccess(t('redeem.codeRedeemSuccess'))
 
   try {
-    const refreshAccount = result.type === 'balance' || result.type === 'concurrency' || result.type === 'subsite_bonus'
+    const refreshAccount = result.type === 'balance' || result.type === 'concurrency' || isBonusRedeemType(result.type)
       ? refreshAccountAfterRedeem(result.type)
       : Promise.resolve()
     const refreshSubscription = result.type === 'subscription'

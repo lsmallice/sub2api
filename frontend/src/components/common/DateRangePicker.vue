@@ -5,7 +5,7 @@
         color="neutral"
         variant="outline"
         icon="i-lucide-calendar"
-        class="group w-full max-w-full data-[state=open]:bg-elevated"
+        :class="['group w-full max-w-full data-[state=open]:bg-elevated', triggerClass]"
         data-test="date-range-trigger"
       >
         <span class="truncate font-medium tabular-nums" :title="displayValue">{{ displayValue }}</span>
@@ -125,6 +125,7 @@ interface Props {
   startDate: string
   endDate: string
   includeTime?: boolean
+  triggerClass?: string
 }
 
 interface Emits {
@@ -133,7 +134,7 @@ interface Emits {
   (e: 'change', range: { startDate: string; endDate: string; preset: string | null }): void
 }
 
-const props = withDefaults(defineProps<Props>(), { includeTime: false })
+const props = withDefaults(defineProps<Props>(), { includeTime: false, triggerClass: '' })
 const emit = defineEmits<Emits>()
 
 const { t, locale } = useI18n()

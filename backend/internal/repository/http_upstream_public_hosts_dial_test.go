@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/nativeipv6"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
@@ -142,6 +143,27 @@ func TestUpstreamTLSFingerprintTransportPublicHostsOnlyRejectsPrivateAtDialTime(
 }
 
 // 同时挂两个标记时重定向一律不跟随（包括公网跳转），禁用重定向优先于逐跳校验。
+func TestNativeIPv6TLSFingerprintPreservesPublicDestinationGuard(t *testing.T) {
+	source, err := url.Parse("ipv6://[2001:db8::37]")
+	require.NoError(t, err)
+	nativeipv6.SetReady("2001:db8::37", true)
+	t.Cleanup(func() { nativeipv6.SetReady("2001:db8::37", false) })
+	for _, enforced := range []bool{false, true} {
+		transport, err := buildUpstreamTransportWithTLSFingerprintTimeoutPolicy(
+			poolSettings{}, source, &tlsfingerprint.Profile{Name: "ipv6-guard-test"}, time.Second, enforced)
+		require.NoError(t, err)
+		t.Cleanup(transport.CloseIdleConnections)
+		ctx := t.Context()
+		if !enforced {
+			ctx = service.WithHTTPUpstreamPublicHostsOnly(ctx)
+		}
+		_, err = transport.DialContext(ctx, "tcp", "[::1]:80")
+		require.ErrorContains(t, err, "Ipv6 destination must resolve only to public IPv6 addresses")
+		_, err = transport.DialTLSContext(ctx, "tcp", "[::1]:443")
+		require.ErrorContains(t, err, "Ipv6 destination must resolve only to public IPv6 addresses")
+	}
+}
+
 func TestHTTPUpstreamModelSyncMarkersNeverFollowRedirects(t *testing.T) {
 	upstream, ok := NewHTTPUpstream(nil).(*httpUpstreamService)
 	require.True(t, ok)

@@ -3,6 +3,7 @@ package handler
 import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler/admin"
+	"github.com/Wei-Shaw/sub2api/internal/payment"
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
@@ -213,11 +214,12 @@ func ProvideSettingHandler(settingService *service.SettingService, buildInfo Bui
 }
 
 // ProvideAdminSettingHandler creates admin.SettingHandler with notification template APIs.
-func ProvideAdminSettingHandler(settingService *service.SettingService, emailService *service.EmailService, turnstileService *service.TurnstileService, aliyunCaptchaService *service.AliyunCaptchaService, opsService *service.OpsService, paymentConfigService *service.PaymentConfigService, paymentService *service.PaymentService, userAttributeService *service.UserAttributeService, notificationEmailService *service.NotificationEmailService, totpService *service.TotpService, userService *service.UserService) *admin.SettingHandler {
+func ProvideAdminSettingHandler(settingService *service.SettingService, emailService *service.EmailService, turnstileService *service.TurnstileService, aliyunCaptchaService *service.AliyunCaptchaService, opsService *service.OpsService, paymentConfigService *service.PaymentConfigService, paymentService *service.PaymentService, invoiceService *service.InvoiceService, userAttributeService *service.UserAttributeService, notificationEmailService *service.NotificationEmailService, totpService *service.TotpService, userService *service.UserService) *admin.SettingHandler {
 	h := admin.NewSettingHandler(settingService, emailService, turnstileService, opsService, paymentConfigService, paymentService, userAttributeService)
 	h.SetNotificationEmailService(notificationEmailService)
 	h.SetAliyunCaptchaService(aliyunCaptchaService)
 	h.SetStepUpDeps(totpService, userService)
+	h.SetInvoiceService(invoiceService)
 	return h
 }
 
@@ -247,6 +249,35 @@ func ProvideAdminGroupHandler(
 ) *admin.GroupHandler {
 	h := admin.NewGroupHandlerWithConfig(adminService, dashboardService, groupCapacityService, cfg)
 	h.SetStepUpDependencies(totpService, userService, settingService)
+	return h
+}
+
+// ProvideSubsiteAdminHandler creates SubsiteAdminHandler and attaches UsageService
+// without changing the 1-arg NewSubsiteAdminHandler constructor signature.
+func ProvideSubsiteAdminHandler(
+	consoleSvc *service.SubsiteConsoleService,
+	usageSvc *service.UsageService,
+) *SubsiteAdminHandler {
+	h := NewSubsiteAdminHandler(consoleSvc)
+	h.SetUsageService(usageSvc)
+	return h
+}
+
+// ProvideSubsiteAdminHandlerWithDeps wires all M1/M2 SubsiteAdminHandler
+// dependencies via Set* methods while preserving existing signatures for tests.
+func ProvideSubsiteAdminHandlerWithDeps(
+	consoleSvc *service.SubsiteConsoleService,
+	usageSvc *service.UsageService,
+	channelSvc *service.ChannelService,
+	billingSvc *service.BillingService,
+	pricingSvc *service.PricingService,
+	channelMonitorV2Svc *service.ChannelMonitorV2Service,
+	settingSvc *service.SettingService,
+) *SubsiteAdminHandler {
+	h := NewSubsiteAdminHandler(consoleSvc)
+	h.SetUsageService(usageSvc)
+	h.SetChannelDeps(channelSvc, billingSvc, pricingSvc)
+	h.SetChannelMonitorV2Deps(channelMonitorV2Svc, settingSvc)
 	return h
 }
 
@@ -402,15 +433,50 @@ func ProvideAPIKeyHandler(
 	return h
 }
 
+// ProvideRedeemHandler attaches optional InvoiceService to RedeemHandler while
+// preserving NewRedeemHandler's 1-argument signature for unit tests.
+func ProvideRedeemHandler(
+	redeemService *service.RedeemService,
+	invoiceService *service.InvoiceService,
+) *RedeemHandler {
+	h := NewRedeemHandler(redeemService)
+	h.SetInvoiceService(invoiceService)
+	return h
+}
+
 // ProvidePaymentHandler attaches runtime server config (trusted proxy policy)
-// while keeping NewPaymentHandler's constructor signature unchanged for tests.
+// and InvoiceService while keeping NewPaymentHandler's constructor signature unchanged for tests.
 func ProvidePaymentHandler(
 	paymentService *service.PaymentService,
 	configService *service.PaymentConfigService,
+	invoiceService *service.InvoiceService,
 	cfg *config.Config,
 ) *PaymentHandler {
 	h := NewPaymentHandler(paymentService, configService)
 	h.SetConfig(cfg)
+	h.SetInvoiceService(invoiceService)
+	return h
+}
+
+// ProvidePaymentWebhookHandler attaches InvoiceService to PaymentWebhookHandler.
+func ProvidePaymentWebhookHandler(
+	paymentService *service.PaymentService,
+	registry *payment.Registry,
+	invoiceService *service.InvoiceService,
+) *PaymentWebhookHandler {
+	h := NewPaymentWebhookHandler(paymentService, registry)
+	h.SetInvoiceService(invoiceService)
+	return h
+}
+
+// ProvideAdminPaymentHandler attaches InvoiceService to admin.PaymentHandler.
+func ProvideAdminPaymentHandler(
+	paymentService *service.PaymentService,
+	configService *service.PaymentConfigService,
+	invoiceService *service.InvoiceService,
+) *admin.PaymentHandler {
+	h := admin.NewPaymentHandler(paymentService, configService)
+	h.SetInvoiceService(invoiceService)
 	return h
 }
 
@@ -489,7 +555,7 @@ var ProviderSet = wire.NewSet(
 	ProvideUserHandler,
 	ProvideAPIKeyHandler,
 	ProvideUsageHandler,
-	NewRedeemHandler,
+	ProvideRedeemHandler,
 	NewSubscriptionHandler,
 	NewAnnouncementHandler,
 	NewTicketHandler,
@@ -503,7 +569,7 @@ var ProviderSet = wire.NewSet(
 	ProvidePasskeyHandler,
 	ProvideSettingHandler,
 	ProvidePaymentHandler,
-	NewPaymentWebhookHandler,
+	ProvidePaymentWebhookHandler,
 	NewUserBarkHandler,
 	NewKeyRotationHandler,
 	NewIPWhitelistAssistHandler,
@@ -512,7 +578,7 @@ var ProviderSet = wire.NewSet(
 	NewAsyncImageHandler,
 	ProvideBatchImageHandler,
 	ProvideSubsiteHandler,
-	NewSubsiteAdminHandler,
+	ProvideSubsiteAdminHandlerWithDeps,
 	ProvideTeamHandler,
 	ProvideTeamAPIKeyHandler,
 
@@ -553,7 +619,7 @@ var ProviderSet = wire.NewSet(
 	admin.NewChannelMonitorHandler,
 	admin.NewChannelMonitorRequestTemplateHandler,
 	admin.NewContentModerationHandler,
-	admin.NewPaymentHandler,
+	ProvideAdminPaymentHandler,
 	admin.NewAffiliateHandler,
 	admin.NewComplianceHandler,
 	admin.NewAuditLogHandler,

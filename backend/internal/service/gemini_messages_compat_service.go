@@ -1210,12 +1210,14 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	goneOutputTokens := 0
 	var estimatedInputTokens int
 	var hasEstimatedInputTokens bool
+	var requestedMaxOutputTokens int
 	hasFinalOutput := false
 	if req.Stream {
 		var popRelease func()
 		ctx, popRelease = PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 			if len(body) > 0 {
 				estimatedInputTokens = estimateRequestInputTokens(body)
+				requestedMaxOutputTokens = extractRequestedMaxOutputTokens(body)
 				hasEstimatedInputTokens = true
 			}
 			body = nil
@@ -1322,7 +1324,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		if balanceAborted {
 			event = "gemini_usage.balance_abort_estimated"
 		}
-		applyIncompleteGeminiUsageWithEstimate(event, account, mappedModel, usage, goneOutputTokens, body, estimatedInputTokens, hasEstimatedInputTokens, hasFinalOutput)
+		applyIncompleteGeminiUsageWithCap(event, account, mappedModel, usage, goneOutputTokens, body, estimatedInputTokens, hasEstimatedInputTokens, requestedMaxOutputTokens, hasFinalOutput, originalModel)
 	}
 
 	imageCount := resolveGeminiImageCount(c, originalModel, mappedModel)
@@ -1863,6 +1865,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 	goneOutputTokens := 0
 	var estimatedInputTokens int
 	var hasEstimatedInputTokens bool
+	var requestedMaxOutputTokens int
 	hasFinalOutput := false
 	var groundingQueries geminiGroundingQueries
 	var observeGrounding func([]byte)
@@ -1876,6 +1879,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		ctx, popRelease = PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 			if len(body) > 0 {
 				estimatedInputTokens = estimateRequestInputTokens(body)
+				requestedMaxOutputTokens = extractRequestedMaxOutputTokens(body)
 				hasEstimatedInputTokens = true
 			}
 			body = nil
@@ -1989,7 +1993,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		if balanceAborted {
 			event = "gemini_usage.balance_abort_estimated"
 		}
-		applyIncompleteGeminiUsageWithEstimate(event, account, mappedModel, usage, goneOutputTokens, body, estimatedInputTokens, hasEstimatedInputTokens, hasFinalOutput)
+		applyIncompleteGeminiUsageWithCap(event, account, mappedModel, usage, goneOutputTokens, body, estimatedInputTokens, hasEstimatedInputTokens, requestedMaxOutputTokens, hasFinalOutput, originalModel)
 	}
 
 	imageCount := resolveGeminiImageCount(c, originalModel, mappedModel)
@@ -2597,7 +2601,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 		if tracker.failed || geminiClientGone(c) {
 			return goneResult()
 		}
-		line, readErr := reader.ReadString('\n')
+		line, readErr := readSSELineStringLimited(reader, sseScannerTokenMax)
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			if tracker.failed || geminiClientGone(c) {
 				return goneResult()
@@ -2988,7 +2992,7 @@ func collectGeminiSSEObservedWithContext(ctx context.Context, body io.Reader, is
 	sawFinishReason := false
 
 	for {
-		line, readErr := reader.ReadString('\n')
+		line, readErr := readSSELineStringLimited(reader, sseScannerTokenMax)
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			// Drop a truncated line, but retain errors and usage from complete events.
 			return nil, usage, stats, readErr
@@ -3328,7 +3332,11 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 		return nil, errors.New("streaming not supported")
 	}
 
-	reader := bufio.NewReader(newUpstreamErrorFrameReader(resp.Body, resolveUpstreamResponseReadLimit(s.cfg)))
+	readLimit := resolveUpstreamResponseReadLimit(s.cfg)
+	if readLimit <= 0 || readLimit > int64(sseScannerTokenMax) {
+		readLimit = int64(sseScannerTokenMax)
+	}
+	reader := bufio.NewReader(newUpstreamErrorFrameReader(resp.Body, readLimit))
 	usage := &ClaudeUsage{}
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
@@ -3378,7 +3386,7 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 		if clientGone || geminiClientGone(c) {
 			return goneResult()
 		}
-		line, err := reader.ReadString('\n')
+		line, err := readSSELineStringLimited(reader, sseScannerTokenMax)
 		if err != nil && !errors.Is(err, io.EOF) && (clientGone || geminiClientGone(c)) {
 			// A line cut short by the disconnect is dropped: a truncated usageMetadata
 			// would parse into a smaller number than the upstream reported.

@@ -19,6 +19,7 @@ const { canUseBatchImage, refreshBatchImageAccess } = useBatchImageAccess()
 const items = computed<DashboardQuickLink[]>(() => {
   const all: DashboardQuickLink[] = [
     { label: t('dashboard.createApiKey'), to: '/keys', icon: 'i-lucide-key-round' },
+    { label: t('connectHub.title'), to: '/connect/magpie', icon: 'i-lucide-feather', primary: true },
     ...(isFeatureFlagEnabled(FeatureFlags.infiniteCanvasMenu)
       ? [{ label: t('dashboard.infiniteCanvas'), to: '/infinite-canvas', icon: 'i-lucide-layout-grid' }]
       : []),

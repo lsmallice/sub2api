@@ -45,6 +45,14 @@ func (s *GatewayService) gatewayRateResolver() *userGroupRateResolver {
 	if s.userGroupRateResolver != nil {
 		return s.userGroupRateResolver
 	}
+	if s.userGroupRateRepo == nil && s.userGroupRateCache == nil {
+		// Avoid allocating a gocache.New janitor goroutine on every call when
+		// neither a repo nor a cache is configured.
+		return &userGroupRateResolver{
+			logComponent:   "service.gateway",
+			subsiteService: s.subsiteService,
+		}
+	}
 	resolver := newUserGroupRateResolver(
 		s.userGroupRateRepo,
 		s.userGroupRateCache,
@@ -84,14 +92,34 @@ func (s *GatewayService) getUserGroupRateMultiplierSnapshotOnly(userID, groupID 
 	if s == nil {
 		return groupDefaultMultiplier
 	}
-	return s.gatewayRateResolver().ResolveSnapshotOnly(userID, groupID, groupDefaultMultiplier)
+	if s.userGroupRateResolver != nil {
+		return s.userGroupRateResolver.ResolveSnapshotOnly(userID, groupID, groupDefaultMultiplier)
+	}
+	if s.subsiteService == nil && s.userGroupRateCache == nil {
+		return groupDefaultMultiplier
+	}
+	resolver := userGroupRateResolver{
+		cache:          s.userGroupRateCache,
+		subsiteService: s.subsiteService,
+	}
+	return resolver.ResolveSnapshotOnly(userID, groupID, groupDefaultMultiplier)
 }
 
 func (s *GatewayService) resolveAPIKeyRateMultiplierSnapshotOnly(apiKey *APIKey, userID, groupID int64, groupDefaultMultiplier float64) float64 {
 	if s == nil {
 		return groupDefaultMultiplier
 	}
-	return s.gatewayRateResolver().ResolveForAPIKeySnapshotOnly(apiKey, userID, groupID, groupDefaultMultiplier)
+	if s.userGroupRateResolver != nil {
+		return s.userGroupRateResolver.ResolveForAPIKeySnapshotOnly(apiKey, userID, groupID, groupDefaultMultiplier)
+	}
+	if s.subsiteService == nil && s.userGroupRateCache == nil {
+		return groupDefaultMultiplier
+	}
+	resolver := userGroupRateResolver{
+		cache:          s.userGroupRateCache,
+		subsiteService: s.subsiteService,
+	}
+	return resolver.ResolveForAPIKeySnapshotOnly(apiKey, userID, groupID, groupDefaultMultiplier)
 }
 
 func apiKeyGroupFromKey(apiKey *APIKey) *Group {
@@ -852,11 +880,16 @@ func settleSubsiteSpreadForUsage(ctx context.Context, requestID string, usageLog
 		baseUSD = p.Cost.TotalCost
 		billedUSD = p.Cost.ActualCost
 	}
+	var teamID *int64
+	if p.APIKey != nil && p.APIKey.TeamID != nil && *p.APIKey.TeamID > 0 {
+		teamID = cloneInt64Pointer(p.APIKey.TeamID)
+	}
 	collectedUSD := resolveSubsiteSpreadCollectedAmount(result, billedUSD, p.IsSubscriptionBill)
 	deps.subsiteService.SettleConsumptionSpread(ctx, SubsiteSpreadSettlementInput{
 		User:                    p.User,
 		UserID:                  p.User.ID,
-		IsTeamScope:             p.APIKey != nil && p.APIKey.TeamID != nil && *p.APIKey.TeamID > 0,
+		IsTeamScope:             teamID != nil,
+		TeamID:                  teamID,
 		TeamSubsiteID:           teamSubsiteIDFromAPIKey(p.APIKey),
 		Group:                   group,
 		GroupID:                 groupID,

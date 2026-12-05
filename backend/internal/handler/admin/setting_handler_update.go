@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/mail"
+	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
@@ -341,6 +342,17 @@ type UpdateSettingsRequest struct {
 	// Use Alipay face-to-face precreate and an app deep link on mobile clients.
 	PaymentAlipayMobilePrecreateDeepLink *bool `json:"payment_alipay_mobile_precreate_deep_link"`
 
+	// Invoice integration configuration (default disabled; main-site only).
+	InvoiceEnabled             *bool    `json:"invoice_enabled"`
+	InvoiceAPIBaseURL          *string  `json:"invoice_api_base_url"`
+	InvoiceAPIKey              *string  `json:"invoice_api_key"`
+	InvoiceClearAPIKey         *bool    `json:"invoice_clear_api_key"`
+	InvoiceFeeSurchargePercent *float64 `json:"invoice_fee_surcharge_percent"`
+	InvoiceCNYToBalanceRate    *float64 `json:"invoice_cny_to_balance_rate"`
+	InvoiceDefaultItem         *string  `json:"invoice_default_item"`
+	InvoiceMinAmountCNY        *float64 `json:"invoice_min_amount_cny"`
+	InvoiceWebhookSecret       *string  `json:"invoice_webhook_secret"`
+
 	// Channel Monitor feature switch
 	ChannelMonitorEnabled                *bool   `json:"channel_monitor_enabled"`
 	ChannelMonitorMode                   *string `json:"channel_monitor_mode"`
@@ -516,21 +528,39 @@ func mergeAndValidateSMTPRelays(inputs []dto.SMTPRelayInput, previous []service.
 		}
 		seenIDs[idKey] = struct{}{}
 
+		if !service.IsValidEmailRelayProvider(in.Provider) {
+			return nil, "smtp_relays[" + strconv.Itoa(idx) + "].provider must be 'smtp' or 'cloudflare'"
+		}
+		provider := service.NormalizeEmailRelayProvider(in.Provider)
+		accountID := strings.TrimSpace(in.AccountID)
 		host := strings.TrimSpace(in.Host)
-		if host == "" {
-			return nil, "smtp_relays[" + strconv.Itoa(idx) + "].host is required"
-		}
 		port := in.Port
-		if port == 0 {
-			port = 587
-		}
-		if port < 1 || port > 65535 {
-			return nil, "smtp_relays[" + strconv.Itoa(idx) + "].port must be between 1 and 65535"
-		}
 		name := strings.TrimSpace(in.Name)
 		username := strings.TrimSpace(in.Username)
 		from := strings.TrimSpace(in.From)
 		fromName := strings.TrimSpace(in.FromName)
+		useTLS := in.UseTLS
+
+		if provider == service.EmailRelayProviderCloudflare {
+			if !service.IsValidCloudflareAccountID(accountID) {
+				return nil, "smtp_relays[" + strconv.Itoa(idx) + "].account_id must be a valid Cloudflare account ID"
+			}
+			host = "api.cloudflare.com"
+			port = 443
+			username = ""
+			useTLS = true
+		} else {
+			accountID = ""
+			if host == "" {
+				return nil, "smtp_relays[" + strconv.Itoa(idx) + "].host is required"
+			}
+			if port == 0 {
+				port = 587
+			}
+			if port < 1 || port > 65535 {
+				return nil, "smtp_relays[" + strconv.Itoa(idx) + "].port must be between 1 and 65535"
+			}
+		}
 		if err := service.ValidateSMTPNoCRLF(host, username, from, fromName, id, name); err != nil {
 			return nil, "smtp_relays[" + strconv.Itoa(idx) + "] contains invalid control characters"
 		}
@@ -569,12 +599,18 @@ func mergeAndValidateSMTPRelays(inputs []dto.SMTPRelayInput, previous []service.
 			maxPerHour = 100000
 		}
 
-		// 凭据-源绑定：仅当未传新密码且同 ID 中继的 (host, port) 未变更时，才保留已有密码
-		// （含未能解密的不透明密文，避免管理员改其它设置时静默丢失原有中继密文）。
+		// 凭据-源绑定：仅当未传新密码/Token 且同 ID 通道的 (provider, host/port 或 account_id) 未变更时，
+		// 才保留已有密文（含未能解密的不透明密文，避免管理员改其它设置时静默丢失原有中继密文）。
+		candidate := service.SMTPRelayConfig{
+			Provider:  provider,
+			AccountID: accountID,
+			Host:      host,
+			Port:      port,
+		}
 		password := strings.TrimSpace(in.Password)
 		opaquePassword := ""
 		if password == "" {
-			if prev, ok := prevByID[idKey]; ok && service.SameSMTPOrigin(host, port, prev.Host, prev.Port) {
+			if prev, ok := prevByID[idKey]; ok && service.SameSMTPRelayOrigin(candidate, prev) {
 				if prev.Password != "" {
 					password = prev.Password
 				} else if prev.EncryptedPasswordOpaque != "" {
@@ -586,6 +622,8 @@ func mergeAndValidateSMTPRelays(inputs []dto.SMTPRelayInput, previous []service.
 		out = append(out, service.SMTPRelayConfig{
 			ID:                      id,
 			Name:                    name,
+			Provider:                provider,
+			AccountID:               accountID,
 			Enabled:                 in.Enabled,
 			Priority:                priority,
 			Weight:                  weight,
@@ -597,7 +635,7 @@ func mergeAndValidateSMTPRelays(inputs []dto.SMTPRelayInput, previous []service.
 			EncryptedPasswordOpaque: opaquePassword,
 			From:                    from,
 			FromName:                fromName,
-			UseTLS:                  in.UseTLS,
+			UseTLS:                  useTLS,
 			MaxPerMinute:            maxPerMinute,
 			MaxPerHour:              maxPerHour,
 		})
@@ -1443,14 +1481,44 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 				return
 			}
 		}
+		// 凭据-源绑定：ClientID 或任一 OIDC 端点 origin 变更且未提交新 secret 时，
+		// 严禁复用已保存的旧 OIDCClientSecret，防止密钥明文发往新目标地址。
+		oidcOriginChanged := req.OIDCConnectClientID != strings.TrimSpace(previousSettings.OIDCConnectClientID) ||
+			!sameOIDCOrigin(previousSettings.OIDCConnectIssuerURL, req.OIDCConnectIssuerURL) ||
+			!sameOIDCOrigin(previousSettings.OIDCConnectDiscoveryURL, req.OIDCConnectDiscoveryURL) ||
+			!sameOIDCOrigin(previousSettings.OIDCConnectAuthorizeURL, req.OIDCConnectAuthorizeURL) ||
+			!sameOIDCOrigin(previousSettings.OIDCConnectTokenURL, req.OIDCConnectTokenURL) ||
+			!sameOIDCOrigin(previousSettings.OIDCConnectUserInfoURL, req.OIDCConnectUserInfoURL) ||
+			!sameOIDCOrigin(previousSettings.OIDCConnectJWKSURL, req.OIDCConnectJWKSURL)
 		if req.OIDCConnectTokenAuthMethod == "" || req.OIDCConnectTokenAuthMethod == "client_secret_post" || req.OIDCConnectTokenAuthMethod == "client_secret_basic" {
 			if req.OIDCConnectClientSecret == "" {
+				if oidcOriginChanged {
+					response.BadRequest(c, "OIDC Client Secret is required when changing OIDC Client ID or endpoint origin")
+					return
+				}
 				if previousSettings.OIDCConnectClientSecret == "" {
 					response.BadRequest(c, "OIDC Client Secret is required when enabled")
 					return
 				}
 				req.OIDCConnectClientSecret = previousSettings.OIDCConnectClientSecret
 			}
+		} else if oidcOriginChanged && req.OIDCConnectClientSecret == "" && previousSettings.OIDCConnectClientSecret != "" {
+			response.BadRequest(c, "OIDC Client Secret is required when changing OIDC Client ID or endpoint origin")
+			return
+		}
+	} else if previousSettings.OIDCConnectClientSecret != "" && strings.TrimSpace(req.OIDCConnectClientSecret) == "" {
+		// 防止两步绕过：先在 disabled 状态下把 OIDC ClientID/URL 改成外部地址同时留空 secret，
+		// 下一次再启用时因 previousSettings 与新地址一致而复用旧 secret。
+		disabledOriginChanged := (sentFieldPresent(sentFields, service.SettingKeyOIDCConnectClientID) && strings.TrimSpace(req.OIDCConnectClientID) != strings.TrimSpace(previousSettings.OIDCConnectClientID)) ||
+			(sentFieldPresent(sentFields, service.SettingKeyOIDCConnectIssuerURL) && !sameOIDCOrigin(previousSettings.OIDCConnectIssuerURL, req.OIDCConnectIssuerURL)) ||
+			(sentFieldPresent(sentFields, service.SettingKeyOIDCConnectDiscoveryURL) && !sameOIDCOrigin(previousSettings.OIDCConnectDiscoveryURL, req.OIDCConnectDiscoveryURL)) ||
+			(sentFieldPresent(sentFields, service.SettingKeyOIDCConnectAuthorizeURL) && !sameOIDCOrigin(previousSettings.OIDCConnectAuthorizeURL, req.OIDCConnectAuthorizeURL)) ||
+			(sentFieldPresent(sentFields, service.SettingKeyOIDCConnectTokenURL) && !sameOIDCOrigin(previousSettings.OIDCConnectTokenURL, req.OIDCConnectTokenURL)) ||
+			(sentFieldPresent(sentFields, service.SettingKeyOIDCConnectUserInfoURL) && !sameOIDCOrigin(previousSettings.OIDCConnectUserInfoURL, req.OIDCConnectUserInfoURL)) ||
+			(sentFieldPresent(sentFields, service.SettingKeyOIDCConnectJWKSURL) && !sameOIDCOrigin(previousSettings.OIDCConnectJWKSURL, req.OIDCConnectJWKSURL))
+		if disabledOriginChanged {
+			response.BadRequest(c, "OIDC Client Secret is required when changing OIDC Client ID or endpoint origin")
+			return
 		}
 	}
 
@@ -2355,6 +2423,30 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		},
 		ForceEmailOnThirdPartySignup: boolValueOrDefault(req.ForceEmailOnThirdPartySignup, previousAuthSourceDefaults.ForceEmailOnThirdPartySignup),
 	}
+	// Pre-validate invoice configuration BEFORE committing general/payment settings
+	// so invalid invoice fields (including upstream continuity probes) fail fast before partial writes.
+	var (
+		invoicePatchReq service.UpdateInvoiceConfigRequest
+		hasInvoicePatch = h.invoiceService != nil && hasInvoiceFields(req)
+	)
+	if hasInvoicePatch {
+		invoicePatchReq = service.UpdateInvoiceConfigRequest{
+			Enabled:             req.InvoiceEnabled,
+			APIBaseURL:          req.InvoiceAPIBaseURL,
+			APIKey:              req.InvoiceAPIKey,
+			ClearAPIKey:         req.InvoiceClearAPIKey,
+			FeeSurchargePercent: req.InvoiceFeeSurchargePercent,
+			CNYToBalanceRate:    req.InvoiceCNYToBalanceRate,
+			DefaultItem:         req.InvoiceDefaultItem,
+			MinAmountCNY:        req.InvoiceMinAmountCNY,
+			WebhookSecret:       req.InvoiceWebhookSecret,
+		}
+		if valErr := h.invoiceService.ValidateConfigUpdate(c.Request.Context(), invoicePatchReq); valErr != nil {
+			response.ErrorFrom(c, valErr)
+			return
+		}
+	}
+
 	if err := h.settingService.UpdateSettingsWithAuthSourceDefaultsOmitting(c.Request.Context(), settings, authSourceDefaults, omitted); err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -2413,7 +2505,31 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		}
 	}
 
+	// Update invoice integration settings when explicitly included in request,
+	// using lock-consistent before/after snapshots for audit logging.
+	var updatedInvoiceCfg *service.InvoiceConfig
+	if hasInvoicePatch {
+		beforeInvoiceCfg, afterInvoiceCfg, err := h.invoiceService.UpdateConfigWithAuditSnapshot(c.Request.Context(), invoicePatchReq)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		h.auditInvoiceSettingsUpdate(c, beforeInvoiceCfg, afterInvoiceCfg, req)
+		updatedInvoiceCfg = afterInvoiceCfg
+	}
+
 	h.auditSettingsUpdate(c, previousSettings, settings, previousAuthSourceDefaults, authSourceDefaults, auditReq)
+
+	// Load response-only invoice configuration after auditing committed settings
+	// so a transient invoice config read error never skips auditing general/payment writes.
+	if !hasInvoicePatch && h.invoiceService != nil {
+		invoiceCfg, invReadErr := h.invoiceService.GetConfig(c.Request.Context())
+		if invReadErr != nil {
+			response.ErrorFrom(c, invReadErr)
+			return
+		}
+		updatedInvoiceCfg = invoiceCfg
+	}
 
 	// 重新获取设置返回
 	updatedSettings, err := h.settingService.GetAllSettings(c.Request.Context())
@@ -2442,6 +2558,13 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	}
 	if updatedPaymentCfg == nil {
 		updatedPaymentCfg = &service.PaymentConfig{}
+	}
+	if updatedInvoiceCfg == nil {
+		updatedInvoiceCfg = &service.InvoiceConfig{
+			FeeSurchargePercent: service.DefaultInvoiceFeeSurchargePercent,
+			DefaultItem:         service.DefaultInvoiceItem,
+			MinAmountCNY:        service.DefaultInvoiceMinAmountCNY,
+		}
 	}
 	passkeyConfigured, passkeyRPID, passkeyRPOrigins := h.settingService.PasskeyConfiguration()
 
@@ -2693,6 +2816,15 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		PaymentCancelRateLimitMode:                             updatedPaymentCfg.CancelRateLimitMode,
 		PaymentAlipayForceQRCode:                               updatedPaymentCfg.AlipayForceQRCode,
 		PaymentAlipayMobilePrecreateDeepLink:                   updatedPaymentCfg.AlipayMobilePrecreateDeepLink,
+		InvoiceEnabled:                                         updatedInvoiceCfg.Enabled,
+		InvoiceAPIBaseURL:                                      updatedInvoiceCfg.APIBaseURL,
+		InvoiceAPIKeyConfigured:                                updatedInvoiceCfg.APIKeyConfigured,
+		InvoiceFeeSurchargePercent:                             updatedInvoiceCfg.FeeSurchargePercent,
+		InvoiceCNYToBalanceRate:                                updatedInvoiceCfg.CNYToBalanceRate,
+		InvoiceDefaultItem:                                     updatedInvoiceCfg.DefaultItem,
+		InvoiceMinAmountCNY:                                    updatedInvoiceCfg.MinAmountCNY,
+		InvoiceWebhookURL:                                      updatedInvoiceCfg.WebhookURL,
+		InvoiceWebhookSecretConfigured:                         updatedInvoiceCfg.WebhookSecretConfigured,
 
 		ChannelMonitorEnabled:                updatedSettings.ChannelMonitorEnabled,
 		ChannelMonitorMode:                   updatedSettings.ChannelMonitorMode,
@@ -2765,6 +2897,13 @@ func hasPaymentFields(req UpdateSettingsRequest) bool {
 		req.PaymentAlipayForceQRCode != nil || req.PaymentAlipayMobilePrecreateDeepLink != nil
 }
 
+func hasInvoiceFields(req UpdateSettingsRequest) bool {
+	return req.InvoiceEnabled != nil || req.InvoiceAPIBaseURL != nil || req.InvoiceAPIKey != nil ||
+		req.InvoiceClearAPIKey != nil || req.InvoiceFeeSurchargePercent != nil ||
+		req.InvoiceCNYToBalanceRate != nil || req.InvoiceDefaultItem != nil ||
+		req.InvoiceMinAmountCNY != nil || req.InvoiceWebhookSecret != nil
+}
+
 // ensureDingTalkSyncAttributes 在保存 settings 后，按 admin 配置的 (attr key, attr name)
 // 兜底 upsert 对应 user attribute definition：不存在则创建；存在但 name 不同则更新 name
 // （type/options/required 不变）。仅 internal_only + 对应 sync 开关开启时执行。
@@ -2816,4 +2955,45 @@ func (h *SettingHandler) ensureUserAttributeDefinition(ctx context.Context, key,
 		return
 	}
 	slog.Info("dingtalk: created user attribute definition", "key", key, "name", name, "type", attrType)
+}
+
+func sentFieldPresent(sentFields map[string]json.RawMessage, key string) bool {
+	if len(sentFields) == 0 {
+		return false
+	}
+	_, ok := sentFields[key]
+	return ok
+}
+
+func normalizeOIDCOrigin(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", true
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme == "" || parsed.Hostname() == "" {
+		return "", false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	host := strings.ToLower(parsed.Hostname())
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	port := parsed.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		return scheme + "://" + host + ":" + port, true
+	}
+	return scheme + "://" + host, true
+}
+
+func sameOIDCOrigin(prevRaw, nextRaw string) bool {
+	prevOrigin, prevOK := normalizeOIDCOrigin(prevRaw)
+	nextOrigin, nextOK := normalizeOIDCOrigin(nextRaw)
+	if !prevOK || !nextOK {
+		return strings.TrimSpace(prevRaw) == strings.TrimSpace(nextRaw)
+	}
+	return prevOrigin == nextOrigin
 }

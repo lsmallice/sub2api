@@ -7,10 +7,9 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import type { Toast, ToastType, PublicSettings } from '@/types'
 import { i18n } from '@/i18n'
-import {
-  checkUpdates as checkUpdatesAPI,
-  type VersionInfo,
-  type ReleaseInfo
+import type {
+  VersionInfo,
+  ReleaseInfo
 } from '@/api/admin/system'
 import { getPublicSettings as fetchPublicSettingsAPI } from '@/api/auth'
 import { DEFAULT_SITE_NAME } from '@/utils/branding'
@@ -78,12 +77,33 @@ export const useAppStore = defineStore('app', () => {
   const backendModeEnabled = computed(() => cachedPublicSettings.value?.backend_mode_enabled ?? false)
   const publicSettings = computed(() => cachedPublicSettings.value)
   const subsiteId = computed(() => cachedPublicSettings.value?.subsite_id ?? 0)
-  const isSubsite = computed(() => subsiteId.value > 0)
-  const subsiteDomain = computed(() => cachedPublicSettings.value?.subsite_domain ?? '')
+  const isSubsite = computed(
+    () => Boolean(cachedPublicSettings.value?.tenant_isolated) || subsiteId.value > 0
+  )
+  const subsiteDomain = computed(
+    () =>
+      cachedPublicSettings.value?.subsite_domain ||
+      (isSubsite.value && typeof window !== 'undefined' ? window.location.hostname : '')
+  )
   const oauthBrokerOrigin = computed(() => cachedPublicSettings.value?.oauth_broker_origin ?? '')
-  const oauthCustomProviders = computed(() => cachedPublicSettings.value?.oauth_custom_providers ?? [])
-  const subsiteFooterText = computed(() => cachedPublicSettings.value?.subsite_footer_text ?? '')
-  const subsiteContactUrl = computed(() => cachedPublicSettings.value?.subsite_contact_url ?? '')
+  const oauthCustomProviders = computed(
+    () =>
+      cachedPublicSettings.value?.oauth_providers ??
+      cachedPublicSettings.value?.oauth_custom_providers ??
+      []
+  )
+  const subsiteFooterText = computed(
+    () =>
+      cachedPublicSettings.value?.site_footer_text ??
+      cachedPublicSettings.value?.subsite_footer_text ??
+      ''
+  )
+  const subsiteContactUrl = computed(
+    () =>
+      cachedPublicSettings.value?.site_contact_url ??
+      cachedPublicSettings.value?.subsite_contact_url ??
+      ''
+  )
   const teamsEnabled = computed(() => cachedPublicSettings.value?.teams_enabled !== false)
 
   const loadingCount = ref<number>(0)
@@ -295,7 +315,8 @@ export const useAppStore = defineStore('app', () => {
 
     versionLoading.value = true
     try {
-      const data = await checkUpdatesAPI(force)
+      const { checkUpdates } = await import('@/api/admin/system')
+      const data = await checkUpdates(force)
       currentVersion.value = data.current_version
       latestVersion.value = data.latest_version
       hasUpdate.value = data.has_update
@@ -338,9 +359,13 @@ export const useAppStore = defineStore('app', () => {
       window.__APP_CONFIG__ = { ...normalizedConfig }
     }
     cachedPublicSettings.value = normalizedConfig
+    const tenantIsolated =
+      Boolean(normalizedConfig.tenant_isolated) || (normalizedConfig.subsite_id ?? 0) > 0
     siteName.value = resolveSiteDisplayName(normalizedConfig.site_name, {
-      isSubsite: (normalizedConfig.subsite_id ?? 0) > 0,
-      subsiteDomain: normalizedConfig.subsite_domain
+      isSubsite: tenantIsolated,
+      subsiteDomain:
+        normalizedConfig.subsite_domain ||
+        (tenantIsolated && typeof window !== 'undefined' ? window.location.hostname : '')
     })
     siteLogo.value = normalizedConfig.site_logo || ''
     siteVersion.value = normalizedConfig.version || ''
@@ -439,6 +464,7 @@ export const useAppStore = defineStore('app', () => {
         compact_home_enabled: false,
         hide_ccs_import_button: false,
         payment_enabled: false,
+        invoice_enabled: false,
         crypto_enabled: false,
         table_default_page_size: 20,
         table_page_size_options: [10, 20, 50, 100],

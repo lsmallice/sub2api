@@ -47,7 +47,7 @@
            The ring around it shows the refresh: it flashes while the number is being fetched, then breathes
            light green (see data-sync in the style block). -->
       <div
-        v-if="user"
+        v-if="showHeaderBalance"
         class="header-balance group relative hidden items-center gap-1.5 sm:flex"
         tabindex="0"
         :data-sync="balanceSync"
@@ -125,11 +125,15 @@ const colorMode = useSiteColorMode()
 const frame = useDashboardFrame()
 
 const user = computed(() => authStore.user)
+const isAdminRoute = computed(() => route.path === '/admin' || route.path.startsWith('/admin/'))
+const showHeaderBalance = computed(() => Boolean(user.value) && !(authStore.isAdmin && isAdminRoute.value))
 const balanceSync = useBalanceSyncIndicator(() => authStore.userSyncState)
 const availableBalance = computed(() => Number(user.value?.balance || 0))
 const frozenBalance = computed(() => Number(user.value?.frozen_balance || 0))
 const totalBalance = computed(() => availableBalance.value + frozenBalance.value)
-const subsiteBonusBalance = computed(() => Number(user.value?.subsite_bonus_balance || 0))
+const subsiteBonusBalance = computed(() =>
+  Number(user.value?.bonus_balance ?? user.value?.subsite_bonus_balance ?? 0)
+)
 const showSubsiteBonus = computed(() => subsiteBonusBalance.value > 0)
 const balanceAvailableText = computed(() => t('common.availableBalance') === 'common.availableBalance' ? '可用余额' : t('common.availableBalance'))
 const balanceFrozenText = computed(() => t('common.frozenBalance') === 'common.frozenBalance' ? '冻结金额' : t('common.frozenBalance'))

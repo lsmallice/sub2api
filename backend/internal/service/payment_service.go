@@ -47,7 +47,8 @@ const (
 	topUsersLimit      = 10
 	amountToleranceCNY = 0.01
 
-	orderIDPrefix = "sub2_"
+	orderIDPrefix       = "ord_"
+	legacyOrderIDPrefix = "sub2_"
 )
 
 const paymentResumeSigningKeyEnv = "PAYMENT_RESUME_SIGNING_KEY"
@@ -55,7 +56,7 @@ const paymentResumeSigningKeyEnv = "PAYMENT_RESUME_SIGNING_KEY"
 // --- Types ---
 
 // generateOutTradeNo creates a unique external order ID for payment providers.
-// Format: sub2_20250409aB3kX9mQ (prefix + date + 8-char random)
+// Format: ord_20250409aB3kX9mQ (prefix + date + 8-char random)
 func generateOutTradeNo() string {
 	date := time.Now().Format("20060102")
 	rnd := generateRandomString(8)
@@ -134,6 +135,9 @@ type RefundPlan struct {
 	InstallmentID            string
 	PendingAuditID           int64
 	RequirePendingAuditMatch bool
+	ActiveRequestAuditID     int64
+	ExpectedRequestAuditID   int64
+	RequireRequestAuditMatch bool
 	ConsumedRollbackMarker   string
 	RetainedBalanceDeducted  float64
 	RetainedSubDaysDeducted  int
@@ -145,6 +149,7 @@ type RefundPlan struct {
 	BalanceToDeduct          float64
 	SubDaysToDeduct          int
 	SubscriptionID           int64
+	SubscriptionRevoked      bool
 }
 
 type RefundResult struct {
@@ -215,8 +220,22 @@ type PaymentService struct {
 	// depositAddressResolver supplies the per-user on-chain address for the
 	// built-in crypto channel. Nil for deployments without that channel.
 	depositAddressResolver DepositAddressResolver
+	// invoiceChecker blocks refunds on payment orders locked by an active invoice request.
+	invoiceChecker InvoiceOrderChecker
 	// orderIDGen overrides random payment order ID generation in tests.
 	orderIDGen func() (int64, error)
+}
+
+// InvoiceOrderChecker checks whether a payment order is linked to an active invoice request.
+type InvoiceOrderChecker interface {
+	HasActiveInvoiceForOrder(ctx context.Context, paymentOrderID int64) (bool, error)
+}
+
+// SetInvoiceChecker attaches the active-invoice guard used during refund validation.
+func (s *PaymentService) SetInvoiceChecker(checker InvoiceOrderChecker) {
+	if s != nil {
+		s.invoiceChecker = checker
+	}
 }
 
 // DepositAddressResolver returns the user's EVM deposit address. Kept as a

@@ -2,6 +2,7 @@ package admin
 
 import (
 	"log/slog"
+	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -23,6 +24,48 @@ func (h *SettingHandler) auditSettingsUpdate(c *gin.Context, before *service.Sys
 	subject, _ := middleware.GetAuthSubjectFromContext(c)
 	role, _ := middleware.GetUserRoleFromContext(c)
 	slog.Info("settings updated",
+		"audit", true,
+		"user_id", subject.UserID,
+		"role", role,
+		"changed", changed,
+	)
+}
+
+func (h *SettingHandler) auditInvoiceSettingsUpdate(c *gin.Context, before, after *service.InvoiceConfig, req UpdateSettingsRequest) {
+	if before == nil || after == nil {
+		return
+	}
+	changed := make([]string, 0, 8)
+	if before.Enabled != after.Enabled {
+		changed = append(changed, "invoice_enabled")
+	}
+	if before.APIBaseURL != after.APIBaseURL {
+		changed = append(changed, "invoice_api_base_url")
+	}
+	if (req.InvoiceAPIKey != nil && strings.TrimSpace(*req.InvoiceAPIKey) != "") || (req.InvoiceClearAPIKey != nil && *req.InvoiceClearAPIKey) || before.APIKeyConfigured != after.APIKeyConfigured {
+		changed = append(changed, "invoice_api_key")
+	}
+	if before.FeeSurchargePercent != after.FeeSurchargePercent {
+		changed = append(changed, "invoice_fee_surcharge_percent")
+	}
+	if before.CNYToBalanceRate != after.CNYToBalanceRate {
+		changed = append(changed, "invoice_cny_to_balance_rate")
+	}
+	if before.DefaultItem != after.DefaultItem {
+		changed = append(changed, "invoice_default_item")
+	}
+	if before.MinAmountCNY != after.MinAmountCNY {
+		changed = append(changed, "invoice_min_amount_cny")
+	}
+	if (req.InvoiceWebhookSecret != nil && strings.TrimSpace(*req.InvoiceWebhookSecret) != "") || before.WebhookSecretConfigured != after.WebhookSecretConfigured {
+		changed = append(changed, "invoice_webhook_secret")
+	}
+	if len(changed) == 0 {
+		return
+	}
+	subject, _ := middleware.GetAuthSubjectFromContext(c)
+	role, _ := middleware.GetUserRoleFromContext(c)
+	slog.Info("invoice settings updated",
 		"audit", true,
 		"user_id", subject.UserID,
 		"role", role,
@@ -796,6 +839,8 @@ func equalSMTPRelays(a, b []service.SMTPRelayConfig) bool {
 	for i := range a {
 		if a[i].ID != b[i].ID ||
 			a[i].Name != b[i].Name ||
+			service.NormalizeEmailRelayProvider(a[i].Provider) != service.NormalizeEmailRelayProvider(b[i].Provider) ||
+			a[i].AccountID != b[i].AccountID ||
 			a[i].Enabled != b[i].Enabled ||
 			a[i].Priority != b[i].Priority ||
 			a[i].Weight != b[i].Weight ||

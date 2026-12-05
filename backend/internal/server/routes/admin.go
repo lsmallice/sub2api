@@ -519,6 +519,7 @@ func registerGroupRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth
 
 func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	accounts := admin.Group("/accounts")
+	accounts.POST("/schedulable-timers/batch-summary", h.Admin.Account.BatchSchedulableTimerSummaries)
 	accounts.GET("/:id/schedulable-timers", h.Admin.Account.ListSchedulableTimers)
 	accounts.POST("/:id/schedulable-timers/preview", h.Admin.Account.PreviewSchedulableTimer)
 	accounts.POST("/:id/schedulable-timers", h.Admin.Account.SaveSchedulableTimer)
@@ -1041,6 +1042,7 @@ func registerChannelRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		channels.GET("/pricing/sync-models", h.Admin.Channel.SyncPricingModels)
 		channels.GET("/:id", h.Admin.Channel.GetByID)
 		channels.POST("", h.Admin.Channel.Create)
+		channels.POST("/:id/duplicate", h.Admin.Channel.Duplicate)
 		channels.PUT("/:id", h.Admin.Channel.Update)
 		channels.DELETE("/:id", h.Admin.Channel.Delete)
 	}

@@ -1,3 +1,5 @@
+import { authBindingsCoreMessages, authTotpMessages, errorMessages } from './authProfile'
+
 export default {
   dashboard: {
     title: '仪表盘',
@@ -94,7 +96,25 @@ export default {
     viewUsage: '查看使用记录',
     checkDetailedLogs: '查看详细的使用日志',
     redeemCode: '兑换码',
-    addBalanceWithCode: '使用兑换码充值'
+    addBalanceWithCode: '使用兑换码充值',
+    adminWorkbench: {
+      quickHint: '高频管理与运维入口',
+      accountPoolHealthy: '全部正常',
+      accountPoolHealthRate: '可用率 {rate}%',
+      usersTitle: '用户管理',
+      accountsTitle: '账号池',
+      accountsErrorsBadge: '{count} 异常',
+      groupsTitle: '分组与定价',
+      opsCenterTitle: '运营中心',
+      opsCenterDesc: '巡检待处理告警与运维工作区',
+      ordersTitle: '订单管理',
+      ordersDesc: '查看充值订单与退款审核',
+      ticketsTitle: '待处理工单',
+      ticketsDesc: '处理用户咨询与售后工单',
+      settingsTitle: '系统设置',
+      usageTitle: '使用统计',
+      usageDesc: '查看全局请求与用量明细'
+    }
   },
 
   // Groups (shared)
@@ -480,32 +500,32 @@ export default {
         claudeNote:
           '二选一：终端环境变量仅当前会话；~/.claude/settings.json 可持久化。请勿把含 API Key 的文件提交到仓库。',
         codexNote:
-          '导出 SUB2API_API_KEY，将 config.toml 保存到 ~/.codex（可用 mkdir -p ~/.codex）。优先 env_key，勿提交密钥。',
+          '导出 {envKey}，将 config.toml 保存到 ~/.codex（可用 mkdir -p ~/.codex）。优先 env_key，勿提交密钥。',
         codexNoteWindows:
-          '设置 $env:SUB2API_API_KEY，将 config.toml 保存到 %USERPROFILE%\\.codex。优先 env_key，勿提交密钥。'
+          '设置 $env:{envKey}，将 config.toml 保存到 %USERPROFILE%\\.codex。优先 env_key，勿提交密钥。'
       },
       deepseek: {
         description: '通过当前 DeepSeek 分组配置 Claude Code、Codex 或 OpenCode。',
         codexDescription: '使用 API Key 配置 Codex，并通过当前 DeepSeek 分组发送请求。',
         codexConfigTomlHint: '保存 config.toml 后重启 Codex，客户端会加载远程目录。使用本地文件模式时，还需下载目录并保存到配置中的路径。',
-        codexNote: '启动 Codex 前先导出 SUB2API_API_KEY。下载的目录只包含模型元数据，不包含 API Key。'
+        codexNote: '启动 Codex 前先导出 {envKey}。下载的目录只包含模型元数据，不包含 API Key。'
       },
       minimax: {
         description: '通过当前 MiniMax 分组配置 Claude Code、Codex 或 OpenCode。',
         codexDescription: '使用 API Key 配置 Codex，并通过当前 MiniMax 分组发送请求。',
         codexConfigTomlHint: '保存 config.toml 后重启 Codex，客户端会加载远程目录。使用本地文件模式时，还需下载目录并保存到配置中的路径。',
-        codexNote: '启动 Codex 前先导出 SUB2API_API_KEY。下载的目录只包含模型元数据，不包含 API Key。'
+        codexNote: '启动 Codex 前先导出 {envKey}。下载的目录只包含模型元数据，不包含 API Key。'
       },
       composite: {
         description: '通过当前 Composite 路由分组配置受支持的客户端。',
         codexDescription: '使用 API Key 和当前 Composite 分组的完整模型目录配置 Codex。',
         codexConfigTomlHint: '保存 config.toml 后重启 Codex，客户端会加载远程目录。使用本地文件模式时，还需下载目录并保存到配置中的路径。',
-        codexNote: '启动 Codex 前先导出 SUB2API_API_KEY；分组会根据目录中选中的模型路由请求。'
+        codexNote: '启动 Codex 前先导出 {envKey}；分组会根据目录中选中的模型路由请求。'
       },
       routedCodex: {
         description: '使用当前路由分组的完整模型目录配置 Codex。',
         configTomlHint: '保存 config.toml 后重启 Codex，客户端会加载远程目录。使用本地文件模式时，还需下载目录并保存到配置中的路径。',
-        note: '启动 Codex 前先导出 SUB2API_API_KEY。下载的目录只包含模型元数据，不包含 API Key。'
+        note: '启动 Codex 前先导出 {envKey}。下载的目录只包含模型元数据，不包含 API Key。'
       },
       codexModelCatalog: {
         mode: '目录来源',
@@ -672,10 +692,6 @@ export default {
     description: '查看和分析您的 API 使用历史',
     costDetails: '费用明细',
     costDetailsStandard: '费用明细（标准价）',
-    requestFailed: '关联错误',
-    failedMetered: '关联错误（已计量）',
-    failedMeteredHint: '该账单关联到同一请求标识、相近结束时间的流错误；已观测到的真实用量仍按现有规则计费，错误码不代表流已开始后的 HTTP 响应状态。',
-    failureCode: '错误码',
     toolBilling: '工具计费',
     fixedPerCall: '固定按次',
     tokenDetails: 'Token 明细',
@@ -760,7 +776,7 @@ export default {
     latencyFirstToken: '首字',
     latencyDuration: '总耗时',
     outputRate: '输出速率',
-    outputRateHint: '平均每秒输出 Token 数',
+    outputRateHint: '首字后每秒输出 Token 数（输出 Token / (总耗时 - 首字)）',
     time: '时间',
     ws: 'WS',
     stream: '流式',
@@ -852,10 +868,13 @@ export default {
       keyName: 'Key 名称', keyDeleted: '已删除', allKeys: '全部 Key',
       modelPlaceholder: '搜索模型', allCategories: '全部分类', allStatuses: '全部状态码',
       empty: '暂无错误请求', failedToLoad: '加载错误请求失败',
+      status499Badge: '499 · 用户主动断开或用户网络问题',
+      status499Label: '用户主动断开或用户网络问题',
       categories: {
         auth: '认证失败', rate_limit: '限流', quota: '余额/订阅',
         invalid_request: '参数错误', service_unavailable: '服务暂时不可用',
         upstream: '上游错误', internal: '平台错误', other: '其他', cyber: '安全策略',
+        client_disconnected: '用户主动断开',
       },
       detail: {
         title: '错误请求详情',
@@ -1109,6 +1128,12 @@ export default {
       perImage: '按图片计费',
       perVideo: '按秒计费',
       perTool: '工具计费',
+      billingLabel: '账单标识',
+      toolSearch: '网页搜索',
+      toolFetch: '网页抓取',
+      toolOcr: '文档识别 OCR',
+      toolTts: '语音合成 TTS',
+      toolAsr: '语音识别 ASR',
       contextLabel: '上下文',
       contextHint: '模型单次请求可容纳的上下文长度（tokens）',
       maxOutputLabel: '输出',
@@ -1267,6 +1292,8 @@ export default {
     balanceAddedAdmin: '余额充值（管理员）',
     balanceDeductedAdmin: '余额扣除（管理员）',
     balanceRevokedCrypto: '余额扣回（链上充值回滚）',
+    invoiceFeeDeducted: '发票服务费扣除',
+    invoiceFeeRefunded: '发票服务费退回',
     // 负余额是「临时入账被链上回滚 + 已消费」的结果，必须说清楚，避免用户以为系统乱扣。
     negativeBalanceTitle: '当前余额为负',
     negativeBalanceNotice: '此前有一笔链上充值被临时入账，随后因交易未被最终确认而自动回滚；你已经使用的部分会记成负余额，下次充值到账时会优先抵扣。',
@@ -1356,7 +1383,7 @@ export default {
       setupStep1: '使用认证器应用扫描下方二维码',
       setupStep2: '输入应用显示的 6 位验证码',
       manualEntry: '无法扫码？手动输入密钥：',
-      enterCode: '输入 6 位验证码',
+      ...authTotpMessages,
       verify: '验证',
       setupFailed: '获取设置信息失败',
       verifyFailed: '验证码错误，请重试',
@@ -1373,11 +1400,6 @@ export default {
       serverAuthorizationCode: '服务器一次性授权码',
       useServerAuthorization: '无法使用认证器？使用服务器授权码',
       disableServerAuthorizationHint: '仅在忘记或无法使用 2FA 时使用。请在服务器生成本账号的一次性授权码，10 分钟内有效且只能使用一次；管理员密码、邮箱验证码或之前的授权不能代替本次验证。',
-      loginTitle: '双因素认证',
-      loginHint: '请输入您认证器应用显示的 6 位验证码',
-      loginFailed: '验证失败，请重试',
-      loginInvalidCredentials: '邮箱、密码或动态码不正确，请重试；没有开启二次验证的账号，请点「上一步」重新输入密码。',
-      loginRateLimited: '尝试次数过多，请 {seconds} 秒后再试',
       // New translations for email verification
       verifyEmailFirst: '请先验证您的邮箱',
       verifyPasswordFirst: '请先验证您的身份',
@@ -1601,9 +1623,8 @@ export default {
       title: '登录方式绑定',
       description: '查看当前绑定状态，并将更多第三方登录方式关联到这个账号。',
       bindAction: '绑定 {providerName}',
-      bindSuccess: '账号绑定成功',
+      ...authBindingsCoreMessages,
       bindFailed: '发起第三方账号绑定失败，请稍后重试',
-      subsiteBindUnsupported: '当前站点暂不支持直接发起该第三方账号绑定，请使用邮箱绑定或联系站点管理员。',
       emailPlaceholder: '输入邮箱地址',
       codePlaceholder: '输入验证码',
       passwordPlaceholder: '设置登录密码',
@@ -1672,16 +1693,7 @@ export default {
   },
 
   // Errors
-  errors: {
-    somethingWentWrong: '出错了',
-    pageNotFound: '页面未找到',
-    unauthorized: '未授权',
-    forbidden: '禁止访问',
-    serverError: '服务器错误',
-    networkError: '网络错误',
-    timeout: '请求超时',
-    tryAgain: '请重试'
-  },
+  errors: errorMessages,
 
   // Dates
   dates: {

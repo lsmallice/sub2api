@@ -460,6 +460,46 @@ VALUES ($1, 'accrue', $2, $3, $4, NOW(), NOW())`, inviterID, accrueAmount, invit
 	return applied, nil
 }
 
+func sumUnsettledPersonalSettlementsEntTx(ctx context.Context, client *dbent.Client, userID int64) (decimal.Decimal, error) {
+	rows, err := client.QueryContext(ctx, `
+		SELECT COALESCE(SUM(
+			CASE
+				WHEN s.status IN (0, 1) AND s.expires_at > NOW() THEN s.hold_usd
+				WHEN s.status = 2 AND COALESCE(s.request_fingerprint, '') NOT LIKE 'pg-direct-hold:%' THEN s.amount_usd
+				WHEN s.status = 3 THEN s.amount_usd
+				ELSE 0
+			END
+		), 0)::text
+		FROM billing_balance_settlements AS s
+		WHERE s.user_id = $1
+		  AND s.team_id IS NULL
+		  AND s.status IN (0, 1, 2, 3)
+	`, userID)
+	if err != nil {
+		return decimal.Zero, err
+	}
+	var unsettledStr string
+	if rows.Next() {
+		if scanErr := rows.Scan(&unsettledStr); scanErr != nil {
+			_ = rows.Close()
+			return decimal.Zero, scanErr
+		}
+	}
+	if rErr := rows.Err(); rErr != nil {
+		_ = rows.Close()
+		return decimal.Zero, rErr
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return decimal.Zero, closeErr
+	}
+	d, _ := decimal.NewFromString(strings.TrimSpace(unsettledStr))
+	d = d.Truncate(8)
+	if d.IsNegative() {
+		return decimal.Zero, nil
+	}
+	return d, nil
+}
+
 // AccrueSubsiteSplitQuotaWithCap atomically accrues a subsite invite rebate
 // split between platform share (up to baseline rate) and subsite owner excess
 // share (funded from subsite_wallets.available_commission first, then owner
@@ -612,9 +652,13 @@ func (r *affiliateRepository) AccrueSubsiteSplitQuotaWithCap(ctx context.Context
 			}
 			ownerSpendable := decimal.Zero
 			if hasOwner {
+				_ = frozenRaw
 				ownerBal, _ := decimal.NewFromString(strings.TrimSpace(balRaw))
-				ownerFrozen, _ := decimal.NewFromString(strings.TrimSpace(frozenRaw))
-				ownerSpendable = ownerBal.Sub(ownerFrozen)
+				unsettledPersonal, uErr := sumUnsettledPersonalSettlementsEntTx(txCtx, txClient, input.OwnerUserID)
+				if uErr != nil {
+					return fmt.Errorf("sum unsettled personal settlements for subsite owner: %w", uErr)
+				}
+				ownerSpendable = ownerBal.Sub(unsettledPersonal).Truncate(8)
 				if ownerSpendable.IsNegative() {
 					ownerSpendable = decimal.Zero
 				}
@@ -663,11 +707,15 @@ func (r *affiliateRepository) AccrueSubsiteSplitQuotaWithCap(ctx context.Context
 					}
 				}
 				if balDeducted.IsPositive() {
-					if _, uUpdErr := txClient.ExecContext(txCtx,
-						`UPDATE users SET balance = balance - $1, updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL`,
+					uUpdRes, uUpdErr := txClient.ExecContext(txCtx,
+						`UPDATE users SET balance = balance - $1, updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL AND balance >= $1`,
 						balDeducted.StringFixed(8), input.OwnerUserID,
-					); uUpdErr != nil {
+					)
+					if uUpdErr != nil {
 						return fmt.Errorf("deduct subsite owner balance for invite excess: %w", uUpdErr)
+					}
+					if n, _ := uUpdRes.RowsAffected(); n != 1 {
+						return fmt.Errorf("deduct subsite owner balance for invite excess: insufficient balance")
 					}
 				}
 			}
@@ -1076,35 +1124,76 @@ WHERE source_order_id = $1 AND user_id = $2 AND action = 'refund_reversal'`,
 
 		// If the inviter already transferred the rebate to users.balance (so
 		// aff_quota and aff_frozen_quota cannot cover delta), claw back the
-		// remainder directly from users.balance inside this same transaction.
+		// remainder from users.balance inside this same transaction.
+		// For subsite split-funded orders, bound the deduction to non-negative
+		// available balance so totalReversed reflects actual cash recovery and
+		// owner refunds scale proportionally instead of refunding phantom debt.
+		// For platform-only orders (no subsite split), keep full clawback so
+		// spend-then-refund abuse still records negative debt on the inviter.
 		balanceTake := 0.0
 		var balanceAfter sql.NullFloat64
+		isSubsiteSplitReversal := accruedSubsiteID.Valid && accruedSubsiteID.Int64 > 0 && (accruedOwnerCommDec.IsPositive() || accruedOwnerBalDec.IsPositive())
 		if remaining > 0 {
-			if _, hasUser := lockedUsers[inviterID]; hasUser {
-				updRows, err := txClient.QueryContext(txCtx, `
+			if curBal, hasUser := lockedUsers[inviterID]; hasUser {
+				if isSubsiteSplitReversal {
+					maxDeduct := roundAffiliateQuota(math.Min(remaining, curBal))
+					if curBal > 0 && maxDeduct > 0 {
+						updRows, err := txClient.QueryContext(txCtx, `
+UPDATE users
+SET balance = GREATEST(balance - $1, 0), updated_at = NOW()
+WHERE id = $2 AND balance > 0
+RETURNING balance::double precision`,
+							maxDeduct, inviterID)
+						if err != nil {
+							return fmt.Errorf("deduct affiliate inviter balance: %w", err)
+						}
+						if updRows.Next() {
+							var nextBal float64
+							if err := updRows.Scan(&nextBal); err != nil {
+								_ = updRows.Close()
+								return fmt.Errorf("scan deducted affiliate inviter balance: %w", err)
+							}
+							balanceAfter = sql.NullFloat64{Float64: nextBal, Valid: true}
+							actualTaken := roundAffiliateQuota(math.Max(0, curBal-nextBal))
+							if actualTaken > maxDeduct {
+								actualTaken = maxDeduct
+							}
+							balanceTake = actualTaken
+						}
+						if err := updRows.Err(); err != nil {
+							_ = updRows.Close()
+							return fmt.Errorf("deduct affiliate inviter balance: %w", err)
+						}
+						if err := updRows.Close(); err != nil {
+							return fmt.Errorf("close deducted affiliate inviter balance rows: %w", err)
+						}
+					}
+				} else {
+					updRows, err := txClient.QueryContext(txCtx, `
 UPDATE users
 SET balance = balance - $1, updated_at = NOW()
 WHERE id = $2
 RETURNING balance::double precision`,
-					remaining, inviterID)
-				if err != nil {
-					return fmt.Errorf("deduct affiliate inviter balance: %w", err)
-				}
-				if updRows.Next() {
-					var nextBal float64
-					if err := updRows.Scan(&nextBal); err != nil {
-						_ = updRows.Close()
-						return fmt.Errorf("scan deducted affiliate inviter balance: %w", err)
+						remaining, inviterID)
+					if err != nil {
+						return fmt.Errorf("deduct affiliate inviter balance: %w", err)
 					}
-					balanceAfter = sql.NullFloat64{Float64: nextBal, Valid: true}
-					balanceTake = remaining
-				}
-				if err := updRows.Err(); err != nil {
-					_ = updRows.Close()
-					return fmt.Errorf("deduct affiliate inviter balance: %w", err)
-				}
-				if err := updRows.Close(); err != nil {
-					return fmt.Errorf("close deducted affiliate inviter balance rows: %w", err)
+					if updRows.Next() {
+						var nextBal float64
+						if err := updRows.Scan(&nextBal); err != nil {
+							_ = updRows.Close()
+							return fmt.Errorf("scan deducted affiliate inviter balance: %w", err)
+						}
+						balanceAfter = sql.NullFloat64{Float64: nextBal, Valid: true}
+						balanceTake = remaining
+					}
+					if err := updRows.Err(); err != nil {
+						_ = updRows.Close()
+						return fmt.Errorf("deduct affiliate inviter balance: %w", err)
+					}
+					if err := updRows.Close(); err != nil {
+						return fmt.Errorf("close deducted affiliate inviter balance rows: %w", err)
+					}
 				}
 			}
 		}

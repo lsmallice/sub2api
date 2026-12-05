@@ -41,16 +41,29 @@ func RegisterPaymentRoutes(
 		authenticated.GET("/limits", paymentHandler.GetLimits)
 
 		orders := authenticated.Group("/orders")
-		// 密钥轮换门禁：充值 / 订阅购买订单（创建、查询、取消、退款申请）全部拦截。
-		applyKeyRotationGate(orders, keyRotationGate)
+		// 密钥轮换门禁：仅拦截下单、核验、取消、退款申请等写操作；
+		// 只读历史订单查询保持可用，避免用户账单页显示空白。
 		{
-			orders.POST("", paymentHandler.CreateOrder)
-			orders.POST("/verify", paymentHandler.VerifyOrder)
+			orders.POST("", withKeyRotationGate(keyRotationGate, paymentHandler.CreateOrder)...)
+			orders.POST("/verify", withKeyRotationGate(keyRotationGate, paymentHandler.VerifyOrder)...)
 			orders.GET("/my", paymentHandler.GetMyOrders)
 			orders.GET("/:id", paymentHandler.GetOrder)
-			orders.POST("/:id/cancel", paymentHandler.CancelOrder)
-			orders.POST("/:id/refund-request", paymentHandler.RequestRefund)
+			orders.POST("/:id/cancel", withKeyRotationGate(keyRotationGate, paymentHandler.CancelOrder)...)
+			orders.POST("/:id/refund-request", withKeyRotationGate(keyRotationGate, paymentHandler.RequestRefund)...)
 			orders.GET("/refund-eligible-providers", paymentHandler.GetRefundEligibleProviders)
+		}
+
+		invoices := authenticated.Group("/invoices")
+		// 密钥轮换门禁：拦截会触发扣费或上游写操作的开票预估/提交/同步；
+		// 只读发票列表、详情、配置与已开发票下载保持可用。
+		{
+			invoices.GET("/options", paymentHandler.GetInvoiceOptions)
+			invoices.POST("/preview", withKeyRotationGate(keyRotationGate, paymentHandler.PreviewInvoice)...)
+			invoices.POST("", withKeyRotationGate(keyRotationGate, paymentHandler.SubmitInvoice)...)
+			invoices.GET("", paymentHandler.ListMyInvoices)
+			invoices.GET("/:id", paymentHandler.GetMyInvoice)
+			invoices.POST("/:id/sync", withKeyRotationGate(keyRotationGate, panelRateLimiter.Heavy(), paymentHandler.SyncMyInvoice)...)
+			invoices.GET("/:id/download", panelRateLimiter.Heavy(), paymentHandler.DownloadMyInvoice)
 		}
 	}
 
@@ -77,6 +90,7 @@ func RegisterPaymentRoutes(
 		webhook.POST("/stripe", webhookHandler.StripeWebhook)
 		webhook.POST("/airwallex", webhookHandler.AirwallexWebhook)
 		webhook.POST("/epusdt", webhookHandler.EPUSDTWebhook)
+		webhook.POST("/invoice", webhookHandler.InvoiceWebhook)
 		// Compatibility alias for existing EPUSDT deployments.
 		v1.POST("/payments/callback", panelRateLimiter.PublicIP(), webhookHandler.EPUSDTWebhook)
 	}
@@ -110,6 +124,7 @@ func RegisterPaymentRoutes(
 			// 退款与退款确认会改变资金状态：要求 step-up 二次验证（机器凭据返回 403）。
 			adminOrders.POST("/:id/refund", gin.HandlerFunc(stepUpAuth), adminPaymentHandler.ProcessRefund)
 			adminOrders.POST("/:id/refund/query", gin.HandlerFunc(stepUpAuth), adminPaymentHandler.QueryAndFinalizeRefund)
+			adminOrders.POST("/:id/refund/reject", gin.HandlerFunc(stepUpAuth), adminPaymentHandler.RejectRefund)
 		}
 
 		// Subscription Plans
@@ -129,6 +144,21 @@ func RegisterPaymentRoutes(
 			providers.POST("", gin.HandlerFunc(stepUpAuth), adminPaymentHandler.CreateProvider)
 			providers.PUT("/:id", gin.HandlerFunc(stepUpAuth), adminPaymentHandler.UpdateProvider)
 			providers.DELETE("/:id", gin.HandlerFunc(stepUpAuth), adminPaymentHandler.DeleteProvider)
+		}
+
+		// Invoices (admin review, upstream submit/cancel/sync, webhook management)
+		adminInvoices := adminGroup.Group("/invoices")
+		{
+			adminInvoices.GET("", adminPaymentHandler.ListInvoices)
+			adminInvoices.GET("/upstream/status", adminPaymentHandler.GetInvoiceUpstreamStatus)
+			adminInvoices.POST("/upstream/webhook/sync", gin.HandlerFunc(stepUpAuth), adminPaymentHandler.SyncInvoiceWebhook)
+			adminInvoices.POST("/upstream/webhook/test", gin.HandlerFunc(stepUpAuth), adminPaymentHandler.TestInvoiceWebhook)
+			adminInvoices.GET("/:id", adminPaymentHandler.GetInvoiceDetail)
+			adminInvoices.GET("/:id/download", adminPaymentHandler.DownloadInvoice)
+			adminInvoices.POST("/:id/approve", gin.HandlerFunc(stepUpAuth), adminPaymentHandler.ApproveInvoice)
+			adminInvoices.POST("/:id/reject", gin.HandlerFunc(stepUpAuth), adminPaymentHandler.RejectInvoice)
+			adminInvoices.POST("/:id/sync", gin.HandlerFunc(stepUpAuth), adminPaymentHandler.SyncInvoice)
+			adminInvoices.POST("/:id/cancel", gin.HandlerFunc(stepUpAuth), adminPaymentHandler.CancelInvoice)
 		}
 	}
 }

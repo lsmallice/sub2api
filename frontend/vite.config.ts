@@ -91,6 +91,17 @@ export type ChunkContext = {
   getModuleIds: () => IterableIterator<string>
 }
 
+// Side-effect-free third-party re-export barrels whose pre-treeshake `importedIds`
+// list hundreds of lazy-route widgets (Calendar, Combobox, Select, Dialog, locales...)
+// that the boot shell never uses. Stopping the static boot walk at these barrels lets
+// Rollup's post-treeshake chunker keep only the tiny boot primitives on the first screen
+// while leaving heavy widgets (@internationalized/date, @tanstack/virtual-core, etc.)
+// with the lazy routes that actually import them.
+const PURE_THIRD_PARTY_BARRELS = [
+  /[\\/]node_modules[\\/]reka-ui[\\/]dist[\\/]index\.js$/,
+  /[\\/]node_modules[\\/]@nuxt[\\/]ui[\\/]dist[\\/]runtime[\\/]locale[\\/]index\.js$/,
+]
+
 export function createBootGraph() {
   let boot: Set<string> | undefined
   return (id: string, ctx: ChunkContext): boolean => {
@@ -106,7 +117,10 @@ export function createBootGraph() {
         const current = queue.pop() as string
         if (boot.has(current)) continue
         boot.add(current)
-        for (const next of ctx.getModuleInfo(current)?.importedIds ?? []) queue.push(next)
+        for (const next of ctx.getModuleInfo(current)?.importedIds ?? []) {
+          if (PURE_THIRD_PARTY_BARRELS.some((pattern) => pattern.test(next))) continue
+          queue.push(next)
+        }
       }
     }
     return boot.has(id)
@@ -114,6 +128,29 @@ export function createBootGraph() {
 }
 
 const isLoadedAtBoot = createBootGraph()
+
+const SENSITIVE_CHUNK_NAME_RE = /subsite|sub2api|kedaya/i
+
+function sanitizeOutputChunkName(rawName: string | undefined): string {
+  const name = (rawName || 'chunk').trim()
+  if (!name || SENSITIVE_CHUNK_NAME_RE.test(name)) {
+    return 'chunk'
+  }
+  return name
+}
+
+// Strip static and dynamic `data-testid` attributes in production builds while
+// keeping them intact in dev and Vitest runs.
+function stripDataTestIdTransform(node: { type: number; props?: Array<{ type: number; name: string; arg?: { type: number; content?: string } }> }) {
+  if (node.type !== 1 || !Array.isArray(node.props) || node.props.length === 0) return
+  node.props = node.props.filter((prop) => {
+    if (prop.type === 6 && prop.name === 'data-testid') return false
+    if (prop.type === 7 && prop.name === 'bind' && prop.arg?.type === 4 && prop.arg.content === 'data-testid') {
+      return false
+    }
+    return true
+  })
+}
 
 export default defineConfig(({ mode }) => {
   if (mode === 'console-preview') {
@@ -127,7 +164,13 @@ export default defineConfig(({ mode }) => {
 
   return {
     plugins: [
-      vue(),
+      vue({
+        template: {
+          compilerOptions: {
+            nodeTransforms: mode === 'production' ? [stripDataTestIdTransform as never] : []
+          }
+        }
+      }),
       // Nuxt UI in Vue mode; also registers @tailwindcss/vite. Light/dark stays with the app
       // (`.dark` on <html> from localStorage `theme`), so Nuxt UI's color-mode plugin is off.
       // Icons are bundled from @iconify-json/* at build time (see src/plugins/nuxtUi.ts).
@@ -157,6 +200,17 @@ export default defineConfig(({ mode }) => {
     emptyOutDir: true,
     rollupOptions: {
       output: {
+        chunkFileNames(chunkInfo) {
+          return `assets/${sanitizeOutputChunkName(chunkInfo.name)}-[hash].js`
+        },
+        assetFileNames(assetInfo) {
+          const primaryName = assetInfo.names?.[0] || assetInfo.name || 'asset'
+          const baseName = primaryName.replace(/\.[^.]+$/, '')
+          if (SENSITIVE_CHUNK_NAME_RE.test(baseName)) {
+            return 'assets/chunk-[hash][extname]'
+          }
+          return 'assets/[name]-[hash][extname]'
+        },
         /**
          * 手动分包配置
          * 分离第三方库并按功能合并应用代码，避免循环依赖
@@ -201,6 +255,21 @@ export default defineConfig(({ mode }) => {
             // checkout.airwallex.com 多拉两份脚本（约 280 KB）。@airwallex/airtracker 是它的依赖，一起走。
             if (id.includes('/@airwallex/')) {
               return 'vendor-airwallex'
+            }
+
+            // Reka UI & Nuxt UI components/composables are imported via barrel re-exports (`reka-ui/dist/index.js`).
+            // Putting `@nuxt/ui` boot modules into `vendor-misc` forces Rollup's manualChunks
+            // transitive inclusion rule to pull ALL lazy-route widgets (Calendar/RangeCalendar,
+            // Combobox/Select, Dialog/Popover, @internationalized/date, @tanstack/virtual-core,
+            // @floating-ui/*, aria-hidden) into the first-screen chunk. Leaving them to Rollup's
+            // post-treeshake chunker keeps only the tiny boot primitives on the first screen while
+            // every heavy widget loads on demand with the lazy route that uses it.
+            if (
+              /[\\/]node_modules[\\/](?:reka-ui|@nuxt[\\/]ui|@internationalized|@tanstack|@floating-ui|aria-hidden)[\\/]/.test(
+                id,
+              )
+            ) {
+              return undefined
             }
 
             // 其他第三方库：只有「首屏会静态加载到」的才合进共享的 vendor-misc（哈希只随依赖变化，回访用户命中缓存）。

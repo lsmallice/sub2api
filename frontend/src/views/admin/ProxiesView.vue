@@ -332,7 +332,6 @@
           variant="link"
           size="sm"
         />
-        <ProxyAdBanner />
       </div>
 
       <UForm
@@ -721,7 +720,6 @@ import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import ImportDataModal from '@/components/admin/proxy/ImportDataModal.vue'
 import Select from '@/components/common/Select.vue'
-import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
 import Ipv6Settings from '@/components/admin/proxy/Ipv6Settings.vue'
 import AdminPageHeader from '@/components/admin/page/AdminPageHeader.vue'
 import PageToolbar from '@/components/layout/PageToolbar.vue'

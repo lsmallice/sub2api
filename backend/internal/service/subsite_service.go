@@ -238,6 +238,9 @@ type SubsiteUserSummary struct {
 	Username             string            `json:"username"`
 	Status               string            `json:"status"`
 	Balance              float64           `json:"balance"`
+	BonusBalance         float64           `json:"bonus_balance"`
+	OwnerNetFunded       float64           `json:"owner_net_funded"`
+	MaxBalanceClawback   float64           `json:"max_balance_clawback"`
 	TotalSpent           float64           `json:"total_spent"`
 	TotalRecharged       float64           `json:"total_recharged"`
 	TotalRequests        int64             `json:"total_requests"`
@@ -267,18 +270,44 @@ type SubsiteDistributableGroup struct {
 }
 
 type SubsitePaymentOrderSummary struct {
-	ID          int64      `json:"id"`
-	UserID      int64      `json:"user_id"`
-	UserEmail   string     `json:"user_email"`
-	OutTradeNo  string     `json:"out_trade_no"`
-	OrderType   string     `json:"order_type"`
-	PaymentType string     `json:"payment_type"`
-	Currency    string     `json:"currency"`
-	Amount      float64    `json:"amount"`
-	PayAmount   float64    `json:"pay_amount"`
-	Status      string     `json:"status"`
-	PaidAt      *time.Time `json:"paid_at,omitempty"`
-	CreatedAt   time.Time  `json:"created_at"`
+	ID                        int64      `json:"id"`
+	SubsiteID                 *int64     `json:"-"`
+	UserID                    int64      `json:"user_id"`
+	UserEmail                 string     `json:"user_email"`
+	UserName                  string     `json:"user_name,omitempty"`
+	OutTradeNo                string     `json:"out_trade_no"`
+	OrderType                 string     `json:"order_type"`
+	PaymentType               string     `json:"payment_type"`
+	Currency                  string     `json:"currency"`
+	Amount                    float64    `json:"amount"`
+	PayAmount                 float64    `json:"pay_amount"`
+	FeeRate                   float64    `json:"fee_rate"`
+	Status                    string     `json:"status"`
+	RefundAmount              float64    `json:"refund_amount"`
+	SettledRefundAmount       float64    `json:"settled_refund_amount"`
+	RefundDecision            string     `json:"refund_decision,omitempty"`
+	RefundRejectedAt          *time.Time `json:"refund_rejected_at,omitempty"`
+	RefundRejectReason        *string    `json:"refund_reject_reason,omitempty"`
+	ActiveRequestAuditID      int64      `json:"active_refund_request_audit_id,omitempty"`
+	RefundReason              *string    `json:"refund_reason,omitempty"`
+	RefundAt                  *time.Time `json:"refund_at,omitempty"`
+	ForceRefund               bool       `json:"force_refund,omitempty"`
+	RefundRequestedAt         *time.Time `json:"refund_requested_at,omitempty"`
+	RefundRequestReason       *string    `json:"refund_request_reason,omitempty"`
+	RefundRequestedBy         *string    `json:"refund_requested_by,omitempty"`
+	PlanID                    *int64     `json:"plan_id,omitempty"`
+	SubscriptionGroupID       *int64     `json:"subscription_group_id,omitempty"`
+	SubscriptionDays          *int       `json:"subscription_days,omitempty"`
+	ExpiresAt                 time.Time  `json:"expires_at"`
+	PaidAt                    *time.Time `json:"paid_at,omitempty"`
+	CompletedAt               *time.Time `json:"completed_at,omitempty"`
+	FailedAt                  *time.Time `json:"failed_at,omitempty"`
+	FailedReason              *string    `json:"failed_reason,omitempty"`
+	CreatedAt                 time.Time  `json:"created_at"`
+	SubsiteCommissionReversed float64    `json:"subsite_commission_reversed"`
+	// Populated only on single-order detail lookups (never leaked cross-tenant):
+	UserBalance *float64 `json:"-"`
+	UserRole    string   `json:"-"`
 }
 
 type SubsiteRedeemCodeSummary struct {
@@ -347,9 +376,15 @@ type SubsiteAuditFilter struct {
 }
 
 type SubsiteOrderFilter struct {
-	Status string
-	UserID *int64
-	Search string
+	Status          string
+	PaymentType     string
+	OrderType       string
+	UserID          *int64
+	Search          string
+	StartTime       *time.Time
+	EndTime         *time.Time
+	BeforeCreatedAt *time.Time
+	BeforeID        *int64
 	pagination.PaginationParams
 }
 
@@ -736,14 +771,15 @@ type cachedSubsiteBrandEntry struct {
 // SubsiteService manages subsite tenant resolution, domain lifecycle, TLS-ask
 // enforcement, user attribution, and cross-instance cache invalidation.
 type SubsiteService struct {
-	repo            SubsiteRepository
-	bonusRepo       SubsiteBonusRepository
-	cfg             *config.Config
-	settingService  *SettingService
-	dnsResolver     SubsiteDNSResolver
-	cacheBus        SubsiteCacheBus
-	tlsRateLimiter  SubsiteTLSRateLimiter
-	affiliateBinder SubsiteAffiliateBinder
+	repo                 SubsiteRepository
+	bonusRepo            SubsiteBonusRepository
+	cfg                  *config.Config
+	settingService       *SettingService
+	dnsResolver          SubsiteDNSResolver
+	cacheBus             SubsiteCacheBus
+	tlsRateLimiter       SubsiteTLSRateLimiter
+	affiliateBinder      SubsiteAffiliateBinder
+	authCacheInvalidator APIKeyAuthCacheInvalidator
 
 	tenantByDomainCache *gocache.Cache
 	tenantByIDCache     *gocache.Cache
@@ -835,6 +871,15 @@ func (s *SubsiteService) SetAffiliateBinder(binder SubsiteAffiliateBinder) {
 		return
 	}
 	s.affiliateBinder = binder
+}
+
+// SetAuthCacheInvalidator attaches an optional APIKeyAuthCacheInvalidator so
+// membership changes (e.g. clearing prior owner subsite_id) evict stale gateway auth caches.
+func (s *SubsiteService) SetAuthCacheInvalidator(invalidator APIKeyAuthCacheInvalidator) {
+	if s == nil {
+		return
+	}
+	s.authCacheInvalidator = invalidator
 }
 
 func (s *SubsiteService) Repository() SubsiteRepository {
@@ -1820,10 +1865,10 @@ func (s *SubsiteService) ApplySubsite(ctx context.Context, ownerUserID int64, si
 	return sub, nil
 }
 
-// EdgeSecretConfigured reports whether SUBSITE_EDGE_SECRET is non-empty.
-// Never exposes the secret value itself.
+// EdgeSecretConfigured reports whether at least one SUBSITE_EDGE_SECRET
+// (primary or previous) is non-empty. Never exposes any secret value.
 func (s *SubsiteService) EdgeSecretConfigured() bool {
-	return s != nil && s.cfg != nil && strings.TrimSpace(s.cfg.Subsite.EdgeSecret) != ""
+	return s != nil && s.cfg != nil && len(s.cfg.Subsite.EdgeSecrets()) > 0
 }
 
 func (s *SubsiteService) clearOwnerPriorSubsiteMembership(ctx context.Context, ownerUserID int64) error {
@@ -1836,6 +1881,11 @@ func (s *SubsiteService) clearOwnerPriorSubsiteMembership(ctx context.Context, o
 				return err
 			}
 			slog.Warn("subsite: failed to clear prior owner subsite_id", "owner_user_id", ownerUserID, "error", err)
+		} else {
+			s.InvalidateUserSubsiteCache(ownerUserID)
+			if s.authCacheInvalidator != nil {
+				s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, ownerUserID)
+			}
 		}
 	}
 	return nil

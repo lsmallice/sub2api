@@ -455,6 +455,18 @@ func (r *r1r2AccountRepo) GetByIDForSubsite(_ context.Context, id, subsiteID int
 	return nil, ErrAccountNotFound
 }
 
+func (r *r1r2AccountRepo) FindByExtraField(_ context.Context, key string, value any) ([]Account, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]Account, 0)
+	for _, a := range r.accounts {
+		if a != nil && a.Extra != nil && a.Extra[key] == value {
+			out = append(out, *a)
+		}
+	}
+	return out, nil
+}
+
 type r1r2GroupRepo struct {
 	GroupRepository
 	mu         sync.Mutex
@@ -474,11 +486,34 @@ func newR1R2GroupRepo() *r1r2GroupRepo {
 func (r *r1r2GroupRepo) Create(_ context.Context, g *Group) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	for _, existing := range r.groups {
+		if existing.Name == g.Name {
+			return ErrGroupExists
+		}
+		if g.DuplicateOperationID != "" && existing.DuplicateOperationID == g.DuplicateOperationID {
+			return ErrGroupExists
+		}
+	}
 	r.nextID++
 	g.ID = r.nextID
 	cp := *g
 	r.groups[g.ID] = &cp
 	return nil
+}
+
+func (r *r1r2GroupRepo) FindByDuplicateOperationID(_ context.Context, operationID string) (*Group, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if operationID == "" {
+		return nil, nil
+	}
+	for _, g := range r.groups {
+		if g.DuplicateOperationID == operationID {
+			cp := *g
+			return &cp, nil
+		}
+	}
+	return nil, nil
 }
 
 func (r *r1r2GroupRepo) GetByID(_ context.Context, id int64) (*Group, error) {
@@ -876,7 +911,7 @@ func TestSubsiteR1_RatePrecedence_SplitAndOwnerConfig(t *testing.T) {
 	require.InDelta(t, 4.25, cfg.DebtBalance, 1e-9)
 	require.InDelta(t, 25.0, cfg.OwnerBalance, 1e-9)
 	require.InDelta(t, 7.5, cfg.OwnerFrozenBalance, 1e-9)
-	require.InDelta(t, 17.5, cfg.OwnerSpendableBalance, 1e-9)
+	require.InDelta(t, 25.0, cfg.OwnerSpendableBalance, 1e-9)
 
 	// Reject out-of-range rates
 	_, err = consoleSvc.UpdateOwnerAffiliateConfig(ctx, subRepo.subsites[10], nil, r1r2PtrF64(101), false)

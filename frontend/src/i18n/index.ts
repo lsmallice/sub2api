@@ -11,7 +11,8 @@ type LocaleCode = 'en' | 'zh'
 
 type LocaleMessages = Record<string, any>
 
-const LOCALE_KEY = 'sub2api_locale'
+const LOCALE_KEY = 'app_locale'
+const LEGACY_LOCALE_KEY = 'sub2api_locale'
 const DEFAULT_LOCALE: LocaleCode = 'en'
 
 const coreLocaleLoaders: Record<LocaleCode, () => Promise<{ default: LocaleMessages }>> = {
@@ -20,6 +21,22 @@ const coreLocaleLoaders: Record<LocaleCode, () => Promise<{ default: LocaleMessa
 }
 
 const scopeLocaleLoaders: Record<LocaleScope, Record<LocaleCode, () => Promise<{ default: LocaleMessages }>>> = {
+  console: {
+    en: () => import('./locales/en/consoleLazy'),
+    zh: () => import('./locales/zh/consoleLazy')
+  },
+  docs: {
+    en: () => import('./locales/en/docsLazy'),
+    zh: () => import('./locales/zh/docsLazy')
+  },
+  monitor: {
+    en: () => import('./locales/en/monitorLazy'),
+    zh: () => import('./locales/zh/monitorLazy')
+  },
+  partnerNav: {
+    en: () => import('./locales/en/partnerNavLazy'),
+    zh: () => import('./locales/zh/partnerNavLazy')
+  },
   admin: {
     en: () => import('./locales/en/adminLazy'),
     zh: () => import('./locales/zh/adminLazy')
@@ -36,7 +53,7 @@ function isLocaleCode(value: string): value is LocaleCode {
 
 function getDefaultLocale(): LocaleCode {
   if (typeof window === 'undefined') return 'zh'
-  const saved = localStorage.getItem(LOCALE_KEY)
+  const saved = localStorage.getItem(LOCALE_KEY) || localStorage.getItem(LEGACY_LOCALE_KEY)
   if (saved && isLocaleCode(saved)) {
     return saved
   }
@@ -141,6 +158,12 @@ function cloneLocaleMessages(value: unknown): unknown {
   return value
 }
 
+function prepareLocaleMessages(messages: LocaleMessages): LocaleMessages {
+  // vue-i18n's mergeLocaleMessage deep-copies into its internal store without mutating
+  // the source module object, so only SSR needs defensive per-request cloning.
+  return typeof window === 'undefined' ? (cloneLocaleMessages(messages) as LocaleMessages) : messages
+}
+
 async function loadCoreLocale(instance: typeof standaloneI18n, state: InstanceLocaleState, locale: LocaleCode): Promise<void> {
   if (state.loadedCore.has(locale)) return
   const inflightKey = `core:${locale}`
@@ -149,7 +172,7 @@ async function loadCoreLocale(instance: typeof standaloneI18n, state: InstanceLo
 
   const task = (async () => {
     const module = await coreLocaleLoaders[locale]()
-    instance.global.mergeLocaleMessage(locale, cloneLocaleMessages(module.default) as LocaleMessages)
+    instance.global.mergeLocaleMessage(locale, prepareLocaleMessages(module.default))
     state.loadedCore.add(locale)
   })()
 
@@ -182,7 +205,7 @@ async function loadSingleScope(
 
   const task = (async () => {
     const module = await scopeLocaleLoaders[scope][locale]()
-    instance.global.mergeLocaleMessage(locale, cloneLocaleMessages(module.default) as LocaleMessages)
+    instance.global.mergeLocaleMessage(locale, prepareLocaleMessages(module.default))
     loadedForLocale!.add(scope)
   })()
 
@@ -233,7 +256,7 @@ export async function setLocale(locale: string): Promise<void> {
   i18n.global.locale.value = locale
   if (typeof document === 'undefined') return
   localStorage.setItem(LOCALE_KEY, locale)
-  document.cookie = `sub2api_locale=${locale}; Path=/; SameSite=Lax; Max-Age=31536000`
+  document.cookie = `app_locale=${locale}; Path=/; SameSite=Lax; Max-Age=31536000`
   document.documentElement.setAttribute('lang', locale)
 
   // 同步更新浏览器页签标题，使其跟随语言切换

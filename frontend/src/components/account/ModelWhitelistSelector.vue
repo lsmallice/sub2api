@@ -31,7 +31,7 @@
         v-if="showDropdown"
         class="absolute left-0 right-0 top-full z-50 mt-1 rounded-md bg-default shadow-lg ring ring-default"
       >
-        <div class="sticky top-0 border-b border-default bg-default p-2">
+        <div class="sticky top-0 z-10 border-b border-default bg-default p-2">
           <UInput v-model="searchQuery" icon="i-lucide-search" class="w-full" :placeholder="t('admin.accounts.searchModels')" @click.stop />
         </div>
         <div class="max-h-52 overflow-auto">
@@ -103,7 +103,8 @@ import { ref, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { accountsAPI } from '@/api/admin/accounts'
-import type { SyncUpstreamPreviewParams } from '@/api/admin/accounts'
+import type { SyncUpstreamModelsResult, SyncUpstreamPreviewParams } from '@/api/admin/accounts'
+import { isStepUpCancelled } from '@/utils/stepUpErrors'
 import { useClipboard } from '@/composables/useClipboard'
 import ModelIcon from '@/components/common/ModelIcon.vue'
 import { allModels, getModelsByPlatform } from '@/composables/useModelWhitelist'
@@ -116,6 +117,8 @@ const props = defineProps<{
   platforms?: string[]
   accountId?: number
   syncOnly?: boolean
+  syncUpstreamModelsFn?: (accountId: number) => Promise<SyncUpstreamModelsResult>
+  syncUpstreamPreviewFn?: (params: SyncUpstreamPreviewParams) => Promise<SyncUpstreamModelsResult>
   syncCredentials?: {
     platform: string
     type: string
@@ -259,9 +262,13 @@ const syncUpstreamModels = async () => {
   try {
     let result
     if (props.accountId) {
-      result = await accountsAPI.syncUpstreamModels(props.accountId)
+      result = await (props.syncUpstreamModelsFn
+        ? props.syncUpstreamModelsFn(props.accountId)
+        : accountsAPI.syncUpstreamModels(props.accountId))
     } else if (props.syncCredentials) {
-      result = await accountsAPI.syncUpstreamModelsPreview(props.syncCredentials as SyncUpstreamPreviewParams)
+      result = await (props.syncUpstreamPreviewFn
+        ? props.syncUpstreamPreviewFn(props.syncCredentials as SyncUpstreamPreviewParams)
+        : accountsAPI.syncUpstreamModelsPreview(props.syncCredentials as SyncUpstreamPreviewParams))
     } else {
       return
     }
@@ -307,6 +314,7 @@ const syncUpstreamModels = async () => {
       appStore.showWarning(t('admin.accounts.syncUpstreamModelsMetadataPartial'))
     }
   } catch (error) {
+    if (isStepUpCancelled(error)) return
     const message = error instanceof Error ? error.message : t('admin.accounts.syncUpstreamModelsFailed')
     appStore.showError(t('admin.accounts.syncUpstreamModelsError', { message }))
   } finally {

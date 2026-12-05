@@ -61,3 +61,10 @@ func (s *AccountTestService) validateOpenAIAccountTestBaseURL(raw string) (strin
 	}
 	return s.validateUpstreamBaseURL(raw)
 }
+
+func (s *AccountTestService) validateOpenAIAccountTestBaseURLForAccount(account *Account, raw string) (string, error) {
+	if account != nil && account.SubsiteID != nil {
+		return s.validateUpstreamBaseURLForAccount(account, raw)
+	}
+	return s.validateOpenAIAccountTestBaseURL(raw)
+}

@@ -213,4 +213,76 @@ describe('console navigation search', () => {
     expect(wrapper.text()).not.toContain('nav.subsiteAdmin')
     expect(wrapper.text()).not.toContain('nav.openSubsite')
   })
+
+  it('hides /connect/cc-switch when hide_ccs_import_button is true while keeping /connect/magpie', async () => {
+    const { wrapper } = await render('user')
+    useAppStore().cachedPublicSettings = {
+      payment_enabled: false,
+      channel_monitor_enabled: false,
+      hide_ccs_import_button: true,
+    } as NonNullable<ReturnType<typeof useAppStore>['cachedPublicSettings']>
+
+    await search('/connect/')
+    expect(wrapper.text()).not.toContain('nav.connectCcSwitch')
+    expect(wrapper.text()).toContain('nav.connectMagpie')
+  })
+
+  it('hides /billing in simple mode and hides personal navigation for simple-mode admin observers', async () => {
+    const { wrapper } = await render('admin', true, 2)
+    expect(wrapper.text()).toContain('admin.usage.title')
+    expect(wrapper.text()).not.toContain('nav.billing')
+    expect(wrapper.text()).not.toContain('nav.apiKeys')
+  })
+
+  it('indexes /admin/orders/invoices and /admin/ops-center for primary admins while honoring paymentEnabled', async () => {
+    const { wrapper, push } = await render('admin')
+    useAppStore().cachedPublicSettings = {
+      payment_enabled: true,
+      channel_monitor_enabled: false,
+      invoice_enabled: true,
+    } as NonNullable<ReturnType<typeof useAppStore>['cachedPublicSettings']>
+    await search('/admin/ops-center')
+    expect(wrapper.text()).toContain('opsCenter.title')
+
+    useAdminSettingsStore().paymentEnabled = true
+    await search('/admin/orders/invoices')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(1)
+    expect(wrapper.text()).toContain('nav.invoiceManagement')
+    await wrapper.get('input').trigger('keydown.enter')
+    await flushPromises()
+    expect(push).toHaveBeenCalledWith('/admin/orders/invoices')
+
+    await pressCtrlK()
+    useAdminSettingsStore().paymentEnabled = false
+    await search('/admin/orders/invoices')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(0)
+  })
+
+  it('#870: drops the invoice review destination and invoice keywords while invoice_enabled is off', async () => {
+    const { wrapper } = await render('admin')
+    useAppStore().cachedPublicSettings = {
+      payment_enabled: true,
+      channel_monitor_enabled: false,
+      invoice_enabled: false,
+    } as NonNullable<ReturnType<typeof useAppStore>['cachedPublicSettings']>
+    useAdminSettingsStore().paymentEnabled = true
+
+    await search('/admin/orders/invoices')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(0)
+    await search('/admin/orders/plans')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(1)
+    await search('发票')
+    expect(wrapper.text()).not.toContain('nav.invoiceManagement')
+    expect(wrapper.text()).not.toContain('nav.billing')
+
+    useAppStore().cachedPublicSettings = {
+      payment_enabled: true,
+      channel_monitor_enabled: false,
+      invoice_enabled: true,
+    } as NonNullable<ReturnType<typeof useAppStore>['cachedPublicSettings']>
+    await search('')
+    await search('发票')
+    expect(wrapper.text()).toContain('nav.invoiceManagement')
+    expect(wrapper.text()).toContain('nav.billing')
+  })
 })

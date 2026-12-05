@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -243,6 +244,122 @@ export function consolePreviewPlugin(): Plugin {
           res.end(blob.data)
           return
         }
+        const invoiceDownload = path.match(/^\/api\/v1\/(admin\/)?payment\/invoices\/(\d+)\/download$/)
+        if (req.method === 'GET' && invoiceDownload) {
+          try {
+            const isAdmin = Boolean(invoiceDownload[1])
+            const id = Number(invoiceDownload[2])
+            const format = url.searchParams.get('format') || 'pdf'
+            const file = api.downloadInvoice(id, isAdmin, format)
+            res.writeHead(200, {
+              'Content-Type': file.contentType,
+              'Content-Disposition': `attachment; filename="${file.filename}"`,
+              'Cache-Control': 'private, no-store',
+              'X-Content-Type-Options': 'nosniff',
+            })
+            res.end(file.data)
+          } catch (error) {
+            const status = error instanceof PreviewError ? error.status : 500
+            const payload: Record<string, unknown> = {
+              code: status,
+              message: error instanceof PreviewError ? error.message : '演示发票下载失败',
+            }
+            if (error instanceof PreviewError && error.reason) {
+              payload.reason = error.reason
+            }
+            send(res, status, payload)
+          }
+          return
+        }
+        if (req.method === 'GET' && path === '/api/v1/subsite-admin/usage/export') {
+          const csv = api.exportSubsiteUsageCsv(url.searchParams)
+          res.writeHead(200, {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="subsite_usage.csv"',
+            'Cache-Control': 'no-store',
+          })
+          res.end(csv)
+          return
+        }
+        const subsiteTestMatch = path.match(/^\/api\/v1\/subsite-admin\/self-operated\/accounts\/(\d+)\/test$/)
+        if (req.method === 'POST' && subsiteTestMatch) {
+          void (async () => {
+            try {
+              const body = await readBody(req)
+              const account = api.handle(
+                'POST',
+                `/api/v1/subsite-admin/self-operated/accounts/${subsiteTestMatch[1]}/test`,
+                new URLSearchParams(),
+                body,
+              ) as { id: number; name: string; platform: string }
+              const model = typeof body.model_id === 'string' && body.model_id.trim()
+                ? body.model_id.trim()
+                : account.platform === 'openai'
+                  ? 'gpt-5'
+                  : 'claude-sonnet-4-6'
+              res.writeHead(200, {
+                'Content-Type': 'text/event-stream; charset=utf-8',
+                'Cache-Control': 'no-cache, no-store',
+                Connection: 'keep-alive',
+              })
+              const events = [
+                { type: 'test_start', model },
+                { type: 'content', text: `Local preview probe OK for #${account.id} (${account.name}) using ${model}.` },
+                { type: 'test_complete', success: true },
+              ]
+              for (const evt of events) {
+                res.write(`data: ${JSON.stringify(evt)}\n\n`)
+              }
+              res.end()
+            } catch (error) {
+              const status = error instanceof PreviewError ? error.status : 500
+              const payload: Record<string, unknown> = {
+                code: status,
+                message: error instanceof PreviewError ? error.message : '演示测试请求失败',
+              }
+              if (error instanceof PreviewError && error.reason) {
+                payload.reason = error.reason
+              }
+              send(res, status, payload)
+            }
+          })()
+          return
+        }
+        if (req.method === 'GET' && path === '/api/v1/subsite-admin/self-operated/accounts/upstream-billing-rates') {
+          try {
+            const result = api.handle('GET', path, url.searchParams, {})
+            const etag = `"${createHash('sha256').update(JSON.stringify(result)).digest('hex')}"`
+            const ifNoneMatch =
+              typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'].trim() : ''
+            const matched =
+              ifNoneMatch === '*' ||
+              ifNoneMatch
+                .split(',')
+                .map((tag) => tag.trim().replace(/^W\//i, ''))
+                .includes(etag)
+            if (matched) {
+              res.writeHead(304, {
+                'Cache-Control': 'private, no-cache',
+                ETag: etag,
+              })
+              res.end()
+              return
+            }
+            res.writeHead(200, {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Cache-Control': 'private, no-cache',
+              ETag: etag,
+            })
+            res.end(JSON.stringify({ code: 0, message: '本地演示数据', data: result }))
+          } catch (error) {
+            const status = error instanceof PreviewError ? error.status : 500
+            send(res, status, {
+              code: status,
+              message: error instanceof PreviewError ? error.message : '演示请求处理失败',
+            })
+          }
+          return
+        }
         void (async () => {
           try {
             const body = await readBody(req)
@@ -260,6 +377,7 @@ export function consolePreviewPlugin(): Plugin {
               result = api.handle(req.method || 'GET', path, url.searchParams, body, {
                 authorization: typeof req.headers.authorization === 'string' ? req.headers.authorization : '',
                 'x-goog-api-key': typeof req.headers['x-goog-api-key'] === 'string' ? req.headers['x-goog-api-key'] : '',
+                'idempotency-key': typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'] : '',
               })
             }
             if (path === '/api/v1/settings/public') {
@@ -295,7 +413,7 @@ export function consolePreviewPlugin(): Plugin {
         if (!active) return html
         const json = (value: unknown) => JSON.stringify(value).replace(/</g, '\\u003c')
         return {
-          html: html.replace(/<title>[^<]*<\/title>/i, `<title>kedaya.ai · ${PREVIEW_LABEL}</title>`),
+          html: html.replace(/<title>[^<]*<\/title>/i, `<title>AI API Gateway · ${PREVIEW_LABEL}</title>`),
           // 'head', not 'head-prepend': this script carries Chinese text, and putting it before
           // <meta charset> pushes the charset past the first 1024 bytes, so a zh-CN browser decodes
           // the page as GBK and the string literals break.
@@ -308,11 +426,11 @@ export function consolePreviewPlugin(): Plugin {
             localStorage.removeItem('token_expires_at');
             localStorage.removeItem('pending_auth_session');
             if (!localStorage.getItem('theme')) localStorage.setItem('theme', 'system');
-            if (!localStorage.getItem('sub2api_locale')) localStorage.setItem('sub2api_locale', 'zh');
+            if (!localStorage.getItem('app_locale')) localStorage.setItem('app_locale', 'zh');
             localStorage.setItem('user_guide_${api.user.id}_user_v4_interactive', 'true');
             localStorage.setItem('admin_guide_${api.user.id}_admin_v4_interactive', 'true');
             document.documentElement.classList.toggle('dark', localStorage.getItem('theme') === 'dark' || (localStorage.getItem('theme') === 'system' && window.matchMedia?.('(prefers-color-scheme: dark)').matches));
-            document.documentElement.lang = localStorage.getItem('sub2api_locale');
+            document.documentElement.lang = localStorage.getItem('app_locale');
             document.addEventListener('DOMContentLoaded', function() {
               function labelTitle() {
                 if (!document.title.includes(${json(PREVIEW_LABEL)})) document.title += ' · ' + ${json(PREVIEW_LABEL)};
@@ -320,12 +438,26 @@ export function consolePreviewPlugin(): Plugin {
               labelTitle();
               new MutationObserver(labelTitle).observe(document.querySelector('title'), { childList: true });
             }, { once: true });
+            function hasUnsafeHrefChars(value) {
+              for (var i = 0; i < value.length; i += 1) {
+                var code = value.charCodeAt(i);
+                if (code < 0x20 || code === 0x7f || code === 0x5c) return true;
+              }
+              return false;
+            }
             document.addEventListener('click', function(event) {
               var anchor = event.target instanceof Element ? event.target.closest('a[href]') : null;
               if (!anchor) return;
               try {
-                var targetUrl = new URL(anchor.href, location.href);
+                var attrHref = typeof anchor.getAttribute === 'function' ? String(anchor.getAttribute('href') || '') : '';
+                var resolvedHref = String(anchor.href || '');
+                if (hasUnsafeHrefChars(attrHref) || hasUnsafeHrefChars(resolvedHref)) {
+                  event.preventDefault(); event.stopImmediatePropagation();
+                  return;
+                }
+                var targetUrl = new URL(resolvedHref, location.href);
                 if (targetUrl.protocol === 'ccswitch:') return;
+                if (targetUrl.protocol === 'magpie:') return;
                 if (targetUrl.origin !== location.origin) {
                   event.preventDefault(); event.stopImmediatePropagation();
                 }

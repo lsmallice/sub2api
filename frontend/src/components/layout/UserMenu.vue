@@ -115,7 +115,7 @@ const avatar = computed(() => ({
 }))
 const availableBalance = computed(() => Number(user.value?.balance || 0))
 const frozenBalance = computed(() => Number(user.value?.frozen_balance || 0))
-const isSubsite = computed(() => appStore.subsiteId > 0)
+const isSubsite = computed(() => appStore.isSubsite)
 const contactInfo = computed(() => (appStore.contactInfo || '').trim())
 const contactUrl = computed(() =>
   sanitizeHttpsUrl(appStore.subsiteContactUrl) || sanitizeHttpsUrl(contactInfo.value)
@@ -181,7 +181,13 @@ const items = computed<DropdownMenuItem[][]>(() => {
 
   const extras: DropdownMenuItem[] = []
   if (authStore.isAdmin && !isSubsite.value) {
-    extras.push({ label: t('nav.github'), icon: 'i-lucide-github', to: PROJECT_GITHUB_URL, target: '_blank' })
+    extras.push({
+      label: t('nav.github'),
+      icon: 'i-lucide-github',
+      to: PROJECT_GITHUB_URL,
+      target: '_blank',
+      rel: 'noopener noreferrer'
+    })
   }
   if (contactUrl.value || contactInfo.value) extras.push({ type: 'label', slot: 'contact' })
   if (showOnboardingButton.value) {

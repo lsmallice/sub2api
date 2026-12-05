@@ -21,6 +21,8 @@ type PlazaOfficialPricing struct {
 	CacheWrite1hPrice  *float64 // 1h 缓存写入，仅计费会区分 5m/1h 时给出
 	CacheWrite12hPrice *float64 // OpenAI 12h 缓存写入，未配置时为空（沿用通用写入价）
 	CacheReadPrice     *float64
+	// PerRequestPrice 非 token 模型的同单位官方参考价（如 DeepSeek 工具端点官方单价）。
+	PerRequestPrice *float64
 	// Intervals 长上下文阶梯（多档时给出）。目录价不受分组开关影响；
 	// 配置价（分组价卡/渠道改价）取计费阶梯表，与实付逐档对应。
 	Intervals []PricingInterval
@@ -195,6 +197,29 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 		platform string
 		name     string
 	}
+	type closedCacheKey struct {
+		groupID  int64
+		platform string
+	}
+	type closedCacheEntry struct {
+		models []string
+		closed bool
+	}
+	closedCatalog, _ := s.listedModels.(plazaClosedModelCatalog)
+	closedMemo := make(map[closedCacheKey]closedCacheEntry)
+	lookupClosedAccountModels := func(groupID int64, platform string) ([]string, bool) {
+		if closedCatalog == nil || groupID <= 0 || platform == "" {
+			return nil, false
+		}
+		ck := closedCacheKey{groupID: groupID, platform: platform}
+		if entry, ok := closedMemo[ck]; ok {
+			return entry.models, entry.closed
+		}
+		gid := groupID
+		models, closed := closedCatalog.GetClosedAvailableModels(ctx, &gid, platform)
+		closedMemo[ck] = closedCacheEntry{models: models, closed: closed}
+		return models, closed
+	}
 	// modelIdx[groupID][platform+modelName] = index into byGroup[groupID].Models
 	modelIdx := make(map[int64]map[modelKey]int, len(groups))
 	for i := range channels {
@@ -211,6 +236,10 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 			if !ok {
 				continue
 			}
+			if !sameChannelSubsiteScope(ch.SubsiteID, pg.SubsiteID) {
+				continue
+			}
+			g := groupEnt[gid]
 			idx := modelIdx[gid]
 			if idx == nil {
 				idx = make(map[modelKey]int, len(supported))
@@ -223,6 +252,16 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 						continue
 					}
 				} else if m.Platform != pg.Platform {
+					continue
+				}
+				if m.Platform == PlatformDeepseek && IsDeepSeekToolAlias(m.Name) {
+					continue
+				}
+				if g != nil && g.ModelAllowlistEnabled() && !g.ModelAllowlist.Allows(m.Name) {
+					continue
+				}
+				if closedModels, isClosed := lookupClosedAccountModels(gid, m.Platform); isClosed &&
+					!channelModelAllowedByClosedAccounts(ch, m.Platform, m.Name, closedModels) {
 					continue
 				}
 				key := modelKey{platform: m.Platform, name: m.Name}
@@ -249,11 +288,19 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 	for _, gid := range order {
 		pg := byGroup[gid]
 		s.appendAccountListedModels(ctx, pg, groupEnt[gid])
+		g := groupEnt[gid]
+		if len(pg.Models) == 0 {
+			if g == nil || g.Platform != PlatformDeepseek {
+				continue
+			}
+			if _, isClosed := lookupClosedAccountModels(gid, PlatformDeepseek); !isClosed {
+				continue
+			}
+		}
+		appendDeepSeekToolPlazaModels(pg, g)
 		if len(pg.Models) == 0 {
 			continue
 		}
-		g := groupEnt[gid]
-		appendDeepSeekToolPlazaModels(pg, g)
 		sort.SliceStable(pg.Models, func(i, j int) bool {
 			if pg.Models[i].Name != pg.Models[j].Name {
 				return pg.Models[i].Name < pg.Models[j].Name
@@ -273,6 +320,10 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 			}
 			sched := s.fillDisplayPricing(ctx, &pg.Models[j], g)
 			if isDeepSeekTool {
+				pg.Models[j].OfficialPricing = deepSeekToolOfficialPricing(pg.Models[j].Name)
+			} else if pg.Models[j].Pricing != nil && isNonTokenBillingMode(pg.Models[j].Pricing.BillingMode) {
+				// Non-token models (per_request / image / video) must not display
+				// per-million-token catalog prices in the official reference column.
 				pg.Models[j].OfficialPricing = nil
 			} else {
 				official := s.lookupOfficialPricing(ctx, pg.Models[j].Name, officialMemo)
@@ -290,6 +341,17 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 		return out[i].Name < out[j].Name
 	})
 	return out, nil
+}
+
+func deepSeekToolOfficialPricing(modelName string) *PlazaOfficialPricing {
+	unitPrice, ok := DeepSeekToolOfficialUnitPrice(modelName)
+	if !ok {
+		return nil
+	}
+	p := unitPrice
+	return &PlazaOfficialPricing{
+		PerRequestPrice: &p,
+	}
 }
 
 // resolvePlazaMetadata resolves descriptive metadata through the shared
