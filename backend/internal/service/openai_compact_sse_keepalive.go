@@ -457,6 +457,32 @@ func WriteOpenAIStreamSSEHeartbeat(c *gin.Context, payload []byte) (written int,
 	return written, nil, true
 }
 
+// CancelOpenAIStreamSSEPrelude 作废本请求尚未写出的「快乐首字」前置通知；
+// 无挂载时安全返回。handler 在挂载前置通知之后还要再改响应头时必须先调用它：
+// 前置通知的 goroutine 会在 k.mu 内提交响应头并写出 SSE 帧，若 handler 这时
+// 在另一个 goroutine 里并发改 http.Header，net/http 会以
+// "concurrent map writes" 直接终止进程。
+//
+// 取消与写出共用 k.mu，因此本函数返回后前置通知要么已经写完（响应头已提交，
+// 再改也不会真正下发），要么绝不会再写；两者都与调用方的响应头修改形成
+// happens-before。
+func CancelOpenAIStreamSSEPrelude(c *gin.Context) {
+	if c == nil {
+		return
+	}
+	value, ok := c.Get(openAICompactSSEKeepaliveKey)
+	if !ok {
+		return
+	}
+	k, ok := value.(*openAICompactSSEKeepalive)
+	if !ok || k == nil {
+		return
+	}
+	k.mu.Lock()
+	k.cancelPreludeLocked()
+	k.mu.Unlock()
+}
+
 // Stop 终止本请求的心跳与未发出的前置通知；幂等，可与写回路径并发调用。
 // 这里不能用 stoppedAtomic 提前返回：handler 设置响应头时心跳已经停过一次，
 // 此时仍必须把挂起的前置通知一并取消。

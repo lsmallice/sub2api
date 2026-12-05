@@ -410,6 +410,13 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		c.Header("Connection", "keep-alive")
 		c.Header("X-Accel-Buffering", "no")
 	}
+	// commitAttemptResponseHeaders 用于前置通知已挂载之后的响应头提交。挂载后
+	// 前置通知会在自己的 goroutine 里提交响应头并写帧，两边同时改 http.Header
+	// 会让 net/http 直接崩溃，所以先作废未写出的前置通知（与写出共用一把锁）。
+	commitAttemptResponseHeaders := func() {
+		CancelOpenAIStreamSSEPrelude(c)
+		applyAttemptResponseHeaders()
+	}
 
 	// 「快乐首字」前置通知（非透传路径）：上游 200 + SSE 已建立后，在首个真实
 	// 输出前先发一条 gateway.status，让下游的首 token 计时从「上游已连通」开始。
@@ -715,7 +722,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		}
 		if !clientDisconnected {
 			if completedProgressEvent {
-				applyAttemptResponseHeaders()
+				commitAttemptResponseHeaders()
 			}
 			if shouldFlush {
 				if err := commitBuffered(); err != nil {
@@ -921,7 +928,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				failureDelivered = true
 				return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
 			}
-			applyAttemptResponseHeaders()
+			commitAttemptResponseHeaders()
 			if _, err := writePendingString(buildOpenAIResponseFailedSSEForContext(c, responseID, originalModel, bareErrorPayload, failedMessage)); err != nil {
 				handlePendingWriteError(err)
 			} else {
@@ -1113,7 +1120,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				s.recordOpenAIStreamUpstreamError(c, account, false, upstreamRequestID, "stream_failed", dataBytes, extractOpenAISSEErrorMessage(dataBytes))
 				s.markOpenAIStreamFinalFailure(c, account, false, upstreamRequestID, true)
 				if !clientDisconnected {
-					applyAttemptResponseHeaders()
+					commitAttemptResponseHeaders()
 					if _, err := writePendingBytes(line); err != nil {
 						handlePendingWriteError(err)
 					} else if _, err := writePendingString("\n\n"); err != nil {
@@ -1219,6 +1226,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 							s.recordOpenAIStreamUpstreamError(c, account, false, upstreamRequestID, "http_error", dataBytes, failedMessage)
 							disableDirectOutcome()
 							MarkResponseCommitted(c)
+							// 终端错误帧要覆盖 Content-Type，须先作废可能仍在等待的
+							// 前置通知，避免两边并发改同一个 http.Header。
+							CancelOpenAIStreamSSEPrelude(c)
 							c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 							c.JSON(status, gin.H{
 								"error": gin.H{

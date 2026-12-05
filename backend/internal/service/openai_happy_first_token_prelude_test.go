@@ -142,3 +142,72 @@ func indexOfString(haystack, needle string) int {
 	}
 	return -1
 }
+
+// TestCancelOpenAIStreamSSEPrelude_StopsPendingPrelude 保证挂载之后主动作废时，
+// 到点也不再写出前置通知（handler 要先改响应头就必须走这条路）。
+func TestCancelOpenAIStreamSSEPrelude_StopsPendingPrelude(t *testing.T) {
+	c, rec := newCompactBridgeTestContext(t, false)
+	stop := StartOpenAIStreamSSEKeepalive(c, time.Hour)
+	defer stop()
+
+	c.Header("Content-Type", "text/event-stream")
+
+	called := make(chan int, 1)
+	require.True(t, armOpenAIStreamSSEPreludeClock(
+		c,
+		openAIHappyFirstTokenFrame(false),
+		time.Now().Add(60*time.Millisecond),
+		time.Now(),
+		func(ms int) { called <- ms },
+	))
+	CancelOpenAIStreamSSEPrelude(c)
+
+	waitPrelude()
+	require.NotContains(t, rec.Body.String(), preludeFrameMarker)
+	select {
+	case <-called:
+		t.Fatal("已作废的前置通知不应写出")
+	default:
+	}
+}
+
+// TestCancelOpenAIStreamSSEPrelude_NoContextIsSafe 保证没有心跳管理器时是空操作，
+// 写回路径可以无条件调用。
+func TestCancelOpenAIStreamSSEPrelude_NoContextIsSafe(t *testing.T) {
+	c, _ := newCompactBridgeTestContext(t, false)
+	require.NotPanics(t, func() { CancelOpenAIStreamSSEPrelude(c) })
+	require.NotPanics(t, func() { CancelOpenAIStreamSSEPrelude(nil) })
+}
+
+// TestCancelOpenAIStreamSSEPrelude_SerializesWithHeaderWrites 复现 v2.4.34 生产
+// 崩溃：前置通知 goroutine 在 k.mu 内提交响应头，handler 同时改同一个
+// http.Header，net/http 直接以 "concurrent map writes" 终止进程。作废与写出共用
+// k.mu 之后，-race 下不得再报告重叠写。
+func TestCancelOpenAIStreamSSEPrelude_SerializesWithHeaderWrites(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		c, rec := newCompactBridgeTestContext(t, false)
+		stop := StartOpenAIStreamSSEKeepalive(c, time.Hour)
+
+		c.Header("Content-Type", "text/event-stream")
+		// at 取当前时刻：前置通知随时可能开始写头，最大化与 handler 的重叠窗口。
+		require.True(t, armOpenAIStreamSSEPreludeClock(
+			c,
+			openAIHappyFirstTokenFrame(false),
+			time.Now(),
+			time.Now(),
+			nil,
+		))
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for j := 0; j < 20; j++ {
+				CancelOpenAIStreamSSEPrelude(c)
+				c.Writer.Header().Set("X-Codex-Turn-State", "probe")
+			}
+		}()
+		<-done
+		stop()
+		_ = rec
+	}
+}

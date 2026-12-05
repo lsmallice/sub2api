@@ -2853,6 +2853,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 							// antigravity 先例），否则透传命中的 failed 在监控中不可见。
 							s.recordOpenAIStreamUpstreamError(c, account, true, upstreamRequestID, "http_error", dataBytes, failedMessage)
 							MarkResponseCommitted(c)
+							// 终端错误帧要覆盖 Content-Type，须先作废可能仍在等待的
+							// 前置通知，避免两边并发改同一个 http.Header。
+							CancelOpenAIStreamSSEPrelude(c)
 							c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 							c.JSON(status, gin.H{
 								"error": gin.H{
