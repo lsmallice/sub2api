@@ -214,10 +214,6 @@ describe('AppSidebar operations center group', () => {
     expect(componentSource).not.toContain('#ops-tier-')
     expect(componentSource).not.toContain('/admin/ops?alertRules=1')
   })
-
-  it('no longer shows the standalone ops entry next to the group', () => {
-    expect(componentSource).not.toContain("{ path: '/admin/ops', label: t('nav.ops')")
-  })
 })
 
 describe('AppSidebar header styles', () => {

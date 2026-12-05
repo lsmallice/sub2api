@@ -359,6 +359,7 @@ const flagTeams = makeSidebarFlag(FeatureFlags.teams)
 const flagRiskControl = makeSidebarFlag(FeatureFlags.riskControl)
 const flagPluginManagement = makeSidebarFlag(FeatureFlags.pluginManagement)
 const operationsNavigation = useOperationsNavigation()
+const flagOpsMonitoring = () => adminSettingsStore.opsMonitoringEnabled
 const flagAdminPayment = () => adminSettingsStore.paymentEnabled
 const flagInvoice = makeSidebarFlag(FeatureFlags.invoice)
 const flagAdminInvoice = () => flagAdminPayment() && flagInvoice()
@@ -427,7 +428,7 @@ const showSidebarBalanceCard = computed(
 // Focused Level-2 sub-sidebar state (shared clean L1 main rail + L2 focused rail for both users and admins).
 const subPanelOverride = ref<SidebarSubPanel | 'main' | null>(null)
 const isAdminOpsRoute = computed(() =>
-  operationsNavigation.value.some(area => area.items.some(item => isOperationsPageActive(item.path, route.path))) ||
+  operationsNavigation.value.some(area => area.items.some(item => item.path !== '/admin/ops' && isOperationsPageActive(item.path, route.path))) ||
   isActive('/admin/proxies') ||
   isActive('/admin/plugins'),
 )
@@ -822,6 +823,7 @@ const adminOpsSubPanelItems = computed<NavItem[]>(() => {
     if (area.items.length === 0) continue
     items.push({ path: `#ops-area-${area.id}`, label: t(area.labelKey), section: true })
     for (const page of area.items) {
+      if (page.path === '/admin/ops') continue
       items.push({
         path: page.path,
         label: t(page.labelKey),
@@ -903,6 +905,7 @@ const adminSecuritySubPanelItems = computed<NavItem[]>(() =>
 function buildSimpleAdminNavItems(): NavItem[] {
   const simpleItems: NavItem[] = [
     { path: '/admin/dashboard', label: t('nav.dashboard'), icon: 'i-lucide-layout-dashboard' },
+    { path: '/admin/ops', label: t('admin.ops.title'), icon: 'i-lucide-activity', featureFlag: flagOpsMonitoring },
     {
       path: '/admin/ops-center',
       label: t('opsCenter.title'),
@@ -946,6 +949,7 @@ function buildSimpleAdminNavItems(): NavItem[] {
 function buildCollapsedAdminNavItems(): NavItem[] {
   return finalizeNav([
     { path: '/admin/dashboard', label: t('nav.dashboard'), icon: 'i-lucide-layout-dashboard' },
+    { path: '/admin/ops', label: t('admin.ops.title'), icon: 'i-lucide-activity', featureFlag: flagOpsMonitoring },
     { path: '/admin/users', label: t('nav.users'), icon: 'i-lucide-users', hideInSimpleMode: true },
     { path: '/admin/groups', label: t('nav.groups'), icon: 'i-lucide-folder' },
     { path: '/admin/accounts', label: t('nav.accounts'), icon: 'i-lucide-globe' },
@@ -1028,6 +1032,7 @@ const adminNavItems = computed((): NavItem[] => {
       label: t('nav.adminSectionCore'),
       items: [
         { path: '/admin/dashboard', label: t('nav.dashboard'), icon: 'i-lucide-layout-dashboard' },
+        { path: '/admin/ops', label: t('admin.ops.title'), icon: 'i-lucide-activity', featureFlag: flagOpsMonitoring },
         { path: '/admin/users', label: t('nav.users'), icon: 'i-lucide-users', hideInSimpleMode: true },
         { path: '/admin/groups', label: t('nav.groups'), icon: 'i-lucide-folder' },
         { path: '/admin/accounts', label: t('nav.accounts'), icon: 'i-lucide-globe' },
