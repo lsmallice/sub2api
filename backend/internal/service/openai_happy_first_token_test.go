@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -204,9 +205,8 @@ func TestArmOpenAIHappyFirstTokenWritesPrelude(t *testing.T) {
 	stop := StartOpenAIStreamSSEKeepalive(c, 0)
 	defer stop()
 	svc.armOpenAIHappyFirstToken(c, HappyFirstTokenSettings{Enabled: true}, time.Now())
-	time.Sleep(60 * time.Millisecond)
 
-	body := rec.Body.String()
+	body := waitKeepaliveBodyContains(t, c, rec, openAIHappyFirstTokenEvent)
 	require.Contains(t, body, openAIHappyFirstTokenEvent)
 	require.Equal(t, -1, OpenAICompactKeepaliveAdjustedWrittenSize(c),
 		"the prelude is downstream compatibility, not semantic output")
@@ -231,4 +231,32 @@ func TestArmOpenAIHappyFirstTokenIgnoresDisabledSettings(t *testing.T) {
 
 	require.Zero(t, rec.Body.Len())
 	require.Equal(t, -1, OpenAICompactKeepaliveAdjustedWrittenSize(c), "no manager means nothing was written")
+}
+
+// readKeepaliveBody 在心跳管理器的互斥锁下读取响应体：前置通知与心跳各自在
+// 自己的 goroutine 里、持同一把锁写 httptest 的 body，测试直接读会构成数据
+// 竞争（httptest.ResponseRecorder 不是并发安全的）。
+func readKeepaliveBody(c *gin.Context, rec *httptest.ResponseRecorder) string {
+	if value, ok := c.Get(openAICompactSSEKeepaliveKey); ok {
+		if k, valid := value.(*openAICompactSSEKeepalive); valid && k != nil {
+			k.mu.Lock()
+			defer k.mu.Unlock()
+			return rec.Body.String()
+		}
+	}
+	return rec.Body.String()
+}
+
+// waitKeepaliveBodyContains 在 2 秒内等 body 出现 needle，每次读取都与写出侧
+// 同步，返回最后一次读到的内容。
+func waitKeepaliveBodyContains(t *testing.T, c *gin.Context, rec *httptest.ResponseRecorder, needle string) string {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		body := readKeepaliveBody(c, rec)
+		if strings.Contains(body, needle) || time.Now().After(deadline) {
+			return body
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }

@@ -211,3 +211,85 @@ func TestCancelOpenAIStreamSSEPrelude_SerializesWithHeaderWrites(t *testing.T) {
 		_ = rec
 	}
 }
+
+// TestIsOpenAINonSemanticStreamChunk 覆盖元数据判定：白名单事件与白名单
+// payload 类型算元数据，正文事件与未知形状一律按真实输出处理。
+func TestIsOpenAINonSemanticStreamChunk(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want bool
+	}{
+		{"rate_limits", "event: codex.rate_limits\ndata: {\"type\":\"codex.rate_limits\"}\n\n", true},
+		{"metadata_eventless", "data: {\"type\":\"codex.response.metadata\"}\n\n", true},
+		{"websocket_timing", "event: responsesapi.websocket_timing\ndata: {\"type\":\"responsesapi.websocket_timing\"}\n\n", true},
+		{"gateway_prelude", openAIHappyFirstTokenEvent, true},
+		{"gateway_prelude_delta", openAIHappyFirstTokenDeltaEvent, true},
+		{"comment", ": keepalive\n\n", false},
+		{"text_delta", "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n", false},
+		{"created", "event: response.created\ndata: {\"type\":\"response.created\"}\n\n", false},
+		{"mixed", "event: codex.rate_limits\ndata: {\"type\":\"codex.rate_limits\"}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\"}\n\n", false},
+		{"eventless_data", "data: {\"type\":\"response.output_text.delta\"}\n\n", false},
+		{"garbage", "not an sse frame\n", false},
+		{"empty", "", false},
+		{"done", "data: [DONE]\n\n", false},
+		{"crlf", "event: codex.rate_limits\r\ndata: {\"type\":\"codex.rate_limits\"}\r\n\r\n", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, IsOpenAINonSemanticStreamChunk([]byte(tc.in)))
+		})
+	}
+}
+
+// TestArmOpenAIStreamSSEPrelude_SurvivesMetadataFrames 复现线上「快乐首字永远
+// 为空」：上游一连上就发 codex.rate_limits，handler 原样写给下游并 flush；这
+// 类帧不是模型输出，不得作废尚未到点的前置通知。
+func TestArmOpenAIStreamSSEPrelude_SurvivesMetadataFrames(t *testing.T) {
+	c, rec := newCompactBridgeTestContext(t, false)
+	stop := StartOpenAIStreamSSEKeepalive(c, time.Hour)
+	defer stop()
+
+	c.Header("Content-Type", "text/event-stream")
+
+	called := make(chan int, 1)
+	require.True(t, armOpenAIStreamSSEPreludeClock(
+		c,
+		openAIHappyFirstTokenFrame(false),
+		time.Now().Add(80*time.Millisecond),
+		time.Now(),
+		func(ms int) { called <- ms },
+	))
+
+	_, err := c.Writer.Write([]byte("event: codex.rate_limits\ndata: {\"type\":\"codex.rate_limits\"}\n\n"))
+	require.NoError(t, err)
+	c.Writer.Flush()
+
+	select {
+	case ms := <-called:
+		require.GreaterOrEqual(t, ms, 0)
+	case <-time.After(2 * time.Second):
+		t.Fatalf("元数据帧之后前置通知仍被作废；body=%q", rec.Body.String())
+	}
+	body := rec.Body.String()
+	require.Contains(t, body, preludeFrameMarker)
+	require.Less(t, indexOfString(body, "codex.rate_limits"), indexOfString(body, preludeFrameMarker))
+
+	// 真实输出仍然作废后续前置通知（已经写过的不重复）。
+	_, err = c.Writer.Write([]byte("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n"))
+	require.NoError(t, err)
+	require.Equal(t, 1, countOccurrences(rec.Body.String(), preludeFrameMarker))
+}
+
+func countOccurrences(haystack, needle string) int {
+	count := 0
+	for i := 0; i+len(needle) <= len(haystack); {
+		if haystack[i:i+len(needle)] == needle {
+			count++
+			i += len(needle)
+			continue
+		}
+		i++
+	}
+	return count
+}

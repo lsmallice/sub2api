@@ -1467,7 +1467,12 @@ func openAIStreamEventIsPreamble(eventType string) bool {
 	case "response.created", "response.queued", "response.in_progress", "response.metadata":
 		return true
 	default:
-		return false
+		// 连接级元数据（codex.rate_limits / codex.response.metadata /
+		// responsesapi.websocket_timing / keepalive）与上游自己的
+		// gateway.status 前置帧同样不是模型输出：上游常在一连上就发它们，
+		// 若按客户端输出处理，会在真实正文之前固化响应头、作废挂起的
+		// 「快乐首字」前置通知，用量里的快乐首字就永远为空。
+		return isOpenAINonSemanticStreamEvent(strings.TrimSpace(eventType))
 	}
 }
 

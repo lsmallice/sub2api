@@ -5,12 +5,90 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
+
+// openAINonSemanticStreamEventNames 列出不构成模型输出的 SSE 事件名：上游
+// 一连上就发的限流/元信息、连接级保活，以及网关自己的「快乐首字」前置通知。
+// 这类事件的字节可以到达下游，但不是「真实首字」。
+var openAINonSemanticStreamEventNames = map[string]struct{}{
+	"codex.rate_limits":             {},
+	"codex.response.metadata":       {},
+	"responsesapi.websocket_timing": {},
+	"keepalive":                     {},
+	"gateway.status":                {},
+	"gateway.status.delta":          {},
+}
+
+func isOpenAINonSemanticStreamEvent(name string) bool {
+	_, ok := openAINonSemanticStreamEventNames[name]
+	return ok
+}
+
+// IsOpenAINonSemanticStreamChunk 判断一次下游写入是否只包含元数据事件。
+// 这些帧不是模型输出，不能算「真实首字」：上游常在一连上时就发
+// codex.rate_limits，若把它当作真实输出，挂起的「快乐首字」前置通知永远
+// 来不及写出，用量里的快乐首字就会一直是空的。
+//
+// 判定必须保守：只要出现白名单之外的事件名、白名单之外的 data 类型、无法
+// 解析的行，或整块没有任何事件/数据（纯注释），就按真实输出处理。宁可少写
+// 一次前置通知，也不能把后续正文误判成元数据而放进事件流中段。
+func IsOpenAINonSemanticStreamChunk(data []byte) bool {
+	if len(data) == 0 || len(data) > 16*1024 {
+		return false
+	}
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	sawMetadata := false
+	for _, block := range strings.Split(text, "\n\n") {
+		eventName := ""
+		var payload strings.Builder
+		hasPayload := false
+		hasContent := false
+		for _, line := range strings.Split(block, "\n") {
+			line = strings.TrimSuffix(line, "\r")
+			if line == "" || strings.HasPrefix(line, ":") {
+				continue
+			}
+			hasContent = true
+			switch {
+			case strings.HasPrefix(line, "event:"):
+				eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			case strings.HasPrefix(line, "data:"):
+				if hasPayload {
+					payload.WriteByte('\n')
+				}
+				payload.WriteString(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+				hasPayload = true
+			case strings.HasPrefix(line, "id:"), strings.HasPrefix(line, "retry:"):
+				// 传输层字段，不改变事件语义。
+			default:
+				return false
+			}
+		}
+		if !hasContent {
+			// 只有注释行的块（心跳）。
+			continue
+		}
+		payloadType := ""
+		if hasPayload {
+			payloadType = gjson.Get(payload.String(), "type").String()
+		}
+		if !isOpenAINonSemanticStreamEvent(eventName) && !isOpenAINonSemanticStreamEvent(payloadType) {
+			return false
+		}
+		if eventName == "" && payloadType == "" {
+			return false
+		}
+		sawMetadata = true
+	}
+	return sawMetadata
+}
 
 // openAICompactSSEKeepaliveKey 存放 body-signal compact 请求的下游 SSE 心跳器。
 const openAICompactSSEKeepaliveKey = "openai_compact_sse_keepalive"
@@ -645,6 +723,31 @@ func (w *openAICompactKeepaliveWriter) suspendOutput() {
 	w.k.markOutputStarted()
 }
 
+// writeMetadata 在锁内写出只含元数据事件的字节，不作废挂起的前置通知。
+// 上游一连上就发的 codex.rate_limits 等帧不是模型输出，若按真实输出处理，
+// 「快乐首字」永远来不及写出。写出的字节计为已提交（响应头由这次写入固化），
+// 但不计入心跳字节扣除——它们是每个请求都应到达下游的真实内容。
+func (k *openAICompactSSEKeepalive) writeMetadata(data []byte) (int, error) {
+	if k == nil {
+		return 0, nil
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.writer == nil {
+		return 0, nil
+	}
+	n, err := k.writer.Write(data)
+	if n > 0 {
+		k.started = true
+	}
+	if err != nil {
+		k.markStoppedLocked()
+		return n, err
+	}
+	k.writer.Flush()
+	return n, nil
+}
+
 func (w *openAICompactKeepaliveWriter) Header() http.Header {
 	w.suspendHeader()
 	if w.ResponseWriter == nil {
@@ -654,6 +757,9 @@ func (w *openAICompactKeepaliveWriter) Header() http.Header {
 }
 
 func (w *openAICompactKeepaliveWriter) Write(data []byte) (int, error) {
+	if w.k != nil && IsOpenAINonSemanticStreamChunk(data) {
+		return w.k.writeMetadata(data)
+	}
 	w.suspendOutput()
 	if w.ResponseWriter == nil {
 		return 0, nil
@@ -662,6 +768,9 @@ func (w *openAICompactKeepaliveWriter) Write(data []byte) (int, error) {
 }
 
 func (w *openAICompactKeepaliveWriter) WriteString(s string) (int, error) {
+	if w.k != nil && IsOpenAINonSemanticStreamChunk([]byte(s)) {
+		return w.k.writeMetadata([]byte(s))
+	}
 	w.suspendOutput()
 	if w.ResponseWriter == nil {
 		return 0, nil
@@ -686,11 +795,24 @@ func (w *openAICompactKeepaliveWriter) WriteHeaderNow() {
 }
 
 func (w *openAICompactKeepaliveWriter) Flush() {
-	w.suspendOutput()
-	if w.ResponseWriter == nil {
+	if w.k == nil {
+		if w.ResponseWriter != nil {
+			w.ResponseWriter.Flush()
+		}
 		return
 	}
-	w.ResponseWriter.Flush()
+	// Flush 本身不携带响应字节，不能据此判定「真实输出已开始」：否则只写过
+	// 元数据事件的 handler 在例行 flush 时仍会作废尚未到点的前置通知（线上
+	// 快乐首字全空就是这么来的）。与前置通知的写出共用 k.mu，避免两个
+	// goroutine 同时操作底层 bufio writer。
+	w.k.mu.Lock()
+	defer w.k.mu.Unlock()
+	if w.k.outputStarted {
+		w.k.markStoppedLocked()
+	}
+	if w.k.writer != nil {
+		w.k.writer.Flush()
+	}
 }
 
 func (w *openAICompactKeepaliveWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
