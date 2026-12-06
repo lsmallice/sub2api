@@ -106,7 +106,10 @@ async function acknowledgeRisk(): Promise<void> {
   submitting.value = true
   try {
     await keyRotationGateAPI.acknowledgeRisk()
-    await ensureKeyRotationGate(true)
+    const status = await ensureKeyRotationGate(true)
+    if (!status || status.required) {
+      riskAckError.value = t('keyRotationGate.riskAckRefreshFailed')
+    }
   } catch {
     // 失败（含功能被关闭的 403）保持原拦截状态，并允许用户重试或去整改。
     riskAckError.value = t('keyRotationGate.riskAckFailed')

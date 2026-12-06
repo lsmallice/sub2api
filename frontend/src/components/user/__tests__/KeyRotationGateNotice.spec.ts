@@ -48,7 +48,7 @@ beforeEach(async () => {
   vi.mocked(confirm).mockReset()
   vi.mocked(confirm).mockResolvedValue(true)
   vi.mocked(ensureKeyRotationGate).mockReset()
-  vi.mocked(ensureKeyRotationGate).mockResolvedValue(undefined)
+  vi.mocked(ensureKeyRotationGate).mockResolvedValue({ ...status, required: false, reason: 'risk_acknowledged' })
   vi.mocked(keyRotationGateAPI.acknowledgeRisk as Mock).mockReset()
   vi.mocked(keyRotationGateAPI.acknowledgeRisk as Mock).mockResolvedValue({
     expires_at: '2026-11-22T14:30:00+08:00',
@@ -197,6 +197,17 @@ describe('KeyRotationGateNotice', () => {
       expect(ensureKeyRotationGate).not.toHaveBeenCalled()
       expect(wrapper.get('[data-testid="key-rotation-gate-risk-ack-error"]').text()).toBe(
         'keyRotationGate.riskAckFailed',
+      )
+    })
+
+    it.each([null, status])('reports when the acknowledgement succeeds but access is not confirmed (%s)', async (result) => {
+      vi.mocked(ensureKeyRotationGate).mockResolvedValue(result)
+      const wrapper = mountNotice()
+      await wrapper.get('[data-testid="key-rotation-gate-risk-ack-action"]').trigger('click')
+      await flushPromises()
+
+      expect(wrapper.get('[data-testid="key-rotation-gate-risk-ack-error"]').text()).toBe(
+        'keyRotationGate.riskAckRefreshFailed',
       )
     })
 

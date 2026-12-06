@@ -44,7 +44,7 @@ vi.mock('@/composables/useKeyRotationGate', async () => {
       refresh: vi.fn(),
     }),
     resetKeyRotationGate: vi.fn(),
-    markKeyRotationRequired: vi.fn(),
+    markKeyRotationRequired: vi.fn(() => { keyRotationGateMock.requiredRef.value = true }),
     ensureKeyRotationGate: vi.fn(),
   }
 })

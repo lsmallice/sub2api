@@ -333,7 +333,7 @@ import {
 } from '@/api/crypto'
 import { isKeyRotationRequiredError } from '@/api/keyRotationGate'
 import { useClipboard } from '@/composables/useClipboard'
-import { useKeyRotationGate } from '@/composables/useKeyRotationGate'
+import { markKeyRotationRequired, useKeyRotationGate } from '@/composables/useKeyRotationGate'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { explorerTxURL } from '@/utils/cryptoExplorer'
@@ -361,12 +361,9 @@ const { copyToClipboard } = useClipboard()
 const appStore = useAppStore()
 const authStore = useAuthStore()
 // 密钥轮换门禁：未完成整改时 USDT/链上充值入口整体替换为整改卡片。
-const { required: keyRotationRequired, status: keyRotationStatus } = useKeyRotationGate()
-// An explicit denial must survive an older shared status read finishing afterwards.
-const keyRotationDenied = ref(false)
-const depositBlocked = computed(() => keyRotationRequired.value || keyRotationDenied.value)
+const { required: depositBlocked, status: keyRotationStatus } = useKeyRotationGate()
 const riskAckActive = computed(
-  () => !keyRotationRequired.value && Boolean(keyRotationStatus.value?.risk_ack_expires_at)
+  () => !depositBlocked.value && Boolean(keyRotationStatus.value?.risk_ack_expires_at)
 )
 
 // A transfer can be mined between two reads, so the page keeps one cadence
@@ -940,7 +937,8 @@ async function refreshHistory(options: { manual?: boolean } = {}) {
     history.value = next
     if (addedKeys.length) markFreshRecords(addedKeys)
   } catch (error) {
-    if (isKeyRotationRequiredError(error)) keyRotationDenied.value = true
+    if (disposed) return
+    if (isKeyRotationRequiredError(error)) markKeyRotationRequired()
     else historyError.value = true
   } finally {
     historyInFlight = false
@@ -984,7 +982,7 @@ async function refreshNetworkStatuses() {
     if (!disposed && !depositBlocked.value && !request.signal.aborted) acceptNetworkStatuses(next)
   } catch (error) {
     if (disposed || request.signal.aborted) return
-    if (isKeyRotationRequiredError(error)) keyRotationDenied.value = true
+    if (isKeyRotationRequiredError(error)) markKeyRotationRequired()
     // A background refresh that fails is silent: the existing observations keep
     // running until their expiry, and the user is never told a working network
     // is delayed because one read failed.
@@ -1034,7 +1032,8 @@ async function refreshDepositRate() {
       selectedChain.value = next.chains[0]?.chain ?? ''
     }
   } catch (error) {
-    if (isKeyRotationRequiredError(error)) keyRotationDenied.value = true
+    if (disposed) return
+    if (isKeyRotationRequiredError(error)) markKeyRotationRequired()
   } finally {
     rateRefreshInFlight = false
     scheduleRateRefresh()
@@ -1061,13 +1060,16 @@ async function load() {
   loadError.value = false
   void refreshNetworkStatuses()
   try {
-    info.value = await getDepositInfo()
+    const next = await getDepositInfo()
+    if (disposed) return
+    info.value = next
     if (!info.value.chains.some(c => c.chain === selectedChain.value)) {
       selectedChain.value = info.value.chains[0]?.chain ?? ''
     }
   } catch (error) {
+    if (disposed) return
     info.value = null
-    if (isKeyRotationRequiredError(error)) keyRotationDenied.value = true
+    if (isKeyRotationRequiredError(error)) markKeyRotationRequired()
     else loadError.value = true
   } finally {
     loading.value = false
@@ -1088,9 +1090,9 @@ watch(depositBlocked, (blocked) => {
     history.value = []
   } else {
     initialHistoryLoading.value = !historyLoadedOnce.value
-    void refreshNetworkStatuses()
-    scheduleRateRefresh()
-    void refreshHistory()
+    // The initial deposit-info request may have been denied, so history alone
+    // cannot restore the deposit address and QR code after the gate is lifted.
+    void load()
   }
 })
 

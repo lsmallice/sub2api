@@ -85,6 +85,50 @@ describe('useKeyRotationGate', () => {
     expect(getStatus).toHaveBeenCalledTimes(1)
   })
 
+  it('reads a new status after an in-flight read when explicitly refreshed', async () => {
+    let resolveOld!: (value: unknown) => void
+    getStatus.mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve }))
+    getStatus.mockResolvedValue({ ...statusPayload, required: false, reason: 'risk_acknowledged' })
+    const gate = await freshModule()
+
+    const oldRead = gate.ensureKeyRotationGate()
+    const refreshed = gate.ensureKeyRotationGate(true)
+    resolveOld(statusPayload)
+    await Promise.all([oldRead, refreshed])
+
+    expect(getStatus).toHaveBeenCalledTimes(2)
+    expect(gate.keyRotationGateState().required).toBe(false)
+  })
+
+  it('does not let an older status read undo a newer explicit denial', async () => {
+    let resolveOld!: (value: unknown) => void
+    getStatus.mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve }))
+    const gate = await freshModule()
+    const oldRead = gate.ensureKeyRotationGate()
+    gate.markKeyRotationRequired()
+    resolveOld({ ...statusPayload, required: false })
+    await oldRead
+    expect(gate.keyRotationGateState().required).toBe(true)
+
+    getStatus.mockResolvedValue({ ...statusPayload, required: false })
+    await gate.ensureKeyRotationGate(true)
+    expect(gate.keyRotationGateState().required).toBe(false)
+  })
+
+  it('ignores the previous account status completing after a reset', async () => {
+    let resolveOld!: (value: unknown) => void
+    getStatus.mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve }))
+    const gate = await freshModule()
+    const oldRead = gate.ensureKeyRotationGate()
+    gate.resetKeyRotationGate()
+    resolveOld(statusPayload)
+    await oldRead
+
+    expect(gate.keyRotationGateState().checked).toBe(false)
+    expect(gate.keyRotationGateState().required).toBe(false)
+    expect(gate.keyRotationGateState().status).toBeNull()
+  })
+
   it('keeps the previous decision when the status read fails', async () => {
     getStatus.mockRejectedValueOnce(new Error('network down'))
     const gate = await freshModule()

@@ -1244,6 +1244,7 @@ export default {
     riskAckCancel: '取消',
     riskAckLoading: '处理中...',
     riskAckFailed: '风险确认失败，请稍后重试，或先完成 API Key 整改。',
+    riskAckRefreshFailed: '风险确认已提交，但暂未确认充值权限已恢复。请重试或刷新页面。',
     riskAckExpiry: '风险确认有效期至 {time}',
     riskAckBanner: '建议尽快轮换 API Key 或设置 IP 白名单，到期后需要重新确认。'
   },

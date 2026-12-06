@@ -31,8 +31,10 @@ const state = reactive<KeyRotationGateState>({
   status: null,
 })
 
-let inflight: Promise<void> | null = null
+let inflight: Promise<KeyRotationGateStatus | null> | null = null
 let listenerBound = false
+let sessionVersion = 0
+let denialVersion = 0
 
 function bindBlockedEvent(): void {
   if (listenerBound || typeof window === 'undefined') return
@@ -42,6 +44,7 @@ function bindBlockedEvent(): void {
 
 /** Mark the user as blocked without a network round-trip. */
 export function markKeyRotationRequired(): void {
+  denialVersion++
   state.required = true
 }
 
@@ -55,6 +58,8 @@ export function keyRotationGateState(): Readonly<KeyRotationGateState> {
  * follows a different user in the same browser tab.
  */
 export function resetKeyRotationGate(): void {
+  sessionVersion++
+  denialVersion = 0
   state.checked = false
   state.loading = false
   state.required = false
@@ -63,29 +68,50 @@ export function resetKeyRotationGate(): void {
 }
 
 /**
- * Read the gate status once (or force a refresh). Failures are ignored: a
- * status read must never break the page, and a real blocked request still
- * arrives through the `key-rotation-required` event.
+ * A forced refresh must start after any pending read, so acknowledging a risk
+ * never reuses a response evaluated before the acknowledgement. Return null
+ * on failure while retaining the previous decision.
  */
-export async function ensureKeyRotationGate(force = false): Promise<void> {
-  if (typeof window === 'undefined') return
-  if (!force && state.checked) return
-  if (inflight) return inflight
+export async function ensureKeyRotationGate(force = false): Promise<KeyRotationGateStatus | null> {
+  if (typeof window === 'undefined') return null
+  if (!force && state.checked) return state.status
+  const session = sessionVersion
+  if (inflight) {
+    if (!force) return inflight
+    await inflight
+    if (session !== sessionVersion) return null
+    return ensureKeyRotationGate(true)
+  }
+  const startedDenialVersion = denialVersion
   state.loading = true
-  inflight = (async () => {
+  const request = (async () => {
     try {
       const status = await keyRotationGateAPI.getStatus()
-      state.status = status
-      state.required = Boolean(status?.required)
+      if (session !== sessionVersion) return null
+      // A newer denied API request wins over this older status read. A fresh
+      // authoritative read can still lift the restriction after remediation.
+      const effectiveStatus = {
+        ...status,
+        required: Boolean(status.required || startedDenialVersion !== denialVersion),
+      }
+      state.status = effectiveStatus
+      state.required = effectiveStatus.required
+      return effectiveStatus
     } catch {
       // Keep the previous decision; the blocked-request event will correct it.
-    } finally {
+      return null
+    }
+  })()
+  inflight = request
+  try {
+    return await request
+  } finally {
+    if (session === sessionVersion && inflight === request) {
       state.checked = true
       state.loading = false
       inflight = null
     }
-  })()
-  return inflight
+  }
 }
 
 /**

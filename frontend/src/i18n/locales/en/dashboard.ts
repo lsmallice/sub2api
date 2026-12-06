@@ -1241,6 +1241,7 @@ export default {
     riskAckCancel: 'Cancel',
     riskAckLoading: 'Working...',
     riskAckFailed: 'Could not record the risk acknowledgement. Try again later or fix your API keys first.',
+    riskAckRefreshFailed: 'Your acknowledgement was submitted, but recharge access could not be confirmed. Try again or refresh the page.',
     riskAckExpiry: 'Risk acknowledgement valid until {time}',
     riskAckBanner: 'Rotate your API keys or set IP allowlists as soon as possible; you will have to acknowledge again after it expires.'
   },
