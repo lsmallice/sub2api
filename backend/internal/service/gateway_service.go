@@ -826,6 +826,9 @@ func (e *UpstreamFailoverError) IsCredentialFailure() bool {
 // to the selected account. Legacy and inference failures retain their existing
 // scheduler-health behavior.
 func (e *UpstreamFailoverError) ShouldReportAccountScheduleFailure() bool {
+	if e != nil && e.Reason == openAIRequestErrorReason {
+		return false
+	}
 	if e == nil || e.Stage == GatewayFailureStageRequestCompatibility {
 		return false
 	}

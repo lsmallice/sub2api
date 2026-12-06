@@ -19,7 +19,16 @@ import (
 )
 
 // Forward forwards request to OpenAI API
-func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
+func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (forwardResult *OpenAIForwardResult, returnErr error) {
+	c.Set(openAIRequestErrorKey, false)
+	c.Set(openAIRequestErrorUsageKey, (*OpenAIForwardResult)(nil))
+	requestModel, requestStream := gjson.GetBytes(body, "model").String(), gjson.GetBytes(body, "stream").Bool()
+	defer func() {
+		returnErr = wrapOpenAIRequestFailure(c, returnErr)
+		if returnErr != nil {
+			forwardResult = retainOpenAIRequestErrorUsage(c, forwardResult, requestModel, requestStream)
+		}
+	}()
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
 	if shouldPreemptivelyConvertInboundResponsesToChat(account) {

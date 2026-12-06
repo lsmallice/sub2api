@@ -2877,6 +2877,9 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 				OpenAIUsage: usage, usage: usage, nonBillableUpstreamError: true,
 			}
 		}
+		if isOpenAIDeterministicRequestError(0, terminalPayload) {
+			return result, s.writeOpenAINonStreamingRequestError(resp, c, account, terminalPayload, msg)
+		}
 		return result, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
 	}
 	finalResponse, ok := extractCodexFinalResponse(bodyText)
@@ -3114,6 +3117,13 @@ func buildOpenAIResponseFailedSSEWithRedaction(responseID, model string, source 
 		message = "Upstream response failed"
 	}
 	errorBody := gin.H{"code": code, "message": message}
+	if isOpenAIDeterministicRequestError(0, source) {
+		errorType = "invalid_request_error"
+		errorBody["status_code"] = http.StatusBadRequest
+		if code == "" || code == "upstream_error" {
+			errorBody["code"] = "invalid_request"
+		}
+	}
 	if errorType != "" {
 		errorBody["type"] = errorType
 	}
@@ -3206,9 +3216,9 @@ func sanitizeOpenAIResponseFailedEventForClientWithRedaction(payload []byte, eve
 	if IsUpstreamFinancialError(0, payload) {
 		return redactUpstreamFinancialEvent(payload, eventType), true
 	}
-	updated := payload
+	updated, _ := normalizeOpenAIRequestError(payload)
 	if redact {
-		updated = clientprivacy.JSON(payload)
+		updated = clientprivacy.JSON(updated)
 	}
 	if openAIStreamHasUpstream524(payload) {
 		for _, path := range []string{"response.error.message", "error.message", "message"} {

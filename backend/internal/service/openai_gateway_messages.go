@@ -33,7 +33,9 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	body []byte,
 	promptCacheKey string,
 	defaultMappedModel string,
-) (*OpenAIForwardResult, error) {
+) (forwardResult *OpenAIForwardResult, returnErr error) {
+	c.Set(openAIRequestErrorKey, false)
+	defer func() { returnErr = wrapOpenAIRequestFailure(c, returnErr) }()
 	// Preserve the existing platform-scoped repairs for invalid tool schemas.
 	// This is shared validation, not protocol conversion; valid schemas and
 	// vendor-specific request fields remain unchanged on the native path.

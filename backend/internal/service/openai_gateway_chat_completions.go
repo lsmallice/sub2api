@@ -58,7 +58,9 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	body []byte,
 	promptCacheKey string,
 	defaultMappedModel string,
-) (*OpenAIForwardResult, error) {
+) (forwardResult *OpenAIForwardResult, returnErr error) {
+	c.Set(openAIRequestErrorKey, false)
+	defer func() { returnErr = wrapOpenAIRequestFailure(c, returnErr) }()
 	clientCtx := openAIClientContext(ctx, c)
 	ctx = context.WithoutCancel(ctx)
 	beginUpstreamResponseModelObservation(c)

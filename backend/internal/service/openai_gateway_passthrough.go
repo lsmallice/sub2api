@@ -1083,6 +1083,9 @@ func stripOpenAILegacyResponsesBeta(headers http.Header) {
 }
 
 func shouldFailoverOpenAIPassthroughResponse(account *Account, statusCode int, responseBody []byte) bool {
+	if isOpenAIDeterministicRequestError(statusCode, responseBody) {
+		return false
+	}
 	if account.IsCopilotSDKEnabled() {
 		return false
 	}
@@ -1221,6 +1224,7 @@ func (s *OpenAIGatewayService) handleFailoverErrorResponsePassthrough(
 	responseBody []byte,
 ) error {
 	body := s.redactAgentIdentitySensitiveBody(ctx, account, responseBody)
+	markOpenAIRequestError(c, resp.StatusCode, body)
 	if IsGlobalIPBlacklistResponse(body) {
 		MarkGlobalIPBlacklistRejection(c)
 		setOpsUpstreamError(c, resp.StatusCode, GlobalIPBlacklistSessionBlockedMessage(), "")
@@ -1296,6 +1300,7 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 	}
 	MarkResponseCommitted(c)
 	body := s.redactAgentIdentitySensitiveBody(ctx, account, responseBody)
+	markOpenAIRequestError(c, resp.StatusCode, body)
 
 	// cyber_policy 仍按原始 body 打内部标记，供 handler 事后写风控/邮件；面向客户端的
 	// 错误体在下方统一重建。cyber 是上游网络安全策略拦截，不冷却账号，
@@ -1346,7 +1351,11 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 	// context-window 超限是确定性请求失败（shouldFailoverOpenAIPassthroughResponse
 	// 已保证不切号），其文案对客户端可操作（如触发自动压缩）；在净化信封内保留
 	// 脱敏后的上游消息，而不是抹成通用文案。
-	if isOpenAIContextWindowError(upstreamMsg, body) && upstreamMsg != "" {
+	if isOpenAIDeterministicRequestError(resp.StatusCode, body) {
+		normalized, _ := normalizeOpenAIRequestError(body)
+		writeOpenAIPassthroughErrorHeaders(c.Writer.Header(), resp.Header)
+		writeOpenAIUpstreamClientError(c, 400, openAIRequestErrorPublicBody(normalized, upstreamMsg), upstreamMsg)
+	} else if isOpenAIContextWindowError(upstreamMsg, body) && upstreamMsg != "" {
 		writeOpenAIPassthroughErrorEnvelope(c, resp.StatusCode, resp.Header, upstreamMsg)
 	} else {
 		status, _, _, msg := WrapUpstreamErrorForClient(resp.StatusCode, body)
@@ -1801,6 +1810,9 @@ func sanitizeOpenAICapacityShedErrorCodeForClient(payload []byte) ([]byte, bool)
 }
 
 func openAIStreamFailedEventSemanticStatus(payload []byte, message string) int {
+	if isOpenAIDeterministicRequestError(0, payload) {
+		return http.StatusBadRequest
+	}
 	if openAIStreamHasUpstream524(payload) {
 		return 524
 	}
@@ -1871,6 +1883,9 @@ func openAIStreamFailureStatus(payload []byte, message string) int {
 		return http.StatusBadGateway
 	}
 	semanticStatus := openAIStreamFailedEventSemanticStatus(payload, message)
+	if semanticStatus == http.StatusBadRequest && isOpenAIDeterministicRequestError(0, payload) {
+		return http.StatusBadRequest
+	}
 	if semanticStatus >= http.StatusInternalServerError {
 		return semanticStatus
 	}
@@ -1995,6 +2010,9 @@ func applyOpenAIStreamFailedErrorPassthroughRule(
 }
 
 func openAIStreamFailedEventShouldFailover(payload []byte, message string) bool {
+	if isOpenAIDeterministicRequestError(0, payload) {
+		return false
+	}
 	if hit, _, _ := detectOpenAICyberPolicy(payload); hit {
 		return false
 	}
@@ -2055,6 +2073,9 @@ func openAIStreamFailedEventShouldFailover(payload []byte, message string) bool 
 }
 
 func openAIStreamErrorEventShouldFailover(payload []byte, message string) bool {
+	if isOpenAIDeterministicRequestError(0, payload) {
+		return false
+	}
 	if hit, _, _ := detectOpenAICyberPolicy(payload); hit {
 		return false
 	}
@@ -2147,6 +2168,9 @@ func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffects(
 }
 
 func openAIStreamFailedEventRetryableOnSameAccount(account *Account, payload []byte, message string) bool {
+	if isOpenAIDeterministicRequestError(0, payload) {
+		return false
+	}
 	if account == nil {
 		return false
 	}
@@ -2183,6 +2207,7 @@ func (s *OpenAIGatewayService) recordOpenAIStreamUpstreamError(
 		message = "Upstream request timed out (524)"
 		payload = nil // Cloudflare HTML can contain provider domains and origin details.
 	}
+	markOpenAIRequestError(c, statusCode, payload)
 	detail := ""
 	if len(payload) > 0 && s != nil && s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
 		maxBytes := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
@@ -3287,6 +3312,9 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 			result = &openaiNonStreamingResultPassthrough{
 				OpenAIUsage: usage, usage: usage, nonBillableUpstreamError: true,
 			}
+		}
+		if isOpenAIDeterministicRequestError(0, terminalPayload) {
+			return result, s.writeOpenAINonStreamingRequestError(resp, c, account, terminalPayload, msg)
 		}
 		return result, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
 	}

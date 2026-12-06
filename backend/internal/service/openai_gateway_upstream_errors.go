@@ -475,6 +475,9 @@ func (s *OpenAIGatewayService) shouldFailoverUpstreamResponse(statusCode int, he
 }
 
 func (s *OpenAIGatewayService) shouldFailoverOpenAIUpstreamResponse(account *Account, statusCode int, upstreamMsg string, upstreamBody []byte) bool {
+	if isOpenAIDeterministicRequestError(statusCode, upstreamBody) {
+		return false
+	}
 	// cyber_policy is request-scoped even when an intermediary wraps the
 	// provider response in a retryable 5xx status. Never punish or rotate the
 	// selected credential for it.
@@ -827,6 +830,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	}
 	defer GuardUpstreamFinancialError(c, resp.StatusCode, body)()
 	body = s.redactAgentIdentitySensitiveBody(ctx, account, body)
+	markOpenAIRequestError(c, resp.StatusCode, body)
 	if IsGlobalIPBlacklistResponse(body) && (account == nil || account.Platform != PlatformGrok || resp.StatusCode == http.StatusForbidden) {
 		setOpsUpstreamError(c, resp.StatusCode, GlobalIPBlacklistSessionBlockedMessage(), "")
 		return nil, newGlobalIPBlacklistFailoverError(resp.StatusCode, resp.Header, body)
