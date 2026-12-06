@@ -286,7 +286,10 @@ class CAGHost:
 
     def launch(self, image_id, version, port, background, source, directory):
         name = 'cag-main-managed-' + uuid.uuid4().hex[:12]
+        # Logical colors overlap during replacement; the reserved listener port
+        # owns the persistent capture directory, independently of the source.
         values = {**self.env(source), 'SERVER_HOST': '127.0.0.1', 'SERVER_PORT': str(port),
+                  'SUB2API_CAPTURE_INSTANCE': f'cag-main-{port}',
                   'DATABASE_MIGRATION_MODE': 'validate',
                   'SUB2API_DISABLE_BACKGROUND_JOBS': 'false' if background else 'true',
                   'SUB2API_STARTUP_SLOT_CLEANUP': 'disabled', 'UPDATE_STRATEGY': 'disabled',

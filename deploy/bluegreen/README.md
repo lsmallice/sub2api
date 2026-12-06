@@ -36,6 +36,24 @@ Connection counts include keepalive and multiplexed HTTP/2 sockets; they are not
 request concurrency. The five-minute counters sample at most the last 16 MiB of
 the rollout access log, excluding assets and health probes.
 
+## Request capture
+
+Every managed application receives `SUB2API_CAPTURE_INSTANCE=cag-main-<port>`.
+The reserved listener port is the physical capture slot: it survives container
+restarts and is distinct from the logical blue/green color. A replacement can
+overlap the previous process of the same color, so copying the source instance's
+capture identity or using the color alone would conflict with its storage lock.
+The shared persistent `/app/data` mount keeps each physical slot's UUID and data
+under `request-captures/cag-main-<port>`; `free_port` excludes occupied listeners.
+
+This provisions storage without enabling any capture setting or task. Use the
+serving slot's existing `blue.2jarvis.com` or `green.2jarvis.com` management entry.
+The UI binds operations to the discovered UUID using `X-Capture-Instance`.
+During a deployment the preview can move to a replacement; refresh the page to
+select its UUID instead of retrying a stale instance binding. Retired physical
+slots are retained for recovery and require explicit retention cleanup as
+described in `deploy/request-capture.md`.
+
 ## Deployment boundary
 
 Run `controller.py` as a root-owned systemd service using the supplied unit and a
