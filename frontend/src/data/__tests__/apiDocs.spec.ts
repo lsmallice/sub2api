@@ -164,7 +164,8 @@ describe('public API documentation', () => {
     const origin = 'http://127.0.0.1:18888'
     const pages = getApiDocs(locale, origin)
     const ids = ['deepseek-asr', 'deepseek-tts', 'deepseek-ocr']
-    expect(pages.slice(pages.findIndex(page => page.id === 'deepseek-fetch') + 1).map(page => page.id)).toEqual(ids)
+    const fetchIdx = pages.findIndex(page => page.id === 'deepseek-fetch')
+    expect(pages.slice(fetchIdx + 1, fetchIdx + 1 + ids.length).map(page => page.id)).toEqual(ids)
     const titles = locale === 'zh'
       ? ['语音识别 ASR', '语音合成 TTS', '文档识别 OCR']
       : ['Speech recognition ASR', 'Speech synthesis TTS', 'Document recognition OCR']
@@ -213,6 +214,58 @@ describe('public API documentation', () => {
     expect(request.examples!.node).toContain('if (result.error)')
     const error = page.sections.find(section => section.id === 'ocr-errors')!.examples!.json!
     expect(JSON.parse(error)).toMatchObject({ error: { param: null, code: 'UPSTREAM_ERROR_CODE' } })
+  })
+
+  it.each(['zh', 'en'])('publishes bilingual DeepSeek Safety API reference in %s with refusal formats and billing rules', (locale) => {
+    const origin = 'http://127.0.0.1:18888'
+    const pages = getApiDocs(locale, origin)
+    const page = resolveDocsPage(pages, 'deepseek-safety')
+    expect(page.id).toBe('deepseek-safety')
+    expect(page.category).toBe('reference')
+    expect(page.title).toBe(locale === 'zh' ? '内容安全审核 Safety' : 'Content safety moderation')
+    const serialized = JSON.stringify(page)
+    for (const token of [
+      '/v1/messages',
+      '/anthropic/v1/messages',
+      '/v1/responses',
+      '/v1/chat/completions',
+      'safety_check',
+      'stop_details',
+      'response.incomplete',
+      'content_filter',
+      'safety_tokens',
+      'Content Exists Risk',
+      'cache_read',
+      ': keep-alive',
+    ]) {
+      expect(serialized, `${locale} missing ${token}`).toContain(token)
+    }
+    expect(serialized).not.toMatch(/\$\s?\d/)
+    const examples = page.sections
+      .flatMap(section => Object.values(section.examples || {}))
+      .filter((snippet): snippet is string => typeof snippet === 'string')
+    expect(examples.length).toBeGreaterThanOrEqual(4)
+    for (const snippet of examples) {
+      expect(snippet).not.toMatch(/kedaya\.(ai|xyz)|api\.deepseek\.com|sk-[A-Za-z0-9]/)
+    }
+    const overviewExamples = page.sections.find(section => section.id === 'safety-overview')!.examples!
+    expect(overviewExamples.curl).toContain(`${origin}/anthropic/v1/messages`)
+    expect(overviewExamples.curl).toContain('safety_check')
+    if (locale === 'zh') {
+      expect(serialized).toContain('不会二次叠加扣费')
+      expect(serialized).toContain('缓存命中')
+      expect(serialized).toContain('最终生效的 cache_read 单价')
+      expect(serialized).toContain('回退按普通输入单价计费')
+      expect(serialized).toContain('message.content 可能省略')
+    } else {
+      expect(serialized).toContain('never double-counted')
+      expect(serialized).toContain('cache-hit')
+      expect(serialized).toContain('effective cache_read rate')
+      expect(serialized).toContain('falls back to the ordinary input price')
+      expect(serialized).toContain('may omit message.content')
+    }
+    const refusalExample = JSON.parse(page.sections.find(section => section.id === 'safety-refusal-formats')!.examples!.json!)
+    expect(refusalExample.messages_refusal.content).toEqual([{ type: 'text', text: '' }])
   })
 
   it('keeps media docs free of prices, real credentials, and private hosts', () => {
@@ -439,8 +492,108 @@ describe('public API documentation', () => {
         const authPage = pageOf(locale, 'authentication')
         expect(authPage.quickActions?.some(action => action.kind === 'createKey'), `${locale}:authentication`).toBe(true)
         const authLinks = authPage.sections.flatMap(section => section.links || []).map(link => link.page)
-        expect(authLinks, `${locale}:authentication links`).toEqual(expect.arrayContaining(['key-self-service', 'manage-keys']))
+        expect(authLinks, `${locale}:authentication links`).toEqual(expect.arrayContaining(['key-self-service', 'manage-keys', 'gemini']))
       }
     })
+  })
+
+  it.each(['zh', 'en'])('documents native Gemini API reference, Gemini CLI integration, and aligned tool multiplier billing in %s', (locale) => {
+    const origin = 'https://gateway.example.test'
+    const pages = getApiDocs(locale, origin)
+
+    const geminiRef = resolveDocsPage(pages, 'gemini')
+    expect(geminiRef.id).toBe('gemini')
+    expect(geminiRef.category).toBe('reference')
+    const geminiText = JSON.stringify(geminiRef)
+    expect(geminiText).toContain('/v1beta/models')
+    expect(geminiText).toContain(':generateContent')
+    expect(geminiText).toContain(':streamGenerateContent?alt=sse')
+    expect(geminiText).toContain('/v1beta/cachedContents')
+    expect(geminiText).toContain('x-goog-api-key')
+    expect(geminiText).toContain('non-composite')
+
+    const geminiCli = resolveDocsPage(pages, 'gemini-cli')
+    expect(geminiCli.id).toBe('gemini-cli')
+    expect(geminiCli.category).toBe('integrations')
+    const cliText = JSON.stringify(geminiCli)
+    expect(cliText).toContain('GOOGLE_GEMINI_BASE_URL')
+    expect(cliText).toContain('gemini-api-key')
+    expect(cliText).toContain('gemini -m')
+    expect(geminiCli.sections[0].links?.some((l) => l.page === 'agent-setup' && l.agent === 'gemini-cli')).toBe(true)
+    const verifyCurl = geminiCli.sections.find((s) => s.id === 'gemini-cli-verify')?.examples?.curl ?? ''
+    expect(verifyCurl).toContain('$GEMINI_API_KEY')
+    expect(verifyCurl).not.toContain('$API_KEY')
+
+    const codexPage = resolveDocsPage(pages, 'codex')
+    const codexSettingsSection = codexPage.sections.find((s) => s.id === 'codex-settings')
+    const codexSettingsParagraphs = (codexSettingsSection?.paragraphs ?? []).join(' ')
+    expect(codexSettingsParagraphs).toContain('env_key = "OPENAI_API_KEY"')
+    expect(codexSettingsParagraphs).toContain('0.149')
+
+    const authPage = resolveDocsPage(pages, 'authentication')
+    expect(authPage.sections.some((s) => s.id === 'gemini-auth')).toBe(true)
+
+    const modelsPage = resolveDocsPage(pages, 'models')
+    const modelsText = JSON.stringify(modelsPage)
+    expect(modelsText).toContain('/v1beta/models')
+    expect(modelsText).not.toContain('这三项固定工具价不乘分组倍率')
+    expect(modelsText).not.toContain('these fixed tool prices do not use the group multiplier')
+  })
+
+  it.each(['zh', 'en'])('documents Kimi multimodal image and video URL auto-inlining limits across chat, responses, messages, and quick-start in %s', (locale) => {
+    const origin = 'https://gateway.example.test'
+    const pages = getApiDocs(locale, origin)
+    const pageIds = new Set(pages.map(page => page.id))
+
+    const chat = resolveDocsPage(pages, 'chat-completions')
+    const chatMM = chat.sections.find(section => section.id === 'chat-multimodal')
+    expect(chatMM, `${locale}:chat-multimodal`).toBeDefined()
+    const chatText = JSON.stringify(chatMM)
+    for (const token of ['image_url', 'video_url', '15 MiB', '30 MiB', '40 MiB', 'PNG/JPEG/WebP/GIF', 'MP4/MOV/WebM/MKV/AVI/OGG/FLV', 'ms://', 'Kimi']) {
+      expect(chatText, `${locale}:chat:${token}`).toContain(token)
+    }
+    expect(Object.keys(chatMM!.examples!)).toEqual(['curl', 'python', 'node'])
+    for (const snippet of Object.values(chatMM!.examples!)) {
+      expect(snippet).toContain(`${origin}/v1/chat/completions`)
+      expect(snippet).not.toMatch(/kedaya\.(ai|xyz)|api\.example\.com|sk-[A-Za-z0-9]/)
+    }
+
+    const responses = resolveDocsPage(pages, 'responses')
+    const respMM = responses.sections.find(section => section.id === 'responses-multimodal')
+    expect(respMM, `${locale}:responses-multimodal`).toBeDefined()
+    const respText = JSON.stringify(respMM)
+    for (const token of ['input_image', '15 MiB', '40 MiB', '/v1/chat/completions', 'video_url', '/v1/messages', 'Kimi']) {
+      expect(respText, `${locale}:responses:${token}`).toContain(token)
+    }
+    for (const snippet of Object.values(respMM!.examples!)) {
+      expect(snippet).toContain(`${origin}/v1/responses`)
+      expect(snippet).not.toMatch(/kedaya\.(ai|xyz)|api\.example\.com|sk-[A-Za-z0-9]/)
+    }
+
+    const messages = resolveDocsPage(pages, 'messages')
+    const msgMM = messages.sections.find(section => section.id === 'messages-multimodal')
+    expect(msgMM, `${locale}:messages-multimodal`).toBeDefined()
+    const msgText = JSON.stringify(msgMM)
+    for (const token of ['"image"', '"video"', 'base64', '15 MiB', '30 MiB', '40 MiB', 'invalid_request_error', 'Kimi']) {
+      expect(msgText, `${locale}:messages:${token}`).toContain(token)
+    }
+    for (const snippet of Object.values(msgMM!.examples!)) {
+      expect(snippet).toContain(`${origin}/v1/messages`)
+      expect(snippet).not.toMatch(/kedaya\.(ai|xyz)|api\.example\.com|sk-[A-Za-z0-9]/)
+    }
+
+    const quick = resolveDocsPage(pages, 'quick-start')
+    const mediaGen = quick.sections.find(section => section.id === 'media-generation')!
+    const mediaGenLinks = (mediaGen.links || []).map(link => link.page)
+    expect(mediaGenLinks).toEqual(expect.arrayContaining(['chat-completions', 'messages']))
+
+    for (const page of [chat, responses, messages, quick]) {
+      expect(new Set(page.sections.map(s => s.id)).size).toBe(page.sections.length)
+      for (const section of page.sections) {
+        for (const link of section.links || []) {
+          if (link.page) expect(pageIds.has(link.page)).toBe(true)
+        }
+      }
+    }
   })
 })

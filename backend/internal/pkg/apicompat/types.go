@@ -35,6 +35,7 @@ type AnthropicRequest struct {
 	// user_id，进而导致请求被归类为第三方 app。
 	Metadata     json.RawMessage        `json:"metadata,omitempty"`
 	OutputConfig *AnthropicOutputConfig `json:"output_config,omitempty"`
+	SafetyCheck  json.RawMessage        `json:"safety_check,omitempty"`
 }
 
 // AnthropicOutputConfig controls output generation parameters.
@@ -69,7 +70,10 @@ type AnthropicContentBlock struct {
 	// so multi-turn Claude clients can round-trip it back on subsequent turns.
 	Signature string `json:"signature,omitempty"`
 
-	// type=image
+	// type=redacted_thinking
+	Data string `json:"data,omitempty"`
+
+	// type=image, video
 	Source *AnthropicImageSource `json:"source,omitempty"`
 
 	// type=tool_use
@@ -109,9 +113,10 @@ func (b AnthropicContentBlock) MarshalJSON() ([]byte, error) {
 
 // AnthropicImageSource describes the source data for an image content block.
 type AnthropicImageSource struct {
-	Type      string `json:"type"` // "base64"
-	MediaType string `json:"media_type"`
-	Data      string `json:"data"`
+	Type      string `json:"type"` // "base64" | "url"
+	MediaType string `json:"media_type,omitempty"`
+	Data      string `json:"data,omitempty"`
+	URL       string `json:"url,omitempty"`
 }
 
 // AnthropicTool describes a tool available to the model.
@@ -142,8 +147,23 @@ type AnthropicResponse struct {
 	Content      []AnthropicContentBlock `json:"content"`
 	Model        string                  `json:"model"`
 	StopReason   *string                 `json:"stop_reason"`
+	StopDetails  *AnthropicStopDetails   `json:"stop_details,omitempty"`
 	StopSequence *string                 `json:"stop_sequence,omitempty"`
 	Usage        AnthropicUsage          `json:"usage"`
+}
+
+// AnthropicStopDetails carries structured refusal details when stop_reason="refusal".
+type AnthropicStopDetails struct {
+	Type        string  `json:"type"`
+	Category    *string `json:"category"`
+	Explanation *string `json:"explanation"`
+}
+
+// AnthropicOutputTokensDetails breaks down Anthropic output tokens (e.g. DeepSeek
+// thinking_tokens and safety_tokens).
+type AnthropicOutputTokensDetails struct {
+	ThinkingTokens int `json:"thinking_tokens,omitempty"`
+	SafetyTokens   int `json:"safety_tokens,omitempty"`
 }
 
 // AnthropicStopReasonPtr returns a non-nil pointer to s for final stop reasons.
@@ -187,7 +207,8 @@ type AnthropicUsage struct {
 	// ServerToolUse 承载 Anthropic 内置服务端工具的累计调用计数。目前只有
 	// web_search 参与按次计费（usage.server_tool_use.web_search_requests），
 	// 它是 token 计费之外的叠加项，不能替代 token 计量（issue #491）。
-	ServerToolUse *AnthropicServerToolUse `json:"server_tool_use,omitempty"`
+	ServerToolUse       *AnthropicServerToolUse       `json:"server_tool_use,omitempty"`
+	OutputTokensDetails *AnthropicOutputTokensDetails `json:"output_tokens_details,omitempty"`
 }
 
 // AnthropicServerToolUse 是 Anthropic usage 里的服务端内置工具计数块。
@@ -336,6 +357,19 @@ func (u *AnthropicUsage) Merge(src AnthropicUsage) {
 		merged := max(incoming, current)
 		u.ServerToolUse = &AnthropicServerToolUse{WebSearchRequests: &merged}
 	}
+	if src.OutputTokensDetails != nil {
+		var detail AnthropicOutputTokensDetails
+		if u.OutputTokensDetails != nil {
+			detail = *u.OutputTokensDetails
+		}
+		if src.OutputTokensDetails.ThinkingTokens > 0 {
+			detail.ThinkingTokens = src.OutputTokensDetails.ThinkingTokens
+		}
+		if src.OutputTokensDetails.SafetyTokens > 0 {
+			detail.SafetyTokens = src.OutputTokensDetails.SafetyTokens
+		}
+		u.OutputTokensDetails = &detail
+	}
 }
 
 // WebSearchRequests 返回内置检索工具（web_search）的累计调用次数，缺省 0。
@@ -384,9 +418,13 @@ type AnthropicDelta struct {
 	// signature_delta
 	Signature string `json:"signature,omitempty"`
 
+	// compaction_delta
+	Content string `json:"content,omitempty"`
+
 	// message_delta fields
-	StopReason   string  `json:"stop_reason,omitempty"`
-	StopSequence *string `json:"stop_sequence,omitempty"`
+	StopReason   string                `json:"stop_reason,omitempty"`
+	StopDetails  *AnthropicStopDetails `json:"stop_details,omitempty"`
+	StopSequence *string               `json:"stop_sequence,omitempty"`
 }
 
 // ---------------------------------------------------------------------------
@@ -414,6 +452,7 @@ type ResponsesRequest struct {
 	PromptCacheOptions json.RawMessage        `json:"prompt_cache_options,omitempty"`
 	PromptCacheKey     string                 `json:"prompt_cache_key,omitempty"`
 	PreviousResponseID string                 `json:"previous_response_id,omitempty"`
+	SafetyCheck        json.RawMessage        `json:"safety_check,omitempty"`
 }
 
 // ResponsesReasoning configures reasoning effort in the Responses API.
@@ -514,15 +553,53 @@ func (i ResponsesInputItem) MarshalJSON() ([]byte, error) {
 type ResponsesContentPart struct {
 	CacheControl          *AnthropicCacheControl `json:"cache_control,omitempty"`
 	PromptCacheBreakpoint json.RawMessage        `json:"prompt_cache_breakpoint,omitempty"`
-	Type                  string                 `json:"type"` // "input_text" | "output_text" | "refusal" | "input_image" | "input_file"
+	Type                  string                 `json:"type"` // "input_text" | "output_text" | "refusal" | "input_image" | "input_video" | "input_file"
 	Text                  string                 `json:"text,omitempty"`
 	Refusal               string                 `json:"refusal,omitempty"`
-	ImageURL              string                 `json:"image_url,omitempty"` // data URI for input_image
+	ImageURL              string                 `json:"image_url,omitempty"` // data URI or HTTP(S) URL for input_image
+	VideoURL              string                 `json:"video_url,omitempty"` // data URI or HTTP(S) URL for input_video
 
 	// input_file fields.
 	Filename string `json:"filename,omitempty"`
 	FileData string `json:"file_data,omitempty"` // data URI
 	FileID   string `json:"file_id,omitempty"`
+}
+
+// UnmarshalJSON accepts both string and {"url": "..."} forms of image_url/video_url so
+// multimodal input_image/input_video parts from OpenAI-compatible SDKs are never dropped.
+func (p *ResponsesContentPart) UnmarshalJSON(data []byte) error {
+	type alias ResponsesContentPart
+	var wire struct {
+		*alias
+		ImageURL json.RawMessage `json:"image_url,omitempty"`
+		VideoURL json.RawMessage `json:"video_url,omitempty"`
+	}
+	*p = ResponsesContentPart{}
+	wire.alias = (*alias)(p)
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	p.ImageURL = parseResponsesMediaURL(wire.ImageURL)
+	p.VideoURL = parseResponsesMediaURL(wire.VideoURL)
+	return nil
+}
+
+func parseResponsesMediaURL(raw json.RawMessage) string {
+	rawURL := bytes.TrimSpace(raw)
+	if len(rawURL) == 0 || bytes.Equal(rawURL, []byte("null")) {
+		return ""
+	}
+	var asString string
+	if err := json.Unmarshal(rawURL, &asString); err == nil {
+		return asString
+	}
+	var asObj struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(rawURL, &asObj); err == nil && asObj.URL != "" {
+		return asObj.URL
+	}
+	return ""
 }
 
 // ResponsesTool describes a tool in the Responses API.
@@ -915,6 +992,7 @@ type ResponsesOutputTokensDetails struct {
 	AudioTokens              int `json:"audio_tokens,omitempty"`
 	AcceptedPredictionTokens int `json:"accepted_prediction_tokens,omitempty"`
 	RejectedPredictionTokens int `json:"rejected_prediction_tokens,omitempty"`
+	SafetyTokens             int `json:"safety_tokens,omitempty"`
 }
 
 // ---------------------------------------------------------------------------
@@ -939,6 +1017,7 @@ type ResponsesStreamEvent struct {
 	ContentIndex int    `json:"content_index,omitempty"`
 	Delta        string `json:"delta,omitempty"`
 	Text         string `json:"text,omitempty"`
+	Refusal      string `json:"refusal,omitempty"`
 	ItemID       string `json:"item_id,omitempty"`
 
 	// response.function_call_arguments.delta / done
@@ -990,6 +1069,7 @@ type ChatCompletionsRequest struct {
 	PromptCacheOptions  json.RawMessage        `json:"prompt_cache_options,omitempty"`
 	Stop                json.RawMessage        `json:"stop,omitempty"` // string or []string
 	ResponseFormat      json.RawMessage        `json:"response_format,omitempty"`
+	SafetyCheck         json.RawMessage        `json:"safety_check,omitempty"`
 
 	// Legacy function calling (deprecated but still supported)
 	Functions    []ChatFunction  `json:"functions,omitempty"`
@@ -1021,9 +1101,10 @@ type ChatMessage struct {
 type ChatContentPart struct {
 	CacheControl          *AnthropicCacheControl `json:"cache_control,omitempty"`
 	PromptCacheBreakpoint json.RawMessage        `json:"prompt_cache_breakpoint,omitempty"`
-	Type                  string                 `json:"type"` // "text" | "image_url" | "file"
+	Type                  string                 `json:"type"` // "text" | "image_url" | "video_url" | "file"
 	Text                  string                 `json:"text,omitempty"`
 	ImageURL              *ChatImageURL          `json:"image_url,omitempty"`
+	VideoURL              *ChatVideoURL          `json:"video_url,omitempty"`
 	File                  *ChatFile              `json:"file,omitempty"`
 }
 
@@ -1031,6 +1112,45 @@ type ChatContentPart struct {
 type ChatImageURL struct {
 	URL    string `json:"url"`
 	Detail string `json:"detail,omitempty"` // "auto" | "low" | "high"
+}
+
+// ChatVideoURL contains the URL for a video content part.
+type ChatVideoURL struct {
+	URL string `json:"url"`
+}
+
+// UnmarshalJSON tolerates plain string video_url values in addition to the
+// canonical {"url": "..."} object form.
+func (u *ChatVideoURL) UnmarshalJSON(data []byte) error {
+	var raw string
+	if err := json.Unmarshal(data, &raw); err == nil {
+		*u = ChatVideoURL{URL: raw}
+		return nil
+	}
+	type alias ChatVideoURL
+	var decoded alias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*u = ChatVideoURL(decoded)
+	return nil
+}
+
+// UnmarshalJSON tolerates plain string image_url values in addition to the
+// canonical {"url": "...", "detail": "..."} object form.
+func (u *ChatImageURL) UnmarshalJSON(data []byte) error {
+	var raw string
+	if err := json.Unmarshal(data, &raw); err == nil {
+		*u = ChatImageURL{URL: raw}
+		return nil
+	}
+	type alias ChatImageURL
+	var decoded alias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*u = ChatImageURL(decoded)
+	return nil
 }
 
 // ChatFile contains the payload of a "file" content part (e.g. PDF input).
@@ -1162,6 +1282,7 @@ type ChatTokenDetails struct {
 	ReasoningTokens          int `json:"reasoning_tokens,omitempty"`
 	AcceptedPredictionTokens int `json:"accepted_prediction_tokens,omitempty"`
 	RejectedPredictionTokens int `json:"rejected_prediction_tokens,omitempty"`
+	SafetyTokens             int `json:"safety_tokens,omitempty"`
 }
 
 // ChatCompletionsChunk is a single streaming chunk from POST /v1/chat/completions.
@@ -1243,3 +1364,28 @@ func SetMinOutputTokens(n int) {
 
 // MinOutputTokens returns the current floor.
 func MinOutputTokens() int { return int(minOutputTokens.Load()) }
+
+// cloneRawSafetyCheck returns a trimmed copy of safety_check when present and
+// non-null, or nil otherwise.
+func cloneRawSafetyCheck(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	cp := make(json.RawMessage, len(trimmed))
+	copy(cp, trimmed)
+	return cp
+}
+
+func newAnthropicRefusalStopDetails(explanation string) *AnthropicStopDetails {
+	var exp *string
+	if explanation != "" {
+		v := explanation
+		exp = &v
+	}
+	return &AnthropicStopDetails{
+		Type:        "refusal",
+		Category:    nil,
+		Explanation: exp,
+	}
+}

@@ -129,6 +129,12 @@ func (r *stubSubsiteRepo) UpdateSubsiteBranding(_ context.Context, id int64, inp
 	if input.ShowMainAnnouncements != nil {
 		sub.ShowMainAnnouncements = *input.ShowMainAnnouncements
 	}
+	if input.ShowSelfOperatedMonitor != nil {
+		sub.ShowSelfOperatedMonitor = *input.ShowSelfOperatedMonitor
+	}
+	if input.UsageRankingPublicEnabled != nil {
+		sub.UsageRankingPublicEnabled = *input.UsageRankingPublicEnabled
+	}
 	cp := *sub
 	return &cp, nil
 }

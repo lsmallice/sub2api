@@ -49,11 +49,11 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 
 	body, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
 	if err != nil {
-		if maxErr, ok := extractMaxBytesError(err); ok {
-			h.errorResponse(c, http.StatusRequestEntityTooLarge, "invalid_request_error", buildBodyTooLargeMessage(maxErr.Limit))
+		if handleRequestBodyReadError(c, reqLog, err) {
 			return
 		}
-		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to read request body")
+		status, message := requestBodyReadFailure(reqLog, c.Request, err)
+		h.errorResponse(c, status, "invalid_request_error", message)
 		return
 	}
 	if len(body) == 0 {
@@ -308,13 +308,14 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 					if retry {
 						recordLastFailoverErrForContext(c, &lastFailoverErr, failoverErr)
 						sameAccountRetryCount[account.ID] = nextRetryCount
-						reqLog.Warn("openai_embeddings.pool_mode_same_account_retry",
+						retryFields := appendUpstreamRetryAfterField([]zap.Field{
 							zap.Int64("account_id", account.ID),
 							zap.Int("upstream_status", failoverErr.StatusCode),
 							zap.Int("retry_limit", effectiveSameAccountRetryLimit(failoverErr, account)),
 							zap.Int("retry_count", nextRetryCount),
 							zap.Duration("retry_delay", retryDelay),
-						)
+						}, failoverErr)
+						reqLog.Warn("openai_embeddings.pool_mode_same_account_retry", retryFields...)
 						select {
 						case <-c.Request.Context().Done():
 							return
@@ -333,12 +334,13 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 					return
 				}
 				switchCount++
-				reqLog.Warn("openai_embeddings.upstream_failover_switching",
+				switchFields := appendUpstreamRetryAfterField([]zap.Field{
 					zap.Int64("account_id", account.ID),
 					zap.Int("upstream_status", failoverErr.StatusCode),
 					zap.Int("switch_count", switchCount),
 					zap.Int("max_switches", maxAccountSwitches),
-				)
+				}, failoverErr)
+				reqLog.Warn("openai_embeddings.upstream_failover_switching", switchFields...)
 				continue
 			}
 			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, reqModel, false, result), false, nil, err)

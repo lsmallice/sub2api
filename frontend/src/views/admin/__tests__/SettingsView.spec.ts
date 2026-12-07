@@ -33,6 +33,8 @@ const {
   getBetaPolicySettings,
   getUpstreamBillingProbeSettings,
   updateUpstreamBillingProbeSettings,
+  getModelWhitelistAutoSyncSettings,
+  updateModelWhitelistAutoSyncSettings,
   getOllamaCloudUsageSettings,
   updateOllamaCloudUsageSettings,
   getGroups,
@@ -75,6 +77,11 @@ const {
     interval_minutes: 30,
   }),
   updateUpstreamBillingProbeSettings: vi.fn().mockImplementation(async (payload) => payload),
+  getModelWhitelistAutoSyncSettings: vi.fn().mockResolvedValue({
+    enabled: true,
+    default_interval_hours: 1,
+  }),
+  updateModelWhitelistAutoSyncSettings: vi.fn().mockImplementation(async (payload) => payload),
   getOllamaCloudUsageSettings: vi.fn().mockResolvedValue({
     enabled: false,
     interval_minutes: 60,
@@ -123,6 +130,8 @@ vi.mock("@/api", () => ({
     accounts: {
       getUpstreamBillingProbeSettings,
       updateUpstreamBillingProbeSettings,
+      getModelWhitelistAutoSyncSettings,
+      updateModelWhitelistAutoSyncSettings,
       getOllamaCloudUsageSettings,
       updateOllamaCloudUsageSettings,
     },
@@ -256,14 +265,24 @@ vi.mock("vue-i18n", async () => {
     "admin.settings.openaiExperimentalScheduler.upstreamCostWeight": "计费倍率",
     "admin.settings.openaiExperimentalScheduler.previousResponseWeight": "previous_response 粘性",
     "admin.settings.openaiExperimentalScheduler.sessionStickyWeight": "session_hash 粘性",
-    "admin.settings.upstreamBillingProbe.title": "上游倍率自动探测",
-    "admin.settings.upstreamBillingProbe.description": "定期获取 OpenAI API Key 所连接上游 Sub2API 站点声明的计费倍率。",
+    "admin.settings.upstreamBillingProbe.title": "上游倍率与余额自动探测",
+    "admin.settings.upstreamBillingProbe.description": "定期获取 API Key 账号所连接上游站点的计费倍率与余额。",
     "admin.settings.upstreamBillingProbe.enabled": "启用全局自动探测",
-    "admin.settings.upstreamBillingProbe.enabledHint": "开启后，仅对账号自身已启用自动检测的账号执行定时探测。",
-    "admin.settings.upstreamBillingProbe.intervalMinutes": "探测周期（分钟）",
+    "admin.settings.upstreamBillingProbe.enabledHint": "开启后，对已启用或未关闭自动检测的 API Key 账号执行定时探测。",
+    "admin.settings.upstreamBillingProbe.intervalMinutes": "倍率探测间隔（分钟）",
     "admin.settings.upstreamBillingProbe.intervalHint": "范围 5–1440 分钟。",
-    "admin.settings.upstreamBillingProbe.saved": "上游倍率自动探测设置已保存",
-    "admin.settings.upstreamBillingProbe.saveFailed": "保存上游倍率自动探测设置失败",
+    "admin.settings.upstreamBillingProbe.balanceIntervalMinutes": "余额读取间隔（分钟）",
+    "admin.settings.upstreamBillingProbe.balanceIntervalHint": "范围 5–1440 分钟。",
+    "admin.settings.upstreamBillingProbe.saved": "上游倍率与余额自动探测设置已保存",
+    "admin.settings.upstreamBillingProbe.saveFailed": "保存上游倍率与余额自动探测设置失败",
+    "admin.settings.modelWhitelistAutoSync.title": "上游模型自动同步",
+    "admin.settings.modelWhitelistAutoSync.description": "按全局开关与默认周期定时拉取并更新已开启账号的上游模型白名单。",
+    "admin.settings.modelWhitelistAutoSync.enabled": "启用全局自动同步",
+    "admin.settings.modelWhitelistAutoSync.enabledHint": "关闭后后台定时任务将暂停自动同步；单账号仍可手动点击“立即同步”。",
+    "admin.settings.modelWhitelistAutoSync.defaultIntervalHours": "默认同步周期（小时）",
+    "admin.settings.modelWhitelistAutoSync.defaultIntervalHint": "范围 1–720 小时，作用于未单独指定周期的账号。",
+    "admin.settings.modelWhitelistAutoSync.saved": "上游模型自动同步设置已保存",
+    "admin.settings.modelWhitelistAutoSync.saveFailed": "保存上游模型自动同步设置失败",
     "admin.settings.openaiFastPolicy.summaryTargetModels": "目标模型",
     "admin.settings.openaiFastPolicy.summaryAllModels": "全部模型",
     "admin.settings.openaiFastPolicy.summaryOtherModels": "其他模型",
@@ -569,6 +588,8 @@ const baseSettingsResponse = {
   subscription_expiry_notify_enabled: true,
   account_quota_notify_enabled: false,
   account_quota_notify_emails: [],
+  teams_enabled: true,
+  subsite_enabled: true,
   // 平台限额嵌套字段（新后端契约）
   default_platform_quotas: {
     anthropic:   { daily: null, weekly: null, monthly: null },
@@ -776,6 +797,8 @@ describe("admin SettingsView payment visible method controls", () => {
     getBetaPolicySettings.mockReset();
     getUpstreamBillingProbeSettings.mockReset();
     updateUpstreamBillingProbeSettings.mockReset();
+    getModelWhitelistAutoSyncSettings.mockReset();
+    updateModelWhitelistAutoSyncSettings.mockReset();
     getOllamaCloudUsageSettings.mockReset();
     updateOllamaCloudUsageSettings.mockReset();
     getGroups.mockReset();
@@ -841,6 +864,11 @@ describe("admin SettingsView payment visible method controls", () => {
       interval_minutes: 30,
     });
     updateUpstreamBillingProbeSettings.mockImplementation(async (payload) => payload);
+    getModelWhitelistAutoSyncSettings.mockResolvedValue({
+      enabled: true,
+      default_interval_hours: 1,
+    });
+    updateModelWhitelistAutoSyncSettings.mockImplementation(async (payload) => payload);
     getOllamaCloudUsageSettings.mockResolvedValue({
       enabled: false,
       interval_minutes: 60,
@@ -1805,6 +1833,7 @@ describe("admin SettingsView payment visible method controls", () => {
     getUpstreamBillingProbeSettings.mockResolvedValueOnce({
       enabled: false,
       interval_minutes: 45,
+      balance_interval_minutes: 15,
     });
 
     const wrapper = mountView();
@@ -1814,23 +1843,58 @@ describe("admin SettingsView payment visible method controls", () => {
 
     const card = wrapper.get('[data-testid="upstream-billing-probe-settings"]');
     expect(card.isVisible()).toBe(true);
-    expect(card.text()).toContain("上游倍率自动探测");
+    expect(card.text()).toContain("上游倍率与余额自动探测");
     expect(
       (card.get('[data-testid="upstream-billing-probe-enabled"]').element as HTMLInputElement)
         .checked,
     ).toBe(false);
     expect(card.find('[data-testid="upstream-billing-probe-interval"]').exists()).toBe(false);
+    expect(card.find('[data-testid="upstream-billing-probe-balance-interval"]').exists()).toBe(false);
 
     await card.get('[data-testid="upstream-billing-probe-enabled"]').setValue(true);
     await card.get('[data-testid="upstream-billing-probe-interval"]').setValue(60);
+    await card.get('[data-testid="upstream-billing-probe-balance-interval"]').setValue(20);
     await card.get('[data-testid="upstream-billing-probe-save"]').trigger("click");
     await flushPromises();
 
     expect(updateUpstreamBillingProbeSettings).toHaveBeenCalledWith({
       enabled: true,
       interval_minutes: 60,
+      balance_interval_minutes: 20,
     });
-    expect(showSuccess).toHaveBeenCalledWith("上游倍率自动探测设置已保存");
+    expect(showSuccess).toHaveBeenCalledWith("上游倍率与余额自动探测设置已保存");
+  });
+
+  it("loads and saves model whitelist auto-sync settings from the gateway tab", async () => {
+    getModelWhitelistAutoSyncSettings.mockResolvedValueOnce({
+      enabled: false,
+      default_interval_hours: 6,
+    });
+
+    const wrapper = mountView();
+
+    await flushPromises();
+    await openGatewayTab(wrapper);
+
+    const card = wrapper.get('[data-testid="model-whitelist-auto-sync-settings"]');
+    expect(card.isVisible()).toBe(true);
+    expect(card.text()).toContain("上游模型自动同步");
+    expect(
+      (card.get('[data-testid="model-whitelist-auto-sync-enabled"]').element as HTMLInputElement)
+        .checked,
+    ).toBe(false);
+    expect(card.find('[data-testid="model-whitelist-auto-sync-interval"]').exists()).toBe(false);
+
+    await card.get('[data-testid="model-whitelist-auto-sync-enabled"]').setValue(true);
+    await card.get('[data-testid="model-whitelist-auto-sync-interval"]').setValue(12);
+    await card.get('[data-testid="model-whitelist-auto-sync-save"]').trigger("click");
+    await flushPromises();
+
+    expect(updateModelWhitelistAutoSyncSettings).toHaveBeenCalledWith({
+      enabled: true,
+      default_interval_hours: 12,
+    });
+    expect(showSuccess).toHaveBeenCalledWith("上游模型自动同步设置已保存");
   });
 
   it("loads and saves configurable Grok cross-client model mapping", async () => {
@@ -2629,6 +2693,8 @@ describe("admin SettingsView incremental settings save", () => {
     getBetaPolicySettings.mockReset();
     getUpstreamBillingProbeSettings.mockReset();
     updateUpstreamBillingProbeSettings.mockReset();
+    getModelWhitelistAutoSyncSettings.mockReset();
+    updateModelWhitelistAutoSyncSettings.mockReset();
     getOllamaCloudUsageSettings.mockReset();
     updateOllamaCloudUsageSettings.mockReset();
     getGroups.mockReset();
@@ -2664,6 +2730,8 @@ describe("admin SettingsView incremental settings save", () => {
     getBetaPolicySettings.mockResolvedValue({ rules: [] });
     getUpstreamBillingProbeSettings.mockResolvedValue({ enabled: true, interval_minutes: 30 });
     updateUpstreamBillingProbeSettings.mockImplementation(async (payload) => payload);
+    getModelWhitelistAutoSyncSettings.mockResolvedValue({ enabled: true, default_interval_hours: 1 });
+    updateModelWhitelistAutoSyncSettings.mockImplementation(async (payload) => payload);
     getOllamaCloudUsageSettings.mockResolvedValue({ enabled: false, interval_minutes: 60, debounce_minutes: 1 });
     updateOllamaCloudUsageSettings.mockImplementation(async (payload) => payload);
     getGroups.mockResolvedValue([]);
@@ -2805,6 +2873,8 @@ describe("admin SettingsView Anthropic thinking rewrite toggle", () => {
     getBetaPolicySettings.mockReset();
     getUpstreamBillingProbeSettings.mockReset();
     updateUpstreamBillingProbeSettings.mockReset();
+    getModelWhitelistAutoSyncSettings.mockReset();
+    updateModelWhitelistAutoSyncSettings.mockReset();
     getOllamaCloudUsageSettings.mockReset();
     updateOllamaCloudUsageSettings.mockReset();
     getGroups.mockReset();
@@ -2877,6 +2947,11 @@ describe("admin SettingsView Anthropic thinking rewrite toggle", () => {
       interval_minutes: 30,
     });
     updateUpstreamBillingProbeSettings.mockImplementation(async (payload) => payload);
+    getModelWhitelistAutoSyncSettings.mockResolvedValue({
+      enabled: true,
+      default_interval_hours: 1,
+    });
+    updateModelWhitelistAutoSyncSettings.mockImplementation(async (payload) => payload);
     getOllamaCloudUsageSettings.mockResolvedValue({
       enabled: false,
       interval_minutes: 60,
@@ -3142,6 +3217,35 @@ describe("admin SettingsView Anthropic thinking rewrite toggle", () => {
     expect(updateSettings).toHaveBeenCalledWith(
       expect.objectContaining({
         smtp_dispatch_strategy: "weighted_round_robin",
+      }),
+    );
+    wrapper.unmount();
+  });
+
+  it("renders the Subsite System feature toggle and submits subsite_enabled changes", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+
+    const featuresTabButton = wrapper
+      .findAll("button")
+      .find((node) => node.text().includes("admin.settings.tabs.features"));
+    expect(featuresTabButton).toBeDefined();
+    await featuresTabButton!.trigger("mousedown");
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="subsite-enabled-toggle"]').exists()).toBe(true);
+    expect(wrapper.text()).toContain("admin.settings.features.subsite.title");
+    expect(wrapper.find('a[href="/admin/subsites"]').exists()).toBe(true);
+    expect(formOf(wrapper).subsite_enabled).toBe(true);
+
+    formOf(wrapper).subsite_enabled = false;
+    await flushPromises();
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        subsite_enabled: false,
       }),
     );
     wrapper.unmount();

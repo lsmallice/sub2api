@@ -405,6 +405,10 @@ func (s *SchedulerSnapshotService) ListSchedulableAccountsSnapshot(ctx context.C
 	return s.listSchedulableAccounts(ctx, groupID, platform, hasForcePlatform, false, false)
 }
 
+func (s *SchedulerSnapshotService) listSchedulableAccountsSnapshotReadOnly(ctx context.Context, groupID *int64, platform string, hasForcePlatform bool) ([]Account, bool, error) {
+	return s.listSchedulableAccounts(ctx, groupID, platform, hasForcePlatform, false, true)
+}
+
 // listSchedulableAccountsForRequest selects the strict snapshot path for a
 // normal request while preserving the legacy fallback for explicit callers
 // that did not opt into snapshot-only mode.
@@ -573,8 +577,9 @@ func (s *SchedulerSnapshotService) listSchedulableAccounts(ctx context.Context, 
 		// bumps the generation immediately; other instances are covered by the
 		// short TTL when the cache has no version introspection method.
 		if entry, ok := s.decodeCache.Load(bucket); ok {
-			if e, ok := entry.(*schedulerSnapshotDecodeCacheEntry); ok && time.Now().Before(e.exp) {
-				if version, fresh := s.cachedSnapshotVersion(bucket, time.Now()); fresh {
+			now := time.Now()
+			if e, ok := entry.(*schedulerSnapshotDecodeCacheEntry); ok && now.Before(e.exp) {
+				if version, fresh := s.cachedSnapshotVersion(bucket, now); fresh {
 					if e.version == version {
 						if err := ctx.Err(); err != nil {
 							return nil, useMixed, err
@@ -582,7 +587,7 @@ func (s *SchedulerSnapshotService) listSchedulableAccounts(ctx context.Context, 
 						return materialize(e.accounts), useMixed, nil
 					}
 				} else if version, ok := s.readSnapshotVersion(ctx, bucket); ok {
-					s.storeSnapshotVersion(bucket, version, time.Now())
+					s.storeSnapshotVersion(bucket, version, now)
 					if e.version == version {
 						if err := ctx.Err(); err != nil {
 							return nil, useMixed, err
@@ -721,18 +726,21 @@ func (s *SchedulerSnapshotService) listSchedulableAccountsFallback(ctx context.C
 		return nil, useMixed, ctxErr
 	}
 	accounts, _ := value.([]Account)
+	if len(accounts) == 0 {
+		return []Account{}, useMixed, nil
+	}
 	if readOnly {
-		if len(accounts) == 0 {
-			return []Account{}, useMixed, nil
+		out := make([]Account, 0, len(accounts))
+		for i := range accounts {
+			if accounts[i].IsSchedulable() {
+				out = append(out, accounts[i])
+			}
 		}
-		out := make([]Account, len(accounts))
-		copy(out, accounts)
 		return out, useMixed, nil
 	}
 	// singleflight publishes the same result value to every waiter. Keep that
-	// shared value immutable: gateway request paths may update nested Extra or
-	// Credentials values while handling rate limits and token refreshes.
-	return cloneSnapshotAccounts(accounts), useMixed, nil
+	// shared value immutable and filter out timed-blocked accounts on read.
+	return cloneSchedulableSnapshotAccounts(accounts), useMixed, nil
 }
 
 // publishSnapshot wraps the fenced cache write so successful local rebuilds
@@ -818,13 +826,15 @@ func prepareDecodedSnapshotAccountsFromSlice(accounts []Account) []*Account {
 	return out
 }
 
-func cloneSnapshotAccounts(accounts []Account) []Account {
+func cloneSchedulableSnapshotAccounts(accounts []Account) []Account {
 	if len(accounts) == 0 {
-		return nil
+		return []Account{}
 	}
-	out := make([]Account, len(accounts))
+	out := make([]Account, 0, len(accounts))
 	for i := range accounts {
-		out[i] = cloneSnapshotAccount(&accounts[i])
+		if accounts[i].IsSchedulable() {
+			out = append(out, cloneSnapshotAccount(&accounts[i]))
+		}
 	}
 	return out
 }
@@ -1036,6 +1046,17 @@ func (s *SchedulerSnapshotService) GetAccount(ctx context.Context, accountID int
 // GetByID queries.  Callers that explicitly need durable recovery should use
 // GetAccount, whose historical fallback behavior is retained.
 func (s *SchedulerSnapshotService) GetAccountSnapshot(ctx context.Context, accountID int64) (*Account, error) {
+	return s.getAccountSnapshot(ctx, accountID, false)
+}
+
+// getAccountSnapshotReadOnly returns a shallow value copy of the immutable
+// cached account snapshot with its pre-warmed modelMappingCache intact and
+// zero JSON map cloning. Callers MUST NOT mutate Credentials or Extra maps.
+func (s *SchedulerSnapshotService) getAccountSnapshotReadOnly(ctx context.Context, accountID int64) (*Account, error) {
+	return s.getAccountSnapshot(ctx, accountID, true)
+}
+
+func (s *SchedulerSnapshotService) getAccountSnapshot(ctx context.Context, accountID int64, readOnly bool) (*Account, error) {
 	if accountID <= 0 {
 		return nil, nil
 	}
@@ -1048,13 +1069,23 @@ func (s *SchedulerSnapshotService) GetAccountSnapshot(ctx context.Context, accou
 	if s == nil || s.cache == nil {
 		return nil, ErrSchedulerCacheNotReady
 	}
+	materialize := func(account *Account) *Account {
+		if account == nil {
+			return nil
+		}
+		if readOnly {
+			cp := *account
+			return &cp
+		}
+		cloned := cloneSnapshotAccount(account)
+		return &cloned
+	}
 	ttl := time.Duration(s.accountSnapshotCacheTTL.Load())
 	if ttl > 0 {
 		now := time.Now()
 		if raw, ok := s.accountSnapshotCache.Load(accountID); ok {
 			if entry, ok := raw.(*schedulerAccountSnapshotCacheEntry); ok && now.Before(entry.exp) {
-				cloned := cloneSnapshotAccount(&entry.account)
-				return &cloned, nil
+				return materialize(&entry.account), nil
 			}
 		}
 		key := strconv.FormatInt(accountID, 10)
@@ -1077,6 +1108,7 @@ func (s *SchedulerSnapshotService) GetAccountSnapshot(ctx context.Context, accou
 				return nil, ErrSchedulerCacheNotReady
 			}
 			stored := cloneSnapshotAccount(account)
+			_ = stored.GetModelMapping()
 			s.accountSnapshotCacheMu.Lock()
 			if s.accountSnapshotCacheGen.Load() == genBefore && time.Duration(s.accountSnapshotCacheTTL.Load()) > 0 {
 				s.accountSnapshotCache.Store(accountID, &schedulerAccountSnapshotCacheEntry{
@@ -1096,8 +1128,7 @@ func (s *SchedulerSnapshotService) GetAccountSnapshot(ctx context.Context, accou
 			if account == nil {
 				return nil, ErrSchedulerCacheNotReady
 			}
-			cloned := cloneSnapshotAccount(account)
-			return &cloned, nil
+			return materialize(account), nil
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -1108,6 +1139,13 @@ func (s *SchedulerSnapshotService) GetAccountSnapshot(ctx context.Context, accou
 	}
 	if account == nil {
 		return nil, ErrSchedulerCacheNotReady
+	}
+	if readOnly {
+		// Uncached snapshot adapters may still reuse backing pointers across
+		// calls, so only cached immutable entries skip deep cloning; uncached
+		// single-account reads fall back to cloneSnapshotAccount.
+		cloned := cloneSnapshotAccount(account)
+		return &cloned, nil
 	}
 	// Scheduler cache adapters are allowed to reuse decoded objects internally.
 	// Never expose that pointer to request code: rate-limit/credential refresh
@@ -1122,6 +1160,15 @@ func (s *SchedulerSnapshotService) GetAccountSnapshot(ctx context.Context, accou
 func (s *SchedulerSnapshotService) getAccountForRequest(ctx context.Context, accountID int64) (*Account, error) {
 	if schedulerSnapshotOnlyFromContext(ctx) {
 		return s.GetAccountSnapshot(ctx, accountID)
+	}
+	return s.GetAccount(ctx, accountID)
+}
+
+// getAccountForRequestReadOnly mirrors getAccountForRequest for read-only
+// candidate/sticky/shadow-parent checks without deep-cloning JSON maps.
+func (s *SchedulerSnapshotService) getAccountForRequestReadOnly(ctx context.Context, accountID int64) (*Account, error) {
+	if schedulerSnapshotOnlyFromContext(ctx) {
+		return s.getAccountSnapshotReadOnly(ctx, accountID)
 	}
 	return s.GetAccount(ctx, accountID)
 }
@@ -2578,6 +2625,15 @@ func (s *SchedulerSnapshotService) shouldLogOutboxLagWarning(active bool) bool {
 	return shouldLog
 }
 
+// schedulerSnapshotPoolLister is an optional AccountRepository extension that
+// loads full Account records (credentials, extra, proxy, groups, status,
+// schedulable, cooldown timestamps) for the persistently configured pool
+// including cooling-down accounts. Repositories that do not implement it (such
+// as legacy unit-test stubs) fall back to the ListSchedulable* methods.
+type schedulerSnapshotPoolLister interface {
+	ListSchedulerSnapshotPoolAccounts(ctx context.Context, groupID *int64, platforms []string, includeAllGroups bool) ([]Account, error)
+}
+
 func (s *SchedulerSnapshotService) loadAccountsFromDB(ctx context.Context, bucket SchedulerBucket, useMixed bool) ([]Account, error) {
 	if s.accountRepo == nil {
 		return nil, ErrSchedulerCacheNotReady
@@ -2585,6 +2641,30 @@ func (s *SchedulerSnapshotService) loadAccountsFromDB(ctx context.Context, bucke
 	groupID := bucket.GroupID
 	if s.isRunModeSimple() {
 		groupID = 0
+	}
+	if poolLister, ok := s.accountRepo.(schedulerSnapshotPoolLister); ok {
+		var groupIDPtr *int64
+		if groupID > 0 {
+			groupIDPtr = &groupID
+		}
+		platforms := []string{bucket.Platform}
+		if useMixed {
+			platforms = append(platforms, PlatformAntigravity)
+		}
+		// Cache the configured pool (active + schedulable) including cooling-down
+		// accounts so timed blocks expire automatically without waiting for rebuild.
+		accounts, err := poolLister.ListSchedulerSnapshotPoolAccounts(ctx, groupIDPtr, platforms, s.isRunModeSimple())
+		if err != nil || !useMixed {
+			return accounts, err
+		}
+		filtered := make([]Account, 0, len(accounts))
+		for _, acc := range accounts {
+			if acc.Platform == PlatformAntigravity && !acc.IsMixedSchedulingEnabled() {
+				continue
+			}
+			filtered = append(filtered, acc)
+		}
+		return filtered, nil
 	}
 
 	if useMixed {
@@ -2793,7 +2873,7 @@ func derefAccountsReadOnly(accounts []*Account) []Account {
 	}
 	out := make([]Account, 0, len(accounts))
 	for _, account := range accounts {
-		if account == nil {
+		if account == nil || !account.IsSchedulable() {
 			continue
 		}
 		out = append(out, *account)
@@ -2807,7 +2887,7 @@ func derefAccounts(accounts []*Account) []Account {
 	}
 	out := make([]Account, 0, len(accounts))
 	for _, account := range accounts {
-		if account == nil {
+		if account == nil || !account.IsSchedulable() {
 			continue
 		}
 		out = append(out, cloneSnapshotAccount(account))
@@ -2815,18 +2895,72 @@ func derefAccounts(accounts []*Account) []Account {
 	return out
 }
 
+// isImmutableSnapshotCredentialKey reports nested Credentials entries that are
+// only ever read or replaced wholesale (never mutated in-place by request-path
+// handlers), allowing cloneSnapshotAccount to share their backing maps/slices
+// safely while still deep-cloning any other nested values.
+func isImmutableSnapshotCredentialKey(key string) bool {
+	switch key {
+	case "model_mapping",
+		"api_base_urls",
+		"temp_unschedulable_rules",
+		"custom_error_codes",
+		"pool_mode_retry_status_codes",
+		openAIEndpointCapabilitiesCredentialKey:
+		return true
+	default:
+		return false
+	}
+}
+
+// isImmutableSnapshotExtraKey reports nested Extra entries that are only ever
+// read or replaced wholesale (never mutated in-place by request-path handlers).
+func isImmutableSnapshotExtraKey(key string) bool {
+	switch key {
+	case UpstreamBillingProbeExtraKey,
+		UpstreamModelMetadataExtraKey,
+		grokQuotaSnapshotExtraKey,
+		OllamaCloudUsageSnapshotExtraKey,
+		"openai_codex_usage_snapshot",
+		"claude_usage_snapshot":
+		return true
+	default:
+		return false
+	}
+}
+
 // cloneSnapshotAccount keeps the scheduler decode cache immutable from request
-// handlers. Account is intentionally copied by value for the hot path, but its
-// JSON maps can be updated by rate-limit, quota and token-refresh code. Clone
-// JSON-shaped values recursively while preserving typed runtime observations
-// that are treated as immutable by the scheduler.
+// handlers. Account is intentionally copied by value for the hot path, and its
+// JSON maps are cloned so per-request mutations never alias cached entries,
+// while known read-only/wholesale-replaced large subtrees (model_mapping,
+// upstream_model_metadata, billing probes, etc.) avoid recursive allocation.
 func cloneSnapshotAccount(account *Account) Account {
 	if account == nil {
 		return Account{}
 	}
 	clone := *account
-	clone.Credentials = cloneSnapshotJSONMap(account.Credentials)
-	clone.Extra = cloneSnapshotJSONMap(account.Extra)
+	if account.Credentials != nil {
+		creds := make(map[string]any, len(account.Credentials))
+		for k, v := range account.Credentials {
+			if isImmutableSnapshotCredentialKey(k) {
+				creds[k] = v
+			} else {
+				creds[k] = cloneSnapshotJSONValue(v)
+			}
+		}
+		clone.Credentials = creds
+	}
+	if account.Extra != nil {
+		extra := make(map[string]any, len(account.Extra))
+		for k, v := range account.Extra {
+			if isImmutableSnapshotExtraKey(k) {
+				extra[k] = v
+			} else {
+				extra[k] = cloneSnapshotJSONValue(v)
+			}
+		}
+		clone.Extra = extra
+	}
 	// Credentials/Extra now belong exclusively to this request object. Reset
 	// non-persistent memo fields instead of sharing a model-mapping atomic state
 	// or a header override map whose fingerprints refer to the old map identity.
@@ -2838,6 +2972,17 @@ func cloneSnapshotAccount(account *Account) Account {
 	clone.headerOverrideCacheRawLen = 0
 	clone.headerOverrideCacheRawSig = 0
 	return clone
+}
+
+// isolateSelectedSnapshotAccount returns a deep-cloned Account so downstream
+// request/rate-limit/token-refresh mutations to Credentials or Extra never
+// alias immutable entries cached in accountSnapshotCache.
+func isolateSelectedSnapshotAccount(account *Account) *Account {
+	if account == nil {
+		return nil
+	}
+	cloned := cloneSnapshotAccount(account)
+	return &cloned
 }
 
 func cloneSnapshotJSONMap(input map[string]any) map[string]any {

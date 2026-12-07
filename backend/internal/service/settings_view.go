@@ -326,8 +326,14 @@ type SystemSettings struct {
 	// 允许终端用户在用量页查看自己的失败请求
 	AllowUserViewErrorRequests bool
 
+	// 允许终端用户在用量页查看脱敏用户排行（默认关闭）
+	UsageUserRankingEnabled bool
+
 	// 团队协作功能开关（默认开启）
 	TeamsEnabled bool
+
+	// 分站功能开关（默认开启，兼容已有现网分站）
+	SubsiteEnabled bool
 }
 
 type DefaultSubscriptionSetting struct {
@@ -433,6 +439,9 @@ type PublicSettings struct {
 	// 允许终端用户在用量页查看自己的失败请求
 	AllowUserViewErrorRequests bool `json:"allow_user_view_error_requests"`
 
+	// 允许终端用户在用量页查看脱敏用户排行（主站读系统设置，分站投影本站设置）
+	UsageUserRankingEnabled bool `json:"usage_user_ranking_enabled"`
+
 	// 团队协作功能开关（默认开启）
 	TeamsEnabled bool `json:"teams_enabled"`
 
@@ -452,6 +461,7 @@ type PublicSettings struct {
 	OAuthCustomProviders    []string `json:"oauth_custom_providers,omitempty"`
 	SubsiteFooterText       string   `json:"subsite_footer_text,omitempty"`
 	SubsiteContactURL       string   `json:"subsite_contact_url,omitempty"`
+	SubsiteEnabled          bool     `json:"subsite_enabled"`
 	SubsiteSelfApplyEnabled bool     `json:"subsite_self_apply_enabled"`
 }
 

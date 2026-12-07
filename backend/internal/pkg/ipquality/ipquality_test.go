@@ -1,11 +1,15 @@
 package ipquality
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -14,6 +18,11 @@ func resetForTest() {
 	mu.Lock()
 	defer mu.Unlock()
 	cache = map[string]cacheEntry{}
+	cacheLRU = list.New()
+	inflight = map[string]*inflightLookup{}
+	ttl = 24 * time.Hour
+	negativeTTL = 5 * time.Minute
+	maxCacheEntries = 65536
 }
 
 func TestClassifyDatacenterIPsUsesHostingAndProxy(t *testing.T) {
@@ -172,5 +181,325 @@ func TestLookupGeoClampsProviderControlledFields(t *testing.T) {
 	}
 	if geo.City != "Shenzhen" {
 		t.Fatalf("short field must pass through, got %q", geo.City)
+	}
+}
+
+func TestSingleflightDeduplicatesConcurrentLookups(t *testing.T) {
+	resetForTest()
+	t.Cleanup(resetForTest)
+
+	var calls atomic.Int32
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		var reqIPs []string
+		_ = json.NewDecoder(r.Body).Decode(&reqIPs)
+		res := make([]batchResult, 0, len(reqIPs))
+		for _, ip := range reqIPs {
+			res = append(res, batchResult{
+				Status:  "success",
+				Query:   ip,
+				Hosting: true,
+				Country: "United States",
+				City:    "Ashburn",
+			})
+		}
+		_ = json.NewEncoder(w).Encode(res)
+	}))
+	defer server.Close()
+	oldURL := lookupURL
+	lookupURL = server.URL
+	defer func() { lookupURL = oldURL }()
+
+	const concurrency = 24
+	var wg sync.WaitGroup
+	results := make([]bool, concurrency)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		got := ClassifyDatacenterIPs(context.Background(), []string{"10.20.30.40"})
+		results[0] = got["10.20.30.40"]
+	}()
+
+	// Wait until the leader request is in flight, then unleash concurrent callers.
+	<-started
+	for i := 1; i < concurrency; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if idx%2 == 0 {
+				got := ClassifyDatacenterIPs(context.Background(), []string{"10.20.30.40"})
+				results[idx] = got["10.20.30.40"]
+			} else {
+				geo := LookupGeo(context.Background(), []string{"10.20.30.40"})
+				results[idx] = geo["10.20.30.40"].Hosting && geo["10.20.30.40"].City == "Ashburn"
+			}
+		}(i)
+	}
+	// Give waiters a moment to queue on the inflight call before releasing the server.
+	time.Sleep(30 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 upstream lookup across %d concurrent callers, got %d", concurrency, got)
+	}
+	for i, ok := range results {
+		if !ok {
+			t.Fatalf("caller %d did not receive singleflight result", i)
+		}
+	}
+}
+
+func TestNegativeCacheSuppressesRepeatedUpstreamFailures(t *testing.T) {
+	resetForTest()
+	t.Cleanup(resetForTest)
+
+	var calls atomic.Int32
+	var shouldFail atomic.Bool
+	shouldFail.Store(true)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if shouldFail.Load() {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_ = json.NewEncoder(w).Encode([]batchResult{
+			{Status: "success", Query: "11.11.11.11", Hosting: true, City: "Tokyo"},
+		})
+	}))
+	defer server.Close()
+	oldURL := lookupURL
+	lookupURL = server.URL
+	defer func() { lookupURL = oldURL }()
+
+	mu.Lock()
+	negativeTTL = 100 * time.Millisecond
+	mu.Unlock()
+
+	// First call hits HTTP 429 -> fail-open + negative-cached.
+	got := ClassifyDatacenterIPs(context.Background(), []string{"11.11.11.11"})
+	if got["11.11.11.11"] || calls.Load() != 1 {
+		t.Fatalf("expected fail-open with 1 call, got=%#v calls=%d", got, calls.Load())
+	}
+	// Subsequent calls within negativeTTL must hit negative cache (0 upstream calls)
+	// and LookupGeo must omit negative-cached entries.
+	got = ClassifyDatacenterIPs(context.Background(), []string{"11.11.11.11"})
+	if got["11.11.11.11"] || calls.Load() != 1 {
+		t.Fatalf("expected negative cache hit, got=%#v calls=%d", got, calls.Load())
+	}
+	geo := LookupGeo(context.Background(), []string{"11.11.11.11"})
+	if len(geo) != 0 || calls.Load() != 1 {
+		t.Fatalf("negative-cached IP must be omitted from LookupGeo without upstream call: geo=%#v calls=%d", geo, calls.Load())
+	}
+
+	// After negativeTTL expires, recovery succeeds.
+	shouldFail.Store(false)
+	time.Sleep(120 * time.Millisecond)
+	got = ClassifyDatacenterIPs(context.Background(), []string{"11.11.11.11"})
+	if !got["11.11.11.11"] || calls.Load() != 2 {
+		t.Fatalf("expected recovery after negativeTTL expiry, got=%#v calls=%d", got, calls.Load())
+	}
+}
+
+func TestCacheBoundedLRUEviction(t *testing.T) {
+	resetForTest()
+	t.Cleanup(resetForTest)
+
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var reqIPs []string
+		_ = json.NewDecoder(r.Body).Decode(&reqIPs)
+		res := make([]batchResult, 0, len(reqIPs))
+		for _, ip := range reqIPs {
+			res = append(res, batchResult{Status: "success", Query: ip, Hosting: true})
+		}
+		_ = json.NewEncoder(w).Encode(res)
+	}))
+	defer server.Close()
+	oldURL := lookupURL
+	lookupURL = server.URL
+	defer func() { lookupURL = oldURL }()
+
+	mu.Lock()
+	maxCacheEntries = 4
+	mu.Unlock()
+
+	ctx := context.Background()
+	for i := 1; i <= 4; i++ {
+		_ = ClassifyDatacenterIPs(ctx, []string{fmt.Sprintf("203.0.113.%d", i)})
+	}
+	// Touch 203.0.113.1 so 203.0.113.2 becomes the least-recently-used entry.
+	_ = ClassifyDatacenterIPs(ctx, []string{"203.0.113.1"})
+	if calls.Load() != 4 {
+		t.Fatalf("touch should be a cache hit, got calls=%d", calls.Load())
+	}
+
+	// Insert 2 more IPs -> must evict 203.0.113.2 and 203.0.113.3 while retaining 203.0.113.1.
+	_ = ClassifyDatacenterIPs(ctx, []string{"203.0.113.5"})
+	_ = ClassifyDatacenterIPs(ctx, []string{"203.0.113.6"})
+
+	mu.Lock()
+	size := len(cache)
+	_, has1 := cache["203.0.113.1"]
+	_, has2 := cache["203.0.113.2"]
+	_, has3 := cache["203.0.113.3"]
+	_, has6 := cache["203.0.113.6"]
+	mu.Unlock()
+
+	if size != 4 {
+		t.Fatalf("cache size exceeded cap: got %d want 4", size)
+	}
+	if !has1 || has2 || has3 || !has6 {
+		t.Fatalf("unexpected LRU eviction state: has1=%v has2=%v has3=%v has6=%v", has1, has2, has3, has6)
+	}
+}
+
+func TestCallerDeadlineExpiryDoesNotNegativeCache(t *testing.T) {
+	resetForTest()
+	t.Cleanup(resetForTest)
+
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if n == 1 {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(300 * time.Millisecond):
+			}
+		}
+		_ = json.NewEncoder(w).Encode([]batchResult{
+			{Status: "success", Query: "198.51.100.42", Hosting: true, City: "Frankfurt"},
+		})
+	}))
+	defer server.Close()
+	oldURL := lookupURL
+	lookupURL = server.URL
+	defer func() { lookupURL = oldURL }()
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	got := ClassifyDatacenterIPs(shortCtx, []string{"198.51.100.42"})
+	if got["198.51.100.42"] {
+		t.Fatalf("expected timed-out call to return fail-open false")
+	}
+
+	// Next live caller must NOT hit a negative cache entry from the previous caller's deadline expiry.
+	got = ClassifyDatacenterIPs(context.Background(), []string{"198.51.100.42"})
+	if !got["198.51.100.42"] || calls.Load() != 2 {
+		t.Fatalf("expected fresh lookup after caller deadline expiry, got=%#v calls=%d", got, calls.Load())
+	}
+}
+
+func TestIPNormalizationPreventsSelfPoisoningAndBackfillsCallerKeys(t *testing.T) {
+	resetForTest()
+	t.Cleanup(resetForTest)
+
+	var calls atomic.Int32
+	var gotPayload []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = json.NewDecoder(r.Body).Decode(&gotPayload)
+		_ = json.NewEncoder(w).Encode([]batchResult{
+			// Provider returns canonical forms (and uppercase IPv6 to verify query normalization too).
+			{Status: "success", Query: "1.2.3.4", Hosting: true, Country: "US", City: "Ashburn"},
+			{Status: "success", Query: "2001:0DB8::1", Hosting: true, Country: "DE", City: "Frankfurt"},
+			// Unsolicited IP not in requested chunk must be ignored.
+			{Status: "success", Query: "9.9.9.9", Hosting: true, Country: "ZZ", City: "Poison"},
+		})
+	}))
+	defer server.Close()
+	oldURL := lookupURL
+	lookupURL = server.URL
+	defer func() { lookupURL = oldURL }()
+
+	rawMapped := "::ffff:1.2.3.4"
+	rawV6 := "2001:0db8:0000::0001"
+	got := ClassifyDatacenterIPs(context.Background(), []string{rawMapped, rawV6})
+	if !got[rawMapped] || !got[rawV6] {
+		t.Fatalf("expected caller keys backfilled: got=%#v", got)
+	}
+	if got["9.9.9.9"] {
+		t.Fatalf("unsolicited query must not be returned: got=%#v", got)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 upstream call, got %d", calls.Load())
+	}
+	if len(gotPayload) != 2 || gotPayload[0] != "1.2.3.4" || gotPayload[1] != "2001:db8::1" {
+		t.Fatalf("expected canonical payload sent upstream, got %#v", gotPayload)
+	}
+
+	// Canonical lookups must hit cache with 0 extra upstream calls; unsolicited 9.9.9.9 must NOT be cached.
+	geo := LookupGeo(context.Background(), []string{"1.2.3.4", "2001:db8::1"})
+	if calls.Load() != 1 || geo["1.2.3.4"].City != "Ashburn" || geo["2001:db8::1"].City != "Frankfurt" {
+		t.Fatalf("expected shared canonical cache hit, calls=%d geo=%#v", calls.Load(), geo)
+	}
+	mu.Lock()
+	_, poisoned := cache["9.9.9.9"]
+	mu.Unlock()
+	if poisoned {
+		t.Fatalf("unsolicited query 9.9.9.9 must not be written into cache")
+	}
+}
+
+func TestMultiChunkBatchAbortsAndNegativeCachesRemainingOnStatusFailure(t *testing.T) {
+	resetForTest()
+	t.Cleanup(resetForTest)
+
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+	oldURL := lookupURL
+	lookupURL = server.URL
+	defer func() { lookupURL = oldURL }()
+
+	ips := make([]string, 0, 150)
+	for i := 1; i <= 150; i++ {
+		ips = append(ips, fmt.Sprintf("198.51.100.%d", i))
+	}
+	got := ClassifyDatacenterIPs(context.Background(), ips)
+	if len(got) != 0 {
+		t.Fatalf("expected empty fail-open map on 429, got=%#v", got)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected batch to abort after first 429 chunk without sending chunk 2, got calls=%d", calls.Load())
+	}
+
+	// Second call for an IP from chunk 2 must hit negative cache without touching upstream.
+	_ = ClassifyDatacenterIPs(context.Background(), []string{"198.51.100.145"})
+	if calls.Load() != 1 {
+		t.Fatalf("expected chunk 2 IP to be negative-cached after batch abort, got calls=%d", calls.Load())
+	}
+}
+
+func TestLookupResponseBodyIsSizeCapped(t *testing.T) {
+	resetForTest()
+	t.Cleanup(resetForTest)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"status":"success","query":"203.0.113.99","hosting":true,"isp":"`))
+		_, _ = w.Write([]byte(strings.Repeat("x", (1<<20)+1024)))
+		_, _ = w.Write([]byte(`"}]`))
+	}))
+	defer server.Close()
+	oldURL := lookupURL
+	lookupURL = server.URL
+	defer func() { lookupURL = oldURL }()
+
+	got := ClassifyDatacenterIPs(context.Background(), []string{"203.0.113.99"})
+	if got["203.0.113.99"] {
+		t.Fatalf("expected oversized >1MiB response to fail decode and fail-open, got=%#v", got)
 	}
 }

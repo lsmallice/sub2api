@@ -22,9 +22,19 @@ func TestChannelMonitorV2DateBinOriginIsUTC(t *testing.T) {
 		channelMonitorV2UserMetricsRollupSQL,
 		channelMonitorV2HistogramRollupSQL,
 		channelMonitorV2ErrorRollupSQL,
+		channelMonitorV2MetricsRollupCascadeSQL,
+		channelMonitorV2UserMetricsRollupCascadeSQL,
+		channelMonitorV2HistogramRollupCascadeSQL,
+		channelMonitorV2ErrorRollupCascadeSQL,
 	}
 	// The statements that actually run embed those fragments.
 	for _, rollup := range channelMonitorV2RollupSyncs {
+		statements = append(statements, rollup.sql)
+	}
+	for _, rollup := range channelMonitorV2RollupFrom1mSyncs {
+		statements = append(statements, rollup.sql)
+	}
+	for _, rollup := range channelMonitorV2RollupCascadeSyncs {
 		statements = append(statements, rollup.sql)
 	}
 	for _, query := range statements {
@@ -634,7 +644,7 @@ func TestChannelMonitorV2BuildHistogramQueryPushdowns(t *testing.T) {
 			userIDs:    []int64{1, 2, 99},
 		})
 		require.Contains(t, q, "SELECT h.user_id,h.metric,h.upper_bound_ms,SUM(h.sample_count)::bigint")
-		require.Contains(t, q, "AND h.user_id = ANY($5)")
+		require.Contains(t, q, "AND h.user_id > 0 AND h.user_id = ANY($5)")
 		require.NotContains(t, q, "h.user_id = 0")
 		require.NotContains(t, q, "h.bucket_start,")
 		require.NotContains(t, q, "h.group_id")
@@ -678,9 +688,10 @@ func TestChannelMonitorV2GetUsersQueriesHistogramsOnlyForTop10AndViewerWhileKeep
 	mock.ExpectQuery(`FROM channel_monitor_v2_user_metrics_rollup m LEFT JOIN users u`).
 		WillReturnRows(userRows)
 
-	// 3. Histogram query MUST only request Top 10 (1..10) + viewerID (12), excluding 11 & 13!
+	// 3. Histogram query MUST only request Top 10 (1..10) + viewerID (12), excluding 11 & 13,
+	//    and emit literal h.user_id > 0 so PostgreSQL chooses migration 424's partial index.
 	expectedUserIDs := []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12}
-	mock.ExpectQuery(`SELECT h\.user_id,h\.metric,h\.upper_bound_ms,SUM\(h\.sample_count\)::bigint FROM channel_monitor_v2_latency_histograms_rollup h .* AND h\.user_id = ANY\(\$5\) GROUP BY h\.user_id,h\.metric,h\.upper_bound_ms`).
+	mock.ExpectQuery(`SELECT h\.user_id,h\.metric,h\.upper_bound_ms,SUM\(h\.sample_count\)::bigint FROM channel_monitor_v2_latency_histograms_rollup h .* AND h\.user_id > 0 AND h\.user_id = ANY\(\$5\) GROUP BY h\.user_id,h\.metric,h\.upper_bound_ms`).
 		WithArgs(start, end, pq.Array([]string{"anthropic"}), 300, pq.Array(expectedUserIDs)).
 		WillReturnRows(sqlmock.NewRows([]string{"user_id", "metric", "upper_bound_ms", "sample_count"}).
 			AddRow(int64(1), "ttft", int64(300), int64(10)).
@@ -1104,4 +1115,90 @@ func TestChannelMonitorV2IgnoredErrorCountsPruneUnusedDimensions(t *testing.T) {
 		require.Equal(t, int64(3), byDim[key])
 		require.Equal(t, int64(3), byDimBucket[key][start])
 	})
+}
+
+func TestChannelMonitorV2DualScopeIsolatesDistributedFromSelfOperatedPolicies(t *testing.T) {
+	sub72 := int64(72)
+	cfg := service.ChannelMonitorV2Config{
+		Enabled:  true,
+		GroupIDs: []int64{10, 11},
+		Platforms: []service.ChannelMonitorV2PlatformConfig{
+			{Platform: "anthropic", Enabled: true, Models: []string{"claude-sonnet-4-5"}},
+			{Platform: "grok", Enabled: false, Models: []string{"grok-4"}},
+		},
+	}
+	filter := service.ChannelMonitorV2Filter{
+		Start:                 time.Unix(1, 0),
+		End:                   time.Unix(2, 0),
+		RestrictGroups:        true,
+		SubsiteID:             &sub72,
+		AllowedGroupIDs:       []int64{10, 11}, // 10 = distributed grok, 11 = distributed anthropic
+		ExtraAllowedGroupIDs:  []int64{901, 902},
+		ExtraAllowedPlatforms: []string{"grok", "anthropic"},
+	}
+
+	// SQL WHERE must keep distributed groups bound to main-site enabled platforms (anthropic only)
+	// and apply extra platforms (grok + anthropic) strictly to self-operated groups [901, 902].
+	where, args := channelMonitorV2Where(filter, cfg, "m")
+	require.Contains(t, where, "((m.platform = ANY($3) AND m.group_id = ANY($4)) OR (m.platform = ANY($5) AND m.group_id = ANY($6)))")
+	require.Len(t, args, 6)
+	require.Equal(t, pq.Array([]string{"anthropic"}), args[2])
+	require.Equal(t, pq.Array([]int64{10, 11}), args[3])
+	require.Equal(t, pq.Array([]string{"anthropic", "grok"}), args[4])
+	require.Equal(t, pq.Array([]int64{901, 902}), args[5])
+
+	// Model display & filtering: distributed group 11 still collapses unlisted models to __other__,
+	// whereas self-operated group 902 / 901 keep real model names.
+	require.Equal(t, service.ChannelMonitorV2OtherModel, channelMonitorV2DisplayModelForGroup(filter, cfg, "anthropic", 11, "claude-haiku-4-5"))
+	require.Equal(t, "claude-haiku-4-5", channelMonitorV2DisplayModelForGroup(filter, cfg, "anthropic", 902, "claude-haiku-4-5"))
+	require.Equal(t, "grok-3", channelMonitorV2DisplayModelForGroup(filter, cfg, "grok", 901, "grok-3"))
+	require.Equal(t, "claude-sonnet-4-5", channelMonitorV2DisplayModelForGroup(filter, cfg, "anthropic", 11, "claude-sonnet-4-5"))
+
+	haikuFilter := filter
+	haikuFilter.Models = []string{"claude-haiku-4-5"}
+	require.False(t, channelMonitorV2ModelSelectedForGroup(haikuFilter, cfg, "anthropic", 11, "claude-haiku-4-5"))
+	require.True(t, channelMonitorV2ModelSelectedForGroup(haikuFilter, cfg, "anthropic", 902, "claude-haiku-4-5"))
+
+	otherFilter := filter
+	otherFilter.Models = []string{service.ChannelMonitorV2OtherModel}
+	require.True(t, channelMonitorV2ModelSelectedForGroup(otherFilter, cfg, "anthropic", 11, "claude-haiku-4-5"))
+	require.False(t, channelMonitorV2ModelSelectedForGroup(otherFilter, cfg, "anthropic", 902, "claude-haiku-4-5"))
+
+	// Matrix seeding must NOT seed distributed Grok group 10 (Grok disabled globally),
+	// while seeding distributed Anthropic group 11 and self-operated Grok group 901.
+	accs := seedChannelMonitorV2MatrixAccumulators(filter, cfg, service.ChannelMonitorV2GroupByPlatformGroup, map[int64]channelMonitorV2GroupInfo{
+		10:  {name: "Dist Grok", platform: "grok"},
+		11:  {name: "Dist Anthropic", platform: "anthropic"},
+		901: {name: "Self Grok", platform: "grok"},
+		902: {name: "Self Anthropic", platform: "anthropic"},
+	})
+	require.NotContains(t, accs, channelMonitorV2MatrixKey{platform: "grok", groupID: 10})
+	require.Contains(t, accs, channelMonitorV2MatrixKey{platform: "anthropic", groupID: 11})
+	require.Contains(t, accs, channelMonitorV2MatrixKey{platform: "grok", groupID: 901})
+	require.Contains(t, accs, channelMonitorV2MatrixKey{platform: "anthropic", groupID: 902})
+
+	// Platform-qualified model picker values (platform + "\x00" + model) emitted by GetDimensions
+	// must match both row selection and platform_group_model matrix seeding cleanly.
+	qualifiedFilter := filter
+	qualifiedFilter.Models = []string{"grok\x00grok-3"}
+	require.True(t, channelMonitorV2ModelSelectedForGroup(qualifiedFilter, cfg, "grok", 901, "grok-3"))
+	require.False(t, channelMonitorV2ModelSelectedForGroup(qualifiedFilter, cfg, "anthropic", 902, "grok-3"))
+	require.False(t, channelMonitorV2ModelSelectedForGroup(qualifiedFilter, cfg, "grok", 901, "grok-4"))
+
+	seededModels := seedChannelMonitorV2MatrixAccumulators(qualifiedFilter, cfg, service.ChannelMonitorV2GroupByPlatformGroupModel, map[int64]channelMonitorV2GroupInfo{
+		11:  {name: "Dist Anthropic", platform: "anthropic"},
+		901: {name: "Self Grok", platform: "grok"},
+		902: {name: "Self Anthropic", platform: "anthropic"},
+	})
+	require.Contains(t, seededModels, channelMonitorV2MatrixKey{platform: "grok", groupID: 901, model: "grok-3"})
+	require.NotContains(t, seededModels, channelMonitorV2MatrixKey{platform: "grok", groupID: 901, model: "grok\x00grok-3"})
+	require.NotContains(t, seededModels, channelMonitorV2MatrixKey{platform: "anthropic", groupID: 902, model: "grok-3"})
+
+	// Stale platform selection must not mark catalog scope empty when clearing filter.Platforms.
+	stalePlatformFilter := filter
+	stalePlatformFilter.Platforms = []string{"openai"}
+	require.True(t, channelMonitorV2RestrictedGroupScopeEmpty(stalePlatformFilter, cfg))
+	catalogScope := stalePlatformFilter
+	catalogScope.Platforms = nil
+	require.False(t, channelMonitorV2RestrictedGroupScopeEmpty(catalogScope, cfg))
 }

@@ -10,13 +10,13 @@
         :refresh-label="t('common.refresh')"
         :refreshing="loading || loadingCharts"
         @dateRangeChange="changeChartRange"
-        @granularityChange="loadCharts"
+        @granularityChange="() => loadCharts()"
         @refresh="refreshAll"
       />
       <!-- Skeleton while the first stats payload is in flight: the dashboard used to sit on a
            bare spinner and then snap the whole page in at once. -->
       <div
-        v-if="loading && !stats"
+        v-if="showStatsSkeleton"
         class="flex flex-col gap-4"
         role="status"
         :aria-label="t('common.loading')"
@@ -88,6 +88,16 @@
             </UButton>
           </div>
         </div>
+        <UAlert
+          v-if="user?.balance_disabled"
+          color="warning"
+          variant="subtle"
+          orientation="horizontal"
+          icon="i-lucide-snowflake"
+          :title="t('billing.balanceDisabledTitle')"
+          :description="t('billing.balanceDisabledNotice')"
+          data-testid="dashboard-balance-disabled-alert"
+        />
         <!-- 负余额 = 临时入账被链上回滚 + 已消费，余额口径保持为负，这里只解释原因。 -->
         <UAlert
           v-if="isNegativeBalance"
@@ -146,8 +156,8 @@
             </UButton>
           </div>
         </div>
-        <UserDashboardCharts :loading="loadingCharts" :error="chartsError" :trend="trendData" @refresh="loadCharts" />
-        <UserDashboardModels :models="modelStats" :start-date="startDate" :end-date="endDate" :loading="loadingCharts" :error="chartsError" />
+        <UserDashboardCharts :loading="showChartsLoading" :error="chartsError" :trend="trendData" @refresh="loadCharts()" />
+        <UserDashboardModels :models="modelStats" :start-date="startDate" :end-date="endDate" :loading="showChartsLoading" :error="chartsError" />
         <!-- Two folds; each loads its data only when opened (UCollapsible unmounts closed content). -->
         <div class="divide-y divide-default overflow-hidden rounded-lg bg-default ring ring-default">
           <UCollapsible v-if="!authStore.isSimpleMode" :open="platformsOpen" data-detail="platforms" @update:open="setPlatformsOpen">
@@ -286,15 +296,24 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { getActivePinia } from 'pinia'
 import { useAuthStore } from '@/stores/auth'
 import { useAppStore } from '@/stores/app'
+import { useSubscriptionStore } from '@/stores/subscriptions'
 import { useTeamsStore } from '@/stores/teams'
 import { usageAPI, type UserDashboardStats as UserStatsType } from '@/api/usage'
+import { fetchUserDashboardStats } from '@/composables/useTodaySpendSummary'
 import { getMyPlatformQuotas, getSubsiteBonusSummary, type SubsiteBonusWalletSummary } from '@/api/user'
 import { formatDateLocalInput, formatDateTime } from '@/utils/format'
+import { useDelayedLoading } from '@/composables/useDelayedLoading'
+import {
+  getViewCache,
+  getViewCacheGeneration,
+  isViewCacheGenerationCurrent,
+  setViewCache,
+} from '@/utils/viewCache'
 import type { UsageLog, TrendDataPoint, ModelStat, PlatformQuotaItem } from '@/types'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
@@ -309,6 +328,7 @@ import UserDashboardQuickActions from '@/components/user/dashboard/UserDashboard
 const { t } = useI18n()
 const authStore = useAuthStore()
 const appStore = useAppStore()
+const subscriptionStore = getActivePinia() ? useSubscriptionStore() : null
 const teamsStore = getActivePinia() ? useTeamsStore() : null
 const teamsEnabled = computed(() => appStore.cachedPublicSettings?.teams_enabled !== false)
 const pendingInvitesCount = computed(() => teamsStore?.pendingInvitesCount ?? 0)
@@ -341,27 +361,6 @@ const bonusLedgerTotal = computed(() => subsiteBonusSummary.value?.ledger?.total
 // The balance may legitimately be negative after a provisional credit is
 // clawed back; show the explanation instead of treating it as a display bug.
 const isNegativeBalance = computed(() => (user.value?.balance ?? 0) < 0)
-const stats = ref<UserStatsType | null>(null)
-const trendData = ref<TrendDataPoint[]>([])
-const modelStats = ref<ModelStat[]>([])
-const recentUsage = ref<UsageLog[]>([])
-const platformQuotas = ref<PlatformQuotaItem[]>([])
-const loading = ref(false)
-const loadingCharts = ref(false)
-const loadingUsage = ref(false)
-const loadingQuotas = ref(false)
-const statsError = ref(false)
-const chartsError = ref(false)
-const recentError = ref(false)
-const quotasError = ref(false)
-const recentOpen = ref(false)
-const platformsOpen = ref(false)
-let recentLoaded = false
-let quotasLoaded = false
-let disposed = false
-let chartsRequest: AbortController | undefined
-let recentRequest: AbortController | undefined
-
 // 默认时间窗 24 小时（原 7 天）：首屏只拉一天的数据，按小时聚合。
 // 后端 date_range + granularity=hour 已支持，前端显式传参，不改查询语义。
 const startDate = ref(formatDateLocalInput(new Date(Date.now() - 86400000)))
@@ -372,39 +371,155 @@ const granularityItems = computed(() => [
   { value: 'hour', label: t('dashboard.hour') },
 ])
 
-async function loadStats() {
-  if (loading.value) return
-  loading.value = true
+const DASHBOARD_STATS_CACHE_KEY = 'user:dashboard:stats'
+const DASHBOARD_CHARTS_CACHE_KEY = 'user:dashboard:charts'
+interface CachedDashboardCharts {
+  start_date: string
+  end_date: string
+  granularity: string
+  trend: TrendDataPoint[]
+  models: ModelStat[]
+}
+const cachedStats = getViewCache<UserStatsType>(DASHBOARD_STATS_CACHE_KEY)
+const rawCachedCharts = getViewCache<CachedDashboardCharts>(DASHBOARD_CHARTS_CACHE_KEY)
+const cachedCharts = rawCachedCharts &&
+  rawCachedCharts.start_date === startDate.value &&
+  rawCachedCharts.end_date === endDate.value &&
+  rawCachedCharts.granularity === granularity.value
+  ? rawCachedCharts
+  : undefined
+
+const stats = ref<UserStatsType | null>(cachedStats ?? null)
+const trendData = ref<TrendDataPoint[]>(cachedCharts?.trend ?? [])
+const modelStats = ref<ModelStat[]>(cachedCharts?.models ?? [])
+const recentUsage = ref<UsageLog[]>([])
+const platformQuotas = ref<PlatformQuotaItem[]>([])
+const loading = ref(false)
+const loadingCharts = ref(false)
+const hasChartsData = ref(Boolean(cachedCharts))
+const showStatsSkeleton = useDelayedLoading(loading, {
+  delayMs: 180,
+  hasData: () => stats.value !== null,
+})
+const showChartsLoading = useDelayedLoading(loadingCharts, {
+  delayMs: 180,
+  hasData: () => hasChartsData.value,
+})
+const loadingUsage = ref(false)
+const loadingQuotas = ref(false)
+const statsError = ref(false)
+const chartsError = ref(false)
+const recentError = ref(false)
+const quotasError = ref(false)
+const recentOpen = ref(false)
+const platformsOpen = ref(false)
+let recentLoaded = false
+let quotasLoaded = false
+let statsInFlight = false
+let statsInFlightFresh = false
+let pendingFreshSync = false
+let lastHandledSyncSeq = authStore.userSyncSeq ?? 0
+let disposed = false
+let chartsRequest: AbortController | undefined
+let recentRequest: AbortController | undefined
+
+async function loadStats(silent = false, options?: { skipAuthRefresh?: boolean; fresh?: boolean }) {
+  const isSilent = silent === true
+  if (statsInFlight) return
+  statsInFlight = true
+  statsInFlightFresh = options?.fresh === true
+  const cacheGen = getViewCacheGeneration()
+  if (!isSilent) {
+    loading.value = true
+  }
   statsError.value = false
   try {
-    const [, result] = await Promise.all([authStore.refreshUser(), usageAPI.getDashboardStats()])
-    if (!disposed) stats.value = result
+    const authTask = options?.skipAuthRefresh
+      ? Promise.resolve(undefined)
+      : authStore.refreshUser(options?.fresh ? { force: true } : undefined)
+    const [, result] = await Promise.all([
+      authTask,
+      fetchUserDashboardStats(authStore.user?.id, { fresh: options?.fresh }),
+    ])
+    lastHandledSyncSeq = authStore.userSyncSeq ?? lastHandledSyncSeq
+    if (disposed || !isViewCacheGenerationCurrent(cacheGen)) return
+    setViewCache(DASHBOARD_STATS_CACHE_KEY, result, { generation: cacheGen })
+    stats.value = result
   } catch {
-    if (!disposed) statsError.value = true
+    if (!disposed && isViewCacheGenerationCurrent(cacheGen) && (!isSilent || !stats.value)) statsError.value = true
   } finally {
+    const shouldFollowUpFresh = pendingFreshSync
+    pendingFreshSync = false
+    statsInFlight = false
+    statsInFlightFresh = false
     if (!disposed) loading.value = false
+    if (shouldFollowUpFresh && !disposed) {
+      void loadStats(true, { skipAuthRefresh: true, fresh: true })
+    }
   }
 }
 
-async function loadCharts() {
+watch(
+  () => authStore.userSyncSeq ?? 0,
+  (seq) => {
+    if (seq <= 0 || seq === lastHandledSyncSeq) return
+    lastHandledSyncSeq = seq
+    if (disposed) return
+    const walletChanged = Boolean(authStore.lastUserSyncWalletChanged)
+    const needFresh = walletChanged || Boolean(subscriptionStore?.hasActiveSubscriptions) || myTeamsCount.value > 0
+    if (statsInFlight) {
+      if (needFresh && !statsInFlightFresh) {
+        pendingFreshSync = true
+      }
+      return
+    }
+    void loadStats(true, { skipAuthRefresh: true, fresh: needFresh })
+  },
+)
+
+async function loadCharts(silent = false) {
+  const isSilent = silent === true
   chartsRequest?.abort()
   const request = new AbortController()
   chartsRequest = request
-  loadingCharts.value = true
+  const cacheGen = getViewCacheGeneration()
+  const requestedStart = startDate.value
+  const requestedEnd = endDate.value
+  const requestedGranularity: 'hour' | 'day' = granularity.value === 'hour' ? 'hour' : 'day'
+  if (!isSilent) {
+    loadingCharts.value = true
+    hasChartsData.value = false
+    trendData.value = []
+    modelStats.value = []
+  }
   chartsError.value = false
-  trendData.value = []
-  modelStats.value = []
   try {
     const result = await usageAPI.getDashboardSnapshotV2({
-      start_date: startDate.value, end_date: endDate.value,
-      granularity: granularity.value === 'hour' ? 'hour' : 'day',
+      start_date: requestedStart, end_date: requestedEnd,
+      granularity: requestedGranularity,
       include_trend: true, include_model_stats: true, include_group_stats: false,
     }, { signal: request.signal })
-    if (disposed || request !== chartsRequest) return
-    trendData.value = result.trend ?? []
-    modelStats.value = result.models ?? []
+    if (disposed || request !== chartsRequest || !isViewCacheGenerationCurrent(cacheGen)) return
+    const nextTrend = result.trend ?? []
+    const nextModels = result.models ?? []
+    trendData.value = nextTrend
+    modelStats.value = nextModels
+    hasChartsData.value = true
+    setViewCache(
+      DASHBOARD_CHARTS_CACHE_KEY,
+      {
+        start_date: requestedStart,
+        end_date: requestedEnd,
+        granularity: requestedGranularity,
+        trend: nextTrend,
+        models: nextModels,
+      },
+      { generation: cacheGen },
+    )
   } catch {
-    if (!disposed && request === chartsRequest && !request.signal.aborted) chartsError.value = true
+    if (!disposed && request === chartsRequest && !request.signal.aborted && isViewCacheGenerationCurrent(cacheGen) && (!isSilent || !hasChartsData.value)) {
+      chartsError.value = true
+    }
   } finally {
     if (!disposed && request === chartsRequest) loadingCharts.value = false
   }
@@ -481,7 +596,7 @@ function changeChartRange() {
 }
 
 function refreshAll() {
-  void loadStats()
+  void loadStats(false, { fresh: true })
   void loadCharts()
   invalidateRecent()
   quotasLoaded = false
@@ -518,7 +633,11 @@ function formatBonusAction(action: string): string {
 }
 
 onMounted(() => {
-  refreshAll()
+  void loadStats(Boolean(cachedStats))
+  void loadCharts(Boolean(cachedCharts))
+  invalidateRecent()
+  quotasLoaded = false
+  if (shouldFetchSubsiteBonus.value) void loadSubsiteBonusSummary(1)
   if (teamsEnabled.value && teamsStore) {
     void Promise.all([teamsStore.fetchMyTeams(), teamsStore.fetchMyInvitations()]).catch(() => {})
   }

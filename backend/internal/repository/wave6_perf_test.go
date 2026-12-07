@@ -122,7 +122,7 @@ func TestWave6OpsRequestDetails_ParallelCountAndListAndInvalidSortShortCircuit(t
 	mock.ExpectQuery(`SELECT COUNT\(1\) FROM \(SELECT 1 FROM combined LIMIT \$3\) _c`).
 		WithArgs(start, end, 10001).
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(2))
-	mock.ExpectQuery(`(?s)FROM combined.*ORDER BY created_at DESC\s+LIMIT \$3 OFFSET \$4`).
+	mock.ExpectQuery(`(?s)FROM combined.*ORDER BY created_at DESC, request_id DESC, error_id DESC NULLS LAST\s+LIMIT \$3 OFFSET \$4`).
 		WithArgs(start, end, 10, 0).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"kind", "created_at", "request_id", "platform", "model", "duration_ms", "first_token_ms",
@@ -270,8 +270,10 @@ func TestWave6ChannelRepo_ParallelGetByIDAndList(t *testing.T) {
 		WithArgs(20, 0).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "subsite_id", "name", "description", "status", "model_mapping", "billing_model_source",
-			"restrict_models", "features", "features_config", "apply_pricing_to_account_stats", "created_at", "updated_at",
-		}).AddRow(int64(11), nil, "ch-1", "desc", "active", []byte("{}"), "requested", false, "", []byte("{}"), false, now, now))
+			"restrict_models", "features", "features_config", "apply_pricing_to_account_stats",
+			"domestic_default_pricing_enabled", "domestic_cny_exchange_rate", "domestic_official_peak_enabled",
+			"created_at", "updated_at",
+		}).AddRow(int64(11), nil, "ch-1", "desc", "active", []byte("{}"), "requested", false, "", []byte("{}"), false, false, nil, false, now, now))
 	mock.ExpectQuery(`SELECT channel_id, group_id FROM channel_groups`).
 		WithArgs(pq.Array([]int64{11})).
 		WillReturnRows(sqlmock.NewRows([]string{"channel_id", "group_id"}).AddRow(int64(11), int64(99)))

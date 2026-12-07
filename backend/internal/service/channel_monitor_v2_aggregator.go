@@ -82,7 +82,9 @@ type ChannelMonitorV2Aggregator struct {
 	kickCh    chan struct{}
 	startOnce sync.Once
 	stopOnce  sync.Once
+	wg        sync.WaitGroup
 	mu        sync.Mutex
+	leaseHeld bool
 	// backfillAt is the earliest minute already recomputed (mirrors DB cursor).
 	// Zero means "not yet loaded from durable watermark this process".
 	backfillAt       time.Time
@@ -173,6 +175,7 @@ func (s *ChannelMonitorV2Aggregator) Start() {
 				unsub()
 			}
 		}
+		s.wg.Add(1)
 		go s.loop()
 	})
 }
@@ -196,6 +199,47 @@ func (s *ChannelMonitorV2Aggregator) Stop() {
 		}
 		close(s.stopCh)
 	})
+	s.wg.Wait()
+	s.releaseLeaderLease()
+}
+
+func (s *ChannelMonitorV2Aggregator) isStopped() bool {
+	if s == nil || s.stopCh == nil {
+		return false
+	}
+	select {
+	case <-s.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *ChannelMonitorV2Aggregator) releaseLeaderLease() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	held := s.leaseHeld
+	s.leaseHeld = false
+	cache := s.lockCache
+	owner := s.instanceID
+	s.mu.Unlock()
+	if !held || cache == nil {
+		return
+	}
+	releaseStickyLeaderLease(cache, channelMonitorV2AggregatorLockKey, owner)
+}
+
+func channelMonitorV2LeaseTTL(interval time.Duration) time.Duration {
+	ttl := channelMonitorV2LockTTL
+	if minByInterval := interval * 3; minByInterval > ttl {
+		ttl = minByInterval
+	}
+	if minByTimeout := channelMonitorV2RunTimeout + interval + time.Minute; minByTimeout > ttl {
+		ttl = minByTimeout
+	}
+	return ttl
 }
 
 // kick wakes the aggregation loop so mode flips take effect without waiting
@@ -211,30 +255,25 @@ func (s *ChannelMonitorV2Aggregator) kick() {
 }
 
 func (s *ChannelMonitorV2Aggregator) loop() {
+	defer s.wg.Done()
 	for {
-		interval := time.Minute
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		if !s.passiveAggregationAllowed(ctx) {
-			cancel()
+		allowed, interval := s.shouldAggregate(ctx)
+		cancel()
+		if !allowed {
+			s.releaseLeaderLease()
 			if !s.wait(interval) {
 				return
 			}
 			continue
 		}
-		if cfg, err := s.repo.GetConfig(ctx); err == nil {
-			if !cfg.Enabled {
-				cancel()
-				if !s.wait(interval) {
-					return
-				}
-				continue
-			}
-			if cfg.RefreshIntervalSeconds > 0 {
-				interval = time.Duration(cfg.RefreshIntervalSeconds) * time.Second
-			}
+		s.mu.Lock()
+		leaseInterval := interval
+		if s.nextWaitFloor > leaseInterval {
+			leaseInterval = s.nextWaitFloor
 		}
-		cancel()
-		s.runOnce()
+		s.mu.Unlock()
+		s.runOnceWithInterval(leaseInterval)
 		// Hard gate: never compress bootstrap to multi-Hz ticks. Soft gate: on
 		// repeated failures raise the wait floor (exponential backoff).
 		s.mu.Lock()
@@ -247,6 +286,24 @@ func (s *ChannelMonitorV2Aggregator) loop() {
 			return
 		}
 	}
+}
+
+// shouldAggregate reports whether V2 passive aggregation should execute on this tick
+// and the desired sleep interval. Aggregation stays active whenever runtime monitoring
+// is enabled in v2 mode even if persisted main-site cfg.Enabled is false, because
+// subsite self-operated monitors (owner & customer views) still read aggregated facts
+// on the disabled-main-site path while remaining restricted to self-operated groups.
+func (s *ChannelMonitorV2Aggregator) shouldAggregate(ctx context.Context) (bool, time.Duration) {
+	interval := time.Minute
+	if !s.passiveAggregationAllowed(ctx) {
+		return false, interval
+	}
+	if s.repo != nil {
+		if cfg, err := s.repo.GetConfig(ctx); err == nil && cfg != nil && cfg.RefreshIntervalSeconds > 0 {
+			interval = time.Duration(cfg.RefreshIntervalSeconds) * time.Second
+		}
+	}
+	return true, interval
 }
 
 func (s *ChannelMonitorV2Aggregator) passiveAggregationAllowed(ctx context.Context) bool {
@@ -278,6 +335,10 @@ func (s *ChannelMonitorV2Aggregator) wait(interval time.Duration) bool {
 }
 
 func (s *ChannelMonitorV2Aggregator) runOnce() {
+	s.runOnceWithInterval(time.Minute)
+}
+
+func (s *ChannelMonitorV2Aggregator) runOnceWithInterval(interval time.Duration) {
 	s.mu.Lock()
 	parent := s.ctx
 	s.mu.Unlock()
@@ -286,9 +347,28 @@ func (s *ChannelMonitorV2Aggregator) runOnce() {
 	}
 	ctx, cancel := context.WithTimeout(parent, channelMonitorV2RunTimeout)
 	defer cancel()
-	release, acquired := tryAcquireSingletonLeaderLock(ctx, s.lockCache, s.db, channelMonitorV2AggregatorLockKey, s.instanceID, channelMonitorV2LockTTL)
+	release, stickyHeld, acquired := tryAcquireStickyLeaderLease(
+		ctx,
+		s.lockCache,
+		s.db,
+		channelMonitorV2AggregatorLockKey,
+		s.instanceID,
+		channelMonitorV2LeaseTTL(interval),
+	)
 	if !acquired {
+		s.mu.Lock()
+		s.leaseHeld = false
+		s.mu.Unlock()
 		return
+	}
+	if stickyHeld {
+		s.mu.Lock()
+		s.leaseHeld = true
+		s.mu.Unlock()
+		if s.isStopped() {
+			s.releaseLeaderLease()
+			return
+		}
 	}
 	if release != nil {
 		defer release()

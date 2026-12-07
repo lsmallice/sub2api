@@ -143,7 +143,8 @@ func TestDeepSeekHostedBufferedSSESourceObservation(t *testing.T) {
 					if tc.wantError {
 						require.Error(t, err)
 						require.Nil(t, usage)
-						require.Equal(t, http.StatusBadGateway, recorder.Code)
+						require.Equal(t, http.StatusBadRequest, recorder.Code)
+						require.True(t, isOpenAIRequestFailure(err))
 						require.Contains(t, recorder.Body.String(), "unknown parameter synthetic")
 					} else {
 						require.NoError(t, err)

@@ -478,7 +478,8 @@ export default {
       },
       gemini: {
         description: 'Add the following environment variables to your terminal profile or run directly in terminal to configure Gemini CLI access.',
-        modelComment: 'If you have Gemini 3 access, you can use: gemini-3-pro-preview',
+        modelLabel: 'Gemini model',
+        modelComment: 'Replace with any model available to this key (pick above or check Model Plaza)',
         note: 'These environment variables will be active in the current terminal session. For permanent configuration, add them to ~/.bashrc, ~/.zshrc, or the appropriate configuration file.',
       },
       grok: {
@@ -858,6 +859,22 @@ export default {
       detailCoordinates: 'Coordinates',
     },
     tabs: { usage: 'Usage', errors: 'Error Requests', ranking: 'User Ranking' },
+    ranking: {
+      subtitle: 'Privacy-masked usage ranking for the selected time range and filters (peer account details are hidden)',
+      selfBadge: 'You',
+      selfRankSummary: 'Your rank: #{rank}',
+      userCount: '{count} ranked',
+      empty: 'No ranking data for the selected range',
+      columns: {
+        user: 'User (Masked)',
+        requests: 'Requests',
+        inputTokens: 'Input Tokens',
+        outputTokens: 'Output Tokens',
+        cacheTokens: 'Cache Tokens',
+        totalTokens: 'Total Tokens',
+        cost: 'Spend'
+      }
+    },
     errors: {
       time: 'Time', model: 'Model', endpoint: 'Endpoint', status: 'Status',
       category: 'Category', platform: 'Platform', message: 'Message',

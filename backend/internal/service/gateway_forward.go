@@ -72,6 +72,37 @@ func (s *GatewayService) shouldFailoverUpstreamResponse(statusCode int, headers 
 	return ShouldFailoverUpstreamResponse(statusCode, headers, body, failoverOn400)
 }
 
+// rotatedClaudeAccessToken recovers a token rotated while this request was in
+// flight. Compare against the token actually sent, which may have come from the
+// cache rather than the account snapshot. Never refresh or persist credentials
+// here: an unchanged token must retain the normal 401 policy.
+func (s *GatewayService) rotatedClaudeAccessToken(ctx context.Context, account *Account, rejectedToken string) string {
+	if account == nil || account.Platform != PlatformAnthropic || account.Type != AccountTypeOAuth ||
+		s.accountRepo == nil || rejectedToken == "" || ctx.Err() != nil {
+		return ""
+	}
+	latest, err := s.accountRepo.GetByID(ctx, account.ID)
+	if err != nil {
+		slog.Warn("claude_oauth_401_reload_failed", "account_id", account.ID, "error", err)
+		return ""
+	}
+	if latest == nil || latest.Platform != PlatformAnthropic || latest.Type != AccountTypeOAuth ||
+		latest.Status != StatusActive || !latest.Schedulable {
+		return ""
+	}
+	token := strings.TrimSpace(latest.GetCredential("access_token"))
+	if token == "" || token == rejectedToken {
+		return ""
+	}
+	if p := s.claudeTokenProvider; p != nil && p.tokenCache != nil {
+		if err := p.tokenCache.DeleteAccessToken(ctx, ClaudeTokenCacheKey(latest)); err != nil {
+			slog.Warn("claude_oauth_401_invalidate_cache_failed", "account_id", account.ID, "error", err)
+		}
+	}
+	slog.Info("claude_oauth_rotated_token_retry", "account_id", account.ID)
+	return token
+}
+
 func retryBackoffDelay(attempt int) time.Duration {
 	// attempt 从 1 开始，表示第 attempt 次请求刚失败，需要等待后进行第 attempt+1 次请求。
 	if attempt <= 0 {
@@ -164,7 +195,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	originalModel := reqModel
 
 	// === DEBUG: 打印客户端原始请求（headers + body 摘要）===
-	if c != nil {
+	if c != nil && s.debugGatewayBodyEnabled() {
 		s.debugLogGatewaySnapshot("CLIENT_ORIGINAL", c.Request.Header, body, map[string]string{
 			"account":      fmt.Sprintf("%d(%s)", account.ID, account.Name),
 			"account_type": string(account.Type),
@@ -407,10 +438,20 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		}
 	}
 
+	if inlinedBody, inlined, inlineErr := inlineKimiMediaURLsForRequest(ctx, c, account, reqModel, body, kimiMediaEndpointMessages, s.cfg); inlineErr != nil {
+		writeKimiMediaValidationError(c, kimiMediaEndpointMessages, inlineErr)
+		return nil, inlineErr
+	} else if inlined {
+		if err := replaceBody(inlinedBody); err != nil {
+			return nil, err
+		}
+	}
+
 	// 重试循环
 	var resp *http.Response
 	lastWireBody := body
 	retryStart := time.Now()
+	retriedRotatedToken := false
 	// 上游调用随客户端结束：客户端一走就关上游，不留排空窗口。
 	upstream := newAnthropicUpstreamCall(ctx, c, reqStream)
 	defer upstream.close()
@@ -450,6 +491,16 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 				false,
 				err,
 			)
+		}
+
+		if resp.StatusCode == http.StatusUnauthorized && !retriedRotatedToken &&
+			attempt < maxRetryAttempts && time.Since(retryStart) < maxRetryElapsed {
+			if rotatedToken := s.rotatedClaudeAccessToken(ctx, account, token); rotatedToken != "" {
+				_ = resp.Body.Close()
+				token = rotatedToken
+				retriedRotatedToken = true
+				continue
+			}
 		}
 
 		// 优先检测thinking block签名错误（400）并重试一次
@@ -763,12 +814,17 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 						return ""
 					}(),
 				})
-				return nil, &UpstreamFailoverError{
+				failoverErr := &UpstreamFailoverError{
 					StatusCode:             resp.StatusCode,
 					ResponseBody:           respBody,
 					ResponseHeaders:        resp.Header.Clone(),
 					RetryableOnSameAccount: PoolModeSameAccountRetry(account, resp.StatusCode, resp.Header, respBody),
 				}
+				if isUpstreamCorruptedGzipRequestBody400(resp.StatusCode, respBody) {
+					failoverErr.ClientStatusCode = http.StatusBadGateway
+					failoverErr.ClientMessage = UpstreamCorruptedGzipClientMessage
+				}
+				return nil, failoverErr
 			}
 			return s.handleRetryExhaustedError(ctx, resp, c, account)
 		}
@@ -798,12 +854,17 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 					return ""
 				}(),
 			})
-			return nil, &UpstreamFailoverError{
+			failoverErr := &UpstreamFailoverError{
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
 				ResponseHeaders:        resp.Header.Clone(),
 				RetryableOnSameAccount: PoolModeSameAccountRetry(account, resp.StatusCode, resp.Header, respBody),
 			}
+			if isUpstreamCorruptedGzipRequestBody400(resp.StatusCode, respBody) {
+				failoverErr.ClientStatusCode = http.StatusBadGateway
+				failoverErr.ClientMessage = UpstreamCorruptedGzipClientMessage
+			}
+			return nil, failoverErr
 		}
 		return s.handleErrorResponse(ctx, resp, c, account, reqModel)
 	}
@@ -1049,10 +1110,36 @@ func (s *GatewayService) ResolveChannelMappingAndRestrict(ctx context.Context, g
 	return s.channelService.ResolveChannelMappingAndRestrict(ctx, groupID, model)
 }
 
+type channelPricingRequestedModelCtxKey struct{}
+
+// WithChannelPricingRequestedModel attaches the original client-requested model
+// for channel pricing restriction checks when account selection uses a mapped
+// routing model (such as count_tokens / input_tokens with channel aliases).
+func WithChannelPricingRequestedModel(ctx context.Context, model string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, channelPricingRequestedModelCtxKey{}, model)
+}
+
+func channelPricingRequestedModelFromContext(ctx context.Context, fallback string) string {
+	if ctx != nil {
+		if v, ok := ctx.Value(channelPricingRequestedModelCtxKey{}).(string); ok && v != "" {
+			return v
+		}
+	}
+	return fallback
+}
+
 // checkChannelPricingRestriction 根据渠道计费基准检查模型是否受定价列表限制。
 // 供调度阶段预检查（requested / channel_mapped）。
 // upstream 需逐账号检查，此处返回 false。
 func (s *GatewayService) checkChannelPricingRestriction(ctx context.Context, groupID *int64, requestedModel string) bool {
+	requestedModel = channelPricingRequestedModelFromContext(ctx, requestedModel)
 	if groupID == nil || s.channelService == nil || requestedModel == "" {
 		return false
 	}

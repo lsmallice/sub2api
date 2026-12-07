@@ -81,6 +81,9 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 				abortWithGoogleError(c, 503, "API key authentication is temporarily unavailable")
 				return
 			}
+			if abortIfAPIKeyLookupClientGone(c, err) {
+				return
+			}
 			abortWithGoogleError(c, 500, "Failed to validate API key")
 			return
 		}
@@ -268,6 +271,10 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 
 				c.Set(string(ContextKeySubscription), subscription)
 			} else if service.IsSelfOperatedBonusOnly(selfOperatedSnap) {
+				if apiKey.User.BalanceDisabled {
+					abortWithGoogleError(c, http.StatusForbidden, "Account balance is disabled")
+					return
+				}
 				var bonusBalance float64
 				if subSvc := apiKeyService.SubsiteService(); subSvc != nil {
 					if bonusRepo := subSvc.BonusRepository(); bonusRepo != nil {
@@ -284,6 +291,10 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 					return
 				}
 			} else {
+				if apiKey.User.BalanceDisabled {
+					abortWithGoogleError(c, http.StatusForbidden, "Account balance is disabled")
+					return
+				}
 				if apiKeyBalanceBelowAuthThreshold(apiKey.User.Balance, cfg) {
 					notifyBalanceExhausted(c.Request.Context(), apiKey.User)
 					abortWithGoogleError(c, http.StatusTooManyRequests, "Insufficient account balance")

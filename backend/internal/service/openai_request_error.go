@@ -48,7 +48,8 @@ func isOpenAIDeterministicRequestError(status int, payload []byte) bool {
 	// Some providers use invalid_request_error for account/capacity failures.
 	if openAIStreamCredentialAuthFailure(payload) || isOpenAIUpstreamAccessStateError(message, payload) ||
 		isOpenAICompatibleModelNotFound400(payload) || isOpenAITransientProcessingError(400, message, payload) ||
-		isOpenAIUpstreamCapacityShedEvent(payload) || isOpenAIImageCapabilityLossError(400, payload) {
+		isOpenAIUpstreamCapacityShedEvent(payload) || isOpenAIImageCapabilityLossError(400, payload) ||
+		isUpstreamCorruptedGzipRequestBody400(http.StatusBadRequest, []byte(errObj.Raw)) {
 		return false
 	}
 	combined := code + " " + typ + " " + message
@@ -56,7 +57,7 @@ func isOpenAIDeterministicRequestError(status int, payload []byte) bool {
 		"authentication", "unauthorized", "invalid_api_key", "token has expired", "token_expired", "permission",
 		"access denied", "forbidden", "organization", "workspace", "account_deactivated", "account suspended", "kyc",
 		"model_not_found", "model_not_supported", "unsupported_model", "not supported when using codex with a chatgpt account",
-		"content_policy", "safety", "biological risk", "usage policy"} {
+		"content_policy", "safety", "biological risk", "usage policy", "content exists risk"} {
 		if strings.Contains(combined, marker) {
 			return false
 		}

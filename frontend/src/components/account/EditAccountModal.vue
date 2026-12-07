@@ -348,13 +348,7 @@
   
             <!-- Whitelist Mode -->
             <div v-if="modelRestrictionMode === 'whitelist'">
-              <ModelWhitelistSelector v-model="allowedModels" :platform="account?.platform || 'anthropic'" :account-id="account?.id" @upstream-models="importUpstreamModelsToMapping" />
-              <div class="mt-2">
-                <div class="flex items-center">
-                  <UCheckbox v-model="modelAutoSyncEnabled" :label="t('admin.accounts.modelAutoSync.label')" />
-                  <HelpTooltip trigger="auto" :aria-label="t('admin.accounts.modelAutoSync.label')" width-class="w-72">{{ t('admin.accounts.modelAutoSync.hint') }}</HelpTooltip>
-                </div>
-              </div>
+              <ModelWhitelistSelector v-model="allowedModels" :platform="account?.platform || 'anthropic'" :account-id="account?.id" :sync-credentials="editSyncCredentials" :sync-blocked-reason="editSyncBlockedReason" @upstream-models="importUpstreamModelsToMapping" />
               <p class="text-xs text-muted">
                 {{ t('admin.accounts.selectedModels', { count: allowedModels.length }) }}
                 <span v-if="allowedModels.length === 0 && modelMappings.length === 0">{{
@@ -374,6 +368,8 @@
                 :model-value="modelMappingFromKeys"
                 :platform="account?.platform || 'anthropic'"
                 :account-id="account?.id"
+                :sync-credentials="editSyncCredentials"
+                :sync-blocked-reason="editSyncBlockedReason"
                 @upstream-models="importUpstreamModelsToMapping"
               />
   
@@ -551,13 +547,18 @@
   
               <!-- Whitelist Mode -->
               <div v-if="modelRestrictionMode === 'whitelist'">
-                <ModelWhitelistSelector v-model="allowedModels" :platform="account?.platform || 'anthropic'" :account-id="account?.id" @upstream-models="importUpstreamModelsToMapping" />
-              <div class="mt-2">
-                <div class="flex items-center">
-                  <UCheckbox v-model="modelAutoSyncEnabled" :label="t('admin.accounts.modelAutoSync.label')" />
-                  <HelpTooltip trigger="auto" :aria-label="t('admin.accounts.modelAutoSync.label')" width-class="w-72">{{ t('admin.accounts.modelAutoSync.hint') }}</HelpTooltip>
-                </div>
-              </div>
+                <ModelWhitelistSelector v-model="allowedModels" :platform="account?.platform || 'anthropic'" :account-id="account?.id" :sync-credentials="editSyncCredentials" :sync-blocked-reason="editSyncBlockedReason" @upstream-models="importUpstreamModelsToMapping" />
+              <ModelWhitelistAutoSyncPanel
+                v-if="account?.type === 'apikey'"
+                v-model:enabled="modelAutoSyncEnabled"
+                v-model:interval-hours="modelAutoSyncIntervalHours"
+                :account-id="account?.id"
+                :account-type="account?.type"
+                :state="modelAutoSyncState"
+                :has-custom-mapping="modelMappings.length > 0"
+                :persisted-enabled="persistedModelAutoSyncEnabled"
+                @synced="handleModelAutoSyncCompleted"
+              />
                 <p class="text-xs text-muted">
                   {{ t('admin.accounts.selectedModels', { count: allowedModels.length }) }}
                   <span v-if="allowedModels.length === 0 && modelMappings.length === 0">{{
@@ -577,6 +578,8 @@
                   :model-value="modelMappingFromKeys"
                   :platform="account?.platform || 'anthropic'"
                   :account-id="account?.id"
+                  :sync-credentials="editSyncCredentials"
+                  :sync-blocked-reason="editSyncBlockedReason"
                   @upstream-models="importUpstreamModelsToMapping"
                 />
   
@@ -751,13 +754,7 @@
   
             <!-- Whitelist Mode -->
             <div v-if="modelRestrictionMode === 'whitelist'">
-              <ModelWhitelistSelector v-model="allowedModels" :platform="account?.platform || 'anthropic'" :account-id="account?.id" @upstream-models="importUpstreamModelsToMapping" />
-              <div class="mt-2">
-                <div class="flex items-center">
-                  <UCheckbox v-model="modelAutoSyncEnabled" :label="t('admin.accounts.modelAutoSync.label')" />
-                  <HelpTooltip trigger="auto" :aria-label="t('admin.accounts.modelAutoSync.label')" width-class="w-72">{{ t('admin.accounts.modelAutoSync.hint') }}</HelpTooltip>
-                </div>
-              </div>
+              <ModelWhitelistSelector v-model="allowedModels" :platform="account?.platform || 'anthropic'" :account-id="account?.id" :sync-credentials="editSyncCredentials" :sync-blocked-reason="editSyncBlockedReason" @upstream-models="importUpstreamModelsToMapping" />
               <p class="text-xs text-muted">
                 {{ t('admin.accounts.selectedModels', { count: allowedModels.length }) }}
                 <span v-if="allowedModels.length === 0 && modelMappings.length === 0">{{
@@ -777,6 +774,8 @@
                 :model-value="modelMappingFromKeys"
                 :platform="account?.platform || 'anthropic'"
                 :account-id="account?.id"
+                :sync-credentials="editSyncCredentials"
+                :sync-blocked-reason="editSyncBlockedReason"
                 @upstream-models="importUpstreamModelsToMapping"
               />
   
@@ -848,6 +847,8 @@
               :model-value="antigravityMappingFromKeys"
               platform="antigravity"
               :account-id="account?.id"
+              :sync-credentials="editSyncCredentials"
+              :sync-blocked-reason="editSyncBlockedReason"
               @upstream-models="importUpstreamModelsToAntigravityMapping"
             />
   
@@ -1187,7 +1188,7 @@
                 <!-- Selected codes summary -->
                 <div class="flex flex-wrap gap-1.5">
                   <span
-                    v-for="code in selectedErrorCodes.sort((a, b) => a - b)"
+                    v-for="code in [...selectedErrorCodes].sort((a, b) => a - b)"
                     :key="code"
                     class="inline-flex items-center gap-1 rounded-full bg-error/10 px-2.5 py-0.5 text-sm font-medium text-error"
                   >
@@ -1952,7 +1953,7 @@
               </div>
           </SettingGroup>
 
-          <SettingGroup v-if="[(account?.type === 'apikey'), (account?.ollama_cloud_usage?.eligible), (account?.platform === 'openai' && !isSparkShadow && !hideAccountLongContextBilling && (account?.type === 'oauth' || account?.type === 'setup-token' || account?.type === 'apikey')), (account?.platform === 'openai' && account?.type === 'oauth' && !isSparkShadow)].some(Boolean)" :title="t('admin.accounts.formSections.billing')">
+          <SettingGroup :title="t('admin.accounts.formSections.billing')">
             <div>
               <div v-if="account?.type === 'apikey'">
                 <SettingRow
@@ -1970,6 +1971,19 @@
                   </template>
                 </SettingRow>
               </div>
+
+              <UpstreamRateGuardCard
+                v-model:config="upstreamRateGuardConfig"
+                :pause="upstreamRateGuardPause"
+                :selling-rate-preview="upstreamRateGuardSellingPreview"
+              />
+
+              <UpstreamBalanceAlertCard
+                v-if="account?.type === 'apikey'"
+                v-model:config="upstreamBalanceAlertConfig"
+                :state="upstreamBalanceAlertState"
+                :unit="upstreamBalanceAlertUnit"
+              />
 
               <OllamaCloudUsageSettings
                 v-if="account?.ollama_cloud_usage?.eligible"
@@ -2448,7 +2462,13 @@ import type {
   OpenAIEndpointCapability,
   OllamaCloudUsageState,
   GrokMediaEligibilityMode,
-  GrokMediaEligibilityState
+  GrokMediaEligibilityState,
+  ModelWhitelistAutoSyncRunResult,
+  ModelWhitelistAutoSyncState,
+  UpstreamRateGuardConfig,
+  UpstreamRateGuardPause,
+  UpstreamBalanceAlertConfig,
+  UpstreamBalanceAlertState
 } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ApiKeyFieldActions from '@/components/account/ApiKeyFieldActions.vue'
@@ -2473,6 +2493,9 @@ import Toggle from '@/components/common/Toggle.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
+import ModelWhitelistAutoSyncPanel from '@/components/account/ModelWhitelistAutoSyncPanel.vue'
+import UpstreamRateGuardCard from '@/components/account/UpstreamRateGuardCard.vue'
+import UpstreamBalanceAlertCard from '@/components/account/UpstreamBalanceAlertCard.vue'
 import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
 import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
 import CnBaseUrlPresets from '@/components/account/CnBaseUrlPresets.vue'
@@ -2895,6 +2918,70 @@ const openAICompactModelMappings = ref<ModelMapping[]>([])
 const modelRestrictionMode = ref<'whitelist' | 'mapping'>('whitelist')
 const allowedModels = ref<string[]>([])
 const modelAutoSyncEnabled = ref(true)
+const modelAutoSyncIntervalHours = ref<number | null>(null)
+const initialModelAutoSyncEnabled = ref(true)
+const initialModelAutoSyncIntervalHours = ref<number | null>(null)
+const persistedModelAutoSyncEnabled = ref(true)
+const modelAutoSyncState = computed<ModelWhitelistAutoSyncState | null>(() => {
+  const raw = (props.account?.extra as Record<string, unknown> | undefined)?.model_whitelist_auto_sync_state
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as ModelWhitelistAutoSyncState) : null
+})
+const handleModelAutoSyncCompleted = (result: ModelWhitelistAutoSyncRunResult) => {
+  if (props.account?.id !== result.account_id) return
+  if (result.applied && Array.isArray(result.models) && result.models.length > 0) {
+    allowedModels.value = [...result.models]
+    modelRestrictionMode.value = 'whitelist'
+  }
+}
+
+const defaultUpstreamRateGuardConfig = (): UpstreamRateGuardConfig => ({
+  enabled: false,
+  mode: 'selling_price',
+  max_rate_multiplier: null,
+  auto_resume: true
+})
+const upstreamRateGuardConfig = ref<UpstreamRateGuardConfig>(defaultUpstreamRateGuardConfig())
+const initialHadUpstreamRateGuard = ref(false)
+const upstreamRateGuardPause = computed<UpstreamRateGuardPause | null>(() => {
+  if (props.account?.schedulable !== false) return null
+  const raw = (props.account?.extra as Record<string, unknown> | undefined)?.upstream_rate_guard_pause
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as UpstreamRateGuardPause) : null
+})
+
+const defaultUpstreamBalanceAlertConfig = (): UpstreamBalanceAlertConfig => ({
+  enabled: false,
+  threshold: null,
+  cooldown_minutes: 60,
+  notify_email: true,
+  notify_bark: true,
+  custom_emails: []
+})
+const upstreamBalanceAlertConfig = ref<UpstreamBalanceAlertConfig>(defaultUpstreamBalanceAlertConfig())
+const initialHadUpstreamBalanceAlert = ref(false)
+const upstreamBalanceAlertState = computed<UpstreamBalanceAlertState | null>(() => {
+  const raw = (props.account?.extra as Record<string, unknown> | undefined)?.upstream_balance_alert_state
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as UpstreamBalanceAlertState) : null
+})
+const upstreamBalanceAlertUnit = computed<string | undefined>(() => {
+  const probe = (props.account?.extra as Record<string, unknown> | undefined)?.upstream_billing_probe as
+    | { balance?: { data?: { unit?: unknown } } }
+    | undefined
+  const raw = probe?.balance?.data?.unit
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined
+})
+const upstreamRateGuardSellingPreview = computed<{ minRate: number; groupName: string } | null>(() => {
+  const selectedIds = new Set(form.group_ids)
+  let best: { minRate: number; groupName: string } | null = null
+  for (const group of selectableGroups.value) {
+    if (!selectedIds.has(group.id) || group.status !== 'active') continue
+    const rate = typeof group.rate_multiplier === 'number' && Number.isFinite(group.rate_multiplier) ? group.rate_multiplier : null
+    if (rate === null || rate < 0) continue
+    if (!best || rate < best.minRate) {
+      best = { minRate: rate, groupName: group.name }
+    }
+  }
+  return best
+})
 const DEFAULT_POOL_MODE_RETRY_COUNT = 3
 const MAX_POOL_MODE_RETRY_COUNT = 10
 const DEFAULT_POOL_MODE_RETRY_STATUS_CODES = [401, 403, 429]
@@ -3467,6 +3554,91 @@ const defaultBaseUrl = computed(() => {
   return 'https://api.anthropic.com'
 })
 
+const resolveEditSyncEndpointConfig = (): {
+  base_url?: string
+  api_protocol?: string
+  api_base_urls?: Record<string, string>
+  account_mode?: string
+} => {
+  const acc = props.account
+  if (!acc) return { base_url: undefined }
+  if (isAdaptiveProtocolAccount.value && isAdaptiveProtocolPlatform(acc.platform)) {
+    if (editApiProtocol.value === 'adaptive') {
+      const defaults = defaultCNAdaptiveBaseUrls(acc.platform, editAccountMode.value)
+      const protocolBaseUrls: Record<string, string> = {}
+      for (const item of editAdaptiveProtocolOptions.value) {
+        const val = (editAdaptiveBaseUrls.value[item.value] || defaults[item.value] || '').trim()
+        if (val) protocolBaseUrls[item.value] = val
+      }
+      return {
+        base_url: protocolBaseUrls.chat_completions || protocolBaseUrls.responses || editBaseUrl.value.trim() || undefined,
+        api_protocol: editApiProtocol.value,
+        api_base_urls: Object.keys(protocolBaseUrls).length > 0 ? protocolBaseUrls : undefined,
+        ...(isCNApiKeyAccount.value ? { account_mode: editAccountMode.value } : {})
+      }
+    }
+    return {
+      base_url: editBaseUrl.value.trim() || undefined,
+      api_protocol: editApiProtocol.value,
+      ...(isCNApiKeyAccount.value ? { account_mode: editAccountMode.value } : {})
+    }
+  }
+  return {
+    base_url: editBaseUrl.value.trim() || undefined
+  }
+}
+
+const editSyncCredentials = computed(() => {
+  const acc = props.account
+  if (!acc || (acc.type !== 'apikey' && acc.type !== 'upstream' && acc.type !== 'cloudflare')) {
+    return undefined
+  }
+  // Only route edit-time sync to preview when the user entered a NEW unsaved key;
+  // a revealed-but-untouched saved key must stay bound to saved-account sync.
+  if (!hasPendingApiKeyEdit.value) return undefined
+  const key = editApiKey.value.trim()
+  const endpointCfg = resolveEditSyncEndpointConfig()
+  const savedCloudflareAccountID =
+    typeof acc.credentials?.account_id === 'string' ? acc.credentials.account_id.trim() : ''
+  const cloudflareAccountID = editCloudflareAccountID.value.trim() || savedCloudflareAccountID
+  return {
+    platform: acc.platform,
+    type: acc.type,
+    api_key: key,
+    ...(acc.type === 'cloudflare'
+      ? (cloudflareAccountID ? { account_id: cloudflareAccountID } : {})
+      : endpointCfg),
+    ...(acc.platform === 'anthropic' && acc.type === 'apikey'
+      ? { anthropic_apikey_auth_scheme: anthropicAPIKeyAuthScheme.value }
+      : {}),
+    ...(form.proxy_id ? { proxy_id: form.proxy_id } : {})
+  }
+})
+
+const editSyncBlockedReason = computed(() => {
+  const acc = props.account
+  if (!acc || (acc.type !== 'apikey' && acc.type !== 'upstream' && acc.type !== 'cloudflare')) {
+    return undefined
+  }
+  if (hasPendingApiKeyEdit.value) return undefined
+  const storedBaseUrl = typeof acc.credentials?.base_url === 'string' ? acc.credentials.base_url.trim() : ''
+  const endpointCfg = resolveEditSyncEndpointConfig()
+  const nextBaseUrl = (endpointCfg.base_url ?? '').trim()
+  if (storedBaseUrl && nextBaseUrl && nextBaseUrl !== storedBaseUrl) {
+    return t('admin.accounts.syncUpstreamModelsReenterKeyForBaseUrl')
+  }
+  if (endpointCfg.api_base_urls) {
+    const storedMap = (acc.credentials?.api_base_urls as Record<string, unknown> | undefined) ?? {}
+    for (const [proto, nextVal] of Object.entries(endpointCfg.api_base_urls)) {
+      const storedVal = typeof storedMap[proto] === 'string' ? storedMap[proto].trim() : ''
+      if (storedVal && nextVal && nextVal !== storedVal) {
+        return t('admin.accounts.syncUpstreamModelsReenterKeyForBaseUrl')
+      }
+    }
+  }
+  return undefined
+})
+
 const mixedChannelWarningMessageText = computed(() => {
   if (mixedChannelWarningDetails.value) {
     return t('admin.accounts.mixedChannelWarning', mixedChannelWarningDetails.value)
@@ -3643,6 +3815,36 @@ const syncFormFromAccount = (newAccount: Account | null) => {
 	upstreamBillingAutoProbeEnabled.value = extra?.upstream_billing_probe_enabled === true
   upstreamBillingRateSyncEnabled.value =
     upstreamBillingAutoProbeEnabled.value && extra?.upstream_billing_rate_sync_enabled === true
+  const rawRateGuard = extra?.upstream_rate_guard as Record<string, unknown> | undefined
+  initialHadUpstreamRateGuard.value = Boolean(rawRateGuard && typeof rawRateGuard === 'object')
+  if (rawRateGuard && typeof rawRateGuard === 'object') {
+    const mode = rawRateGuard.mode
+    upstreamRateGuardConfig.value = {
+      enabled: rawRateGuard.enabled === true,
+      mode: mode === 'custom' || mode === 'both' || mode === 'selling_price' ? mode : 'selling_price',
+      max_rate_multiplier: typeof rawRateGuard.max_rate_multiplier === 'number' ? rawRateGuard.max_rate_multiplier : null,
+      auto_resume: rawRateGuard.auto_resume !== false
+    }
+  } else {
+    upstreamRateGuardConfig.value = defaultUpstreamRateGuardConfig()
+  }
+
+  const rawBalanceAlert = extra?.upstream_balance_alert as Record<string, unknown> | undefined
+  initialHadUpstreamBalanceAlert.value = Boolean(rawBalanceAlert && typeof rawBalanceAlert === 'object')
+  if (rawBalanceAlert && typeof rawBalanceAlert === 'object') {
+    upstreamBalanceAlertConfig.value = {
+      enabled: rawBalanceAlert.enabled === true,
+      threshold: typeof rawBalanceAlert.threshold === 'number' && Number.isFinite(rawBalanceAlert.threshold) ? rawBalanceAlert.threshold : null,
+      cooldown_minutes: typeof rawBalanceAlert.cooldown_minutes === 'number' && Number.isFinite(rawBalanceAlert.cooldown_minutes) ? rawBalanceAlert.cooldown_minutes : 60,
+      notify_email: rawBalanceAlert.notify_email !== false,
+      notify_bark: rawBalanceAlert.notify_bark !== false,
+      custom_emails: Array.isArray(rawBalanceAlert.custom_emails)
+        ? rawBalanceAlert.custom_emails.filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+        : []
+    }
+  } else {
+    upstreamBalanceAlertConfig.value = defaultUpstreamBalanceAlertConfig()
+  }
 
   // Load OpenAI passthrough toggle (OpenAI OAuth/SetupToken/API Key)
   openaiPassthroughEnabled.value = false
@@ -3925,6 +4127,13 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     loadModelRestrictionFromMapping(credentials.model_mapping as Record<string, unknown> | undefined)
     const autoSyncConfig = (newAccount.extra as Record<string, unknown> | undefined)?.['model_whitelist_auto_sync'] as Record<string, unknown> | undefined
     modelAutoSyncEnabled.value = autoSyncConfig ? autoSyncConfig.enabled !== false : true
+    persistedModelAutoSyncEnabled.value = modelAutoSyncEnabled.value
+    const savedInterval = typeof autoSyncConfig?.interval_hours === 'number' && Number.isFinite(autoSyncConfig.interval_hours) && autoSyncConfig.interval_hours >= 1
+      ? Math.max(1, Math.min(720, Math.trunc(autoSyncConfig.interval_hours)))
+      : null
+    modelAutoSyncIntervalHours.value = savedInterval
+    initialModelAutoSyncEnabled.value = modelAutoSyncEnabled.value
+    initialModelAutoSyncIntervalHours.value = savedInterval
 
     // Load pool mode
     poolModeEnabled.value = credentials.pool_mode === true
@@ -5325,15 +5534,88 @@ const handleSubmit = async () => {
       updatePayload.extra = newExtra
     }
 
-    {
+    if (props.account.type === 'apikey') {
+      const autoSyncDirty =
+        modelAutoSyncEnabled.value !== initialModelAutoSyncEnabled.value ||
+        modelAutoSyncIntervalHours.value !== initialModelAutoSyncIntervalHours.value
+      if (autoSyncDirty) {
+        const currentExtra = (updatePayload.extra as Record<string, unknown>) || (props.account.extra as Record<string, unknown>) || {}
+        if (modelAutoSyncEnabled.value && modelAutoSyncIntervalHours.value === null) {
+          // Follow global default: clear any explicit per-account override so global default_interval_hours applies.
+          updatePayload.extra = {
+            ...currentExtra,
+            model_whitelist_auto_sync: null,
+          }
+        } else {
+          updatePayload.extra = {
+            ...currentExtra,
+            model_whitelist_auto_sync: {
+              enabled: modelAutoSyncEnabled.value,
+              ...(modelAutoSyncIntervalHours.value !== null
+                ? { interval_hours: Math.max(1, Math.min(720, Math.trunc(modelAutoSyncIntervalHours.value))) }
+                : {}),
+              mode: 'whitelist',
+            },
+          }
+        }
+      }
+    }
+
+    if (upstreamRateGuardConfig.value.enabled || initialHadUpstreamRateGuard.value) {
+      const guard = upstreamRateGuardConfig.value
+      const needsCustom = guard.mode === 'custom' || guard.mode === 'both'
+      if (guard.enabled && needsCustom && (guard.max_rate_multiplier == null || !Number.isFinite(guard.max_rate_multiplier) || guard.max_rate_multiplier < 0)) {
+        appStore.showError(t('admin.accounts.upstreamRateGuard.maxRateRequired'))
+        return
+      }
       const currentExtra = (updatePayload.extra as Record<string, unknown>) || (props.account.extra as Record<string, unknown>) || {}
+      const payloadGuard: Record<string, unknown> = {
+        enabled: guard.enabled,
+        mode: guard.mode,
+        auto_resume: guard.auto_resume !== false,
+      }
+      if (guard.max_rate_multiplier != null && Number.isFinite(guard.max_rate_multiplier) && guard.max_rate_multiplier >= 0) {
+        payloadGuard.max_rate_multiplier = guard.max_rate_multiplier
+      }
       updatePayload.extra = {
         ...currentExtra,
-        model_whitelist_auto_sync: {
-          enabled: modelAutoSyncEnabled.value,
-          interval_hours: 1,
-          mode: 'whitelist',
-        },
+        upstream_rate_guard: payloadGuard,
+      }
+    }
+
+    if (props.account?.type === 'apikey' && (upstreamBalanceAlertConfig.value.enabled || initialHadUpstreamBalanceAlert.value)) {
+      const alertCfg = upstreamBalanceAlertConfig.value
+      const notifyEmail = alertCfg.notify_email !== false
+      const notifyBark = alertCfg.notify_bark !== false
+      if (alertCfg.enabled) {
+        if (alertCfg.threshold == null || !Number.isFinite(alertCfg.threshold) || alertCfg.threshold < 0 || alertCfg.threshold > 10000000) {
+          appStore.showError(t('admin.accounts.upstreamBalanceAlert.thresholdRequired'))
+          return
+        }
+        if (!notifyEmail && !notifyBark) {
+          appStore.showError(t('admin.accounts.upstreamBalanceAlert.channelRequired'))
+          return
+        }
+      }
+      const currentExtra = { ...((updatePayload.extra as Record<string, unknown>) || (props.account.extra as Record<string, unknown>) || {}) }
+      delete currentExtra.upstream_balance_alert_state
+      const payloadAlert: Record<string, unknown> = {
+        enabled: alertCfg.enabled,
+        cooldown_minutes: typeof alertCfg.cooldown_minutes === 'number' && Number.isFinite(alertCfg.cooldown_minutes)
+          ? Math.max(5, Math.min(10080, Math.round(alertCfg.cooldown_minutes)))
+          : 60,
+        notify_email: notifyEmail,
+        notify_bark: notifyBark,
+      }
+      if (alertCfg.threshold != null && Number.isFinite(alertCfg.threshold) && alertCfg.threshold >= 0) {
+        payloadAlert.threshold = alertCfg.threshold
+      }
+      if (Array.isArray(alertCfg.custom_emails) && alertCfg.custom_emails.length > 0) {
+        payloadAlert.custom_emails = alertCfg.custom_emails
+      }
+      updatePayload.extra = {
+        ...currentExtra,
+        upstream_balance_alert: payloadAlert,
       }
     }
 

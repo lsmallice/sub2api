@@ -111,9 +111,9 @@ func TestSubsiteRepo_IssueRedeemCodesAtomic_DualWritesRedeemCodeHashes(t *testin
 	mock.ExpectQuery(regexp.QuoteMeta(`INSERT INTO subsite_commission_ledger`)).
 		WithArgs(int64(7), service.SubsiteLedgerSourceRedeemCodeIssue, "issue:ref-1", int64(50), "-10.00000000", service.SubsiteLedgerStatusSettled, "batch1").
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(801)))
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT balance::text, frozen_balance::text FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT balance::text, frozen_balance::text, balance_disabled FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
 		WithArgs(int64(50)).
-		WillReturnRows(sqlmock.NewRows([]string{"balance", "frozen_balance"}).AddRow("100.00000000", "0.00000000"))
+		WillReturnRows(sqlmock.NewRows([]string{"balance", "frozen_balance", "balance_disabled"}).AddRow("100.00000000", "0.00000000", false))
 	mock.ExpectQuery(`(?s)FROM billing_balance_settlements AS s\s+WHERE s\.user_id = \$1\s+AND s\.team_id IS NULL`).
 		WithArgs(int64(50)).
 		WillReturnRows(sqlmock.NewRows([]string{"unsettled"}).AddRow("0.00000000"))
@@ -446,13 +446,13 @@ func TestSubsiteRepo_P2_2_CloseSubsiteAtomicSingleTxExcludesAdmins(t *testing.T)
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "owner_user_id", "email", "username", "status",
 			"site_name", "site_subtitle", "logo_url", "contact_url", "footer_text",
-			"model_plaza_description", "show_main_announcements", "auto_approve_domains",
+			"model_plaza_description", "show_main_announcements", "show_self_operated_monitor", "usage_ranking_public_enabled", "auto_approve_domains",
 			"rebate_mode", "invite_rebate_enabled", "invite_rebate_rate_percent",
-			"max_markup_ratio", "commission_freeze_days", "daily_transfer_limit",
+			"max_markup_ratio", "commission_freeze_days", "daily_transfer_limit", "group_auto_sync_rule",
 			"admin_note", "approved_at", "approved_by", "suspended_at", "closed_at", "created_at", "updated_at",
 		}).AddRow(int64(3), int64(30), "o@e.test", "o", service.SubsiteStatusClosed,
-			"Site", "", "", "", "", "", true, false,
-			service.SubsiteRebateModeSpreadOnly, false, nil, 3.0, 7, 1000.0,
+			"Site", "", "", "", "", "", true, true, false, false,
+			service.SubsiteRebateModeSpreadOnly, false, nil, 3.0, 7, 1000.0, []byte(`{}`),
 			"violation", nil, nil, nil, now, now, now))
 	mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_domains`)).
 		WithArgs(int64(3)).
@@ -497,9 +497,9 @@ func TestSubsiteRepo_P2_3_TransferFromOwnerToSubUserLocksUsersInAscendingIDOrder
 	mock.ExpectQuery(regexp.QuoteMeta(`INSERT INTO subsite_commission_ledger`)).
 		WithArgs(int64(7), service.SubsiteLedgerSourceSubUserTransfer, "xfer:1", int64(100), "-10.00000000", service.SubsiteLedgerStatusSettled, "topup").
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(701)))
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT balance::text, frozen_balance::text FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT balance::text, frozen_balance::text, balance_disabled FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
 		WithArgs(int64(900)).
-		WillReturnRows(sqlmock.NewRows([]string{"balance", "frozen_balance"}).AddRow("50.00000000", "0.00000000"))
+		WillReturnRows(sqlmock.NewRows([]string{"balance", "frozen_balance", "balance_disabled"}).AddRow("50.00000000", "0.00000000", false))
 	mock.ExpectQuery(`(?s)FROM billing_balance_settlements AS s\s+WHERE s\.user_id = \$1\s+AND s\.team_id IS NULL`).
 		WithArgs(int64(900)).
 		WillReturnRows(sqlmock.NewRows([]string{"unsettled"}).AddRow("0.00000000"))
@@ -955,18 +955,18 @@ func TestSubsiteRepo_UpdateSubsiteAdminConfig_UpdatesSiteName(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "owner_user_id", "email", "username", "status",
 			"site_name", "site_subtitle", "logo_url", "contact_url", "footer_text",
-			"model_plaza_description", "show_main_announcements", "auto_approve_domains",
+			"model_plaza_description", "show_main_announcements", "show_self_operated_monitor", "usage_ranking_public_enabled", "auto_approve_domains",
 			"rebate_mode", "invite_rebate_enabled", "invite_rebate_rate_percent",
 			"max_markup_ratio", "commission_freeze_days",
-			"daily_transfer_limit", "admin_note",
+			"daily_transfer_limit", "group_auto_sync_rule", "admin_note",
 			"approved_at", "approved_by", "suspended_at", "closed_at",
 			"created_at", "updated_at",
 		}).AddRow(
 			int64(9), int64(42), "owner@example.test", "owner42", service.SubsiteStatusActive,
 			newName, "", "", "", "", "",
-			true, autoApprove,
+			true, true, false, autoApprove,
 			mode, true, nil, 3.0, 7,
-			1000.0, "",
+			1000.0, []byte(`{}`), "",
 			nil, nil, nil, nil,
 			now, now,
 		))
@@ -1322,9 +1322,9 @@ func TestSubsiteRepo_SelfApply_DualThresholdDebitAndRefundIdempotency(t *testing
 		mock.ExpectExec(regexp.QuoteMeta(`UPDATE team_invitations ti`)).
 			WithArgs(int64(16)).
 			WillReturnResult(sqlmock.NewResult(0, 0))
-		mock.ExpectExec(regexp.QuoteMeta(`UPDATE users SET subsite_id = NULL, updated_at = NOW() WHERE id = $1 AND subsite_id IS NOT NULL`)).
+		mock.ExpectQuery(`(?s)UPDATE users u\s+SET subsite_id = NULL, updated_at = NOW\(\).*RETURNING prev\.subsite_id`).
 			WithArgs(int64(16)).
-			WillReturnResult(sqlmock.NewResult(0, 0))
+			WillReturnError(sql.ErrNoRows)
 		mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_applications`)).
 			WithArgs(int64(74), service.SubsiteApplicationStatusApproved, int64(201), int64(1), "welcome").
 			WillReturnResult(sqlmock.NewResult(0, 1))
@@ -1459,6 +1459,9 @@ func TestSubsiteRepo_FundingScopeIsolatesTeamCreditsFromPersonalRefunds(t *testi
 	uid := int64(50)
 	gid := int64(10)
 	mock.ExpectBegin()
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT status FROM subsites WHERE id = $1 FOR SHARE`)).
+		WithArgs(int64(7)).
+		WillReturnRows(sqlmock.NewRows([]string{"status"}).AddRow(service.SubsiteStatusActive))
 	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
 		WithArgs(int64(7)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
@@ -1473,9 +1476,18 @@ func TestSubsiteRepo_FundingScopeIsolatesTeamCreditsFromPersonalRefunds(t *testi
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT frozen_commission::text, available_commission::text, total_earned::text, debt_balance::text`)).
 		WithArgs(int64(7)).
 		WillReturnRows(sqlmock.NewRows([]string{"frozen", "avail", "earned", "debt"}).AddRow("0", "0", "0", "0"))
+	mock.ExpectQuery(`(?s)SELECT EXISTS \(.*subsite_commission_ledger.*payment_orders`).
+		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_wallets`)).
 		WithArgs("1.00000000", "0.00000000", "1.00000000", "0.00000000", int64(7)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`SAVEPOINT usage_subsite_hourly_hour_invalidate`).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec(`(?s)INSERT INTO usage_subsite_hourly_invalidations \(subsite_id, bucket_start, tx_xid, updated_at\).*pg_current_xact_id\(\)`).
+		WithArgs(int64(7), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`RELEASE SAVEPOINT usage_subsite_hourly_hour_invalidate`).
+		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectCommit()
 
 	inserted, err := repo.CreditFrozenCommissionAtomic(ctx, service.SubsiteCommissionCreditInput{
@@ -2137,8 +2149,8 @@ func TestSubsiteRepo_BalanceDebitSubtractsUnsettledPersonalSettlements(t *testin
 		mock.ExpectQuery(regexp.QuoteMeta(`INSERT INTO subsite_commission_ledger`)).
 			WithArgs(int64(7), service.SubsiteLedgerSourceSubUserTransfer, "xfer:unsettled", int64(100), "-10.00000000", service.SubsiteLedgerStatusSettled, "topup").
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(702)))
-		mock.ExpectQuery(regexp.QuoteMeta(`SELECT balance::text, frozen_balance::text FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
-			WithArgs(int64(900)).WillReturnRows(sqlmock.NewRows([]string{"balance", "frozen_balance"}).AddRow("100.00000000", "0.00000000"))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT balance::text, frozen_balance::text, balance_disabled FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
+			WithArgs(int64(900)).WillReturnRows(sqlmock.NewRows([]string{"balance", "frozen_balance", "balance_disabled"}).AddRow("100.00000000", "0.00000000", false))
 		mock.ExpectQuery(`(?s)FROM billing_balance_settlements AS s\s+WHERE s\.user_id = \$1\s+AND s\.team_id IS NULL`).
 			WithArgs(int64(900)).WillReturnRows(sqlmock.NewRows([]string{"unsettled"}).AddRow("95.00000000"))
 		mock.ExpectRollback()
@@ -2181,8 +2193,8 @@ func TestSubsiteRepo_BalanceDebitSubtractsUnsettledPersonalSettlements(t *testin
 		mock.ExpectQuery(regexp.QuoteMeta(`INSERT INTO subsite_commission_ledger`)).
 			WithArgs(int64(7), service.SubsiteLedgerSourceRedeemCodeIssue, "issue:unsettled", int64(50), "-100.00000000", service.SubsiteLedgerStatusSettled, "batch-unsettled").
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(802)))
-		mock.ExpectQuery(regexp.QuoteMeta(`SELECT balance::text, frozen_balance::text FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
-			WithArgs(int64(50)).WillReturnRows(sqlmock.NewRows([]string{"balance", "frozen_balance"}).AddRow("100.00000000", "0.00000000"))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT balance::text, frozen_balance::text, balance_disabled FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
+			WithArgs(int64(50)).WillReturnRows(sqlmock.NewRows([]string{"balance", "frozen_balance", "balance_disabled"}).AddRow("100.00000000", "0.00000000", false))
 		mock.ExpectQuery(`(?s)FROM billing_balance_settlements AS s\s+WHERE s\.user_id = \$1\s+AND s\.team_id IS NULL`).
 			WithArgs(int64(50)).WillReturnRows(sqlmock.NewRows([]string{"unsettled"}).AddRow("100.00000000"))
 		mock.ExpectRollback()

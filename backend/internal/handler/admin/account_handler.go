@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
@@ -197,12 +198,13 @@ type BulkUpdateAccountsRequest struct {
 }
 
 type BulkUpdateAccountFilters struct {
-	Platform    string `json:"platform"`
-	Type        string `json:"type"`
-	Status      string `json:"status"`
-	Group       string `json:"group"`
-	Search      string `json:"search"`
-	PrivacyMode string `json:"privacy_mode"`
+	Platform     string `json:"platform"`
+	Type         string `json:"type"`
+	Status       string `json:"status"`
+	Group        string `json:"group"`
+	Search       string `json:"search"`
+	PrivacyMode  string `json:"privacy_mode"`
+	UpstreamHost string `json:"upstream_host"`
 }
 
 // CheckMixedChannelRequest represents check mixed channel risk request
@@ -762,8 +764,8 @@ func (h *AccountHandler) List(c *gin.Context) {
 	sortOrder := c.DefaultQuery("sort_order", "asc")
 	// 标准化和验证 search 参数
 	search = strings.TrimSpace(search)
-	if len(search) > 100 {
-		search = search[:100]
+	if utf8.RuneCountInString(search) > 100 {
+		search = string([]rune(search)[:100])
 	}
 	lite := parseBoolQueryWithDefault(c.Query("lite"), false)
 	// 调度分需要跨候选池批量打分并读取负载，默认列表不计算；只有前端列可见时才显式开启。
@@ -787,7 +789,12 @@ func (h *AccountHandler) List(c *gin.Context) {
 		}
 	}
 
-	accounts, total, err := h.adminService.ListAccounts(c.Request.Context(), page, pageSize, platform, accountType, status, search, groupID, privacyMode, sortBy, sortOrder)
+	listCtx := c.Request.Context()
+	if upstreamHost := service.NormalizeAccountUpstreamHostFilter(c.Query("upstream_host")); upstreamHost != "" {
+		listCtx = service.WithAccountListUpstreamHost(listCtx, upstreamHost)
+	}
+
+	accounts, total, err := h.adminService.ListAccounts(listCtx, page, pageSize, platform, accountType, status, search, groupID, privacyMode, sortBy, sortOrder)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -913,13 +920,16 @@ func (h *AccountHandler) List(c *gin.Context) {
 		}()
 	}
 
-	// 始终获取窗口费用：一次 VALUES join 批量聚合，替换逐账号 N 次查询。
+	// 始终获取窗口费用：按 accountID + 分钟对齐起点做 per-ID 缓存（本地 + Redis MGET/MSET），
+	// 仅对未命中的账号执行一次 VALUES join 批量聚合。
 	if len(windowCostStarts) > 0 && h.accountUsageService != nil {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			costs := make(map[int64]float64, len(windowCostStarts))
-			if stats, statsErr := h.accountUsageService.GetAccountWindowStatsBatchByStart(reqCtx, windowCostStarts); statsErr == nil {
+			if stats, _, statsErr := loadAccountWindowStatsByStartPerID(reqCtx, windowCostStarts, func(loadCtx context.Context, missedStarts map[int64]time.Time) (map[int64]*usagestats.AccountStats, error) {
+				return h.accountUsageService.GetAccountWindowStatsBatchByStart(loadCtx, missedStarts)
+			}); statsErr == nil {
 				for id, stat := range stats {
 					if stat != nil {
 						costs[id] = stat.StandardCost
@@ -1889,11 +1899,9 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 // GET /api/v1/admin/accounts/:id/stats
 const (
 	// accountStatsRequestTimeout is the outer deadline for this endpoint. The
-	// repository applies its own 90s database budget (60s per statement), so a
-	// hopeless aggregation still ends in a readable 503 inside the ~100s
-	// Cloudflare origin limit instead of a hung request; the extra headroom only
-	// covers response assembly.
-	accountStatsRequestTimeout = 100 * time.Second
+	// repository applies a 4.5s statement timeout (5s DB budget), keeping
+	// interactive admin account stats reads under the 5s guardrail.
+	accountStatsRequestTimeout = 5 * time.Second
 )
 
 func (h *AccountHandler) GetStats(c *gin.Context) {
@@ -2616,12 +2624,13 @@ func toServiceBulkUpdateAccountFilters(filters *BulkUpdateAccountFilters) *servi
 		return nil
 	}
 	return &service.BulkUpdateAccountFilters{
-		Platform:    filters.Platform,
-		Type:        filters.Type,
-		Status:      filters.Status,
-		Group:       filters.Group,
-		Search:      filters.Search,
-		PrivacyMode: filters.PrivacyMode,
+		Platform:     filters.Platform,
+		Type:         filters.Type,
+		Status:       filters.Status,
+		Group:        filters.Group,
+		Search:       filters.Search,
+		PrivacyMode:  filters.PrivacyMode,
+		UpstreamHost: filters.UpstreamHost,
 	}
 }
 
@@ -2931,30 +2940,25 @@ func (h *AccountHandler) GetBatchTodayStats(c *gin.Context) {
 	if !h.requireAccountBatchOwnerAccess(c, accountIDs) {
 		return
 	}
-	cacheKey := buildAccountTodayStatsBatchCacheKey(accountIDs)
-	cached, hit, err := accountTodayStatsBatchCache.GetOrLoadContext(c.Request.Context(), cacheKey, func() (any, error) {
-		loadCtx, cancel := reportCacheLoadContext(c.Request.Context())
-		defer cancel()
-		stats, loadErr := h.accountUsageService.GetTodayStatsBatch(loadCtx, accountIDs)
-		if loadErr != nil {
-			return nil, loadErr
-		}
-		return gin.H{"stats": stats}, nil
+	stats, hit, err := loadAccountTodayStatsPerID(c.Request.Context(), accountIDs, func(loadCtx context.Context, missedIDs []int64) (map[int64]*service.WindowStats, error) {
+		return h.accountUsageService.GetTodayStatsBatch(loadCtx, missedIDs)
 	})
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
-	if cached.ETag != "" {
-		c.Header("ETag", cached.ETag)
+	payload := gin.H{"stats": stats}
+	etag := buildETagFromAny(payload)
+	if etag != "" {
+		c.Header("ETag", etag)
 		c.Header("Vary", "If-None-Match")
-		if ifNoneMatchMatched(c.GetHeader("If-None-Match"), cached.ETag) {
+		if ifNoneMatchMatched(c.GetHeader("If-None-Match"), etag) {
 			c.Status(http.StatusNotModified)
 			return
 		}
 	}
 	c.Header("X-Snapshot-Cache", cacheStatusValue(hit))
-	response.Success(c, cached.Payload)
+	response.Success(c, payload)
 }
 
 // GetBatchUsage 批量获取多个账号的 current usage。
@@ -3286,14 +3290,17 @@ func (h *AccountHandler) SyncUpstreamModels(c *gin.Context) {
 // POST /api/v1/admin/accounts/models/sync-upstream-preview
 func (h *AccountHandler) SyncUpstreamModelsPreview(c *gin.Context) {
 	var req struct {
-		Platform     string            `json:"platform" binding:"required"`
-		Type         string            `json:"type" binding:"required"`
-		BaseURL      string            `json:"base_url"`
-		AccountID    string            `json:"account_id"`
-		APIKey       string            `json:"api_key" binding:"required"`
-		APIProtocol  string            `json:"api_protocol"`
-		APIBaseURLs  map[string]string `json:"api_base_urls"`
-		ModelMapping map[string]string `json:"model_mapping"`
+		Platform                  string            `json:"platform" binding:"required"`
+		Type                      string            `json:"type" binding:"required"`
+		BaseURL                   string            `json:"base_url"`
+		AccountID                 string            `json:"account_id"`
+		APIKey                    string            `json:"api_key" binding:"required"`
+		APIProtocol               string            `json:"api_protocol"`
+		APIBaseURLs               map[string]string `json:"api_base_urls"`
+		AccountMode               string            `json:"account_mode"`
+		AnthropicAPIKeyAuthScheme string            `json:"anthropic_apikey_auth_scheme"`
+		ProxyID                   *int64            `json:"proxy_id"`
+		ModelMapping              map[string]string `json:"model_mapping"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
@@ -3322,11 +3329,34 @@ func (h *AccountHandler) SyncUpstreamModelsPreview(c *gin.Context) {
 	if len(apiBaseURLs) > 0 {
 		credentials["api_base_urls"] = apiBaseURLs
 	}
+	if mode := strings.TrimSpace(req.AccountMode); mode != "" {
+		credentials["account_mode"] = mode
+	}
+
+	var extra map[string]any
+	if scheme := strings.TrimSpace(req.AnthropicAPIKeyAuthScheme); scheme == "authorization_bearer" || scheme == "x_api_key" {
+		extra = map[string]any{"anthropic_apikey_auth_scheme": scheme}
+	}
 
 	tempAccount := &service.Account{
 		Platform:    req.Platform,
 		Type:        req.Type,
 		Credentials: credentials,
+		Extra:       extra,
+	}
+	if req.ProxyID != nil && *req.ProxyID > 0 {
+		if h.adminService == nil {
+			response.InternalError(c, "Proxy service is not configured")
+			return
+		}
+		proxy, err := h.adminService.GetProxy(c.Request.Context(), *req.ProxyID)
+		if err != nil || proxy == nil {
+			response.BadRequest(c, "Invalid proxy ID")
+			return
+		}
+		proxyID := *req.ProxyID
+		tempAccount.ProxyID = &proxyID
+		tempAccount.Proxy = proxy
 	}
 
 	if h.accountTestService == nil {

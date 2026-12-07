@@ -27,6 +27,9 @@ import type {
   UpstreamBillingProbeResult,
   UpstreamBillingProbeSettings,
   UpstreamBillingRatesResponse,
+  ModelWhitelistAutoSyncSettings,
+  ModelWhitelistAutoSyncStatusResponse,
+  ModelWhitelistAutoSyncRunResult,
   OllamaCloudUsageSettings,
   OllamaCloudUsageState,
   GrokMediaEligibilityMode,
@@ -50,6 +53,7 @@ export async function list(
     group?: string
     search?: string
     privacy_mode?: string
+    upstream_host?: string
     lite?: string
     include_scheduler_score?: string
     sort_by?: string
@@ -93,6 +97,7 @@ export async function getUpstreamBillingRatesWithEtag(
     group?: string
     search?: string
     privacy_mode?: string
+    upstream_host?: string
     sort_by?: string
     sort_order?: 'asc' | 'desc'
   },
@@ -127,6 +132,7 @@ export async function listWithEtag(
     group?: string
     search?: string
     privacy_mode?: string
+    upstream_host?: string
     lite?: string
     include_scheduler_score?: string
     sort_by?: string
@@ -682,6 +688,9 @@ export interface SyncUpstreamPreviewParams {
   api_key: string
   api_protocol?: string
   api_base_urls?: Record<string, string>
+  account_mode?: string
+  anthropic_apikey_auth_scheme?: string
+  proxy_id?: number | null
   model_mapping?: Record<string, string>
 }
 
@@ -1067,6 +1076,47 @@ export async function probeUpstreamBillingBatch(accountIds: number[]): Promise<U
   return data.results
 }
 
+export async function getModelWhitelistAutoSyncSettings(): Promise<ModelWhitelistAutoSyncSettings> {
+  const { data } = await apiClient.get<ModelWhitelistAutoSyncSettings>(
+    '/admin/accounts/model-whitelist-auto-sync/settings',
+    SILENT_STEP_UP
+  )
+  return data
+}
+
+export async function updateModelWhitelistAutoSyncSettings(
+  settings: ModelWhitelistAutoSyncSettings
+): Promise<ModelWhitelistAutoSyncSettings> {
+  const { data } = await apiClient.put<ModelWhitelistAutoSyncSettings>(
+    '/admin/accounts/model-whitelist-auto-sync/settings',
+    settings
+  )
+  return data
+}
+
+export async function getModelWhitelistAutoSync(id: number): Promise<ModelWhitelistAutoSyncStatusResponse> {
+  const { data } = await apiClient.get<ModelWhitelistAutoSyncStatusResponse>(
+    `/admin/accounts/${id}/model-whitelist-auto-sync`,
+    SILENT_STEP_UP
+  )
+  return data
+}
+
+export async function runModelWhitelistAutoSync(id: number): Promise<ModelWhitelistAutoSyncRunResult> {
+  const { data } = await apiClient.post<ModelWhitelistAutoSyncRunResult>(
+    `/admin/accounts/${id}/model-whitelist-auto-sync/run`
+  )
+  return data
+}
+
+export async function runModelWhitelistAutoSyncBatch(accountIds: number[]): Promise<ModelWhitelistAutoSyncRunResult[]> {
+  const { data } = await apiClient.post<{ results: ModelWhitelistAutoSyncRunResult[] }>(
+    '/admin/accounts/model-whitelist-auto-sync/run',
+    { account_ids: accountIds }
+  )
+  return data.results
+}
+
 export async function getOllamaCloudUsageSettings(): Promise<OllamaCloudUsageSettings> {
   const { data } = await apiClient.get<OllamaCloudUsageSettings>('/admin/accounts/ollama-cloud-usage/settings', SILENT_STEP_UP)
   return data
@@ -1169,6 +1219,11 @@ export const accountsAPI = {
   setUpstreamBillingProbeEnabled,
   probeUpstreamBilling,
   probeUpstreamBillingBatch,
+  getModelWhitelistAutoSyncSettings,
+  updateModelWhitelistAutoSyncSettings,
+  getModelWhitelistAutoSync,
+  runModelWhitelistAutoSync,
+  runModelWhitelistAutoSyncBatch,
   getOllamaCloudUsageSettings,
   updateOllamaCloudUsageSettings,
   getOllamaCloudUsage,

@@ -457,6 +457,18 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
     active_subsites_count: idx < 4 ? 1 : 0,
   }))
 
+  let autoSyncRule: {
+    enabled: boolean
+    visibility: 'show' | 'hide'
+    pricing_mode: 'percent' | 'fixed_delta' | 'floor'
+    pricing_value: number
+  } = {
+    enabled: false,
+    visibility: 'show',
+    pricing_mode: 'percent',
+    pricing_value: 0,
+  }
+
   const subsiteGroups: SubsiteGroupConfig[] = distributableGroups
     .filter((g) => g.subsite_distributable)
     .map((g, idx) => {
@@ -528,9 +540,10 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
       email: 'sub-user-1@example.test',
       username: '分站下级一',
       status: 'active',
-      balance: 64.5,
+      balance_disabled: false,
+      balance: 106.0,
       total_spent: 120.4,
-      total_recharged: 185.0,
+      total_recharged: 226.4,
       total_requests: 842,
       allowed_groups: null,
       group_rates: { [subsiteGroups[0]?.group_id ?? 1]: 1.2 },
@@ -543,6 +556,7 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
       email: 'sub-user-2@example.test',
       username: '分站下级二',
       status: 'active',
+      balance_disabled: false,
       balance: 18.2,
       total_spent: 45.8,
       total_recharged: 64.0,
@@ -553,19 +567,38 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
       last_active_at: at(-7200_000),
       created_at: at(-6 * DAY),
     },
+    {
+      id: 910003,
+      email: 'sub-card-user@example.test',
+      username: '卡密用户三',
+      status: 'active',
+      balance_disabled: true,
+      balance: 1.0,
+      total_spent: 0,
+      total_recharged: 1.0,
+      total_requests: 0,
+      allowed_groups: null,
+      group_rates: {},
+      api_keys_count: 1,
+      last_active_at: at(-3600_000),
+      created_at: at(-2 * DAY),
+    },
   ]
 
   const userBonusBalances = new Map<number, number>([
-    [910001, 25.0],
+    [910001, 0],
     [910002, 12.5],
+    [910003, 0],
   ])
   const userOwnerNetFunded = new Map<number, number>([
-    [910001, 40.0],
+    [910001, 100.0],
     [910002, 10.0],
+    [910003, 1.0],
   ])
   const userUnsettledBalance = new Map<number, number>([
     [910001, 0],
     [910002, 2.0],
+    [910003, 0],
   ])
 
   function enrichDownstreamUser(u: SubsiteDownstreamUser): SubsiteDownstreamUser {
@@ -573,12 +606,14 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
     const unsettled = Number((userUnsettledBalance.get(u.id) ?? 0).toFixed(4))
     const available = Math.max(0, Number((u.balance - unsettled).toFixed(4)))
     const ownerNetFunded = Number((userOwnerNetFunded.get(u.id) ?? 0).toFixed(4))
-    const maxBalanceClawback = Number(Math.min(available, ownerNetFunded).toFixed(4))
+    const maxRefundable = Number(Math.min(available, ownerNetFunded).toFixed(4))
     return {
       ...clone(u),
+      balance_disabled: Boolean(u.balance_disabled),
       bonus_balance: bonusBalance,
       owner_net_funded: ownerNetFunded,
-      max_balance_clawback: maxBalanceClawback,
+      max_refundable_clawback: maxRefundable,
+      max_balance_clawback: available,
     }
   }
 
@@ -675,6 +710,13 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
       extra: {
         upstream_billing_probe_enabled: true,
         upstream_billing_rate_sync_enabled: true,
+        upstream_balance_alert: {
+          enabled: true,
+          threshold: 50,
+          cooldown_minutes: 60,
+          notify_email: true,
+          notify_bark: true,
+        },
         upstream_billing_probe: {
           status: 'ok',
           received_at: at(-300_000),
@@ -740,6 +782,20 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
       extra: {
         upstream_billing_probe_enabled: true,
         upstream_billing_rate_sync_enabled: true,
+        upstream_balance_alert: {
+          enabled: true,
+          threshold: 20,
+          cooldown_minutes: 30,
+          notify_email: true,
+          notify_bark: true,
+          custom_emails: ['alerts@partner.example.test'],
+        },
+        upstream_balance_alert_state: {
+          alerting: true,
+          last_notified_at: at(-600_000),
+          last_balance: 8.5,
+          unit: 'USD',
+        },
         upstream_billing_probe: {
           status: 'ok',
           received_at: at(-1800_000),
@@ -2222,7 +2278,56 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
         return { message: 'deleted' }
       }
       if (method === 'GET' && path === '/api/v1/subsite-admin/groups') {
-        return { items: clone(subsiteGroups), max_markup_ratio: s.max_markup_ratio }
+        return {
+          items: clone(subsiteGroups),
+          max_markup_ratio: s.max_markup_ratio,
+          auto_sync_rule: clone(autoSyncRule),
+        }
+      }
+      if (method === 'GET' && path === '/api/v1/subsite-admin/groups/auto-sync-rule') {
+        return clone(autoSyncRule)
+      }
+      if (method === 'PUT' && path === '/api/v1/subsite-admin/groups/auto-sync-rule') {
+        const visibility = body.visibility === 'hide' ? 'hide' : 'show'
+        const pricingMode =
+          body.pricing_mode === 'fixed_delta' || body.pricing_mode === 'floor'
+            ? body.pricing_mode
+            : 'percent'
+        const rawVal = Number(body.pricing_value ?? 0)
+        if (!Number.isFinite(rawVal) || rawVal < 0 || (pricingMode === 'fixed_delta' && rawVal > 999999)) {
+          throw new PreviewError(400, '自动同步规则参数无效')
+        }
+        autoSyncRule = {
+          enabled: Boolean(body.enabled),
+          visibility,
+          pricing_mode: pricingMode,
+          pricing_value: pricingMode === 'floor' ? 0 : rawVal,
+        }
+        let syncedCount = 0
+        if (autoSyncRule.enabled && Boolean(body.apply_existing)) {
+          const now = new Date().toISOString()
+          for (const g of subsiteGroups) {
+            if (g.configured) continue
+            const floor = g.floor_rate_multiplier
+            let rate = floor
+            if (autoSyncRule.pricing_mode === 'percent') {
+              rate = Math.round(Math.max(floor, floor * (1 + autoSyncRule.pricing_value / 100)) * 10000) / 10000
+            } else if (autoSyncRule.pricing_mode === 'fixed_delta') {
+              rate = Math.round(Math.max(floor, floor + autoSyncRule.pricing_value) * 10000) / 10000
+            }
+            g.enabled = autoSyncRule.visibility === 'show'
+            g.configured = true
+            g.rate_multiplier = Math.min(999999, Math.max(floor, rate))
+            g.updated_at = now
+            syncedCount++
+          }
+        }
+        recordAudit(s.id, 'group_auto_sync_rule.update', 'subsite', String(s.id), {
+          ...autoSyncRule,
+          apply_existing: Boolean(body.apply_existing),
+          synced_count: syncedCount,
+        })
+        return { rule: clone(autoSyncRule), synced_count: syncedCount }
       }
       if (method === 'PUT' && path === '/api/v1/subsite-admin/groups/batch') {
         const items = Array.isArray(body.items) ? (body.items as Array<Record<string, unknown>>) : []
@@ -2333,8 +2438,11 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
       if (method === 'GET' && path === '/api/v1/subsite-admin/users') {
         const search = (query.get('search') || '').trim().toLowerCase()
         const status = query.get('status') || ''
+        const bd = query.get('balance_disabled') || ''
         const filtered = downstreamUsers.filter((u) => {
           if (status && u.status !== status) return false
+          if (bd === 'true' && !u.balance_disabled) return false
+          if (bd === 'false' && u.balance_disabled) return false
           if (search && !`${u.email} ${u.username} ${u.id}`.toLowerCase().includes(search)) return false
           return true
         })
@@ -2354,17 +2462,22 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
         const unsettled = Number((userUnsettledBalance.get(u.id) ?? 0).toFixed(4))
         const available = Math.max(0, Number((u.balance - unsettled).toFixed(4)))
         const ownerNetFunded = Number((userOwnerNetFunded.get(u.id) ?? 0).toFixed(4))
-        const maxBalanceClawback = Number(Math.min(available, ownerNetFunded).toFixed(4))
+        const maxRefundable = Number(Math.min(available, ownerNetFunded).toFixed(4))
+        const forfeitable = Number(Math.max(0, available - maxRefundable).toFixed(4))
         const preview: SubsiteUserClawbackPreview = {
           user_id: u.id,
           user_email: u.email,
           username: u.username,
+          status: u.status,
+          balance_disabled: Boolean(u.balance_disabled),
           bonus_balance: bonusBalance,
           user_balance: Number(u.balance.toFixed(4)),
           unsettled_balance: unsettled,
           available_balance: available,
           owner_net_funded: ownerNetFunded,
-          max_balance_clawback: maxBalanceClawback,
+          max_refundable_clawback: maxRefundable,
+          forfeitable_balance: forfeitable,
+          max_balance_clawback: available,
           owner_debt_balance: Number(s.debt_balance.toFixed(4)),
         }
         return preview
@@ -2441,18 +2554,20 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
         if (!idempKey) throw new PreviewError(400, '缺少幂等请求标识', 'IDEMPOTENCY_KEY_REQUIRED')
         const reason = typeof body.reason === 'string' ? body.reason.trim() : ''
         if (!reason) throw new PreviewError(400, '请填写操作原因', 'REASON_REQUIRED')
-        const rawAmount = Number(body.amount)
-        if (!Number.isFinite(rawAmount) || rawAmount <= 0) {
+        const zeroOut = Boolean(body.zero_out)
+        const rawAmount = zeroOut ? 0 : Number(body.amount)
+        if (!zeroOut && (!Number.isFinite(rawAmount) || rawAmount <= 0)) {
           throw new PreviewError(400, '金额无效', 'INVALID_AMOUNT')
         }
-        const normalizedAmt = Number(rawAmount.toFixed(8))
+        const normalizedReqAmt = zeroOut ? 0 : Number(rawAmount.toFixed(8))
         const cacheKey = `${s.id}:${idempKey}`
         const existing = clawbackIdemp.get(cacheKey)
         if (existing) {
           if (
             existing.channel === 'balance' &&
             existing.userId === userId &&
-            Math.abs(existing.requestedAmount - normalizedAmt) < 1e-8 &&
+            existing.zeroOut === zeroOut &&
+            Math.abs(existing.requestedAmount - normalizedReqAmt) < 1e-8 &&
             existing.reason === reason
           ) {
             return { ...(existing.result as SubsiteUserBalanceClawbackResult), idempotent_replay: true }
@@ -2462,47 +2577,143 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
         const unsettled = Number((userUnsettledBalance.get(userId) ?? 0).toFixed(8))
         const available = Math.max(0, Number((u.balance - unsettled).toFixed(8)))
         const ownerNetFunded = Number((userOwnerNetFunded.get(userId) ?? 0).toFixed(8))
-        const maxDeductible = Number(Math.min(available, ownerNetFunded).toFixed(8))
-        if (normalizedAmt > maxDeductible + 1e-8) {
-          throw new PreviewError(400, '扣回金额超出可扣主余额或站长净资助额度上限', 'CLAWBACK_EXCEEDS_MAX_DEDUCTIBLE')
+        const deduct = zeroOut ? available : normalizedReqAmt
+        if (deduct <= 0 || deduct > available + 1e-8) {
+          throw new PreviewError(400, '划扣金额超出客户可用主余额', 'CLAWBACK_EXCEEDS_MAX_DEDUCTIBLE')
         }
         const beforeBalance = Number(u.balance.toFixed(8))
-        const afterBalance = Number(Math.max(0, beforeBalance - normalizedAmt).toFixed(8))
-        const debtOffset = Number(Math.min(normalizedAmt, s.debt_balance).toFixed(8))
-        const ownerRefunded = Number(Math.max(0, normalizedAmt - debtOffset).toFixed(8))
+        const afterBalance = Number(Math.max(0, beforeBalance - deduct).toFixed(8))
+        const refundable = Number(Math.min(deduct, ownerNetFunded).toFixed(8))
+        const forfeited = Number(Math.max(0, deduct - refundable).toFixed(8))
+        const debtOffset = Number(Math.min(refundable, s.debt_balance).toFixed(8))
+        const ownerRefunded = Number(Math.max(0, refundable - debtOffset).toFixed(8))
         u.balance = afterBalance
         s.debt_balance = Number(Math.max(0, s.debt_balance - debtOffset).toFixed(8))
         ownerUser.balance = Number((ownerUser.balance + ownerRefunded).toFixed(8))
-        const nextNetFunded = Number(Math.max(0, ownerNetFunded - normalizedAmt).toFixed(8))
+        const nextNetFunded = Number(Math.max(0, ownerNetFunded - refundable).toFixed(8))
         userOwnerNetFunded.set(userId, nextNetFunded)
         const nextAvailable = Math.max(0, Number((afterBalance - unsettled).toFixed(8)))
-        const maxRemaining = Number(Math.min(nextAvailable, nextNetFunded).toFixed(8))
+        const maxRefundRemaining = Number(Math.min(nextAvailable, nextNetFunded).toFixed(8))
         recordAudit(s.id, 'user_balance_clawback', 'user', String(userId), {
-          deducted_amount: normalizedAmt,
+          deducted_amount: deduct,
           debt_offset: debtOffset,
           owner_refunded: ownerRefunded,
+          forfeited_amount: forfeited,
           reason,
         })
         const result: SubsiteUserBalanceClawbackResult = {
           user_id: userId,
-          deducted_amount: normalizedAmt,
+          deducted_amount: deduct,
           before_balance: beforeBalance,
           after_balance: afterBalance,
+          zero_out: zeroOut,
           debt_offset: debtOffset,
           owner_refunded: ownerRefunded,
+          forfeited_amount: forfeited,
           owner_net_funded_remaining: nextNetFunded,
-          max_deductible_remaining: maxRemaining,
+          max_refundable_remaining: maxRefundRemaining,
+          max_deductible_remaining: nextAvailable,
           idempotent_replay: false,
         }
         clawbackIdemp.set(cacheKey, {
           channel: 'balance',
           userId,
-          zeroOut: false,
-          requestedAmount: normalizedAmt,
+          zeroOut,
+          requestedAmount: normalizedReqAmt,
           reason,
           result,
         })
         return clone(result)
+      }
+      const userBalanceDisabledMatch = path.match(/^\/api\/v1\/subsite-admin\/users\/(\d+)\/balance-disabled$/)
+      if (method === 'PUT' && userBalanceDisabledMatch) {
+        const u = downstreamUsers.find((item) => item.id === Number(userBalanceDisabledMatch[1]))
+        if (!u) throw new PreviewError(404, '下级用户不存在')
+        u.balance_disabled = Boolean(body.balance_disabled)
+        recordAudit(s.id, 'subsite.user.balance_disabled.update', 'user', String(u.id), {
+          balance_disabled: u.balance_disabled,
+          reason: typeof body.reason === 'string' ? body.reason : '',
+        })
+        return enrichDownstreamUser(u)
+      }
+      const userDisableReclaimMatch = path.match(/^\/api\/v1\/subsite-admin\/users\/(\d+)\/disable-and-reclaim$/)
+      if (method === 'POST' && userDisableReclaimMatch) {
+        const u = downstreamUsers.find((item) => item.id === Number(userDisableReclaimMatch[1]))
+        if (!u) throw new PreviewError(404, '下级用户不存在')
+        const mode = String(body.reclaim_mode || 'none') as 'none' | 'owner_funded' | 'all_available'
+        const reason = typeof body.reason === 'string' ? body.reason.trim() : ''
+        const idempKey = typeof body.idempotency_key === 'string' ? body.idempotency_key.trim() : ''
+        if (mode !== 'none' && !idempKey) throw new PreviewError(400, '缺少幂等请求标识', 'IDEMPOTENCY_KEY_REQUIRED')
+        const cacheKey = `${s.id}:dr:${idempKey}`
+        const existing = clawbackIdemp.get(cacheKey)
+        if (mode !== 'none' && existing) {
+          if (existing.channel === (`dr:${mode}` as string) && existing.userId === u.id && existing.reason === reason) {
+            return {
+              ...(existing.result as unknown as Record<string, unknown>),
+              status: u.status,
+              idempotent_replay: true,
+              user: enrichDownstreamUser(u),
+            }
+          }
+          throw new PreviewError(409, '幂等请求标识冲突', 'CLAWBACK_IDEMPOTENCY_CONFLICT')
+        }
+        const beforeBal = Number(u.balance.toFixed(8))
+        const beforeBonus = Number((userBonusBalances.get(u.id) ?? 0).toFixed(8))
+        const unsettled = Number((userUnsettledBalance.get(u.id) ?? 0).toFixed(8))
+        const avail = Math.max(0, Number((beforeBal - unsettled).toFixed(8)))
+        const ownerNetFunded = Number((userOwnerNetFunded.get(u.id) ?? 0).toFixed(8))
+        let balDed = 0
+        let bonusDed = 0
+        if (mode === 'owner_funded') {
+          balDed = Number(Math.min(avail, ownerNetFunded).toFixed(8))
+        } else if (mode === 'all_available') {
+          balDed = avail
+          bonusDed = beforeBonus
+        }
+        const refundable = Number(Math.min(balDed, ownerNetFunded).toFixed(8))
+        const forfeited = Number(Math.max(0, balDed - refundable).toFixed(8))
+        const debtOffset = Number(Math.min(refundable, s.debt_balance).toFixed(8))
+        const ownerRefunded = Number(Math.max(0, refundable - debtOffset).toFixed(8))
+        u.status = 'disabled'
+        u.balance = Number(Math.max(0, beforeBal - balDed).toFixed(8))
+        s.debt_balance = Number(Math.max(0, s.debt_balance - debtOffset).toFixed(8))
+        ownerUser.balance = Number((ownerUser.balance + ownerRefunded).toFixed(8))
+        userOwnerNetFunded.set(u.id, Number(Math.max(0, ownerNetFunded - refundable).toFixed(8)))
+        if (bonusDed > 0) userBonusBalances.set(u.id, 0)
+        recordAudit(s.id, 'subsite.user.disable_and_reclaim', 'user', String(u.id), {
+          reclaim_mode: mode,
+          balance_deducted: balDed,
+          bonus_deducted: bonusDed,
+          owner_refunded: ownerRefunded,
+          forfeited_amount: forfeited,
+        })
+        const resPayload = {
+          user_id: u.id,
+          status: 'disabled' as const,
+          reclaim_mode: mode,
+          balance_deducted: balDed,
+          before_balance: beforeBal,
+          after_balance: u.balance,
+          bonus_deducted: bonusDed,
+          before_bonus_balance: beforeBonus,
+          after_bonus_balance: Number((userBonusBalances.get(u.id) ?? 0).toFixed(8)),
+          debt_offset: debtOffset,
+          owner_refunded: ownerRefunded,
+          forfeited_amount: forfeited,
+          idempotent_replay: false,
+          user: enrichDownstreamUser(u),
+        }
+        if (mode !== 'none') {
+          clawbackIdemp.set(cacheKey, {
+            channel: `dr:${mode}` as 'bonus' | 'balance',
+            userId: u.id,
+            zeroOut: mode === 'all_available',
+            requestedAmount: 0,
+            reason,
+            result: clone(resPayload) as never,
+          })
+        }
+        return resPayload
       }
       const userStatus = path.match(/^\/api\/v1\/subsite-admin\/users\/(\d+)\/status$/)
       if (method === 'PUT' && userStatus) {
@@ -3393,6 +3604,13 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
         const action = String(body.action || '').trim()
         const successIds: number[] = []
         const failedIds: number[] = []
+        const reclaimMode = String(body.reclaim_mode || 'none')
+        const batchReason = typeof body.reason === 'string' ? body.reason.trim() : ''
+        const batchIdempKey = typeof body.idempotency_key === 'string' ? body.idempotency_key.trim() : ''
+        let reclaimedBalance = 0
+        let reclaimedBonus = 0
+        let ownerRefundedTotal = 0
+        let forfeitedTotal = 0
         for (const id of ids) {
           const u = downstreamUsers.find((item) => item.id === id)
           if (!u) {
@@ -3400,14 +3618,88 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
             continue
           }
           if (action === 'enable') u.status = 'active'
-          else if (action === 'disable') u.status = 'disabled'
+          else if (action === 'disable') {
+            if (reclaimMode === 'owner_funded' || reclaimMode === 'all_available') {
+              const itemKey = batchIdempKey ? `${s.id}:bdr:${batchIdempKey}:u:${id}` : ''
+              const prev = itemKey ? clawbackIdemp.get(itemKey) : undefined
+              if (prev) {
+                if (String(prev.channel) !== `dr:${reclaimMode}` || prev.userId !== id || prev.reason !== batchReason) {
+                  failedIds.push(id)
+                  continue
+                }
+                const stored = prev.result as unknown as {
+                  balance_deducted: number
+                  bonus_deducted: number
+                  owner_refunded: number
+                  forfeited_amount: number
+                }
+                reclaimedBalance = Number((reclaimedBalance + stored.balance_deducted).toFixed(8))
+                reclaimedBonus = Number((reclaimedBonus + stored.bonus_deducted).toFixed(8))
+                ownerRefundedTotal = Number((ownerRefundedTotal + stored.owner_refunded).toFixed(8))
+                forfeitedTotal = Number((forfeitedTotal + stored.forfeited_amount).toFixed(8))
+                successIds.push(id)
+                continue
+              }
+              u.status = 'disabled'
+              const unsettled = Number((userUnsettledBalance.get(id) ?? 0).toFixed(8))
+              const avail = Math.max(0, Number((u.balance - unsettled).toFixed(8)))
+              const net = Number((userOwnerNetFunded.get(id) ?? 0).toFixed(8))
+              const balDed = reclaimMode === 'owner_funded' ? Math.min(avail, net) : avail
+              const ref = Math.min(balDed, net)
+              const forf = Math.max(0, balDed - ref)
+              u.balance = Number(Math.max(0, u.balance - balDed).toFixed(8))
+              ownerUser.balance = Number((ownerUser.balance + ref).toFixed(8))
+              userOwnerNetFunded.set(id, Number(Math.max(0, net - ref).toFixed(8)))
+              let bonusDed = 0
+              if (reclaimMode === 'all_available') {
+                bonusDed = Number((userBonusBalances.get(id) ?? 0).toFixed(8))
+                userBonusBalances.set(id, 0)
+              }
+              reclaimedBalance = Number((reclaimedBalance + balDed).toFixed(8))
+              reclaimedBonus = Number((reclaimedBonus + bonusDed).toFixed(8))
+              ownerRefundedTotal = Number((ownerRefundedTotal + ref).toFixed(8))
+              forfeitedTotal = Number((forfeitedTotal + forf).toFixed(8))
+              if (itemKey) {
+                clawbackIdemp.set(itemKey, {
+                  channel: `dr:${reclaimMode}` as 'bonus' | 'balance',
+                  userId: id,
+                  zeroOut: reclaimMode === 'all_available',
+                  requestedAmount: 0,
+                  reason: batchReason,
+                  result: {
+                    balance_deducted: balDed,
+                    bonus_deducted: bonusDed,
+                    owner_refunded: ref,
+                    forfeited_amount: forf,
+                  } as never,
+                })
+              }
+            } else {
+              u.status = 'disabled'
+            }
+          } else if (action === 'disable_balance') u.balance_disabled = true
+          else if (action === 'enable_balance') u.balance_disabled = false
           else if (action === 'set_allowed_groups') {
             u.allowed_groups = Array.isArray(body.allowed_groups) ? body.allowed_groups.map(Number) : []
           }
           successIds.push(id)
         }
-        recordAudit(s.id, 'subsite.users.batch', 'user', String(ids[0] ?? 0), { action, count: successIds.length })
-        return { total: ids.length, success_count: successIds.length, failed_count: failedIds.length, success_ids: successIds, failed_ids: failedIds } satisfies SubsiteBatchResult
+        recordAudit(s.id, 'subsite.users.batch', 'user', String(ids[0] ?? 0), { action, reclaim_mode: reclaimMode, count: successIds.length })
+        return {
+          total: ids.length,
+          success_count: successIds.length,
+          failed_count: failedIds.length,
+          success_ids: successIds,
+          failed_ids: failedIds,
+          ...(action === 'disable' && reclaimMode !== 'none'
+            ? {
+                reclaimed_balance: reclaimedBalance,
+                reclaimed_bonus: reclaimedBonus,
+                owner_refunded: ownerRefundedTotal,
+                forfeited_amount: forfeitedTotal,
+              }
+            : {}),
+        } satisfies SubsiteBatchResult
       }
       if (method === 'POST' && path === '/api/v1/subsite-admin/redeem-codes/batch-revoke') {
         const ids = Array.isArray(body.ids) ? body.ids.map(Number) : []
@@ -3644,6 +3936,9 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
           if (rateSyncEnabled !== undefined) {
             persistedExtra.upstream_billing_rate_sync_enabled = rateSyncEnabled
           }
+          if (rawExtra?.upstream_balance_alert && typeof rawExtra.upstream_balance_alert === 'object' && !Array.isArray(rawExtra.upstream_balance_alert)) {
+            persistedExtra.upstream_balance_alert = clone(rawExtra.upstream_balance_alert) as NonNullable<SubsiteSelfOperatedAccount['extra']>['upstream_balance_alert']
+          }
 
           const createdAt = new Date().toISOString()
           const item: SubsiteSelfOperatedAccount = {
@@ -3722,6 +4017,9 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
           created_at: nowIso,
           updated_at: nowIso,
         }
+        if (copyItem.extra) {
+          delete copyItem.extra.upstream_balance_alert_state
+        }
         selfOperatedAccounts.unshift(copyItem)
         syncSelfOperatedGroupCounts()
         if (cacheKey) {
@@ -3792,6 +4090,27 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
             }
             if (requestedRateSyncEnabled !== undefined) {
               mergedExtra.upstream_billing_rate_sync_enabled = requestedRateSyncEnabled
+            }
+            if (nextExtraInput && 'upstream_balance_alert' in nextExtraInput) {
+              const incomingAlert = nextExtraInput.upstream_balance_alert
+              if (incomingAlert === null) {
+                mergedExtra.upstream_balance_alert = {
+                  enabled: false,
+                  cooldown_minutes: 60,
+                  notify_email: true,
+                  notify_bark: true,
+                }
+                delete mergedExtra.upstream_balance_alert_state
+              } else if (incomingAlert && typeof incomingAlert === 'object' && !Array.isArray(incomingAlert)) {
+                const clonedAlert = clone(incomingAlert) as NonNullable<SubsiteSelfOperatedAccount['extra']>['upstream_balance_alert']
+                mergedExtra.upstream_balance_alert = clonedAlert
+                if (!clonedAlert?.enabled) {
+                  delete mergedExtra.upstream_balance_alert_state
+                }
+              }
+            }
+            if (requestedProbeEnabled === false || nextType !== 'apikey') {
+              delete mergedExtra.upstream_balance_alert_state
             }
             acc.extra = mergedExtra
           }
@@ -3894,6 +4213,9 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
           items: paged.items.map((acc) => ({
             account_id: acc.id,
             snapshot: acc.extra?.upstream_billing_probe ? clone(acc.extra.upstream_billing_probe) : null,
+            ...(acc.extra?.upstream_balance_alert_state
+              ? { balance_alert_state: clone(acc.extra.upstream_balance_alert_state) }
+              : {}),
           })),
           total: paged.total,
           page: paged.page,
@@ -4100,6 +4422,10 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
             account_stats_pricing_rules: Array.isArray(body.account_stats_pricing_rules)
               ? (clone(body.account_stats_pricing_rules) as Channel['account_stats_pricing_rules'])
               : [],
+            domestic_default_pricing_enabled: Boolean(body.domestic_default_pricing_enabled),
+            domestic_cny_exchange_rate:
+              typeof body.domestic_cny_exchange_rate === 'number' ? body.domestic_cny_exchange_rate : null,
+            domestic_official_peak_enabled: Boolean(body.domestic_official_peak_enabled),
             created_at: nowIso,
             updated_at: nowIso,
           }
@@ -4148,6 +4474,16 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
           }
           if (Array.isArray(body.account_stats_pricing_rules)) {
             ch.account_stats_pricing_rules = clone(body.account_stats_pricing_rules) as Channel['account_stats_pricing_rules']
+          }
+          if (typeof body.domestic_default_pricing_enabled === 'boolean') {
+            ch.domestic_default_pricing_enabled = body.domestic_default_pricing_enabled
+          }
+          if (body.domestic_cny_exchange_rate !== undefined) {
+            ch.domestic_cny_exchange_rate =
+              typeof body.domestic_cny_exchange_rate === 'number' ? body.domestic_cny_exchange_rate : null
+          }
+          if (typeof body.domestic_official_peak_enabled === 'boolean') {
+            ch.domestic_official_peak_enabled = body.domestic_official_peak_enabled
           }
           ch.updated_at = new Date().toISOString()
           return clone(ch)
@@ -4468,6 +4804,16 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
             daily_limit_usd: typeof body.daily_limit_usd === 'number' ? body.daily_limit_usd : null,
             weekly_limit_usd: typeof body.weekly_limit_usd === 'number' ? body.weekly_limit_usd : null,
             monthly_limit_usd: typeof body.monthly_limit_usd === 'number' ? body.monthly_limit_usd : null,
+            image_price_1k: typeof body.image_price_1k === 'number' ? body.image_price_1k : null,
+            image_price_2k: typeof body.image_price_2k === 'number' ? body.image_price_2k : null,
+            image_price_4k: typeof body.image_price_4k === 'number' ? body.image_price_4k : null,
+            video_price_480p: typeof body.video_price_480p === 'number' ? body.video_price_480p : null,
+            video_price_720p: typeof body.video_price_720p === 'number' ? body.video_price_720p : null,
+            video_price_1080p: typeof body.video_price_1080p === 'number' ? body.video_price_1080p : null,
+            video_model_prices:
+              body.video_model_prices && typeof body.video_model_prices === 'object'
+                ? (clone(body.video_model_prices) as Record<string, Record<string, number>>)
+                : null,
             account_count: 0,
             active_account_count: 0,
             subsite_id: s.id,
@@ -4638,6 +4984,18 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
           if (body.daily_limit_usd !== undefined) grp.daily_limit_usd = body.daily_limit_usd as number | null
           if (body.weekly_limit_usd !== undefined) grp.weekly_limit_usd = body.weekly_limit_usd as number | null
           if (body.monthly_limit_usd !== undefined) grp.monthly_limit_usd = body.monthly_limit_usd as number | null
+          if (body.image_price_1k !== undefined) grp.image_price_1k = body.image_price_1k as number | null
+          if (body.image_price_2k !== undefined) grp.image_price_2k = body.image_price_2k as number | null
+          if (body.image_price_4k !== undefined) grp.image_price_4k = body.image_price_4k as number | null
+          if (body.video_price_480p !== undefined) grp.video_price_480p = body.video_price_480p as number | null
+          if (body.video_price_720p !== undefined) grp.video_price_720p = body.video_price_720p as number | null
+          if (body.video_price_1080p !== undefined) grp.video_price_1080p = body.video_price_1080p as number | null
+          if (body.video_model_prices !== undefined) {
+            grp.video_model_prices =
+              body.video_model_prices && typeof body.video_model_prices === 'object'
+                ? (clone(body.video_model_prices) as Record<string, Record<string, number>>)
+                : null
+          }
           grp.updated_at = new Date().toISOString()
           recordAudit(s.id, 'subsite.self_operated_group.update', 'self_operated_group', String(grp.id))
           return clone(grp)

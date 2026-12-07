@@ -155,7 +155,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 	// 旧版 OpenAI 工具名 web_search_preview 多数第三方 Responses 上游不认
 	// （官方会内部折算成 web_search）。出站前统一折算，避免按账号池反复 400。
-	if aliasBody, aliasChanged, aliasErr := normalizeOpenAIResponsesLegacyWebSearchToolType(body); aliasErr != nil {
+	if aliasBody, aliasChanged, aliasErr := normalizeOpenAIResponsesLegacyWebSearchToolTypeCtx(c, body); aliasErr != nil {
 		return nil, aliasErr
 	} else if aliasChanged {
 		body = aliasBody
@@ -279,21 +279,26 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 	}
 	if account.IsOpenAIApiKey() {
+		apiKeyBodyChanged := false
 		if normalized, changed, normalizeErr := normalizeOpenAIParallelToolCallsWithoutTools(c, body, responsesLite); normalizeErr != nil {
 			return nil, normalizeErr
 		} else if changed {
 			body = normalized
 			originalBody = normalized
+			apiKeyBodyChanged = true
 		}
 		if normalized, changed, normalizeErr := normalizeOpenAIAPIKeyStoreFalseReasoningReplay(c, body, isOpenAIResponsesCompactPath(c)); normalizeErr != nil {
 			return nil, normalizeErr
 		} else if changed {
 			body = normalized
 			originalBody = normalized
+			apiKeyBodyChanged = true
 		}
-		requestView = newOpenAIRequestView(body)
-		reqModel, reqStream, promptCacheKey = requestView.Model, requestView.Stream, requestView.PromptCacheKey
-		originalModel = reqModel
+		if apiKeyBodyChanged {
+			requestView = newOpenAIRequestViewCtx(c, body)
+			reqModel, reqStream, promptCacheKey = requestView.Model, requestView.Stream, requestView.PromptCacheKey
+			originalModel = reqModel
+		}
 	}
 
 	if shouldPreemptivelyConvertInboundResponsesToChat(account) {
@@ -309,7 +314,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		if reasoningChanged {
 			body = normalizedReasoningBody
 			originalBody = normalizedReasoningBody
-			requestView = newOpenAIRequestView(normalizedReasoningBody)
+			requestView = newOpenAIRequestViewCtx(c, normalizedReasoningBody)
 			reqModel, reqStream, promptCacheKey = requestView.Model, requestView.Stream, requestView.PromptCacheKey
 			originalModel = reqModel
 		}
@@ -320,7 +325,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		if changed {
 			body = sanitizedBody
 			originalBody = sanitizedBody
-			requestView = newOpenAIRequestView(sanitizedBody)
+			requestView = newOpenAIRequestViewCtx(c, sanitizedBody)
 			reqModel, reqStream, promptCacheKey = requestView.Model, requestView.Stream, requestView.PromptCacheKey
 			originalModel = reqModel
 		}
@@ -408,7 +413,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				return nil, patchErr
 			}
 			body = patchedBody
-			requestView = newOpenAIRequestView(body)
+			requestView = newOpenAIRequestViewCtx(c, body)
 			reqBody = nil
 			bodyModified = false
 		}
@@ -824,7 +829,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		if requestView.HasPatches() {
 			if patchedBody, patchErr := requestView.ApplyPatches(); patchErr == nil {
 				body = patchedBody
-				requestView = newOpenAIRequestView(body)
+				requestView = newOpenAIRequestViewCtx(c, body)
 				reqBody = nil
 				bodyModified = false
 			}
@@ -839,7 +844,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			if marshalErr != nil {
 				return nil, fmt.Errorf("serialize request body: %w", marshalErr)
 			}
-			requestView = newOpenAIRequestView(body)
+			requestView = newOpenAIRequestViewCtx(c, body)
 		}
 	}
 	// Run after orphan-output filtering and all request-map rebuilds so a
@@ -848,6 +853,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		return nil, fmt.Errorf("normalize compaction trigger order: %w", normalizeErr)
 	} else if changed {
 		body = normalizedBody
+		requestView = newOpenAIRequestViewCtx(c, body)
+		reqBody = nil
+	}
+	if inlinedBody, inlined, inlineErr := inlineKimiMediaURLsForRequest(ctx, c, account, upstreamModel, body, kimiMediaEndpointResponses, s.cfg); inlineErr != nil {
+		writeKimiMediaValidationError(c, kimiMediaEndpointResponses, inlineErr)
+		return nil, inlineErr
+	} else if inlined {
+		body = inlinedBody
 		requestView = newOpenAIRequestViewCtx(c, body)
 		reqBody = nil
 	}
@@ -866,7 +879,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			)
 			if strippedCount > 0 {
 				body = strippedBody
-				requestView = newOpenAIRequestView(body)
+				requestView = newOpenAIRequestViewCtx(c, body)
 				reqBody = nil
 			}
 		}
@@ -1244,7 +1257,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		var headerGuard *openAIFirstOutputHeaderGuard
 		if firstOutputTimeout > 0 {
 			upstreamCtx, headerGuard = newOpenAIFirstOutputHeaderGuard(
-				upstreamCtx, releaseUpstreamCtx, startTime.Add(firstOutputTimeout),
+				upstreamCtx, clientCtx, releaseUpstreamCtx, startTime.Add(firstOutputTimeout),
 			)
 		}
 		upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, body, token, reqStream, promptCacheKey, isCodexCLI)
@@ -1271,16 +1284,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		releaseUpstreamRequestPayload(upstreamReq, resp)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if headerGuard != nil && headerGuard.stopHeaderWait() {
-			rejectedByUpstream := resp != nil && resp.StatusCode >= http.StatusBadRequest
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
 			}
 			headerGuard.close()
 			if clientErr := clientCtx.Err(); clientErr != nil {
-				if rejectedByUpstream {
-					return nil, clientErr
-				}
-				return clientGone(err, clientErr)
+				// Our own upstream first-output header timeout fired; never bill the
+				// client as departed-after-dispatch even if the client disconnected too.
+				return nil, clientErr
 			}
 			return nil, s.newOpenAIFirstOutputTimeoutError(
 				ctx, c, account, opsUpstreamProxyID(account), opsUpstreamProxyName(account),
@@ -1339,7 +1350,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				}
 				if changed {
 					body = liteBody
-					requestView = newOpenAIRequestView(body)
+					requestView = newOpenAIRequestViewCtx(c, body)
 					reqBody = nil
 					responsesLiteParallelToolCallsRetryTried = true
 					rejectedFieldRetryState.remember(body)
@@ -1375,7 +1386,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					if err != nil {
 						return nil, fmt.Errorf("serialize invalid_encrypted_content retry body: %w", err)
 					}
-					requestView = newOpenAIRequestView(body)
+					requestView = newOpenAIRequestViewCtx(c, body)
 					reqBody = nil
 					if len(invalidDigests) > 0 {
 						if lineageSessionHash == "" {
@@ -1394,7 +1405,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				return nil, fmt.Errorf("normalize rejected Responses field retry body: %w", retryErr)
 			} else if changed && rejectedFieldRetryState.Allow(retryBody) {
 				body = retryBody
-				requestView = newOpenAIRequestView(body)
+				requestView = newOpenAIRequestViewCtx(c, body)
 				reqBody = nil
 				logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Retrying non-WSv2 request after %s (account: %s)", reason, account.Name)
 				continue
@@ -1428,7 +1439,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				clearForwardOwnedBodies()
 				return s.forwardResponsesViaRawChatCompletions(ctx, c, account, delegateBody)
 			}
-			if s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody) {
+			if !isDeepSeekSafetyInputBlocked400(account, billingModel, upstreamModel, resp.StatusCode, respBody) &&
+				s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody) {
 				upstreamDetail := ""
 				if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
 					maxBytes := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
@@ -1461,6 +1473,17 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					!shouldDisable && account.IsPoolMode() && (account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody)),
 				)
 			}
+			stashDeepSeekSafetyRequestMeta(c, deepSeekSafetyRequestMeta{
+				RequestBody:      body,
+				OriginalModel:    originalModel,
+				BillingModel:     billingModel,
+				UpstreamModel:    upstreamModel,
+				UpstreamEndpoint: responsesEndpoint,
+				Stream:           reqStream,
+				StartTime:        startTime,
+				ReasoningEffort:  reasoningEffort,
+				ServiceTier:      resolvedOpenAIUpstreamServiceTier(c, extractOpenAIServiceTierFromBody(c, body)),
+			})
 			return s.handleErrorResponse(ctx, resp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
 		}
 		defer func() { _ = resp.Body.Close() }()
@@ -1553,7 +1576,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					); retry {
 						s.appendOpenAICompactFallbackRetryOps(c, account, resp, signal.payload, signal.message, false)
 						body = retryBody
-						requestView = newOpenAIRequestView(body)
+						requestView = newOpenAIRequestViewCtx(c, body)
 						upstreamModel = fallbackModel
 						compactModelFallbackRetried = true
 						SetOpsUpstreamModel(c, fallbackModel)
@@ -1563,7 +1586,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 						_ = resp.Body.Close()
 					}
 					compactResp, compactBody := openAICompactFallbackErrorResponse(resp, signal)
-					if s.shouldFailoverOpenAIUpstreamResponse(account, compactResp.StatusCode, signal.message, compactBody) {
+					if !isDeepSeekSafetyInputBlocked400(account, billingModel, upstreamModel, compactResp.StatusCode, compactBody) &&
+						s.shouldFailoverOpenAIUpstreamResponse(account, compactResp.StatusCode, signal.message, compactBody) {
 						appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 							ProxyID:            opsUpstreamProxyID(account),
 							ProxyName:          opsUpstreamProxyName(account),
@@ -1581,6 +1605,18 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 							!shouldDisable && account.IsPoolMode() && (account.IsPoolModeRetryableStatus(compactResp.StatusCode) || isOpenAITransientProcessingError(compactResp.StatusCode, signal.message, compactBody)),
 						)
 					}
+					stashDeepSeekSafetyRequestMeta(c, deepSeekSafetyRequestMeta{
+						RequestBody:          body,
+						OriginalModel:        originalModel,
+						BillingModel:         billingModel,
+						UpstreamModel:        upstreamModel,
+						UpstreamEndpoint:     responsesEndpoint,
+						Stream:               reqStream,
+						EstimatedInputTokens: estimatedInputTokens,
+						StartTime:            startTime,
+						ReasoningEffort:      reasoningEffort,
+						ServiceTier:          resolvedOpenAIUpstreamServiceTier(c, serviceTier),
+					})
 					return s.handleErrorResponse(ctx, compactResp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
 				}
 				// The stream ended without a terminal frame after the upstream produced
@@ -1611,7 +1647,17 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				}
 				if clientErr := clientCtx.Err(); clientErr != nil {
 					// Headers arrived and the body read was cut by the client leaving.
-					return clientGone(nil, clientErr)
+					var partialUsage *OpenAIUsage
+					partialOutputTokens := 0
+					partialHasFinalOutput := false
+					if nonStreamResult != nil {
+						partialUsage = nonStreamResult.usage
+						partialOutputTokens = nonStreamResult.incompleteOutputTokens
+						partialHasFinalOutput = nonStreamResult.hasFinalOutput
+					}
+					return newClientGoneOpenAIForwardResultWithPartial(
+						c, account, body, originalModel, billingModel, upstreamModel, reasoningEffort, reqStream, startTime, partialUsage, partialOutputTokens, partialHasFinalOutput,
+					), clientErr
 				}
 				if signal, ok := asOpenAICompactFallbackSignal(err); ok {
 					if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
@@ -1619,7 +1665,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					); retry {
 						s.appendOpenAICompactFallbackRetryOps(c, account, resp, signal.payload, signal.message, false)
 						body = retryBody
-						requestView = newOpenAIRequestView(body)
+						requestView = newOpenAIRequestViewCtx(c, body)
 						upstreamModel = fallbackModel
 						compactModelFallbackRetried = true
 						SetOpsUpstreamModel(c, fallbackModel)

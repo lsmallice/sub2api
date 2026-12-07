@@ -93,6 +93,7 @@ var schedulerNeutralExtraKeyPrefixes = []string{
 	"passive_usage_",
 	"upstream_billing_probe",
 	"upstream_billing_rate_sync",
+	"upstream_balance_alert",
 	"ollama_cloud_usage",
 }
 
@@ -380,6 +381,41 @@ func (r *accountRepository) applyAccountOwnerScope(ctx context.Context, q *dbent
 	return q.Where(dbpredicate.Account(func(s *entsql.Selector) {
 		col := s.C("created_by")
 		s.Where(entsql.EQ(col, adminID))
+	}))
+}
+
+func accountUpstreamHostNormalizedSQLExpr(credCol, extraCol string) string {
+	rawURL := "COALESCE(" +
+		"NULLIF(BTRIM(" + credCol + " ->> 'base_url'), ''), " +
+		"NULLIF(BTRIM(" + credCol + " -> 'api_base_urls' ->> 'chat_completions'), ''), " +
+		"NULLIF(BTRIM(" + credCol + " -> 'api_base_urls' ->> 'responses'), ''), " +
+		"NULLIF(BTRIM(" + extraCol + " ->> 'upstream_billing_site'), '')" +
+		")"
+	authority := "LOWER(regexp_replace(regexp_replace(" + rawURL + ", '^https?://([^/@]*@)?', '', 'i'), '[/?#].*$', ''))"
+	trimmedDot := "regexp_replace(" + authority + ", '\\.(:[0-9]+)?$', '\\1')"
+	return "CASE " +
+		"WHEN " + rawURL + " ~* '^https://' THEN regexp_replace(" + trimmedDot + ", ':443$', '') " +
+		"WHEN " + rawURL + " ~* '^http://' THEN regexp_replace(" + trimmedDot + ", ':80$', '') " +
+		"ELSE '' END"
+}
+
+func (r *accountRepository) applyAccountUpstreamHostFilter(ctx context.Context, q *dbent.AccountQuery) *dbent.AccountQuery {
+	upstreamHost := service.AccountListUpstreamHostFromContext(ctx)
+	if upstreamHost == "" || q == nil {
+		return q
+	}
+	return q.Where(dbpredicate.Account(func(s *entsql.Selector) {
+		expr := accountUpstreamHostNormalizedSQLExpr(s.C(dbaccount.FieldCredentials), s.C(dbaccount.FieldExtra))
+		if upstreamHost == service.AccountListUpstreamHostDefaultFilter {
+			s.Where(entsql.P(func(b *entsql.Builder) {
+				b.WriteString("(" + expr + ") = ''")
+			}))
+			return
+		}
+		s.Where(entsql.P(func(b *entsql.Builder) {
+			b.WriteString("(" + expr + ") = ")
+			b.Arg(upstreamHost)
+		}))
 	}))
 }
 
@@ -873,8 +909,8 @@ func (r *accountRepository) updateLockedAccount(
 		schedulable = false
 	}
 	// Full-row writers (CRS sync, service updates) carry whatever schedulable
-	// they loaded; an operator-owned pause stays authoritative over them.
-	if accounttimer.HasManualOff(extra) {
+	// they loaded; an operator-owned or rate-guard pause stays authoritative over them.
+	if accounttimer.HasManualOff(extra) || accounttimer.HasRateGuardPause(extra) {
 		schedulable = false
 	}
 
@@ -1016,10 +1052,10 @@ func lockAndMergeAccountProbeExtra(
 	paramBaseURL := "(CASE WHEN credentials ? '_sealed' THEN " + paramSealed + " ->> 'base_url' ELSE " + paramPlain + " ->> 'base_url' END)"
 	rows, err := client.QueryContext(ctx, `
 		SELECT
-			(CASE WHEN credentials ? '_sealed'
+			(platform = $2 AND type = $3 AND (CASE WHEN credentials ? '_sealed'
 				THEN credentials = `+paramSealed+`
 				ELSE credentials = `+paramPlain+`
-			END),
+			END)),
 			COALESCE(
 				platform IN (`+ollamaCloudUsagePlatformsSQL+`)
 				AND $2 IN (`+ollamaCloudUsagePlatformsSQL+`)
@@ -1106,8 +1142,8 @@ func lockAndMergeAccountProbeExtra(
 		}
 	}
 	extra := service.MergeOpenAICodexTicketExtra(copyJSONMap(normalizeJSONMap(account.Extra)), currentExtra)
-	// Runtime quality ownership is not editable through ordinary account forms.
-	for _, key := range []string{"local_reasoning_quality_pauses", service.LocalQualityModelPausesKey, service.OAuthAdmissionPauseKey, accounttimer.ManualOffExtraKey} {
+	// Runtime quality & scheduling-pause ownership is not editable through ordinary account forms.
+	for _, key := range []string{"local_reasoning_quality_pauses", service.LocalQualityModelPausesKey, service.OAuthAdmissionPauseKey, accounttimer.ManualOffExtraKey, accounttimer.RateGuardPauseExtraKey} {
 		delete(extra, key)
 		if owned, exists := currentExtra[key]; exists {
 			extra[key] = owned
@@ -1198,11 +1234,20 @@ func lockAndMergeAccountProbeExtra(
 		}
 	}
 	probeExplicitlyDisabled := probeEnabledPresent && !probeEnabled
-	if identityUnchanged && !probeExplicitlyDisabled {
+	extraOriginsUnchanged := !service.UpstreamExtraOriginsChanged(currentExtra, extra)
+	if identityUnchanged && extraOriginsUnchanged && !probeExplicitlyDisabled {
 		if snapshot, ok, err := decodeAccountExtraJSON(currentSnapshot); err != nil {
 			return nil, err
 		} else if ok {
 			extra[service.UpstreamBillingProbeExtraKey] = snapshot
+		}
+	}
+	delete(extra, service.UpstreamBalanceAlertStateExtraKey)
+	if identityUnchanged && ollamaProxyIdentityUnchanged && extraOriginsUnchanged && !probeExplicitlyDisabled {
+		if cfg, ok := service.UpstreamBalanceAlertConfigFromExtra(extra); ok && cfg.Enabled {
+			if existingState, exists := currentExtra[service.UpstreamBalanceAlertStateExtraKey]; exists && existingState != nil {
+				extra[service.UpstreamBalanceAlertStateExtraKey] = existingState
+			}
 		}
 	}
 	if !identityUnchanged {
@@ -1644,8 +1689,12 @@ func (r *accountRepository) accountListFilteredBaseQuery(platform, accountType, 
 			q = q.Where(dbaccount.StatusEQ(status))
 		}
 	}
-	if search != "" {
-		q = q.Where(dbaccount.NameContainsFold(search))
+	if search = strings.TrimSpace(search); search != "" {
+		if parsedID, ok := parsePositiveSearchID(search); ok {
+			q = q.Where(dbaccount.Or(dbaccount.IDEQ(parsedID), dbaccount.NameContainsFold(search)))
+		} else {
+			q = q.Where(dbaccount.NameContainsFold(search))
+		}
 	}
 	if groupID == service.AccountListGroupUngrouped {
 		q = q.Where(dbaccount.Not(dbaccount.HasAccountGroups()))
@@ -1671,7 +1720,7 @@ func (r *accountRepository) accountListFilteredBaseQuery(platform, accountType, 
 }
 
 func (r *accountRepository) ListWithFilters(ctx context.Context, params pagination.PaginationParams, platform, accountType, status, search string, groupID int64, privacyMode string) ([]service.Account, *pagination.PaginationResult, error) {
-	q := r.applyAccountOwnerScope(ctx, r.accountListFilteredQuery(platform, accountType, status, search, groupID, privacyMode))
+	q := r.applyAccountUpstreamHostFilter(ctx, r.applyAccountOwnerScope(ctx, r.accountListFilteredQuery(platform, accountType, status, search, groupID, privacyMode)))
 	// Clone before Count so interceptor-appended predicates (SoftDeleteMixin's
 	// deleted_at IS NULL) don't accumulate on the shared builder and pollute the
 	// subsequent list query. Same pattern used in group_repo/promo_code_repo/user_repo
@@ -1684,6 +1733,9 @@ func (r *accountRepository) ListWithFilters(ctx context.Context, params paginati
 	accountsQuery := q.
 		Offset(params.Offset()).
 		Limit(params.Limit())
+	if parsedID, ok := parsePositiveSearchID(search); ok {
+		accountsQuery = accountsQuery.Order(exactIDFirstOrder(dbaccount.FieldID, parsedID))
+	}
 	for _, order := range accountListOrder(params) {
 		accountsQuery = accountsQuery.Order(order)
 	}
@@ -1701,7 +1753,7 @@ func (r *accountRepository) ListWithFilters(ctx context.Context, params paginati
 }
 
 func (r *accountRepository) ListAllWithFilters(ctx context.Context, platform, accountType, status, search string, groupID int64, privacyMode string) ([]service.Account, error) {
-	accounts, err := r.applyAccountOwnerScope(ctx, r.accountListFilteredQuery(platform, accountType, status, search, groupID, privacyMode)).All(ctx)
+	accounts, err := r.applyAccountUpstreamHostFilter(ctx, r.applyAccountOwnerScope(ctx, r.accountListFilteredQuery(platform, accountType, status, search, groupID, privacyMode))).All(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -2009,18 +2061,38 @@ func (r *accountRepository) BatchUpdateLastUsed(ctx context.Context, updates map
 		times[i] = updates[id]
 	}
 
-	_, err := r.sql.ExecContext(ctx, `
+	rows, err := r.sql.QueryContext(ctx, `
 		UPDATE accounts AS a
 		SET last_used_at = v.last_used_at,
 		    updated_at = NOW()
 		FROM unnest($1::bigint[], $2::timestamptz[]) AS v(id, last_used_at)
-		WHERE a.id = v.id AND a.deleted_at IS NULL
+		WHERE a.id = v.id
+		  AND a.deleted_at IS NULL
+		  AND (a.last_used_at IS NULL OR a.last_used_at < v.last_used_at - INTERVAL '30 seconds')
+		RETURNING a.id
 	`, pq.Array(ids), pq.Array(times))
 	if err != nil {
 		return err
 	}
-	lastUsedPayload := make(map[string]int64, len(ids))
-	for _, id := range ids {
+	defer func() { _ = rows.Close() }()
+
+	updatedIDs := make([]int64, 0, len(ids))
+	for rows.Next() {
+		var id int64
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return scanErr
+		}
+		updatedIDs = append(updatedIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(updatedIDs) == 0 {
+		return nil
+	}
+
+	lastUsedPayload := make(map[string]int64, len(updatedIDs))
+	for _, id := range updatedIDs {
 		lastUsedPayload[strconv.FormatInt(id, 10)] = updates[id].Unix()
 	}
 	payload := map[string]any{"last_used": lastUsedPayload}
@@ -2174,6 +2246,29 @@ func (r *accountRepository) UpdateGrokOAuthCredentialsIfUnchanged(
 	expectedProxyID *int64,
 	credentials map[string]any,
 ) (bool, error) {
+	return r.updateOAuthCredentialsIfUnchanged(ctx, id, service.PlatformGrok, expectedCredentials, expectedProxyID, credentials)
+}
+
+// UpdateOpenAIOAuthCredentialsIfUnchanged preserves a completed token rotation
+// without overwriting concurrent reauthorization or writing to a credential shadow.
+func (r *accountRepository) UpdateOpenAIOAuthCredentialsIfUnchanged(
+	ctx context.Context,
+	id int64,
+	expectedCredentials map[string]any,
+	expectedProxyID *int64,
+	credentials map[string]any,
+) (bool, error) {
+	return r.updateOAuthCredentialsIfUnchanged(ctx, id, service.PlatformOpenAI, expectedCredentials, expectedProxyID, credentials)
+}
+
+func (r *accountRepository) updateOAuthCredentialsIfUnchanged(
+	ctx context.Context,
+	id int64,
+	platform string,
+	expectedCredentials map[string]any,
+	expectedProxyID *int64,
+	credentials map[string]any,
+) (bool, error) {
 	if r == nil || r.sql == nil {
 		return false, errors.New("account repository SQL executor is not configured")
 	}
@@ -2204,6 +2299,7 @@ func (r *accountRepository) UpdateGrokOAuthCredentialsIfUnchanged(
 			AND a.type = $4
 			AND a.credentials = `+credentialsCASMatchSQL("a.credentials", "$5")+`
 			AND a.proxy_id IS NOT DISTINCT FROM $6
+			AND ($3 <> 'openai' OR a.parent_account_id IS NULL)
 		RETURNING a.id
 		)
 		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
@@ -2211,7 +2307,7 @@ func (r *accountRepository) UpdateGrokOAuthCredentialsIfUnchanged(
 	`,
 		credentialsJSON,
 		id,
-		service.PlatformGrok,
+		platform,
 		service.AccountTypeOAuth,
 		expectedJSON,
 		expectedProxyID,
@@ -2460,6 +2556,7 @@ func (r *accountRepository) ClearError(ctx context.Context, id int64) error {
  schedulable=CASE WHEN jsonb_typeof(extra->'chanshui_quality_pauses')='object'
   AND extra->'chanshui_quality_pauses'<>'{}'::jsonb THEN FALSE
   WHEN jsonb_typeof(extra->'local_reasoning_quality_pauses')='object' AND extra->'local_reasoning_quality_pauses'<>'{}'::jsonb THEN FALSE
+  WHEN `+accounttimer.RateGuardPauseSQL+` THEN FALSE
   WHEN `+accounttimer.ManualOffSQL+` THEN FALSE ELSE TRUE END,
  updated_at=NOW() WHERE id=$1 AND status='error' AND deleted_at IS NULL RETURNING id
  ) INSERT INTO scheduler_outbox(event_type,account_id,group_id,payload) SELECT $2,id,NULL,NULL FROM changed`, id, service.SchedulerOutboxEventAccountChanged)
@@ -2470,9 +2567,10 @@ func (r *accountRepository) ClearError(ctx context.Context, id int64) error {
 		r.invalidateModelAvailabilityCacheAfterCommit(ctx)
 		return nil
 	}
-	// An operator-owned pause survives error recovery: only status clears.
+	// An operator-owned or rate-guard pause survives error recovery: only status clears.
 	restoreSchedulable := true
-	if current, getErr := r.client.Account.Query().Where(dbaccount.IDEQ(id)).Only(ctx); getErr == nil && accounttimer.HasManualOff(current.Extra) {
+	if current, getErr := r.client.Account.Query().Where(dbaccount.IDEQ(id)).Only(ctx); getErr == nil &&
+		(accounttimer.HasManualOff(current.Extra) || accounttimer.HasRateGuardPause(current.Extra)) {
 		restoreSchedulable = false
 	}
 	_, err := r.client.Account.Update().
@@ -2922,6 +3020,26 @@ func (r *accountRepository) ListSchedulableByGroupIDAndPlatforms(ctx context.Con
 	})
 }
 
+// ListSchedulerSnapshotPoolAccounts returns complete service.Account records
+// (including credentials, extra, proxy, group bindings, status/schedulable, and
+// cooldown timestamps) for the persistently configured active+schedulable pool.
+// Transient cooldown/rate-limit/overload/temp-unschedulable/expiry windows are
+// intentionally NOT filtered out here so SchedulerSnapshotService can retain
+// cooling accounts in its snapshot cache and re-expose them on read once the
+// timed block expires. Unlike ListModelAvailabilityCandidates, this never
+// returns a diagnostic projection.
+func (r *accountRepository) ListSchedulerSnapshotPoolAccounts(
+	ctx context.Context,
+	groupID *int64,
+	platforms []string,
+	includeAllGroups bool,
+) ([]service.Account, error) {
+	if len(platforms) == 0 {
+		return []service.Account{}, nil
+	}
+	return r.listModelAvailabilityCandidatesEnt(ctx, groupID, platforms, includeAllGroups)
+}
+
 // ListModelAvailabilityCandidates returns the persistently configured account
 // pool used to decide whether a model is supported. Unlike scheduling queries,
 // it intentionally ignores transient runtime state (rate limits, overload,
@@ -3360,6 +3478,49 @@ func (r *accountRepository) ClearModelRateLimits(ctx context.Context, id int64) 
 	return nil
 }
 
+// ClearModelRateLimit 删除 model_rate_limits 中指定的单个 scope，
+// 不影响其他模型或并发新写入的限流。
+func (r *accountRepository) ClearModelRateLimit(ctx context.Context, id int64, scope string) error {
+	scope = strings.TrimSpace(scope)
+	if scope == "" {
+		return nil
+	}
+	if scoped := r.accountTransactionScope(ctx); scoped != r {
+		return scoped.ClearModelRateLimit(ctx, id, scope)
+	}
+	client := clientFromContext(ctx, r.client)
+	result, err := client.ExecContext(
+		ctx,
+		`UPDATE accounts SET
+			extra = jsonb_set(
+				COALESCE(extra, '{}'::jsonb),
+				'{model_rate_limits}'::text[],
+				COALESCE(extra->'model_rate_limits', '{}'::jsonb) - $1::text,
+				true
+			),
+			updated_at = NOW()
+		WHERE id = $2 AND deleted_at IS NULL`,
+		scope,
+		id,
+	)
+	if err != nil {
+		return err
+	}
+
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return service.ErrAccountNotFound
+	}
+	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue clear model rate limit scope failed: account=%d err=%v", id, err)
+	}
+	r.syncSchedulerAccountSnapshot(ctx, id)
+	return nil
+}
+
 func (r *accountRepository) UpdateSessionWindow(ctx context.Context, id int64, start, end *time.Time, status string) error {
 	builder := r.client.Account.Update().
 		Where(dbaccount.IDEQ(id)).
@@ -3384,8 +3545,11 @@ func (r *accountRepository) UpdateSessionWindow(ctx context.Context, id int64, s
 }
 
 func (r *accountRepository) UpdateSessionWindowEnd(ctx context.Context, id int64, end time.Time) error {
+	// Active five-hour quota reads must advance both bounds so previous window
+	// usage is not charged against the new window's cost limit.
 	_, err := r.client.Account.Update().
 		Where(dbaccount.IDEQ(id)).
+		SetSessionWindowStart(end.Add(-5 * time.Hour)).
 		SetSessionWindowEnd(end).
 		Save(ctx)
 	if err != nil {
@@ -3454,11 +3618,18 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
 		return scoped.UpdateExtra(ctx, id, updates)
 	}
 	updates = stripCodexFingerprintSeedFromExtraUpdate(updates)
-	if _, owned := updates[accounttimer.ManualOffExtraKey]; owned {
-		// The operator-owned pause marker is written only by explicit
-		// scheduling intent, never by generic extra patches.
+	if _, hasManualOff := updates[accounttimer.ManualOffExtraKey]; hasManualOff {
+		// Server-owned pause markers are never writable through generic extra patches.
 		updates = copyJSONMap(updates)
 		delete(updates, accounttimer.ManualOffExtraKey)
+	}
+	if _, hasRateGuard := updates[accounttimer.RateGuardPauseExtraKey]; hasRateGuard {
+		updates = copyJSONMap(updates)
+		delete(updates, accounttimer.RateGuardPauseExtraKey)
+	}
+	if _, hasAlertState := updates[service.UpstreamBalanceAlertStateExtraKey]; hasAlertState {
+		updates = copyJSONMap(updates)
+		delete(updates, service.UpstreamBalanceAlertStateExtraKey)
 	}
 	if len(updates) == 0 {
 		return nil
@@ -3471,6 +3642,7 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
 	}
 
 	clearProbeSnapshot := upstreamBillingProbeExplicitlyDisabled(updates) || upstreamBillingProbeSnapshotClearRequested(updates)
+	clearBalanceAlertState := clearProbeSnapshot || service.UpstreamBalanceAlertExplicitlyDisabled(updates)
 	durableSchedulerChange := shouldEnqueueSchedulerOutboxForExtraUpdates(updates) || clearProbeSnapshot
 	baseCtx := ctx
 	contextTx := dbent.TxFromContext(ctx)
@@ -3491,6 +3663,9 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
 	extraExpression := "COALESCE(extra, '{}'::jsonb) || $1::jsonb"
 	if clearProbeSnapshot {
 		extraExpression = "(" + extraExpression + ") - 'upstream_billing_probe'"
+	}
+	if clearBalanceAlertState {
+		extraExpression = "(" + extraExpression + ") - 'upstream_balance_alert_state'"
 	}
 	if service.ShouldEnsureCodexFingerprintSeedForExtraUpdates(updates) {
 		extraExpression = ensureCodexFingerprintSeedSQL(extraExpression)
@@ -3661,6 +3836,69 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 		return service.ErrUpstreamBillingProbeIdentityChanged
 	}
 	return enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &account.ID, nil, nil)
+}
+
+// UpdateUpstreamBalanceAlertState atomically updates only accounts.extra.upstream_balance_alert_state
+// while fencing on the account's credentials and enabled alert configuration, without overwriting
+// concurrent probe snapshots or unrelated extra keys.
+func (r *accountRepository) UpdateUpstreamBalanceAlertState(
+	ctx context.Context,
+	account *service.Account,
+	state *service.UpstreamBalanceAlertState,
+) error {
+	if scoped := r.accountTransactionScope(ctx); scoped != r {
+		return scoped.UpdateUpstreamBalanceAlertState(ctx, account, state)
+	}
+	if account == nil || state == nil {
+		return service.ErrAccountNilInput
+	}
+	payload, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	credentials, err := credentialsCASParam(account.Credentials)
+	if err != nil {
+		return err
+	}
+	var observedAt any
+	if rawObs := strings.TrimSpace(state.ObservedAt); rawObs != "" {
+		if parsed, parseErr := time.Parse(time.RFC3339Nano, rawObs); parseErr == nil {
+			observedAt = parsed.UTC()
+		} else if parsed, parseErr := time.Parse(time.RFC3339, rawObs); parseErr == nil {
+			observedAt = parsed.UTC()
+		}
+	}
+	client := clientFromContext(ctx, r.client)
+	result, err := client.ExecContext(ctx, `
+		UPDATE accounts
+		SET extra = jsonb_set(COALESCE(extra, '{}'::jsonb), '{`+service.UpstreamBalanceAlertStateExtraKey+`}', $1::jsonb, true),
+			updated_at = NOW()
+		WHERE id = $2
+			AND platform = $3
+			AND type = $4
+			AND credentials = `+credentialsCASMatchSQL("credentials", "$5")+`
+			AND extra #>> '{`+service.UpstreamBalanceAlertExtraKey+`,enabled}' = 'true'
+			AND (
+				$6::timestamptz IS NULL
+				OR CASE
+					WHEN COALESCE(extra #>> '{`+service.UpstreamBalanceAlertStateExtraKey+`,observed_at}', '') ~ '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,9})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$'
+						THEN (extra #>> '{`+service.UpstreamBalanceAlertStateExtraKey+`,observed_at}')::timestamptz <= $6::timestamptz
+					ELSE TRUE
+				END
+			)
+			AND deleted_at IS NULL
+	`, string(payload), account.ID, account.Platform, account.Type, string(credentials), observedAt)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected > 0 && dbent.TxFromContext(ctx) == nil {
+		r.syncSchedulerAccountSnapshot(ctx, account.ID)
+	}
+	return nil
 }
 
 func lockAndMatchProbeProxyIdentity(ctx context.Context, client *dbent.Client, account *service.Account) (bool, error) {
@@ -4046,10 +4284,10 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		idx++
 	}
 	if updates.Schedulable != nil {
-		// Automatic re-enables must never undo an operator-owned pause.
+		// Automatic re-enables must never undo an operator-owned or rate-guard pause.
 		manualOffGuard := ""
 		if *updates.Schedulable && !manualSchedulingIntent {
-			manualOffGuard = " OR " + accounttimer.ManualOffSQL
+			manualOffGuard = " OR " + accounttimer.RateGuardPauseSQL + " OR " + accounttimer.ManualOffSQL
 		}
 		if *updates.Schedulable && manualScope {
 			setClauses = append(setClauses, "schedulable = CASE WHEN jsonb_typeof(extra->'local_reasoning_quality_pauses')='object' AND extra->'local_reasoning_quality_pauses'<>'{}'::jsonb"+manualOffGuard+" THEN FALSE ELSE $"+itoa(idx)+" END")
@@ -4106,6 +4344,8 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 			delete(patchExtra, service.LocalQualityModelPausesKey)
 			delete(patchExtra, service.OAuthAdmissionPauseKey)
 			delete(patchExtra, accounttimer.ManualOffExtraKey)
+			delete(patchExtra, accounttimer.RateGuardPauseExtraKey)
+			delete(patchExtra, service.UpstreamBalanceAlertStateExtraKey)
 			payload, err := json.Marshal(patchExtra)
 			if err != nil {
 				return 0, err
@@ -4114,7 +4354,9 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 			args = append(args, payload)
 			idx++
 			if upstreamBillingProbeExplicitlyDisabled(updates.Extra) || upstreamBillingProbeSnapshotClearRequested(updates.Extra) {
-				extraExpression = "(" + extraExpression + ") - 'upstream_billing_probe'"
+				extraExpression = "(" + extraExpression + ") - 'upstream_billing_probe' - 'upstream_balance_alert_state'"
+			} else if service.UpstreamBalanceAlertExplicitlyDisabled(updates.Extra) {
+				extraExpression = "(" + extraExpression + ") - 'upstream_balance_alert_state'"
 			}
 			if ollamaCloudUsageSnapshotClearRequested(updates.Extra) {
 				extraExpression = "(" + extraExpression + ") - 'ollama_cloud_usage_snapshot'"
@@ -4122,7 +4364,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		}
 		if len(apiKeyCredentialIdentityChanges) > 0 {
 			cond := "(type = 'apikey' AND (" + joinClauses(apiKeyCredentialIdentityChanges, " OR ") + "))"
-			extraExpression = "CASE WHEN " + cond + " THEN (" + extraExpression + ") - 'upstream_billing_probe' - 'upstream_billing_user_id' ELSE " + extraExpression + " END"
+			extraExpression = "CASE WHEN " + cond + " THEN (" + extraExpression + ") - 'upstream_billing_probe' - 'upstream_billing_user_id' - 'upstream_balance_alert_state' ELSE " + extraExpression + " END"
 		}
 		eligibleAccount := "platform IN (" + ollamaCloudUsagePlatformsSQL + ") AND type = 'apikey'"
 		groupIdentityChanged := ""
@@ -4154,7 +4396,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		}
 		if manualSchedulingIntent {
 			if *updates.Schedulable {
-				extraExpression = accounttimer.ManualOffClearExpr(extraExpression)
+				extraExpression = accounttimer.ManualOffClearExpr(extraExpression) + " - '" + accounttimer.RateGuardPauseExtraKey + "'"
 			} else {
 				extraExpression = accounttimer.ManualOffStampExpr(extraExpression, "NOW()", "$"+itoa(idx), "manual")
 				args = append(args, accounttimer.ManualActor(ctx))
@@ -5145,12 +5387,15 @@ func sameGroupSubsitePredicate(groupID int64) dbpredicate.Account {
 	}
 }
 
-func (r *accountRepository) listSubsiteScopedAccounts(ctx context.Context, q *dbent.AccountQuery, params pagination.PaginationParams) ([]service.Account, *pagination.PaginationResult, error) {
+func (r *accountRepository) listSubsiteScopedAccounts(ctx context.Context, q *dbent.AccountQuery, params pagination.PaginationParams, search string) ([]service.Account, *pagination.PaginationResult, error) {
 	total, err := q.Clone().Count(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
 	accountsQuery := q.Offset(params.Offset()).Limit(params.Limit())
+	if parsedID, ok := parsePositiveSearchID(search); ok {
+		accountsQuery = accountsQuery.Order(exactIDFirstOrder(dbaccount.FieldID, parsedID))
+	}
 	for _, order := range accountListOrder(params) {
 		accountsQuery = accountsQuery.Order(order)
 	}
@@ -5171,7 +5416,7 @@ func (r *accountRepository) ListBySubsiteID(ctx context.Context, subsiteID int64
 	}
 	q := r.accountListFilteredBaseQuery(platform, accountType, status, search, 0, "").
 		Where(dbaccount.SubsiteIDEQ(subsiteID))
-	return r.listSubsiteScopedAccounts(ctx, q, params)
+	return r.listSubsiteScopedAccounts(ctx, q, params, search)
 }
 
 func (r *accountRepository) ListAllSelfOperated(ctx context.Context, subsiteID *int64, params pagination.PaginationParams, platform, accountType, status, search string) ([]service.Account, *pagination.PaginationResult, error) {
@@ -5181,7 +5426,7 @@ func (r *accountRepository) ListAllSelfOperated(ctx context.Context, subsiteID *
 	} else {
 		q = q.Where(dbaccount.SubsiteIDNotNil())
 	}
-	return r.listSubsiteScopedAccounts(ctx, q, params)
+	return r.listSubsiteScopedAccounts(ctx, q, params, search)
 }
 
 func (r *accountRepository) GetByIDForSubsite(ctx context.Context, id, subsiteID int64) (*service.Account, error) {

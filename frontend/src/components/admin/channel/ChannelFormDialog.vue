@@ -92,6 +92,65 @@
             </div>
           </UFormField>
 
+          <!-- Domestic Model Default Pricing (opt-in CNY + official peak/valley) -->
+          <div
+            class="space-y-3 rounded-xl border border-default bg-elevated/40 p-4"
+            data-testid="channel-domestic-defaults-card"
+          >
+            <div class="space-y-0.5">
+              <h4 class="text-sm font-medium text-highlighted">
+                {{ t('admin.channels.form.domesticDefaultsTitle') }}
+              </h4>
+              <p class="text-xs text-muted">
+                {{ t('admin.channels.form.domesticDefaultsDesc') }}
+              </p>
+            </div>
+
+            <UFormField
+              :label="t('admin.channels.form.domesticDefaultPricingEnabled')"
+              :description="t('admin.channels.form.domesticDefaultPricingEnabledHint')"
+              orientation="horizontal"
+              :ui="toggleFieldUi"
+            >
+              <USwitch
+                v-model="form.domestic_default_pricing_enabled"
+                data-testid="channel-domestic-default-pricing-toggle"
+                @update:model-value="domesticDefaultsTouched = true"
+              />
+            </UFormField>
+
+            <UFormField
+              :label="t('admin.channels.form.domesticOfficialPeakEnabled')"
+              :description="t('admin.channels.form.domesticOfficialPeakEnabledHint')"
+              orientation="horizontal"
+              :ui="toggleFieldUi"
+            >
+              <USwitch
+                v-model="form.domestic_official_peak_enabled"
+                data-testid="channel-domestic-official-peak-toggle"
+                @update:model-value="domesticDefaultsTouched = true"
+              />
+            </UFormField>
+
+            <UFormField
+              v-if="showDomesticExchangeRateInput"
+              :label="t('admin.channels.form.domesticCnyExchangeRate')"
+              :description="t('admin.channels.form.domesticCnyExchangeRateHint')"
+              :ui="{ description: 'text-xs' }"
+              class="max-w-sm"
+            >
+              <UInput
+                v-model="form.domestic_cny_exchange_rate"
+                type="number"
+                step="any"
+                min="0.0001"
+                class="w-full"
+                data-testid="channel-domestic-cny-rate-input"
+                :placeholder="t('admin.channels.form.domesticCnyExchangeRatePlaceholder')"
+              />
+            </UFormField>
+          </div>
+
           <template v-if="allowAccountStatsRules">
             <USeparator />
 
@@ -238,7 +297,19 @@
           <section class="space-y-2">
             <div class="flex items-center justify-between gap-2">
               <h4 class="text-sm font-medium text-highlighted">{{ t('admin.channels.form.modelPricing', 'Model Pricing') }}</h4>
-              <div class="flex items-center gap-1">
+              <div class="flex flex-wrap items-center gap-1">
+                <UButton
+                  v-if="adapter.syncUpstreamTimePricing"
+                  icon="i-lucide-clock"
+                  color="neutral"
+                  variant="ghost"
+                  size="xs"
+                  data-testid="sync-upstream-time-pricing-btn"
+                  :loading="syncingTimePricingSectionUids.has(section._uid)"
+                  :disabled="submitting || syncingTimePricingSectionUids.has(section._uid)"
+                  :label="syncingTimePricingSectionUids.has(section._uid) ? t('admin.channels.form.syncingUpstreamTimePricing') : t('admin.channels.form.syncUpstreamTimePricing')"
+                  @click="syncUpstreamTimePricing(section._uid)"
+                />
                 <UButton
                   icon="i-lucide-refresh-cw"
                   color="neutral"
@@ -261,8 +332,10 @@
                 :key="entry._uid"
                 :entry="entry"
                 :platform="section.platform"
+                :channel-cny-exchange-rate="form.domestic_cny_exchange_rate"
                 :fetch-model-default-pricing="adapter.getModelDefaultPricing"
                 enable-time-pricing
+                :enable-official-peak-auto-fill="form.domestic_official_peak_enabled"
                 enable-tier-multipliers
                 @update="updatePricingEntry(section._uid, entry._uid!, $event)"
                 @remove="removePricingEntry(section._uid, entry._uid!)"
@@ -406,15 +479,17 @@
                     {{ t('admin.channels.form.noPricingRules') }}
                   </p>
                   <div v-else class="space-y-2">
-                    <!-- Account-stats override pricing does not persist time_pricing in DB
-                         (backend validateAccountStatsPricingRules rejects time_pricing with
-                         ACCOUNT_STATS_TIME_PRICING_UNSUPPORTED); keep explicitly disabled. -->
+                    <!-- Account-stats override pricing does not persist time_pricing, CNY currency,
+                         or video_pricing in DB (backend validateAccountStatsPricingRules rejects them);
+                         keep all three explicitly disabled here. -->
                     <PricingEntryCard
                       v-for="entry in rule.pricing"
                       :key="entry._uid"
                       :entry="entry"
                       :platform="section.platform"
                       :enable-time-pricing="false"
+                      :enable-currency-pricing="false"
+                      :enable-video-pricing="false"
                       :fetch-model-default-pricing="adapter.getModelDefaultPricing"
                       @update="updateRulePricingEntry(section._uid, rule._uid, entry._uid!, $event)"
                       @remove="removeRulePricingEntry(section._uid, rule._uid, entry._uid!)"
@@ -463,6 +538,7 @@ import type {
   AccountStatsPricingRule,
   Channel,
   ChannelModelPricing,
+  ChannelTimePricing,
   CreateChannelRequest,
   UpdateChannelRequest,
 } from '@/api/admin/channels'
@@ -475,15 +551,21 @@ import type { PricingFormEntry } from '@/components/admin/channel/types'
 import {
   apiIntervalsToForm,
   apiTimePricingToForm,
+  apiVideoPricingToForm,
   createDefaultTimePricingForm,
+  createDefaultVideoPricingForm,
   findModelConflict,
   formIntervalsToAPI,
   formTimePricingToAPI,
+  formVideoPricingToAPI,
+  isDomesticChannelPlatform,
   isValidPositiveMultiplier,
   mTokToPerToken,
   perTokenToMTok,
+  toNullableNumber,
   validateIntervals,
   validateTimePricing,
+  validateVideoPricing,
 } from '@/components/admin/channel/types'
 import type {
   ChannelAccountOption,
@@ -591,7 +673,23 @@ const form = reactive({
   billing_model_source: 'channel_mapped' as string,
   platforms: [] as PlatformSection[],
   apply_pricing_to_account_stats: false,
+  domestic_default_pricing_enabled: false,
+  domestic_cny_exchange_rate: '',
+  domestic_official_peak_enabled: false,
 })
+
+const domesticDefaultsTouched = ref(false)
+const showDomesticExchangeRateInput = computed(() =>
+  form.domestic_default_pricing_enabled ||
+  form.domestic_official_peak_enabled ||
+  form.domestic_cny_exchange_rate !== '' ||
+  form.platforms.some(section =>
+    section.enabled && (
+      isDomesticChannelPlatform(section.platform) ||
+      section.model_pricing.some(entry => entry.pricing_currency === 'CNY')
+    ),
+  ),
+)
 
 const activePlatforms = computed(() => form.platforms.filter(s => s.enabled).map(s => s.platform))
 
@@ -631,6 +729,15 @@ function togglePlatform(platform: GroupPlatform) {
     }
   } else {
     addPlatformSection(platform)
+  }
+  // For brand-new channels only (never mutating existing channels), default domestic
+  // CNY + official peak toggles ON once the operator picks a domestic provider.
+  if (!props.channel && !domesticDefaultsTouched.value && isDomesticChannelPlatform(platform)) {
+    const enabledSection = form.platforms.find(s => s.platform === platform && s.enabled)
+    if (enabledSection) {
+      form.domestic_default_pricing_enabled = true
+      form.domestic_official_peak_enabled = true
+    }
   }
 }
 
@@ -673,10 +780,17 @@ function toggleGroupInSection(sectionIdx: number, groupId: number) {
 }
 
 function addPricingEntry(sectionIdx: number) {
-  form.platforms[sectionIdx].model_pricing.push({
+  const section = form.platforms[sectionIdx]
+  const defaultCurrency =
+    isDomesticChannelPlatform(section.platform) || form.domestic_default_pricing_enabled
+      ? 'CNY'
+      : 'USD'
+  section.model_pricing.push({
     _uid: createDraftUid('pricing'),
     models: [],
     billing_mode: 'token',
+    pricing_currency: defaultCurrency,
+    cny_exchange_rate: null,
     input_price: null,
     output_price: null,
     cache_write_price: null,
@@ -692,10 +806,317 @@ function addPricingEntry(sectionIdx: number) {
     per_request_price: null,
     intervals: [],
     time_pricing: createDefaultTimePricingForm(),
+    video_pricing: createDefaultVideoPricingForm(),
   })
 }
 
 const syncingSectionUids = reactive(new Set<string>())
+const syncingTimePricingSectionUids = reactive(new Set<string>())
+
+function normalizeTimePricingModelKey(model: string): string {
+  const lower = model.trim().toLowerCase()
+  return lower.startsWith('claude-') ? lower.replace(/\./g, '-') : lower
+}
+
+function canonicalTimePricingSignature(tp: ChannelTimePricing): string {
+  const sortedPeriods = [...(tp.periods || [])]
+    .map(p => `${p.start_time}-${p.end_time}@${Number(p.multiplier).toFixed(2)}`)
+    .sort()
+  return `${tp.timezone}|${tp.weekdays_only ? '1' : '0'}|${sortedPeriods.join(',')}`
+}
+
+function clonePricingEntryWithModels(entry: PricingFormEntry, models: string[], tp?: ChannelTimePricing): PricingFormEntry {
+  return {
+    ...entry,
+    _uid: createDraftUid('pricing'),
+    models: [...models],
+    intervals: (entry.intervals || []).map(iv => ({ ...iv })),
+    time_pricing: tp
+      ? apiTimePricingToForm(tp)
+      : {
+          timezone: entry.time_pricing.timezone,
+          weekdays_only: entry.time_pricing.weekdays_only,
+          periods: (entry.time_pricing.periods || []).map(p => ({ ...p })),
+        },
+    video_pricing: entry.video_pricing
+      ? {
+          ...entry.video_pricing,
+          duration_tiers: (entry.video_pricing.duration_tiers || []).map(tier => ({ ...tier })),
+        }
+      : undefined,
+  }
+}
+
+function resolveUpstreamTimePricingForModel(
+  model: string,
+  normalizedLookup: Map<string, ChannelTimePricing>,
+  unscheduledSet: Set<string>,
+  ambiguousSet: Set<string>,
+  defaultTP: ChannelTimePricing | null,
+): ChannelTimePricing | null {
+  const norm = normalizeTimePricingModelKey(model)
+  if (!norm) return null
+  // Conflicting schedules across upstream groups must be left unchanged (never
+  // silently overwritten by wildcard or group-default fallback).
+  if (ambiguousSet.has(norm)) return null
+  const exact = normalizedLookup.get(norm)
+  if (exact) return exact
+  // If upstream explicitly defines an exact unscheduled rule for this model,
+  // do not override it with an upstream wildcard rule.
+  if (unscheduledSet.has(norm)) {
+    return defaultTP
+  }
+  if (norm.endsWith('*') && norm.length > 1) {
+    const prefix = norm.slice(0, -1)
+    // Treat ambiguity overlap in either direction (narrower model/wildcard under local prefix
+    // OR broader ambiguous wildcard covering local prefix) as ambiguous.
+    for (const amb of ambiguousSet) {
+      if (amb.endsWith('*') && amb.length > 1) {
+        const ambPrefix = amb.slice(0, -1)
+        if (prefix.startsWith(ambPrefix) || ambPrefix.startsWith(prefix)) return null
+      } else if (amb.startsWith(prefix)) {
+        return null
+      }
+    }
+    // Find longest covering upstream wildcard (never promote a single concrete upstream model).
+    let bestPrefixLen = -1
+    let bestWildcard: ChannelTimePricing | null = null
+    for (const [k, tp] of normalizedLookup.entries()) {
+      if (!k.endsWith('*') || k.length <= 1) continue
+      const upstreamPrefix = k.slice(0, -1)
+      if (prefix.startsWith(upstreamPrefix) && upstreamPrefix.length > bestPrefixLen) {
+        bestPrefixLen = upstreamPrefix.length
+        bestWildcard = tp
+      }
+    }
+    const candidate = bestWildcard ?? defaultTP
+    if (!candidate) return null
+    const candidateSig = canonicalTimePricingSignature(candidate)
+    // Do not let a broader wildcard or group default overwrite narrower upstream schedules
+    // (or narrower explicitly-unscheduled models when applying a covering wildcard).
+    for (const [k, tp] of normalizedLookup.entries()) {
+      const kTarget = k.endsWith('*') && k.length > 1 ? k.slice(0, -1) : k
+      const isNarrower = k.endsWith('*')
+        ? kTarget.startsWith(prefix) && kTarget.length > prefix.length
+        : kTarget.startsWith(prefix)
+      if (isNarrower && canonicalTimePricingSignature(tp) !== candidateSig) {
+        return null
+      }
+    }
+    if (bestWildcard) {
+      for (const unsched of unscheduledSet) {
+        if (unsched.startsWith(prefix)) {
+          if (!defaultTP || canonicalTimePricingSignature(defaultTP) !== candidateSig) {
+            return null
+          }
+        }
+      }
+    }
+    return candidate
+  } else {
+    // Concrete local model: compare longest matching resolved wildcard vs longest
+    // matching ambiguous wildcard so an ambiguous wildcard blocks broader/default fallback.
+    let bestPrefixLen = -1
+    let bestWildcard: ChannelTimePricing | null = null
+    for (const [k, tp] of normalizedLookup.entries()) {
+      if (!k.endsWith('*') || k.length <= 1) continue
+      const prefix = k.slice(0, -1)
+      if (norm.startsWith(prefix) && prefix.length > bestPrefixLen) {
+        bestPrefixLen = prefix.length
+        bestWildcard = tp
+      }
+    }
+    let bestAmbPrefixLen = -1
+    for (const amb of ambiguousSet) {
+      if (!amb.endsWith('*') || amb.length <= 1) continue
+      const ambPrefix = amb.slice(0, -1)
+      if (norm.startsWith(ambPrefix) && ambPrefix.length > bestAmbPrefixLen) {
+        bestAmbPrefixLen = ambPrefix.length
+      }
+    }
+    if (bestAmbPrefixLen >= 0 && bestAmbPrefixLen >= bestPrefixLen) {
+      return null
+    }
+    if (bestWildcard) return bestWildcard
+  }
+  return defaultTP
+}
+
+function canonicalGroupSelectionKey(groupIds: number[]): string {
+  return [...new Set(groupIds)].sort((a, b) => a - b).join(',')
+}
+
+function pricingRowsDraftFingerprint(entries: PricingFormEntry[]): string {
+  return JSON.stringify(
+    entries.map(e => ({
+      uid: e._uid,
+      models: e.models,
+      tp: e.time_pricing,
+    })),
+  )
+}
+
+async function syncUpstreamTimePricing(sectionUid: string) {
+  if (!props.adapter.syncUpstreamTimePricing || submitting.value) return
+  const targetSection = form.platforms.find(s => s._uid === sectionUid)
+  if (!targetSection || !targetSection.enabled || syncingTimePricingSectionUids.has(sectionUid)) return
+  if (targetSection.group_ids.length === 0) {
+    appStore.showError(t('admin.channels.form.syncUpstreamTimePricingNeedGroup'))
+    return
+  }
+
+  const sessionToken = dialogSessionToken.value
+  const platform = targetSection.platform
+  const requestedGroupsKey = canonicalGroupSelectionKey(targetSection.group_ids)
+  const requestedPricingFingerprint = pricingRowsDraftFingerprint(targetSection.model_pricing)
+  const existingModels: string[] = []
+  for (const entry of targetSection.model_pricing) {
+    for (const m of entry.models) {
+      const trimmed = m.trim()
+      if (trimmed) existingModels.push(trimmed)
+    }
+  }
+
+  syncingTimePricingSectionUids.add(sectionUid)
+  try {
+    const result = await props.adapter.syncUpstreamTimePricing({
+      platform,
+      group_ids: [...targetSection.group_ids],
+      models: existingModels,
+    })
+    if (sessionToken !== dialogSessionToken.value || !props.show || submitting.value) return
+    const currentSection = form.platforms.find(
+      s => s._uid === sectionUid && s.platform === platform && s.enabled,
+    )
+    if (!currentSection) return
+    // Discard stale sync result if selected groups or pricing rows changed while in flight.
+    if (canonicalGroupSelectionKey(currentSection.group_ids) !== requestedGroupsKey) return
+    if (pricingRowsDraftFingerprint(currentSection.model_pricing) !== requestedPricingFingerprint) return
+
+    const matchedEntries = Object.entries(result.matched_models || {}).filter(
+      ([, tp]) => tp && Array.isArray(tp.periods) && tp.periods.length > 0,
+    )
+    const defaultTP =
+      result.default_time_pricing &&
+      Array.isArray(result.default_time_pricing.periods) &&
+      result.default_time_pricing.periods.length > 0
+        ? result.default_time_pricing
+        : null
+
+    if (matchedEntries.length === 0 && !defaultTP) {
+      if (result.scanned_accounts === 0) {
+        appStore.showError(t('admin.channels.form.syncUpstreamTimePricingNoUpstream'))
+      } else {
+        appStore.showError(t('admin.channels.form.syncUpstreamTimePricingEmpty'))
+      }
+      return
+    }
+
+    if (currentSection.model_pricing.length === 0) {
+      // Never synthesize blank token entries with null base/image prices (which
+      // would override LiteLLM image prices to zero); ask user to add models first.
+      appStore.showError(t('admin.channels.form.syncUpstreamTimePricingNeedModels'))
+      return
+    }
+
+    const normalizedLookup = new Map<string, ChannelTimePricing>()
+    for (const [model, tp] of matchedEntries) {
+      const key = normalizeTimePricingModelKey(model)
+      if (key && !normalizedLookup.has(key)) {
+        normalizedLookup.set(key, tp)
+      }
+    }
+    const unscheduledSet = new Set<string>(
+      (result.unscheduled_models || []).map(m => normalizeTimePricingModelKey(m)).filter(Boolean),
+    )
+    const ambiguousSet = new Set<string>(
+      (result.ambiguous_models || []).map(m => normalizeTimePricingModelKey(m)).filter(Boolean),
+    )
+
+    let updatedRuleCount = 0
+    const nextEntries: PricingFormEntry[] = []
+    for (const entry of currentSection.model_pricing) {
+      if (entry.models.length === 0) {
+        nextEntries.push(entry)
+        continue
+      }
+      const matchedBuckets = new Map<string, { tp: ChannelTimePricing; models: string[] }>()
+      const unmatchedModels: string[] = []
+      for (const model of entry.models) {
+        const tp = resolveUpstreamTimePricingForModel(
+          model,
+          normalizedLookup,
+          unscheduledSet,
+          ambiguousSet,
+          defaultTP,
+        )
+        if (!tp) {
+          unmatchedModels.push(model)
+          continue
+        }
+        const sig = canonicalTimePricingSignature(tp)
+        const bucket = matchedBuckets.get(sig)
+        if (bucket) {
+          bucket.models.push(model)
+        } else {
+          matchedBuckets.set(sig, { tp, models: [model] })
+        }
+      }
+      if (matchedBuckets.size === 0) {
+        nextEntries.push(entry)
+        continue
+      }
+      if (matchedBuckets.size === 1 && unmatchedModels.length === 0) {
+        const onlyBucket = [...matchedBuckets.values()][0]
+        nextEntries.push({
+          ...entry,
+          time_pricing: apiTimePricingToForm(onlyBucket.tp),
+        })
+        updatedRuleCount++
+        continue
+      }
+      if (unmatchedModels.length > 0) {
+        nextEntries.push(clonePricingEntryWithModels(entry, unmatchedModels))
+      }
+      for (const bucket of matchedBuckets.values()) {
+        nextEntries.push(clonePricingEntryWithModels(entry, bucket.models, bucket.tp))
+        updatedRuleCount++
+      }
+    }
+    currentSection.model_pricing = nextEntries
+
+    if (updatedRuleCount === 0) {
+      appStore.showError(t('admin.channels.form.syncUpstreamTimePricingNoModelMatch'))
+      return
+    }
+
+    if (result.upstream_host) {
+      appStore.showSuccess(
+        t('admin.channels.form.syncUpstreamTimePricingSuccessWithHost', {
+          count: updatedRuleCount,
+          host: result.upstream_host,
+        }),
+      )
+    } else {
+      appStore.showSuccess(
+        t('admin.channels.form.syncUpstreamTimePricingSuccess', {
+          count: updatedRuleCount,
+        }),
+      )
+    }
+  } catch (error) {
+    if (sessionToken !== dialogSessionToken.value || !props.show) return
+    const currentSection = form.platforms.find(
+      s => s._uid === sectionUid && s.platform === platform && s.enabled,
+    )
+    if (!currentSection) return
+    appStore.showError(formatAdapterError(error, t('admin.channels.form.syncUpstreamTimePricingError')))
+  } finally {
+    if (sessionToken === dialogSessionToken.value) {
+      syncingTimePricingSectionUids.delete(sectionUid)
+    }
+  }
+}
 
 async function syncLatestModels(sectionUid: string) {
   const targetSection = form.platforms.find(s => s._uid === sectionUid)
@@ -723,6 +1144,8 @@ async function syncLatestModels(sectionUid: string) {
       _uid: createDraftUid('pricing'),
       models: newModels,
       billing_mode: 'token',
+      pricing_currency: isDomesticChannelPlatform(currentSection.platform) || form.domestic_default_pricing_enabled ? 'CNY' : 'USD',
+      cny_exchange_rate: null,
       input_price: null,
       output_price: null,
       cache_write_price: null,
@@ -738,6 +1161,7 @@ async function syncLatestModels(sectionUid: string) {
       per_request_price: null,
       intervals: [],
       time_pricing: createDefaultTimePricingForm(),
+      video_pricing: createDefaultVideoPricingForm(),
     })
     appStore.showSuccess(t('admin.channels.form.syncModelsSuccess', { count: newModels.length }))
   } catch (error) {
@@ -814,6 +1238,8 @@ function addRulePricingEntry(sectionUid: string, ruleUid: string) {
     _uid: createDraftUid('pricing'),
     models: [],
     billing_mode: 'token',
+    pricing_currency: 'USD',
+    cny_exchange_rate: null,
     input_price: null,
     output_price: null,
     cache_write_price: null,
@@ -825,6 +1251,7 @@ function addRulePricingEntry(sectionUid: string, ruleUid: string) {
     per_request_price: null,
     intervals: [],
     time_pricing: createDefaultTimePricingForm(),
+    video_pricing: createDefaultVideoPricingForm(),
   })
 }
 
@@ -1045,6 +1472,8 @@ function accountStatsRulesToAPI(): AccountStatsPricingRule[] {
             platform: section.platform,
             models: p.models,
             billing_mode: p.billing_mode,
+            pricing_currency: 'USD' as const,
+            cny_exchange_rate: null,
             input_price: mTokToPerToken(p.input_price),
             output_price: mTokToPerToken(p.output_price),
             cache_write_price: mTokToPerToken(p.cache_write_price),
@@ -1056,6 +1485,7 @@ function accountStatsRulesToAPI(): AccountStatsPricingRule[] {
             per_request_price: p.per_request_price != null && p.per_request_price !== '' ? Number(p.per_request_price) : null,
             intervals: formIntervalsToAPI(p.intervals || []),
             time_pricing: null,
+            video_pricing: null,
           })),
       })
     }
@@ -1090,6 +1520,8 @@ function formToAPI(): {
         platform: section.platform,
         models: entry.models,
         billing_mode: entry.billing_mode,
+        pricing_currency: entry.pricing_currency === 'CNY' ? 'CNY' : 'USD',
+        cny_exchange_rate: entry.pricing_currency === 'CNY' ? toNullableNumber(entry.cny_exchange_rate) : null,
         input_price: mTokToPerToken(entry.input_price),
         output_price: mTokToPerToken(entry.output_price),
         cache_write_price: mTokToPerToken(entry.cache_write_price),
@@ -1107,6 +1539,7 @@ function formToAPI(): {
         per_request_price: entry.per_request_price != null && entry.per_request_price !== '' ? Number(entry.per_request_price) : null,
         intervals: formIntervalsToAPI(entry.intervals || []),
         time_pricing: formTimePricingToAPI(entry.time_pricing),
+        video_pricing: formVideoPricingToAPI(entry.billing_mode, entry.video_pricing),
       })
     }
   }
@@ -1194,6 +1627,8 @@ function apiToForm(channel: Channel): PlatformSection[] {
         _uid: createDraftUid('pricing'),
         models: p.models || [],
         billing_mode: p.billing_mode,
+        pricing_currency: p.pricing_currency === 'CNY' ? 'CNY' : 'USD',
+        cny_exchange_rate: p.cny_exchange_rate ?? null,
         input_price: perTokenToMTok(p.input_price),
         output_price: perTokenToMTok(p.output_price),
         cache_write_price: perTokenToMTok(p.cache_write_price),
@@ -1209,6 +1644,7 @@ function apiToForm(channel: Channel): PlatformSection[] {
         per_request_price: p.per_request_price,
         intervals: apiIntervalsToForm(p.intervals || []),
         time_pricing: apiTimePricingToForm(p.time_pricing),
+        video_pricing: apiVideoPricingToForm(p.video_pricing),
       } as PricingFormEntry))
 
     const fc = channel.features_config
@@ -1267,6 +1703,8 @@ function distributeRulesToPlatforms(apiRules: AccountStatsPricingRule[]) {
         _uid: createDraftUid('pricing'),
         models: [...(p.models || [])],
         billing_mode: p.billing_mode,
+        pricing_currency: 'USD',
+        cny_exchange_rate: null,
         input_price: perTokenToMTok(p.input_price),
         output_price: perTokenToMTok(p.output_price),
         cache_write_price: perTokenToMTok(p.cache_write_price),
@@ -1278,6 +1716,7 @@ function distributeRulesToPlatforms(apiRules: AccountStatsPricingRule[]) {
         per_request_price: p.per_request_price,
         intervals: apiIntervalsToForm(p.intervals || []),
         time_pricing: createDefaultTimePricingForm(),
+        video_pricing: createDefaultVideoPricingForm(),
       } as PricingFormEntry)),
     }
     section.account_stats_pricing_rules.push(formRule)
@@ -1312,6 +1751,7 @@ async function populateRuleAccountNameCache(sessionToken: number) {
 function resetForm() {
   dialogSessionToken.value++
   syncingSectionUids.clear()
+  syncingTimePricingSectionUids.clear()
   form.name = ''
   form.description = ''
   form.status = 'active'
@@ -1320,6 +1760,10 @@ function resetForm() {
   form.billing_model_source = 'channel_mapped'
   form.platforms = []
   form.apply_pricing_to_account_stats = false
+  form.domestic_default_pricing_enabled = false
+  form.domestic_cny_exchange_rate = ''
+  form.domestic_official_peak_enabled = false
+  domesticDefaultsTouched.value = false
   activeTab.value = 'basic'
   ruleAccountSearchRunner.clearAll()
   clearAllRuleAccountSearchState()
@@ -1337,6 +1781,10 @@ async function initFormFromChannel(channel: Channel | null) {
   form.expose_response_model = allowPlatformFeatureToggles.value && channel.features_config?.expose_response_model === true
   form.billing_model_source = channel.billing_model_source || 'channel_mapped'
   form.apply_pricing_to_account_stats = channel.apply_pricing_to_account_stats || false
+  form.domestic_default_pricing_enabled = channel.domestic_default_pricing_enabled === true
+  form.domestic_cny_exchange_rate = channel.domestic_cny_exchange_rate != null ? String(channel.domestic_cny_exchange_rate) : ''
+  form.domestic_official_peak_enabled = channel.domestic_official_peak_enabled === true
+  domesticDefaultsTouched.value = true
   form.platforms = apiToForm(channel)
   if (allowAccountStatsRules.value) {
     distributeRulesToPlatforms(channel.account_stats_pricing_rules || [])
@@ -1361,7 +1809,7 @@ function closeDialog() {
 }
 
 async function handleSubmit() {
-  if (submitting.value || props.readOnly) return
+  if (submitting.value || props.readOnly || syncingTimePricingSectionUids.size > 0) return
   if (!form.name.trim()) {
     activeTab.value = 'basic'
     appStore.showError(t('admin.channels.nameRequired', 'Please enter a channel name'))
@@ -1418,13 +1866,50 @@ async function handleSubmit() {
     }
   }
 
+  if (form.domestic_cny_exchange_rate !== '' && form.domestic_cny_exchange_rate !== null) {
+    const rate = Number(form.domestic_cny_exchange_rate)
+    if (!Number.isFinite(rate) || rate <= 0 || rate > 1000) {
+      activeTab.value = 'basic'
+      appStore.showError(t('admin.channels.form.invalidCnyExchangeRate'))
+      return
+    }
+  }
+
   for (const section of form.platforms.filter(s => s.enabled)) {
     for (const entry of section.model_pricing) {
       if (entry.models.length === 0) continue
-      if ((entry.billing_mode === 'per_request' || entry.billing_mode === 'image') &&
+      if (entry.pricing_currency === 'CNY' && entry.cny_exchange_rate != null && entry.cny_exchange_rate !== '') {
+        const rate = Number(entry.cny_exchange_rate)
+        if (!Number.isFinite(rate) || rate <= 0 || rate > 1000) {
+          appStore.showError(t('admin.channels.form.invalidCnyExchangeRate'))
+          activeTab.value = section.platform
+          return
+        }
+      }
+      const hasCatchAllVideoTier =
+        entry.billing_mode === 'video' &&
+        (entry.video_pricing?.duration_tiers?.some(
+          tier =>
+            tier.resolution.trim() === '' &&
+            (tier.duration_seconds == null || tier.duration_seconds === '' || Number(tier.duration_seconds) === 0) &&
+            tier.with_audio === 'any' &&
+            tier.price != null &&
+            tier.price !== '',
+        ) ?? false)
+      if ((entry.billing_mode === 'per_request' || entry.billing_mode === 'image' || entry.billing_mode === 'video') &&
           (entry.per_request_price == null || entry.per_request_price === '') &&
-          (!entry.intervals || entry.intervals.length === 0)) {
+          (!entry.intervals || entry.intervals.length === 0) &&
+          !hasCatchAllVideoTier) {
         appStore.showError(t('admin.channels.form.perRequestPriceRequired'))
+        activeTab.value = section.platform
+        return
+      }
+      const videoErr = validateVideoPricing(entry.billing_mode, entry.video_pricing, t)
+      if (videoErr) {
+        const platformLabel = t('admin.groups.platforms.' + section.platform, section.platform)
+        const modelLabel = entry.models.join(', ') || t('admin.channels.form.unnamed')
+        appStore.showError(`${platformLabel} - ${modelLabel}: ${videoErr}`)
+        activeTab.value = section.platform
         return
       }
     }
@@ -1467,6 +1952,7 @@ async function handleSubmit() {
     }
   }
 
+  const domesticRateValue = toNullableNumber(form.domestic_cny_exchange_rate)
   const { group_ids, model_pricing, model_mapping, features_config } = formToAPI()
   const saveSessionToken = dialogSessionToken.value
   const targetChannel = props.channel
@@ -1484,6 +1970,9 @@ async function handleSubmit() {
         billing_model_source: form.billing_model_source,
         restrict_models: form.restrict_models,
         features_config,
+        domestic_default_pricing_enabled: form.domestic_default_pricing_enabled,
+        domestic_cny_exchange_rate: domesticRateValue,
+        domestic_official_peak_enabled: form.domestic_official_peak_enabled,
         ...(allowAccountStatsRules.value
           ? {
               apply_pricing_to_account_stats: form.apply_pricing_to_account_stats,
@@ -1503,6 +1992,9 @@ async function handleSubmit() {
         billing_model_source: form.billing_model_source,
         restrict_models: form.restrict_models,
         features_config,
+        domestic_default_pricing_enabled: form.domestic_default_pricing_enabled,
+        domestic_cny_exchange_rate: domesticRateValue,
+        domestic_official_peak_enabled: form.domestic_official_peak_enabled,
         ...(allowAccountStatsRules.value
           ? {
               apply_pricing_to_account_stats: form.apply_pricing_to_account_stats,

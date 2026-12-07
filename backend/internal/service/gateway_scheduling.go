@@ -1941,7 +1941,7 @@ func (s *GatewayService) ReleaseAccountSession(ctx context.Context, account *Acc
 }
 
 func (s *GatewayService) getSchedulableAccount(ctx context.Context, accountID int64) (*Account, error) {
-	if account, ok := schedulerHydratedAccount(ctx, accountID); ok {
+	if account, ok := schedulerHydratedAccountReadOnly(ctx, accountID); ok {
 		if s.isAccountBlockedBySchedulingThreshold(ctx, account) {
 			return nil, nil
 		}
@@ -1957,7 +1957,7 @@ func (s *GatewayService) getSchedulableAccount(ctx context.Context, accountID in
 		err     error
 	)
 	if s.schedulerSnapshot != nil {
-		account, err = s.schedulerSnapshot.getAccountForRequest(ctx, accountID)
+		account, err = s.schedulerSnapshot.getAccountForRequestReadOnly(ctx, accountID)
 	} else {
 		account, err = s.accountRepo.GetByID(ctx, accountID)
 	}
@@ -1980,7 +1980,7 @@ func (s *GatewayService) getSchedulableAccount(ctx context.Context, accountID in
 			return nil, nil
 		}
 	}
-	rememberSchedulerHydratedAccount(ctx, account)
+	rememberSchedulerHydratedAccountReadOnly(ctx, account)
 	return account, nil
 }
 
@@ -2009,6 +2009,13 @@ func (s *GatewayService) isAccountBlockedBySchedulingThreshold(ctx context.Conte
 	return s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, account)
 }
 
+func (s *GatewayService) isolateSelectedAccount(account *Account) *Account {
+	if account == nil || s == nil || s.schedulerSnapshot == nil {
+		return account
+	}
+	return isolateSelectedSnapshotAccount(account)
+}
+
 func (s *GatewayService) hydrateSelectedAccount(ctx context.Context, account *Account) (*Account, error) {
 	if account == nil || s.schedulerSnapshot == nil {
 		return account, nil
@@ -2016,7 +2023,7 @@ func (s *GatewayService) hydrateSelectedAccount(ctx context.Context, account *Ac
 	if hydrated, ok := schedulerHydratedAccount(ctx, account.ID); ok {
 		return hydrated, nil
 	}
-	hydrated, err := s.schedulerSnapshot.getAccountForRequest(ctx, account.ID)
+	hydrated, err := s.schedulerSnapshot.getAccountForRequestReadOnly(ctx, account.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -2030,21 +2037,27 @@ func (s *GatewayService) hydrateSelectedAccount(ctx context.Context, account *Ac
 		}
 		hydrated = fresh
 	}
-	rememberSchedulerHydratedAccount(ctx, hydrated)
-	return hydrated, nil
+	rememberSchedulerHydratedAccountReadOnly(ctx, hydrated)
+	return isolateSelectedSnapshotAccount(hydrated), nil
 }
 
 func (s *GatewayService) newSelectionResult(ctx context.Context, account *Account, acquired bool, release func(), waitPlan *AccountWaitPlan) (*AccountSelectionResult, error) {
 	hydrated, err := s.hydrateSelectedAccount(ctx, account)
 	if err != nil {
+		// release 仅随成功结果交给调用方；hydrate 失败时必须立即归还已占用的并发槽位，
+		// 否则 Redis 槽位会一直泄漏到 TTL 到期。
+		if release != nil {
+			release()
+		}
 		return nil, err
 	}
-	return attachSelectionProfitGate(ctx, &AccountSelectionResult{
+	res := &AccountSelectionResult{
 		Account:     hydrated,
 		Acquired:    acquired,
 		ReleaseFunc: release,
 		WaitPlan:    waitPlan,
-	}), nil
+	}
+	return attachSelectionProfitGate(ctx, res), nil
 }
 
 // filterByMinPriority 过滤出优先级最小的账号集合
@@ -2425,7 +2438,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 							if s.debugModelRoutingEnabled() {
 								logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] legacy routed sticky hit: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), accountID)
 							}
-							return account, nil
+							return s.isolateSelectedAccount(account), nil
 						}
 					}
 				}
@@ -2552,7 +2565,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 						s.deleteStickySession(ctx, groupID, sessionHash)
 					}
 					if !clearSticky && s.gatewayStickyAccountEligible(ctx, account, groupID, requestedModel) && account.Platform == platform {
-						return account, nil
+						return s.isolateSelectedAccount(account), nil
 					}
 				}
 			}
@@ -2698,7 +2711,7 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 							if s.debugModelRoutingEnabled() {
 								logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] legacy mixed routed sticky hit: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), accountID)
 							}
-							return account, nil
+							return s.isolateSelectedAccount(account), nil
 						}
 					}
 				}
@@ -2820,7 +2833,7 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 						s.deleteStickySession(ctx, groupID, sessionHash)
 					}
 					if !clearSticky && s.gatewayStickyAccountEligible(ctx, account, groupID, requestedModel) && gatewayStickyMixedPlatformOK(account, nativePlatform) {
-						return account, nil
+						return s.isolateSelectedAccount(account), nil
 					}
 				}
 			}

@@ -18,6 +18,7 @@ func AnthropicToResponses(req *AnthropicRequest) (*ResponsesRequest, error) {
 
 type AnthropicToResponsesOptions struct {
 	PreserveThinkingContent bool
+	PreserveSafetyCheck     bool
 }
 
 func AnthropicToResponsesWithOptions(req *AnthropicRequest, opts *AnthropicToResponsesOptions) (*ResponsesRequest, error) {
@@ -99,6 +100,10 @@ func AnthropicToResponsesWithOptions(req *AnthropicRequest, opts *AnthropicToRes
 			return nil, fmt.Errorf("convert tool_choice: %w", err)
 		}
 		out.ToolChoice = tc
+	}
+
+	if opts != nil && opts.PreserveSafetyCheck {
+		out.SafetyCheck = cloneRawSafetyCheck(req.SafetyCheck)
 	}
 
 	return out, nil
@@ -273,6 +278,10 @@ func anthropicUserToResponses(raw json.RawMessage) ([]ResponsesInputItem, error)
 			if uri := anthropicImageToDataURI(b.Source); uri != "" {
 				parts = append(parts, ResponsesContentPart{Type: "input_image", ImageURL: uri})
 			}
+		case "video":
+			if uri := anthropicVideoToDataURI(b.Source); uri != "" {
+				parts = append(parts, ResponsesContentPart{Type: "input_video", VideoURL: uri})
+			}
 		}
 	}
 	parts = append(parts, toolResultImageParts...)
@@ -393,17 +402,62 @@ func fromResponsesCallID(id string) string {
 	return id
 }
 
-// anthropicImageToDataURI converts an AnthropicImageSource to a data URI string.
-// Returns "" if the source is nil or has no data.
+// anthropicImageToDataURI converts an AnthropicImageSource to a data URI,
+// HTTP(S) URL, or Moonshot file URI (ms://...). Only http(s) URLs, ms:// file
+// references, and non-empty base64 data URIs are accepted; unsafe schemes
+// (file://, javascript:, etc.) and malformed/empty data URIs return "".
 func anthropicImageToDataURI(src *AnthropicImageSource) string {
-	if src == nil || src.Data == "" {
+	return anthropicMediaToDataURI(src, "image/png")
+}
+
+func anthropicVideoToDataURI(src *AnthropicImageSource) string {
+	return anthropicMediaToDataURI(src, "video/mp4")
+}
+
+func anthropicMediaToDataURI(src *AnthropicImageSource, defaultMediaType string) string {
+	if src == nil {
 		return ""
 	}
-	mediaType := src.MediaType
-	if mediaType == "" {
-		mediaType = "image/png"
+	if strings.EqualFold(strings.TrimSpace(src.Type), "url") || (strings.TrimSpace(src.Data) == "" && strings.TrimSpace(src.URL) != "") {
+		return sanitizeAnthropicImageURL(src.URL)
 	}
-	return "data:" + mediaType + ";base64," + src.Data
+	data := strings.TrimSpace(src.Data)
+	if data == "" {
+		return ""
+	}
+	mediaType := strings.TrimSpace(src.MediaType)
+	if mediaType == "" {
+		mediaType = defaultMediaType
+	}
+	return "data:" + mediaType + ";base64," + data
+}
+
+func isValidMoonshotFileURI(raw string) bool {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f || raw[i] == '\\' {
+			return false
+		}
+	}
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(strings.ToLower(trimmed), "ms://") {
+		return false
+	}
+	return strings.TrimSpace(trimmed[len("ms://"):]) != ""
+}
+
+func sanitizeAnthropicImageURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://") || isValidMoonshotFileURI(raw) {
+		return trimmed
+	}
+	if parsed := dataURIToAnthropicImageSource(trimmed); parsed != nil && parsed.Type == "base64" && parsed.MediaType != "" && parsed.Data != "" {
+		return "data:" + parsed.MediaType + ";base64," + parsed.Data
+	}
+	return ""
 }
 
 // convertToolResultOutput extracts text and image content from a tool_result
@@ -442,6 +496,10 @@ func convertToolResultOutput(b AnthropicContentBlock) (string, []ResponsesConten
 		case "image":
 			if uri := anthropicImageToDataURI(ib.Source); uri != "" {
 				imageParts = append(imageParts, ResponsesContentPart{Type: "input_image", ImageURL: uri})
+			}
+		case "video":
+			if uri := anthropicVideoToDataURI(ib.Source); uri != "" {
+				imageParts = append(imageParts, ResponsesContentPart{Type: "input_video", VideoURL: uri})
 			}
 		}
 	}

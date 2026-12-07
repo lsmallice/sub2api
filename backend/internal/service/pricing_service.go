@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
@@ -32,7 +33,6 @@ import (
 
 var (
 	openAIModelDatePattern = regexp.MustCompile(`-\d{8}$`)
-	openAIModelBasePattern = regexp.MustCompile(`^(gpt-\d+(?:\.\d+)?)(?:-|$)`)
 	// aboveTierPricePattern 匹配 LiteLLM 长上下文绝对价字段名
 	// （input_cost_per_token_above_272k_tokens / output_cost_per_token_above_200k_tokens 等）。
 	// 带 _flex/_priority 服务档后缀的变体与 cache 侧字段不参与阈值/倍率折算。
@@ -240,9 +240,16 @@ var (
 	}
 )
 
+// tokenPriceOverrides tracks explicit nonnegative rates from pricing.override_file.
+// Keeping provenance with the parsed card avoids rereading the file on billing hot paths.
+type tokenPriceOverrides struct {
+	input, output, cacheRead bool
+}
+
 // LiteLLMModelPricing LiteLLM价格数据结构
 // 只保留我们需要的字段，使用指针来处理可能缺失的值
 type LiteLLMModelPricing struct {
+	priceOverrides                  tokenPriceOverrides
 	CacheStorageCostPerTokenPerHour float64 `json:"cache_storage_cost_per_token_per_hour"`
 	InputCostPerToken               float64 `json:"input_cost_per_token"`
 	InputCostPerTokenExplicit       bool    `json:"-"`
@@ -361,19 +368,32 @@ type PricingService struct {
 	imageFallbackLoggedCount atomic.Int32
 
 	// 停止信号
-	stopCh chan struct{}
-	wg     sync.WaitGroup
+	stopCh     chan struct{}
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
+	stopOnce   sync.Once
+	wg         sync.WaitGroup
 }
 
 // NewPricingService 创建价格服务
 func NewPricingService(cfg *config.Config, remoteClient PricingRemoteClient) *PricingService {
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	s := &PricingService{
 		cfg:          cfg,
 		remoteClient: remoteClient,
 		pricingData:  make(map[string]*LiteLLMModelPricing),
 		stopCh:       make(chan struct{}),
+		stopCtx:      stopCtx,
+		stopCancel:   stopCancel,
 	}
 	return s
+}
+
+func (s *PricingService) backgroundContext() context.Context {
+	if s != nil && s.stopCtx != nil {
+		return s.stopCtx
+	}
+	return context.Background()
 }
 
 // Initialize 初始化价格服务
@@ -407,13 +427,26 @@ func (s *PricingService) Initialize() error {
 	// 启动定时更新
 	s.startUpdateScheduler()
 
-	logger.LegacyPrintf("service.pricing", "[Pricing] Service initialized with %d models", len(s.pricingData))
+	s.mu.RLock()
+	modelCount := len(s.pricingData)
+	s.mu.RUnlock()
+	logger.LegacyPrintf("service.pricing", "[Pricing] Service initialized with %d models", modelCount)
 	return nil
 }
 
 // Stop 停止价格服务
 func (s *PricingService) Stop() {
-	close(s.stopCh)
+	if s == nil {
+		return
+	}
+	s.stopOnce.Do(func() {
+		if s.stopCancel != nil {
+			s.stopCancel()
+		}
+		if s.stopCh != nil {
+			close(s.stopCh)
+		}
+	})
 	s.wg.Wait()
 	logger.LegacyPrintf("service.pricing", "%s", "[Pricing] Service stopped")
 }
@@ -483,25 +516,14 @@ func (s *PricingService) checkAndUpdatePricing() error {
 		return s.downloadPricingData()
 	}
 
-	// 如果配置了哈希URL，通过远程哈希检查是否有更新
+	// 如果配置了哈希URL，通过远程哈希检查是否有更新。本地文件已加载，服务已可用，
+	// 校验放到后台做（带超时与优雅退出）：远端慢或不通时不挡冷启动与蓝绿健康检查。
 	if strings.TrimSpace(s.cfg.Pricing.HashURL) != "" {
-		remoteHash, err := s.fetchRemoteHash()
-		if err != nil {
-			logger.LegacyPrintf("service.pricing", "[Pricing] Failed to fetch remote hash on startup: %v", err)
-			return nil // 已加载本地文件，哈希获取失败不影响启动
-		}
-
-		s.mu.RLock()
-		localHash := s.localHash
-		s.mu.RUnlock()
-
-		if localHash == "" || remoteHash != localHash {
-			logger.LegacyPrintf("service.pricing", "[Pricing] Remote hash differs on startup (local=%s remote=%s), downloading...",
-				localHash[:min(8, len(localHash))], remoteHash[:min(8, len(remoteHash))])
-			if err := s.downloadPricingData(); err != nil {
-				logger.LegacyPrintf("service.pricing", "[Pricing] Download failed, using existing file: %v", err)
-			}
-		}
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.checkRemoteHashOnStartup()
+		}()
 		return nil
 	}
 
@@ -740,6 +762,40 @@ func (s *PricingService) reloadCustomPricingLayers() error {
 	return fmt.Errorf("custom pricing files changed during reload")
 }
 
+// checkRemoteHashOnStartup 启动后在后台比对远程哈希，不同则下载；失败只记日志，沿用已加载的本地文件。
+func (s *PricingService) checkRemoteHashOnStartup() {
+	bgCtx := s.backgroundContext()
+	if bgCtx.Err() != nil {
+		return
+	}
+	remoteHash, err := s.fetchRemoteHashWithContext(bgCtx)
+	if err != nil {
+		if bgCtx.Err() != nil {
+			return
+		}
+		logger.LegacyPrintf("service.pricing", "[Pricing] Failed to fetch remote hash on startup: %v", err)
+		return
+	}
+	if bgCtx.Err() != nil {
+		return
+	}
+
+	s.mu.RLock()
+	localHash := s.localHash
+	s.mu.RUnlock()
+
+	if localHash == "" || remoteHash != localHash {
+		logger.LegacyPrintf("service.pricing", "[Pricing] Remote hash differs on startup (local=%s remote=%s), downloading...",
+			localHash[:min(8, len(localHash))], remoteHash[:min(8, len(remoteHash))])
+		if err := s.downloadPricingData(); err != nil {
+			if bgCtx.Err() != nil {
+				return
+			}
+			logger.LegacyPrintf("service.pricing", "[Pricing] Download failed, using existing file: %v", err)
+		}
+	}
+}
+
 // downloadPricingData 从远程下载价格数据（强制全量拉取，不附带 If-None-Match）
 func (s *PricingService) downloadPricingData() error {
 	return s.downloadPricingDataWithCondition(false)
@@ -763,14 +819,14 @@ func (s *PricingService) downloadPricingDataWithCondition(useETag bool) error {
 	}
 	logger.LegacyPrintf("service.pricing", "[Pricing] Downloading from %s", remoteURL)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(s.backgroundContext(), 30*time.Second)
 	defer cancel()
 
 	// 获取远程哈希（用于同步锚点，不作为完整性校验）
 	var remoteHash string
 	hasHashURL := strings.TrimSpace(s.cfg.Pricing.HashURL) != ""
 	if hasHashURL {
-		remoteHash, err = s.fetchRemoteHash()
+		remoteHash, err = s.fetchRemoteHashWithContext(ctx)
 		if err != nil {
 			logger.LegacyPrintf("service.pricing", "[Pricing] Failed to fetch remote hash (continuing): %v", err)
 		}
@@ -852,10 +908,10 @@ func (s *PricingService) downloadPricingDataWithCondition(useETag bool) error {
 		bodySaved = true
 	}
 
-	// 使用远程哈希作为同步锚点，防止重复下载
-	// 当远程哈希不可用时，回退到数据本身的哈希
+	// 只有远程哈希与下载正文一致时才将其作为同步锚点。
+	// 不匹配时保留正文哈希，让下一轮同步重试，避免旧数据被误标为最新。
 	syncHash := dataHashStr
-	if remoteHash != "" {
+	if strings.EqualFold(remoteHash, dataHashStr) {
 		syncHash = remoteHash
 	}
 	hashFile := s.getHashFilePath()
@@ -919,7 +975,7 @@ func (s *PricingService) parsePricingData(body []byte) (map[string]*LiteLLMModel
 			rawData[modelName] = corrected
 		}
 	}
-	rawData = s.applyPricingOverrides(rawData)
+	rawData, priceOverrides := s.applyPricingOverrides(rawData)
 
 	result := make(map[string]*LiteLLMModelPricing)
 	var orphanCacheTiers, lopsidedLadders []string
@@ -962,6 +1018,7 @@ func (s *PricingService) parsePricingData(body []byte) (map[string]*LiteLLMModel
 		}
 
 		pricing := &LiteLLMModelPricing{
+			priceOverrides:        priceOverrides[modelName],
 			LiteLLMProvider:       entry.LiteLLMProvider,
 			Mode:                  entry.Mode,
 			SupportsPromptCaching: entry.SupportsPromptCaching,
@@ -1218,12 +1275,13 @@ func warnOrphanCacheTierFields(entries []string) {
 // 文件的解析都经过 parsePricingData，因此 override 是最高优先级的数据源。这里只修补
 // 已存在的条目：目录/回退里都没有的模型由 mergeOverrideOnlyModels 在两层数据合并后
 // 统一并入——若在此处抢先建条目，纯 override 条目会挡住回退文件中同名完整条目的合并。
-func (s *PricingService) applyPricingOverrides(rawData map[string]json.RawMessage) map[string]json.RawMessage {
+func (s *PricingService) applyPricingOverrides(rawData map[string]json.RawMessage) (map[string]json.RawMessage, map[string]tokenPriceOverrides) {
 	overrides := s.loadPricingOverrideEntries()
 	if len(overrides) == 0 {
-		return rawData
+		return rawData, nil
 	}
 	exactApplied := make(map[string]bool, len(overrides))
+	priceOverrides := make(map[string]tokenPriceOverrides, len(overrides))
 	for name, patch := range overrides {
 		base, ok := rawData[name]
 		if !ok {
@@ -1236,6 +1294,7 @@ func (s *PricingService) applyPricingOverrides(rawData map[string]json.RawMessag
 		}
 		rawData[name] = merged
 		exactApplied[name] = true
+		priceOverrides[name] = tokenPriceOverridesFromPatch(patch)
 	}
 	// 大小写无关的回退匹配：例如 models.dev 归一化键为 minimax-m2.7 而 fallback 键为 MiniMax-M2.7，
 	// 确保 null 删除字段在回退层合并时保持最高权威，不被未打补丁的回退条目复活。
@@ -1266,9 +1325,43 @@ func (s *PricingService) applyPricingOverrides(rawData map[string]json.RawMessag
 				break
 			}
 			rawData[target] = merged
+			priceOverrides[target] = mergeTokenPriceOverridesFromPatch(priceOverrides[target], patch)
 		}
 	}
-	return rawData
+	return rawData, priceOverrides
+}
+
+func tokenPriceOverridesFromPatch(patch json.RawMessage) tokenPriceOverrides {
+	return mergeTokenPriceOverridesFromPatch(tokenPriceOverrides{}, patch)
+}
+
+func mergeTokenPriceOverridesFromPatch(base tokenPriceOverrides, patch json.RawMessage) tokenPriceOverrides {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(patch, &fields) != nil {
+		return base
+	}
+	applyField := func(cur bool, field string) bool {
+		raw, ok := fields[field]
+		if !ok {
+			return cur
+		}
+		var rate *float64
+		if json.Unmarshal(raw, &rate) != nil {
+			return cur
+		}
+		if rate == nil {
+			return false
+		}
+		if isValidPricingFloatPtr(rate) {
+			return true
+		}
+		return cur
+	}
+	return tokenPriceOverrides{
+		input:     applyField(base.input, "input_cost_per_token"),
+		output:    applyField(base.output, "output_cost_per_token"),
+		cacheRead: applyField(base.cacheRead, "cache_read_input_token_cost"),
+	}
 }
 
 // loadPricingOverrideEntries 读取 override 文件的原始条目。未配置返回 nil；
@@ -1629,6 +1722,10 @@ func (s *PricingService) useFallbackPricing() error {
 
 // fetchRemoteHash 从远程获取哈希值
 func (s *PricingService) fetchRemoteHash() (string, error) {
+	return s.fetchRemoteHashWithContext(s.backgroundContext())
+}
+
+func (s *PricingService) fetchRemoteHashWithContext(parent context.Context) (string, error) {
 	hashURL, err := s.validatePricingURL(s.cfg.Pricing.HashURL)
 	if err != nil {
 		return "", err
@@ -1637,7 +1734,10 @@ func (s *PricingService) fetchRemoteHash() (string, error) {
 		return "", fmt.Errorf("pricing remote client is nil")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 
 	hash, err := s.remoteClient.FetchHashText(ctx, hashURL)
@@ -1666,6 +1766,27 @@ func (s *PricingService) validatePricingURL(raw string) (string, error) {
 	return normalized, nil
 }
 
+// pricingTrimLower trims whitespace and lowercases modelName without allocating
+// on the common case where modelName is already trimmed lowercase ASCII.
+func pricingTrimLower(modelName string) string {
+	start := 0
+	end := len(modelName)
+	for start < end && (modelName[start] == ' ' || modelName[start] == '\t' || modelName[start] == '\n' || modelName[start] == '\r') {
+		start++
+	}
+	for end > start && (modelName[end-1] == ' ' || modelName[end-1] == '\t' || modelName[end-1] == '\n' || modelName[end-1] == '\r') {
+		end--
+	}
+	s := modelName[start:end]
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 || (c >= 'A' && c <= 'Z') {
+			return strings.ToLower(strings.TrimSpace(s))
+		}
+	}
+	return s
+}
+
 // GetModelPricing 获取模型价格（带模糊匹配）
 func (s *PricingService) GetModelPricing(modelName string) *LiteLLMModelPricing {
 	s.mu.RLock()
@@ -1676,8 +1797,20 @@ func (s *PricingService) GetModelPricing(modelName string) *LiteLLMModelPricing 
 	}
 
 	// 标准化模型名称（同时兼容 "models/xxx"、VertexAI 资源名等前缀）
-	modelLower := strings.ToLower(strings.TrimSpace(modelName))
-	lookupCandidates := s.buildModelLookupCandidates(modelLower)
+	modelLower := pricingTrimLower(modelName)
+	if modelLower != "" {
+		// Zero-alloc exact fast path: when canonical normalization leaves modelLower
+		// unchanged, modelLower is guaranteed to be candidates[0] across every branch
+		// of buildModelLookupCandidates.
+		if normalizeModelNameForPricing(modelLower) == modelLower {
+			if pricing, ok := s.pricingData[modelLower]; ok && pricing != nil {
+				return pricing
+			}
+		}
+	}
+
+	var candidateBuf [16]string
+	lookupCandidates := s.fillModelLookupCandidates(candidateBuf[:0], modelLower)
 
 	// 1~3. 确定性识别（精确名 / 已知拼写变体 / 去掉日期版本后缀）
 	if pricing := s.lookupIdentifiedModelPricingLocked(lookupCandidates); pricing != nil {
@@ -1719,6 +1852,9 @@ func (s *PricingService) lookupIdentifiedModelPricingLocked(lookupCandidates []s
 	// 2. 处理常见的模型名称变体
 	// claude-opus-4-5-20251101 -> claude-opus-4.5-20251101
 	for _, candidate := range lookupCandidates {
+		if !strings.Contains(candidate, "-4-5-") {
+			continue
+		}
 		normalized := strings.ReplaceAll(candidate, "-4-5-", "-4.5-")
 		if pricing, ok := s.pricingData[normalized]; ok {
 			return pricing
@@ -1796,29 +1932,53 @@ func (s *PricingService) GetIdentifiedModelPricing(modelName string) *LiteLLMMod
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	modelLower := strings.ToLower(strings.TrimSpace(modelName))
+	modelLower := pricingTrimLower(modelName)
 	if modelLower == "" {
 		return nil
 	}
-	return s.lookupIdentifiedModelPricingLocked(s.buildModelLookupCandidates(modelLower))
+	if normalizeModelNameForPricing(modelLower) == modelLower {
+		if pricing, ok := s.pricingData[modelLower]; ok {
+			return pricing
+		}
+	}
+	var candidateBuf [16]string
+	return s.lookupIdentifiedModelPricingLocked(s.fillModelLookupCandidates(candidateBuf[:0], modelLower))
 }
 
-func (s *PricingService) buildModelLookupCandidates(modelLower string) []string {
-	rawCandidates := []string{
-		modelLower,
-		strings.TrimPrefix(modelLower, "models/"),
-		lastSegment(modelLower),
-		lastSegment(strings.TrimPrefix(modelLower, "models/")),
+func appendUniqueTrimmedCandidate(dst []string, raw string) []string {
+	c := strings.TrimSpace(raw)
+	if c == "" {
+		return dst
 	}
+	for _, existing := range dst {
+		if existing == c {
+			return dst
+		}
+	}
+	return append(dst, c)
+}
+
+func (s *PricingService) fillModelLookupCandidates(dst []string, modelLower string) []string {
+	var rawBuf [12]string
+	rawCandidates := rawBuf[:0]
+	trimmedModels := strings.TrimPrefix(modelLower, "models/")
+	modelID := lastSegment(modelLower)
+	rawCandidates = appendUniqueTrimmedCandidate(rawCandidates, modelLower)
+	rawCandidates = appendUniqueTrimmedCandidate(rawCandidates, trimmedModels)
+	rawCandidates = appendUniqueTrimmedCandidate(rawCandidates, modelID)
+	rawCandidates = appendUniqueTrimmedCandidate(rawCandidates, lastSegment(trimmedModels))
+
 	// 点号写法变体：用户会打 anthropic/claude-opus-5.5，而目录键是
 	// claude-opus-5-5。不补这一条，点号写法匹配不上精确键，只能落到系列模糊匹配，
 	// 可能命中错误的旧系列价（超收）。同时补 -thinking 剥离变体。
-	for _, c := range append([]string(nil), rawCandidates...) {
+	baseRawLen := len(rawCandidates)
+	for i := 0; i < baseRawLen; i++ {
+		c := rawCandidates[i]
 		if v := claude.DottedVersionToHyphen(c); v != c {
-			rawCandidates = append(rawCandidates, v)
+			rawCandidates = appendUniqueTrimmedCandidate(rawCandidates, v)
 		}
 		if v := strings.TrimSuffix(c, "-thinking"); v != c {
-			rawCandidates = append(rawCandidates, v)
+			rawCandidates = appendUniqueTrimmedCandidate(rawCandidates, v)
 		}
 	}
 	normalized := normalizeModelNameForPricing(modelLower)
@@ -1826,40 +1986,34 @@ func (s *PricingService) buildModelLookupCandidates(modelLower string) []string 
 	// A tier-specific entry should take precedence when the pricing catalog gains
 	// one later. Known Gemini thinking tiers share their base model's rate,
 	// so the normalized base remains the fallback after the exact aliases.
-	candidates := rawCandidates
-	modelID := lastSegment(modelLower)
+	out := dst[:0]
 	if base := normalizeGeminiThinkingTierAlias(modelID); base != modelID {
 		namespace := strings.TrimSuffix(modelLower, modelID)
 		switch {
 		case namespace == "":
-			candidates = append(candidates, base)
+			for _, c := range rawCandidates {
+				out = appendUniqueTrimmedCandidate(out, c)
+			}
+			out = appendUniqueTrimmedCandidate(out, base)
 		case isGeminiModelResourceName(modelLower):
 			// Google resource URLs identify the public model without a provider alias.
-			candidates = []string{modelLower, modelID, base}
+			out = appendUniqueTrimmedCandidate(out, modelLower)
+			out = appendUniqueTrimmedCandidate(out, modelID)
+			out = appendUniqueTrimmedCandidate(out, base)
 		default:
 			// An explicit provider stays within its own price namespace.
-			candidates = []string{modelLower, namespace + base}
+			out = appendUniqueTrimmedCandidate(out, modelLower)
+			out = appendUniqueTrimmedCandidate(out, namespace+base)
 		}
 	} else {
 		// Prefer canonical model names for all other aliases (including models/xxx).
-		candidates = append([]string{normalized}, candidates...)
-	}
-
-	seen := make(map[string]struct{}, len(candidates))
-	out := make([]string, 0, len(candidates))
-	for _, c := range candidates {
-		c = strings.TrimSpace(c)
-		if c == "" {
-			continue
+		out = appendUniqueTrimmedCandidate(out, normalized)
+		for _, c := range rawCandidates {
+			out = appendUniqueTrimmedCandidate(out, c)
 		}
-		if _, ok := seen[c]; ok {
-			continue
-		}
-		seen[c] = struct{}{}
-		out = append(out, c)
 	}
 	if len(out) == 0 {
-		return []string{modelLower}
+		return append(out, modelLower)
 	}
 	return out
 }
@@ -2274,34 +2428,87 @@ func (s *PricingService) resetImageFallbackLogCache() {
 	s.imageFallbackLoggedCount.Store(0)
 }
 
+// stripTrailing8DigitDate strips a trailing "-YYYYMMDD" suffix without regexp.
+func stripTrailing8DigitDate(model string) string {
+	n := len(model)
+	if n < 9 || model[n-9] != '-' {
+		return model
+	}
+	for i := n - 8; i < n; i++ {
+		if model[i] < '0' || model[i] > '9' {
+			return model
+		}
+	}
+	return model[:n-9]
+}
+
+// extractOpenAIModelBase matches ^(gpt-\d+(?:\.\d+)?)(?:-|$) without regexp.
+func extractOpenAIModelBase(model string) string {
+	if !strings.HasPrefix(model, "gpt-") {
+		return ""
+	}
+	i := 4
+	start := i
+	for i < len(model) && model[i] >= '0' && model[i] <= '9' {
+		i++
+	}
+	if i == start {
+		return ""
+	}
+	if i < len(model) && model[i] == '.' {
+		dotStart := i + 1
+		j := dotStart
+		for j < len(model) && model[j] >= '0' && model[j] <= '9' {
+			j++
+		}
+		if j == dotStart {
+			return ""
+		}
+		i = j
+	}
+	if i < len(model) && model[i] != '-' {
+		return ""
+	}
+	return model[:i]
+}
+
 // generateOpenAIModelVariants 生成 OpenAI 模型的回退变体列表
 func (s *PricingService) generateOpenAIModelVariants(model string, datePattern *regexp.Regexp) []string {
-	seen := make(map[string]bool)
-	var variants []string
+	variants := make([]string, 0, 3)
 
 	addVariant := func(v string) {
-		if v != model && !seen[v] {
-			seen[v] = true
-			variants = append(variants, v)
+		if v == "" || v == model {
+			return
 		}
+		for _, existing := range variants {
+			if existing == v {
+				return
+			}
+		}
+		variants = append(variants, v)
 	}
 
 	// 1. 去掉日期版本号: gpt-5.2-20251222 -> gpt-5.2
-	withoutDate := datePattern.ReplaceAllString(model, "")
+	var withoutDate string
+	if datePattern == nil || datePattern == openAIModelDatePattern {
+		withoutDate = stripTrailing8DigitDate(model)
+	} else {
+		withoutDate = datePattern.ReplaceAllString(model, "")
+	}
 	if withoutDate != model {
 		addVariant(withoutDate)
 	}
 
 	// 2. 提取基础版本号: gpt-5.2-codex -> gpt-5.2
 	// 只匹配纯数字版本号格式 gpt-X 或 gpt-X.Y，不匹配 gpt-4o 这种带字母后缀的
-	if matches := openAIModelBasePattern.FindStringSubmatch(model); len(matches) > 1 {
-		addVariant(matches[1])
+	if base := extractOpenAIModelBase(model); base != "" {
+		addVariant(base)
 	}
 
 	// 3. 同时去掉日期后再提取基础版本号
 	if withoutDate != model {
-		if matches := openAIModelBasePattern.FindStringSubmatch(withoutDate); len(matches) > 1 {
-			addVariant(matches[1])
+		if base := extractOpenAIModelBase(withoutDate); base != "" {
+			addVariant(base)
 		}
 	}
 
@@ -2402,21 +2609,47 @@ func isValidPricingFloatPtr(v *float64) bool {
 	return !math.IsNaN(*v) && !math.IsInf(*v, 0) && *v >= 0
 }
 
+func canonicalPricingProviderName(provider string) string {
+	normalized := strings.ToLower(strings.TrimSpace(provider))
+	switch normalized {
+	case "grok", "x-ai", "xai":
+		return "xai"
+	default:
+		return normalized
+	}
+}
+
 // ListModelNamesByProvider returns all model names in the catalog whose
 // LiteLLMProvider matches the given provider string (case-insensitive).
 // The returned slice is sorted alphabetically.
 func (s *PricingService) ListModelNamesByProvider(provider string) []string {
+	return s.ListModelNamesForPlatform("", provider)
+}
+
+// ListModelNamesForPlatform returns sorted catalog names for channel pricing sync.
+// For Antigravity, this also includes cataloged Gemini models present in
+// domain.DefaultAntigravityModelMapping regardless of their LiteLLM provider label.
+func (s *PricingService) ListModelNamesForPlatform(platform, provider string) []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	provider = strings.ToLower(strings.TrimSpace(provider))
+	normalizedPlatform := strings.ToLower(strings.TrimSpace(platform))
+	target := canonicalPricingProviderName(provider)
 	names := make([]string, 0)
 	for name, p := range s.pricingData {
 		if p == nil {
 			continue
 		}
-		if strings.ToLower(p.LiteLLMProvider) == provider {
+		if canonicalPricingProviderName(p.LiteLLMProvider) == target {
 			names = append(names, name)
+			continue
+		}
+		// Antigravity also routes Gemini models. Their catalog entries can
+		// carry different provider labels (e.g. Gemini or Vertex AI).
+		if normalizedPlatform == domain.PlatformAntigravity && strings.HasPrefix(name, "gemini-") {
+			if _, supported := domain.DefaultAntigravityModelMapping[name]; supported {
+				names = append(names, name)
+			}
 		}
 	}
 	sort.Strings(names)

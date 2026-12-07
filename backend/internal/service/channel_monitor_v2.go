@@ -88,6 +88,14 @@ type ChannelMonitorV2Filter struct {
 	// represented by an empty slice.
 	AllowedGroupIDs []int64
 	RestrictGroups  bool
+	// ExtraAllowedGroupIDs carries tenant-owned self-operated groups that are
+	// unioned AFTER intersecting AllowedGroupIDs with main-site cfg.GroupIDs.
+	// Honored only when RestrictGroups && SubsiteID != nil && *SubsiteID > 0.
+	ExtraAllowedGroupIDs []int64
+	// ExtraAllowedPlatforms lists normalized platforms for ExtraAllowedGroupIDs
+	// so self-operated groups remain visible even if a platform is not enabled in
+	// main-site global monitor settings.
+	ExtraAllowedPlatforms []string
 	// SubsiteID scopes user-facing drilldowns (e.g. Users) and cache keys to a
 	// specific subsite tenant.
 	SubsiteID *int64
@@ -430,9 +438,12 @@ func ChannelMonitorV2BootstrapProgress(now, coveredFrom time.Time, hasData bool)
 }
 
 const (
-	channelMonitorV2ReadCacheTTL         = 20 * time.Second
-	channelMonitorV2ReadCacheMaxEntries  = 512
-	channelMonitorV2ReadCacheLoadTimeout = 30 * time.Second
+	channelMonitorV2ReadCacheTTL          = 30 * time.Second
+	channelMonitorV2DegradedCacheTTL      = 15 * time.Second
+	channelMonitorV2QualityTimeout        = 2 * time.Second
+	channelMonitorV2QualityEventsCacheTTL = 45 * time.Second
+	channelMonitorV2ReadCacheMaxEntries   = 512
+	channelMonitorV2ReadCacheLoadTimeout  = 4800 * time.Millisecond
 )
 
 // channelMonitorV2RouteQualityRepository 是 ChannelMonitorV2Repository 的可选轻量化扩展接口：
@@ -501,13 +512,14 @@ func (c *channelMonitorV2ReadCache) clear() {
 }
 
 type ChannelMonitorV2Service struct {
-	repo          ChannelMonitorV2Repository
-	settings      channelMonitorRuntimeReader
-	quality       *GroupQualityCheckService
-	now           func() time.Time
-	readCache     channelMonitorV2ReadCache
-	userReadCache channelMonitorV2ReadCache
-	readCacheTTL  time.Duration
+	repo               ChannelMonitorV2Repository
+	settings           channelMonitorRuntimeReader
+	quality            *GroupQualityCheckService
+	now                func() time.Time
+	readCache          channelMonitorV2ReadCache
+	userReadCache      channelMonitorV2ReadCache
+	qualityEventsCache channelMonitorV2ReadCache
+	readCacheTTL       time.Duration
 }
 
 func NewChannelMonitorV2Service(repo ChannelMonitorV2Repository) *ChannelMonitorV2Service {
@@ -599,21 +611,71 @@ func (s *ChannelMonitorV2Service) getEnabledConfig(ctx context.Context) (*Channe
 	return cfg, nil
 }
 
-// getConfigForFilter resolves the effective monitor config for a query.
-// Standard platform callers require main-site cfg.Enabled=true and use global platforms.
-// Tenant-scoped self-operated callers (BypassGlobalEnabled=true) bypass main-site
+// resolveConfigAndFilter resolves the effective monitor config and normalized filter.
+// Standard platform callers require main-site cfg.Enabled=true and use global platforms,
+// except that subsite end-users with ExtraAllowedGroupIDs (self-operated channels when
+// show_self_operated_monitor=true) keep main-site cfg untouched for distributed groups
+// (applying ExtraAllowedPlatforms & unrestricted model visibility only to ExtraAllowedGroupIDs
+// in the repository layer) and remain served even when main-site cfg.Enabled=false
+// (dropping main-site AllowedGroupIDs so main-site groups stay hidden).
+// Tenant-scoped self-operated admin callers (BypassGlobalEnabled=true) bypass main-site
 // cfg.Enabled and cfg.Platforms, computing platforms strictly from AllowedPlatforms
 // while failing closed unless RestrictGroups, BypassGlobalGroupFilter, and SubsiteID are set.
-func (s *ChannelMonitorV2Service) getConfigForFilter(ctx context.Context, filter ChannelMonitorV2Filter) (*ChannelMonitorV2Config, error) {
+func (s *ChannelMonitorV2Service) resolveConfigAndFilter(ctx context.Context, filter ChannelMonitorV2Filter) (*ChannelMonitorV2Config, ChannelMonitorV2Filter, error) {
 	if !filter.BypassGlobalEnabled {
-		return s.getEnabledConfig(ctx)
+		hasExtraSelfOp := filter.RestrictGroups &&
+			filter.SubsiteID != nil && *filter.SubsiteID > 0 &&
+			len(filter.ExtraAllowedGroupIDs) > 0
+		if !hasExtraSelfOp {
+			cfg, err := s.getEnabledConfig(ctx)
+			return cfg, filter, err
+		}
+		rawCfg, err := s.GetConfig(ctx)
+		if err != nil {
+			return nil, filter, err
+		}
+		extraPlatforms := normalizeStringSet(filter.ExtraAllowedPlatforms)
+		if rawCfg == nil || !rawCfg.Enabled {
+			// Main-site monitor is disabled: serve ONLY the subsite's self-operated
+			// groups and platforms; never expose main-site distributed groups.
+			effectiveFilter := filter
+			effectiveFilter.AllowedGroupIDs = nil
+			var cfg ChannelMonitorV2Config
+			if rawCfg != nil {
+				cfg = cloneChannelMonitorV2Config(*rawCfg)
+			} else {
+				cfg = ChannelMonitorV2Config{
+					RefreshIntervalSeconds: 60,
+					HealthThresholds:       DefaultChannelMonitorV2HealthThresholds(),
+					IgnoredErrorCategories: []string{},
+				}
+			}
+			cfg.Enabled = true
+			cfg.GroupIDs = nil
+			platforms := make([]ChannelMonitorV2PlatformConfig, 0, len(extraPlatforms))
+			for _, p := range extraPlatforms {
+				platforms = append(platforms, ChannelMonitorV2PlatformConfig{
+					Platform: p,
+					Enabled:  true,
+					Models:   nil,
+				})
+			}
+			cfg.Platforms = platforms
+			return &cfg, effectiveFilter, nil
+		}
+		// Keep main-site platform enablement and model allowlists intact on cfg so
+		// distributed groups retain main-site policy; the repository applies
+		// ExtraAllowedPlatforms and unrestricted model display strictly to
+		// ExtraAllowedGroupIDs.
+		cfg := cloneChannelMonitorV2Config(*rawCfg)
+		return &cfg, filter, nil
 	}
 	if !filter.RestrictGroups || !filter.BypassGlobalGroupFilter || filter.SubsiteID == nil || *filter.SubsiteID <= 0 {
-		return nil, ErrChannelMonitorDisabled
+		return nil, filter, ErrChannelMonitorDisabled
 	}
 	rawCfg, err := s.GetConfig(ctx)
 	if err != nil {
-		return nil, err
+		return nil, filter, err
 	}
 	var cfg ChannelMonitorV2Config
 	if rawCfg != nil {
@@ -637,7 +699,7 @@ func (s *ChannelMonitorV2Service) getConfigForFilter(ctx context.Context, filter
 		})
 	}
 	cfg.Platforms = platforms
-	return &cfg, nil
+	return &cfg, filter, nil
 }
 
 func (s *ChannelMonitorV2Service) UpdateConfig(ctx context.Context, cfg ChannelMonitorV2Config, expectedVersion int, actorID int64) (*ChannelMonitorV2Config, error) {
@@ -650,6 +712,7 @@ func (s *ChannelMonitorV2Service) UpdateConfig(ctx context.Context, cfg ChannelM
 	if err == nil {
 		s.readCache.clear()
 		s.userReadCache.clear()
+		s.qualityEventsCache.clear()
 	}
 	return updated, err
 }
@@ -684,7 +747,7 @@ func (s *ChannelMonitorV2Service) ParseFilter(rangeValue string, platforms, mode
 }
 
 func (s *ChannelMonitorV2Service) Dimensions(ctx context.Context, filter ChannelMonitorV2Filter) (*ChannelMonitorV2Dimensions, error) {
-	cfg, err := s.getConfigForFilter(ctx, filter)
+	cfg, filter, err := s.resolveConfigAndFilter(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -702,7 +765,7 @@ func (s *ChannelMonitorV2Service) Dimensions(ctx context.Context, filter Channel
 }
 
 func (s *ChannelMonitorV2Service) Snapshot(ctx context.Context, filter ChannelMonitorV2Filter, admin bool) (*ChannelMonitorV2Snapshot, error) {
-	cfg, err := s.getConfigForFilter(ctx, filter)
+	cfg, filter, err := s.resolveConfigAndFilter(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -720,7 +783,7 @@ func (s *ChannelMonitorV2Service) Snapshot(ctx context.Context, filter ChannelMo
 }
 
 func (s *ChannelMonitorV2Service) Models(ctx context.Context, filter ChannelMonitorV2Filter, admin bool) (*ChannelMonitorV2List[ChannelMonitorV2ModelRow], error) {
-	cfg, err := s.getConfigForFilter(ctx, filter)
+	cfg, filter, err := s.resolveConfigAndFilter(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -744,18 +807,80 @@ func (s *ChannelMonitorV2Service) Matrix(ctx context.Context, filter ChannelMoni
 	if !groupBy.Valid() {
 		return nil, fmt.Errorf("%w: %s", ErrChannelMonitorV2InvalidGroupBy, groupBy)
 	}
-	cfg, err := s.getConfigForFilter(ctx, filter)
+	cfg, filter, err := s.resolveConfigAndFilter(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
 	key := buildChannelMonitorV2CacheKey("matrix", admin, filter, *cfg, groupBy, 0)
-	matrix, err := channelMonitorV2LoadCachedFrom(ctx, s, &s.readCache, key, cloneChannelMonitorV2Matrix, func(loadCtx context.Context) (*ChannelMonitorV2Matrix, bool, error) {
+	matrix, err := channelMonitorV2LoadCachedWithTTL(ctx, s, &s.readCache, key, cloneChannelMonitorV2Matrix, func(loadCtx context.Context) (*ChannelMonitorV2Matrix, time.Duration, error) {
+		wantQuality := s.quality != nil && filter.Bucket > 0 &&
+			(groupBy == ChannelMonitorV2GroupByPlatformGroup || groupBy == ChannelMonitorV2GroupByPlatformGroupModel)
+		scopedGroups, emptyScope := channelMonitorV2CanonicalScopedGroups(filter, *cfg)
+		if emptyScope {
+			wantQuality = false
+		}
+
+		type qualityResult struct {
+			series map[int64]*GroupQualitySeries
+			err    error
+		}
+		var (
+			qualityDone chan qualityResult
+			qCtx        context.Context
+			qCancel     context.CancelFunc
+		)
+		if wantQuality {
+			qCtx, qCancel = context.WithTimeout(loadCtx, channelMonitorV2QualityTimeout)
+			defer qCancel()
+			qualityDone = make(chan qualityResult, 1)
+			bucketSeconds := int64(filter.Bucket.Seconds())
+			go func() {
+				var (
+					series map[int64]*GroupQualitySeries
+					qErr   error
+				)
+				if len(scopedGroups) > 0 {
+					series, qErr = s.quality.ListGroupSeries(qCtx, scopedGroups, filter.Start, bucketSeconds)
+				} else {
+					series, qErr = s.quality.ListAllEnabledGroupSeries(qCtx, filter.Start, bucketSeconds)
+				}
+				qualityDone <- qualityResult{series: series, err: qErr}
+			}()
+		}
+
 		loaded, loadErr := s.repo.GetMatrix(loadCtx, filter, *cfg, groupBy, admin)
 		if loadErr != nil {
-			return nil, false, loadErr
+			return nil, 0, loadErr
 		}
-		qualityOK := s.attachQualityBuckets(loadCtx, loaded, filter)
-		return loaded, qualityOK, nil
+		cacheTTL := s.cacheTTL()
+		if wantQuality && loaded != nil && len(loaded.Items) > 0 {
+			hasGroupItem := false
+			for i := range loaded.Items {
+				if id := loaded.Items[i].GroupID; id != nil && *id > 0 {
+					hasGroupItem = true
+					break
+				}
+			}
+			if hasGroupItem {
+				select {
+				case qRes := <-qualityDone:
+					if qRes.err != nil {
+						logger.LegacyPrintf("service.channel_monitor_v2", "[ChannelMonitorV2] quality buckets load failed: %v", qRes.err)
+						if cacheTTL > channelMonitorV2DegradedCacheTTL {
+							cacheTTL = channelMonitorV2DegradedCacheTTL
+						}
+					} else {
+						applyQualitySeriesToMatrix(loaded, qRes.series)
+					}
+				case <-qCtx.Done():
+					logger.LegacyPrintf("service.channel_monitor_v2", "[ChannelMonitorV2] quality buckets load timed out")
+					if cacheTTL > channelMonitorV2DegradedCacheTTL {
+						cacheTTL = channelMonitorV2DegradedCacheTTL
+					}
+				}
+			}
+		}
+		return loaded, cacheTTL, nil
 	})
 	if err != nil {
 		return nil, err
@@ -792,28 +917,9 @@ func (s *ChannelMonitorV2Service) RouteQualityRows(ctx context.Context, filter C
 	return matrix.Items, nil
 }
 
-// attachQualityBuckets decorates group-scoped matrix rows with each group's
-// degradation history. The probes come from the group accounts' scheduled test
-// plans, so this is a read-only join; groups without detection enabled get no
-// buckets and the UI omits the strip. Returns false when the probe lookup failed
-// so callers can degrade gracefully without caching an incomplete matrix.
-func (s *ChannelMonitorV2Service) attachQualityBuckets(ctx context.Context, matrix *ChannelMonitorV2Matrix, filter ChannelMonitorV2Filter) bool {
-	if s == nil || s.quality == nil || matrix == nil || len(matrix.Items) == 0 || filter.Bucket <= 0 {
-		return true
-	}
-	groupIDs := make([]int64, 0, len(matrix.Items))
-	for i := range matrix.Items {
-		if id := matrix.Items[i].GroupID; id != nil && *id > 0 {
-			groupIDs = append(groupIDs, *id)
-		}
-	}
-	if len(groupIDs) == 0 {
-		return true
-	}
-	series, err := s.quality.ListGroupSeries(ctx, groupIDs, filter.Start, int64(filter.Bucket.Seconds()))
-	if err != nil {
-		logger.LegacyPrintf("service.channel_monitor_v2", "[ChannelMonitorV2] quality buckets load failed: %v", err)
-		return false
+func applyQualitySeriesToMatrix(matrix *ChannelMonitorV2Matrix, series map[int64]*GroupQualitySeries) {
+	if matrix == nil || len(series) == 0 {
+		return
 	}
 	for i := range matrix.Items {
 		id := matrix.Items[i].GroupID
@@ -834,7 +940,6 @@ func (s *ChannelMonitorV2Service) attachQualityBuckets(ctx context.Context, matr
 		}
 		matrix.Items[i].QualityBuckets = buckets
 	}
-	return true
 }
 
 func ParseChannelMonitorV2GroupBy(value string) (ChannelMonitorV2GroupBy, error) {
@@ -866,7 +971,7 @@ func (s *ChannelMonitorV2Service) Errors(ctx context.Context, filter ChannelMoni
 // Non-admin callers receive category rates + ignored flags only: absolute Count
 // is zeroed and Details (upstream messages / status codes / volume) are omitted.
 func (s *ChannelMonitorV2Service) ErrorsForViewer(ctx context.Context, filter ChannelMonitorV2Filter, admin bool) (*ChannelMonitorV2List[ChannelMonitorV2ErrorRow], error) {
-	cfg, err := s.getConfigForFilter(ctx, filter)
+	cfg, filter, err := s.resolveConfigAndFilter(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -965,7 +1070,7 @@ func redactChannelMonitorV2Metric(m *ChannelMonitorV2Metric, hideThroughput bool
 }
 
 func (s *ChannelMonitorV2Service) Users(ctx context.Context, filter ChannelMonitorV2Filter, viewerID int64, admin bool) (*ChannelMonitorV2List[ChannelMonitorV2UserRow], error) {
-	cfg, err := s.getConfigForFilter(ctx, filter)
+	cfg, filter, err := s.resolveConfigAndFilter(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -1502,7 +1607,48 @@ func (s *ChannelMonitorV2Service) QualityEvents(ctx context.Context, groupID int
 	if s == nil || s.quality == nil {
 		return nil, errors.New("quality check service unavailable")
 	}
-	return s.quality.ListGroupEvents(ctx, groupID, limit)
+	normalizedLimit := limit
+	if normalizedLimit <= 0 {
+		normalizedLimit = 30
+	} else if normalizedLimit > 100 {
+		normalizedLimit = 100
+	}
+	key := strconv.FormatInt(groupID, 10) + "|" + strconv.Itoa(normalizedLimit)
+	return channelMonitorV2LoadCachedWithTTL(ctx, s, &s.qualityEventsCache, key, cloneGroupQualityEvents, func(loadCtx context.Context) ([]*GroupQualityEvent, time.Duration, error) {
+		events, err := s.quality.ListGroupEvents(loadCtx, groupID, normalizedLimit)
+		if err != nil {
+			return nil, 0, err
+		}
+		return events, channelMonitorV2QualityEventsCacheTTL, nil
+	})
+}
+
+func cloneGroupQualityEvents(in []*GroupQualityEvent) []*GroupQualityEvent {
+	if in == nil {
+		return nil
+	}
+	out := make([]*GroupQualityEvent, len(in))
+	for i, ev := range in {
+		if ev == nil {
+			continue
+		}
+		cp := *ev
+		if ev.AuditSummary != nil {
+			sum := *ev.AuditSummary
+			sum.Score = cloneFloat64Ptr(ev.AuditSummary.Score)
+			if ev.AuditSummary.Sections != nil {
+				sections := make([]ChanshuiPublicSection, len(ev.AuditSummary.Sections))
+				for j, sec := range ev.AuditSummary.Sections {
+					sec.Score = cloneFloat64Ptr(sec.Score)
+					sections[j] = sec
+				}
+				sum.Sections = sections
+			}
+			cp.AuditSummary = &sum
+		}
+		out[i] = &cp
+	}
+	return out
 }
 
 // QualityArtwork returns one probe's stored artwork, scoped to its group.
@@ -1534,12 +1680,28 @@ func channelMonitorV2LoadCachedFrom[T any](
 	cloneFn func(T) T,
 	loadFn func(context.Context) (T, bool, error),
 ) (T, error) {
+	return channelMonitorV2LoadCachedWithTTL(ctx, s, cache, key, cloneFn, func(loadCtx context.Context) (T, time.Duration, error) {
+		val, cacheable, err := loadFn(loadCtx)
+		if err != nil || !cacheable {
+			return val, 0, err
+		}
+		return val, s.cacheTTL(), nil
+	})
+}
+
+func channelMonitorV2LoadCachedWithTTL[T any](
+	ctx context.Context,
+	s *ChannelMonitorV2Service,
+	cache *channelMonitorV2ReadCache,
+	key string,
+	cloneFn func(T) T,
+	loadFn func(context.Context) (T, time.Duration, error),
+) (T, error) {
 	var zero T
 	if err := ctx.Err(); err != nil {
 		return zero, err
 	}
-	ttl := s.cacheTTL()
-	if ttl <= 0 || cache == nil {
+	if s.cacheTTL() <= 0 || cache == nil {
 		val, _, err := loadFn(ctx)
 		return val, err
 	}
@@ -1556,13 +1718,13 @@ func channelMonitorV2LoadCachedFrom[T any](
 		}
 		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), channelMonitorV2ReadCacheLoadTimeout)
 		defer cancel()
-		val, cacheable, err := loadFn(loadCtx)
+		val, entryTTL, err := loadFn(loadCtx)
 		if err != nil {
 			return nil, err
 		}
-		if cacheable {
+		if entryTTL > 0 {
 			// 缓存内始终存放深拷贝副本，确保后续原地脱敏/分站改名绝不污染缓存。
-			cache.set(key, cloneFn(val), s.clock(), ttl)
+			cache.set(key, cloneFn(val), s.clock(), entryTTL)
 		}
 		return val, nil
 	})
@@ -1600,6 +1762,7 @@ func buildChannelMonitorV2DimensionsCacheKey(filter ChannelMonitorV2Filter, cfg 
 				BypassGlobalGroupFilter: filter.BypassGlobalGroupFilter,
 				BypassGlobalEnabled:     filter.BypassGlobalEnabled,
 				AllowedPlatforms:        filter.AllowedPlatforms,
+				ExtraAllowedPlatforms:   filter.ExtraAllowedPlatforms,
 				Start:                   filter.Start,
 				End:                     filter.End,
 				Bucket:                  filter.Bucket,
@@ -1610,6 +1773,8 @@ func buildChannelMonitorV2DimensionsCacheKey(filter ChannelMonitorV2Filter, cfg 
 	catalogFilter := ChannelMonitorV2Filter{
 		RestrictGroups:          filter.RestrictGroups,
 		AllowedGroupIDs:         filter.AllowedGroupIDs,
+		ExtraAllowedGroupIDs:    filter.ExtraAllowedGroupIDs,
+		ExtraAllowedPlatforms:   filter.ExtraAllowedPlatforms,
 		SubsiteID:               filter.SubsiteID,
 		BypassGlobalGroupFilter: filter.BypassGlobalGroupFilter,
 		BypassGlobalEnabled:     filter.BypassGlobalEnabled,
@@ -1642,6 +1807,19 @@ func intersectSortedInt64(a, b []int64) []int64 {
 	return out
 }
 
+func unionSortedInt64(a, b []int64) []int64 {
+	if len(a) == 0 {
+		return b
+	}
+	if len(b) == 0 {
+		return a
+	}
+	merged := make([]int64, 0, len(a)+len(b))
+	merged = append(merged, a...)
+	merged = append(merged, b...)
+	return normalizeInt64Set(merged)
+}
+
 func channelMonitorV2CanonicalScopedGroups(filter ChannelMonitorV2Filter, cfg ChannelMonitorV2Config) ([]int64, bool) {
 	var groups []int64
 	if !filter.BypassGlobalGroupFilter {
@@ -1653,6 +1831,9 @@ func channelMonitorV2CanonicalScopedGroups(filter ChannelMonitorV2Filter, cfg Ch
 			groups = intersectSortedInt64(groups, allowed)
 		} else {
 			groups = allowed
+		}
+		if filter.SubsiteID != nil && *filter.SubsiteID > 0 && len(filter.ExtraAllowedGroupIDs) > 0 {
+			groups = unionSortedInt64(groups, normalizeInt64Set(filter.ExtraAllowedGroupIDs))
 		}
 		if len(groups) == 0 {
 			return nil, true
@@ -1724,6 +1905,22 @@ func buildChannelMonitorV2CacheKey(
 	buf = append(buf, "|ap:"...)
 	if filter.BypassGlobalEnabled {
 		for _, p := range normalizeStringSet(filter.AllowedPlatforms) {
+			buf = strconv.AppendInt(buf, int64(len(p)), 10)
+			buf = append(buf, ':')
+			buf = append(buf, p...)
+			buf = append(buf, ';')
+		}
+	}
+	if len(filter.ExtraAllowedGroupIDs) > 0 && filter.SubsiteID != nil && *filter.SubsiteID > 0 {
+		buf = append(buf, "|eg:"...)
+		for _, id := range normalizeInt64Set(filter.ExtraAllowedGroupIDs) {
+			buf = strconv.AppendInt(buf, id, 10)
+			buf = append(buf, ',')
+		}
+	}
+	if len(filter.ExtraAllowedPlatforms) > 0 && filter.SubsiteID != nil && *filter.SubsiteID > 0 {
+		buf = append(buf, "|ep:"...)
+		for _, p := range normalizeStringSet(filter.ExtraAllowedPlatforms) {
 			buf = strconv.AppendInt(buf, int64(len(p)), 10)
 			buf = append(buf, ':')
 			buf = append(buf, p...)

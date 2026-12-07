@@ -2,8 +2,6 @@ package service
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"html"
@@ -29,19 +27,28 @@ const (
 	defaultSiteName = "AI API Gateway"
 
 	// balanceLowRepeatPushInterval is the minimum interval between consecutive
-	// Bark phone pushes while a user remains below their balance threshold.
+	// Bark phone pushes while a user remains at or below their balance threshold.
 	balanceLowRepeatPushInterval = time.Minute
 	// balanceLowPushCooldownKeyPrefix coordinates the 1-minute Bark push cadence
 	// across multiple gateway replicas via Redis SET NX PX.
 	balanceLowPushCooldownKeyPrefix = "balance_notify:low_push_cd:"
+	// balanceLowRepeatEmailInterval is the minimum interval between consecutive
+	// low-balance emails while a user remains at or below their threshold and
+	// continues consuming or hitting insufficient-balance rejections.
+	balanceLowRepeatEmailInterval = 15 * time.Minute
+	// balanceLowEmailCooldownKeyPrefix coordinates the 15-minute low-balance email
+	// cadence across multiple gateway replicas via Redis SET NX PX.
+	balanceLowEmailCooldownKeyPrefix = "balance_notify:low_email_cd:"
+	// balanceLowCooldownAcquireTimeout bounds Redis cluster cooldown acquisition
+	// independently from DB/settings lookups so slow DB reads never exhaust the
+	// Redis cooldown context and trigger fail-open duplicate alerts.
+	balanceLowCooldownAcquireTimeout = 2 * time.Second
 	// balanceLowInsufficientTimeout bounds async DB/Redis lookups triggered by
 	// 429 insufficient-balance rejections so auth responses never stall.
 	balanceLowInsufficientTimeout = 5 * time.Second
 	// balanceLowPushTimeout bounds each Bark push delivery (DB key read + HTTP POST),
 	// matching the Bark HTTP client's 10-second timeout so stalled lookups never pile up.
 	balanceLowPushTimeout = 10 * time.Second
-	// insufficientBalanceNotifyInterval dedupes rejection-triggered emails per user.
-	insufficientBalanceNotifyInterval = 24 * time.Hour
 )
 
 // BalanceNotifyCooldownCache coordinates per-user push cooldowns across replicas.
@@ -82,13 +89,14 @@ type BalanceNotifyService struct {
 	cooldownCache            BalanceNotifyCooldownCache
 
 	// Merge-settlement and repeat low-balance alerts (see balance_notify_settlement.go).
-	userReader              balanceNotifyUserReader
-	settlementAlerts        settlementAlertTracker
-	pushAlerts              settlementAlertTracker
-	insufficientEmailVeto   settlementAlertTracker
-	insufficientEmailAlerts settlementAlertTracker
-	clock                   func() time.Time // test hook; nil means time.Now
-	loadRetryBackoff        time.Duration    // test hook; zero means the default backoff
+	userReader          balanceNotifyUserReader
+	emailAlerts         settlementAlertTracker
+	pushAlerts          settlementAlertTracker
+	noEmailCache        balanceNotifyNoEmailCache
+	insufficientMu      sync.Mutex
+	insufficientPending map[int64]struct{}
+	clock               func() time.Time // test hook; nil means time.Now
+	loadRetryBackoff    time.Duration    // test hook; zero means the default backoff
 }
 
 // NewBalanceNotifyService creates a new BalanceNotifyService.
@@ -124,8 +132,8 @@ func (s *BalanceNotifyService) getPushNotifier() PushNotifier {
 	return n
 }
 
-// SetCooldownCache wires the cluster cooldown backend (Redis) used to keep
-// low-balance Bark pushes at most once per minute across replicas.
+// SetCooldownCache wires the cluster cooldown backend (Redis) used to coordinate
+// low-balance Bark push (1m) and email (15m) cooldowns across replicas.
 func (s *BalanceNotifyService) SetCooldownCache(cache BalanceNotifyCooldownCache) {
 	if s == nil {
 		return
@@ -152,6 +160,69 @@ func (s *BalanceNotifyService) claimLocalPushCooldown(userID int64, now time.Tim
 	return s.pushAlerts.claim(userID, now, balanceLowRepeatPushInterval)
 }
 
+func (s *BalanceNotifyService) claimLocalEmailCooldown(userID int64, now time.Time) bool {
+	if s == nil || s.emailService == nil {
+		return false
+	}
+	return s.emailAlerts.claim(userID, now, balanceLowRepeatEmailInterval)
+}
+
+func (s *BalanceNotifyService) canSendLocalPush(userID int64, now time.Time) bool {
+	if s == nil || s.getPushNotifier() == nil {
+		return false
+	}
+	return !s.pushAlerts.isInCooldown(userID, now, balanceLowRepeatPushInterval)
+}
+
+func (s *BalanceNotifyService) canSendLocalEmail(userID int64, now time.Time) bool {
+	if s == nil || s.emailService == nil {
+		return false
+	}
+	return !s.emailAlerts.isInCooldown(userID, now, balanceLowRepeatEmailInterval)
+}
+
+func (s *BalanceNotifyService) tryAcquireInsufficientInflight(userID int64) bool {
+	if s == nil {
+		return false
+	}
+	s.insufficientMu.Lock()
+	defer s.insufficientMu.Unlock()
+	if _, busy := s.insufficientPending[userID]; busy {
+		return false
+	}
+	if s.insufficientPending == nil {
+		s.insufficientPending = make(map[int64]struct{})
+	}
+	s.insufficientPending[userID] = struct{}{}
+	return true
+}
+
+func (s *BalanceNotifyService) releaseInsufficientInflight(userID int64) {
+	if s == nil {
+		return
+	}
+	s.insufficientMu.Lock()
+	delete(s.insufficientPending, userID)
+	s.insufficientMu.Unlock()
+}
+
+// InvalidateUserNoEmailCache clears the negative email-recipient cache entry for
+// userID so newly added or verified emails take effect immediately.
+func (s *BalanceNotifyService) InvalidateUserNoEmailCache(userID int64) {
+	if s == nil {
+		return
+	}
+	s.noEmailCache.delete(userID)
+}
+
+// ClearNoEmailCache clears all negative email-recipient cache entries (e.g. after config changes).
+func (s *BalanceNotifyService) ClearNoEmailCache() {
+	if s == nil {
+		return
+	}
+	s.noEmailCache.clear()
+}
+
 func (s *BalanceNotifyService) acquireClusterPushCooldown(ctx context.Context, userID int64, claimedAt time.Time) bool {
 	cache := s.getCooldownCache()
 	if cache == nil {
@@ -166,6 +237,25 @@ func (s *BalanceNotifyService) acquireClusterPushCooldown(ctx context.Context, u
 	}
 	if !acquired {
 		s.pushAlerts.syncCooldown(userID, claimedAt, s.settlementNow(), balanceLowRepeatPushInterval, retryAfter)
+		return false
+	}
+	return true
+}
+
+func (s *BalanceNotifyService) acquireClusterEmailCooldown(ctx context.Context, userID int64, claimedAt time.Time) bool {
+	cache := s.getCooldownCache()
+	if cache == nil {
+		return true
+	}
+	key := balanceLowEmailCooldownKeyPrefix + strconv.FormatInt(userID, 10)
+	acquired, retryAfter, err := cache.AcquireCooldown(ctx, key, balanceLowRepeatEmailInterval)
+	if err != nil {
+		slog.Warn("balance email cluster cooldown unavailable, falling back to local cooldown",
+			"user_id", userID, "error", err)
+		return true
+	}
+	if !acquired {
+		s.emailAlerts.syncCooldown(userID, claimedAt, s.settlementNow(), balanceLowRepeatEmailInterval, retryAfter)
 		return false
 	}
 	return true
@@ -204,23 +294,26 @@ func cloneUserForBalanceNotify(user *User) *User {
 // that case: the request is rejected before any cost is applied.
 //
 // It resolves the user's effective custom threshold (instead of the raw global
-// default), refreshes live preferences when userReader is wired, pushes via
-// Bark at most once per minute cluster-wide, and keeps rejection emails deduped.
+// default), refreshes live preferences when userReader is wired, and reminds
+// via Bark (at most once per minute) and email (at most once per 15 minutes)
+// cluster-wide until the user tops up above their threshold.
 func (s *BalanceNotifyService) NotifyInsufficientBalance(_ context.Context, user *User) {
 	if !s.canNotifyBalance(user) {
 		return
 	}
 	now := s.settlementNow()
-	needPush := s.claimLocalPushCooldown(user.ID, now)
-	needEmail := s.emailService != nil &&
-		!s.insufficientEmailVeto.inCooldown(user.ID, now, balanceLowRepeatPushInterval) &&
-		s.insufficientEmailAlerts.claim(user.ID, now, insufficientBalanceNotifyInterval)
-	if !needPush && !needEmail {
+	wantPush := s.canSendLocalPush(user.ID, now)
+	wantEmail := s.canSendLocalEmail(user.ID, now) && !s.noEmailCache.has(user.ID, now)
+	if !wantPush && !wantEmail {
+		return
+	}
+	if !s.tryAcquireInsufficientInflight(user.ID) {
 		return
 	}
 	snapshot := cloneUserForBalanceNotify(user)
 	go func() {
 		defer func() {
+			s.releaseInsufficientInflight(snapshot.ID)
 			if r := recover(); r != nil {
 				slog.Error("panic in insufficient balance notification", "recover", r)
 			}
@@ -228,98 +321,185 @@ func (s *BalanceNotifyService) NotifyInsufficientBalance(_ context.Context, user
 		bgCtx, cancel := context.WithTimeout(context.Background(), balanceLowInsufficientTimeout)
 		defer cancel()
 
-		vetoEmail := func() {
-			if needEmail {
-				s.insufficientEmailAlerts.release(snapshot.ID, now)
-				s.insufficientEmailVeto.claim(snapshot.ID, now, balanceLowRepeatPushInterval)
-			}
-		}
-
 		globalEnabled, globalThreshold, rechargeURL := s.getBalanceNotifyConfig(bgCtx)
 		if !globalEnabled {
-			vetoEmail()
 			return
 		}
 		alertUser := snapshot
-		freshLoaded := false
 		if s.userReader != nil {
 			loaded, err := s.userReader.GetByID(bgCtx, snapshot.ID)
 			if errors.Is(err, ErrUserNotFound) {
-				vetoEmail()
 				return
 			}
 			if err == nil && loaded != nil && loaded.ID == snapshot.ID {
 				alertUser = loaded
-				freshLoaded = true
 			}
 		}
-		if !alertUser.BalanceNotifyEnabled {
-			vetoEmail()
+		if !isUserBalanceAlertEligible(alertUser) {
 			return
 		}
 		effectiveThreshold, ok := resolveUserEffectiveThresholdFromGlobal(alertUser, globalThreshold)
 		if !ok {
-			vetoEmail()
 			return
 		}
-		if freshLoaded && alertUser.Balance >= effectiveThreshold {
-			vetoEmail()
+		// Enforce the threshold check unconditionally (both on fresh DB reads and on
+		// snapshot fallback when GetByID hits a transient error), BEFORE consuming any
+		// local cooldown slot so topped-up users never waste a cooldown window.
+		if alertUser.Balance > effectiveThreshold {
 			return
 		}
 		displayBalance := alertUser.Balance
 		if displayBalance < 0 {
 			displayBalance = 0
 		}
-		if needPush && s.acquireClusterPushCooldown(bgCtx, alertUser.ID, now) {
+
+		// Resolve recipients and cluster cooldowns inside bgCtx before starting
+		// external Bark/SMTP calls so a slow Bark POST cannot expire bgCtx for email.
+		var emailTarget balanceLowEmailTarget
+		if wantEmail {
+			siteName := s.getSiteName(WithoutSubsiteTenant(bgCtx))
+			emailTarget = s.resolveBalanceLowEmailTarget(bgCtx, alertUser, siteName, rechargeURL)
+			if len(emailTarget.recipients) == 0 {
+				s.noEmailCache.mark(alertUser.ID, s.settlementNow(), balanceNotifyNoEmailCacheTTL)
+				slog.Warn("sendBalanceLowEmails: no recipients", "user_id", alertUser.ID)
+				wantEmail = false
+			} else {
+				s.noEmailCache.delete(alertUser.ID)
+			}
+		}
+		claimNow := s.settlementNow()
+		needPush := wantPush && s.claimLocalPushCooldown(alertUser.ID, claimNow)
+		needEmail := wantEmail && s.claimLocalEmailCooldown(alertUser.ID, claimNow)
+		if !needPush && !needEmail {
+			return
+		}
+		var pushAllowed bool
+		if needPush {
+			cdCtx, cdCancel := context.WithTimeout(context.Background(), balanceLowCooldownAcquireTimeout)
+			pushAllowed = s.acquireClusterPushCooldown(cdCtx, alertUser.ID, claimNow)
+			cdCancel()
+		}
+		var emailAllowed bool
+		if needEmail {
+			cdCtx, cdCancel := context.WithTimeout(context.Background(), balanceLowCooldownAcquireTimeout)
+			emailAllowed = s.acquireClusterEmailCooldown(cdCtx, alertUser.ID, claimNow)
+			cdCancel()
+		}
+
+		if pushAllowed {
 			pushCtx, pushCancel := context.WithTimeout(context.Background(), balanceLowPushTimeout)
 			s.pushUserBalanceLowCtx(pushCtx, alertUser, displayBalance, effectiveThreshold)
 			pushCancel()
 		}
-		if needEmail {
-			siteName := s.getSiteName(WithoutSubsiteTenant(bgCtx))
-			if !s.sendBalanceLowEmailWithContextSync(bgCtx, alertUser, displayBalance, effectiveThreshold, siteName, rechargeURL, "") {
-				vetoEmail()
-			}
+		if emailAllowed {
+			slog.Info("NotifyInsufficientBalance: sending notification",
+				"user_id", alertUser.ID, "recipients", emailTarget.recipients, "balance", displayBalance, "threshold", effectiveThreshold)
+			s.sendBalanceLowEmails(emailTarget.recipients, alertUser.ID, alertUser.Username, alertUser.Email, displayBalance, effectiveThreshold, emailTarget.effectiveSiteName, emailTarget.effectiveRecharge, emailTarget.fallbackRechargeURL, emailTarget.subsiteTenant)
 		}
 	}()
 }
 
-// CheckBalanceAfterDeduction checks if balance is below threshold after deduction.
-// Email alerts fire on downward crossing; Bark phone pushes remind every 1 minute
-// while the user continues consuming below threshold.
+// CheckBalanceAfterDeduction checks if balance is at or below threshold after a
+// positive deduction, reminding via Bark (at most once per minute) and email
+// (at most once per 15 minutes) cluster-wide while the user continues consuming
+// without recharging.
 func (s *BalanceNotifyService) CheckBalanceAfterDeduction(ctx context.Context, user *User, oldBalance, cost float64) {
 	s.CheckBalanceAfterDeductionWithKey(ctx, user, oldBalance, cost, "")
 }
 
-// CheckBalanceAfterDeductionWithKey is CheckBalanceAfterDeduction with the
-// committed deduction identity. The identity scopes the delivery dedup key, so
-// a later deduction that crosses the threshold again alerts even on the same
-// UTC day, while a replay of the same deduction stays deduplicated.
-func (s *BalanceNotifyService) CheckBalanceAfterDeductionWithKey(ctx context.Context, user *User, oldBalance, cost float64, deductionKey string) {
-	if !s.canNotifyBalance(user) {
+// CheckBalanceAfterDeductionWithKey checks low-balance alerts after a committed
+// deduction. Bark reminders repeat at most once per minute and email reminders
+// repeat at most once per 15 minutes cluster-wide while cost > 0 and
+// newBalance <= effectiveThreshold.
+func (s *BalanceNotifyService) CheckBalanceAfterDeductionWithKey(ctx context.Context, user *User, oldBalance, cost float64, _ string) {
+	if !s.canNotifyBalance(user) || cost <= 0 {
 		return
 	}
-	effectiveThreshold, rechargeURL, ok := s.resolveUserEffectiveThreshold(ctx, user)
+	effectiveThreshold, globalThreshold, rechargeURL, ok := s.resolveUserEffectiveThreshold(ctx, user)
 	if !ok {
 		return
 	}
 	newBalance := oldBalance - cost
-	if newBalance >= effectiveThreshold {
+	if newBalance > effectiveThreshold {
 		return
 	}
-	crossed := crossedDownward(oldBalance, newBalance, effectiveThreshold)
 	now := s.settlementNow()
 	needPush := s.claimLocalPushCooldown(user.ID, now)
-	needEmail := crossed && s.emailService != nil
+	needEmail := !s.noEmailCache.has(user.ID, now) && s.claimLocalEmailCooldown(user.ID, now)
 	if !needPush && !needEmail {
+		return
+	}
+	displayBalance := newBalance
+	if displayBalance < 0 {
+		displayBalance = 0
+	}
+	if s.userReader != nil {
+		var siteName string
+		if needEmail {
+			siteName = s.getSiteName(WithoutSubsiteTenant(ctx))
+		}
+		snapshot := cloneUserForBalanceNotify(user)
+		subsiteTenant, hasSubsiteTenant := SubsiteTenantFromContext(ctx)
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					slog.Error("panic in balance deduction notification", "recover", r)
+				}
+			}()
+			releaseClaimed := func() {
+				if needPush {
+					s.pushAlerts.release(snapshot.ID, now)
+				}
+				if needEmail {
+					s.emailAlerts.release(snapshot.ID, now)
+				}
+			}
+			loadCtx, loadCancel := context.WithTimeout(context.Background(), settlementLowBalanceLoadTimeout)
+			loaded, err := s.userReader.GetByID(loadCtx, snapshot.ID)
+			loadCancel()
+			if errors.Is(err, ErrUserNotFound) {
+				releaseClaimed()
+				return
+			}
+			alertUser := snapshot
+			liveThreshold := effectiveThreshold
+			liveBalance := displayBalance
+			if err == nil && loaded != nil && loaded.ID == snapshot.ID {
+				alertUser = loaded
+				if !isUserBalanceAlertEligible(alertUser) {
+					releaseClaimed()
+					return
+				}
+				recomputedThreshold, ok := resolveUserEffectiveThresholdFromGlobal(alertUser, globalThreshold)
+				if !ok || alertUser.Balance > recomputedThreshold {
+					releaseClaimed()
+					return
+				}
+				liveThreshold = recomputedThreshold
+				liveBalance = alertUser.Balance
+				if liveBalance < 0 {
+					liveBalance = 0
+				}
+			}
+			targetCtx, targetCancel := context.WithTimeout(context.Background(), balanceLowInsufficientTimeout)
+			defer targetCancel()
+			if hasSubsiteTenant && subsiteTenant != nil {
+				targetCtx = WithSubsiteTenant(targetCtx, subsiteTenant)
+			}
+			if needEmail {
+				s.dispatchBalanceLowWithContext(targetCtx, alertUser, liveBalance, liveThreshold, siteName, rechargeURL, needPush, true, now, now)
+				return
+			}
+			s.dispatchLowBalancePushAsync(alertUser.ID, liveBalance, liveThreshold, now)
+		}()
 		return
 	}
 	if needEmail {
 		siteName := s.getSiteName(WithoutSubsiteTenant(ctx))
-		s.dispatchBalanceLowWithContext(ctx, user, newBalance, effectiveThreshold, siteName, rechargeURL, deductionKey, needPush, true, now)
+		s.dispatchBalanceLowWithContext(ctx, user, displayBalance, effectiveThreshold, siteName, rechargeURL, needPush, true, now, now)
 		return
 	}
-	s.dispatchLowBalancePushAsync(user.ID, newBalance, effectiveThreshold, now)
+	s.dispatchLowBalancePushAsync(user.ID, displayBalance, effectiveThreshold, now)
 }
 
 // balanceNotifyDeductionKey identifies one committed deduction. The billing
@@ -332,41 +512,34 @@ func balanceNotifyDeductionKey(apiKeyID int64, requestID string) string {
 	return strconv.FormatInt(apiKeyID, 10) + ":" + requestID
 }
 
-// balanceLowReminderKey scopes the balance-low delivery dedup. A deduction key
-// gives every newly committed crossing its own stable reminder key; callers
-// without one keep the historical per-UTC-day behavior.
-func balanceLowReminderKey(deductionKey string) string {
-	deductionKey = strings.TrimSpace(deductionKey)
-	if deductionKey == "" {
-		return time.Now().UTC().Format("2006-01-02")
-	}
-	sum := sha256.Sum256([]byte(deductionKey))
-	return "deduction:" + hex.EncodeToString(sum[:])
+// isUserBalanceAlertEligible reports whether a user is active, unfrozen, and
+// opted in to low-balance reminders. Disabled or balance-frozen accounts never
+// receive low-balance top-up alerts.
+func isUserBalanceAlertEligible(user *User) bool {
+	return user != nil && user.BalanceNotifyEnabled && user.Status == StatusActive && !user.BalanceDisabled
 }
 
-// canNotifyBalance checks nil guards and user-level toggle.
+// canNotifyBalance checks nil guards, user status/freeze eligibility, and opt-in.
 func (s *BalanceNotifyService) canNotifyBalance(user *User) bool {
-	if s == nil || user == nil || s.settingRepo == nil {
+	if s == nil || s.settingRepo == nil || !isUserBalanceAlertEligible(user) {
 		return false
 	}
-	if s.emailService == nil && s.getPushNotifier() == nil {
-		return false
-	}
-	return user.BalanceNotifyEnabled
+	return s.emailService != nil || s.getPushNotifier() != nil
 }
 
-// resolveUserEffectiveThreshold reads global + user config, returns the effective threshold.
+// resolveUserEffectiveThreshold reads global + user config, returns the effective threshold
+// along with the raw global threshold and recharge URL.
 // Returns ok=false when notifications should be skipped.
-func (s *BalanceNotifyService) resolveUserEffectiveThreshold(ctx context.Context, user *User) (effectiveThreshold float64, rechargeURL string, ok bool) {
+func (s *BalanceNotifyService) resolveUserEffectiveThreshold(ctx context.Context, user *User) (effectiveThreshold, globalThreshold float64, rechargeURL string, ok bool) {
 	globalEnabled, globalThreshold, rechargeURL := s.getBalanceNotifyConfig(ctx)
 	if !globalEnabled {
-		return 0, "", false
+		return 0, 0, "", false
 	}
 	effectiveThreshold, ok = resolveUserEffectiveThresholdFromGlobal(user, globalThreshold)
 	if !ok {
-		return 0, "", false
+		return 0, 0, "", false
 	}
-	return effectiveThreshold, rechargeURL, true
+	return effectiveThreshold, globalThreshold, rechargeURL, true
 }
 
 func resolveUserEffectiveThresholdFromGlobal(user *User, globalThreshold float64) (float64, bool) {
@@ -399,7 +572,7 @@ type balanceLowEmailTarget struct {
 
 func (s *BalanceNotifyService) resolveBalanceLowEmailTarget(ctx context.Context, user *User, siteName, rechargeURL string) balanceLowEmailTarget {
 	target := balanceLowEmailTarget{
-		recipients:          s.collectBalanceNotifyRecipients(user),
+		recipients:          s.collectRoutableBalanceNotifyRecipients(user),
 		effectiveSiteName:   siteName,
 		effectiveRecharge:   rechargeURL,
 		fallbackRechargeURL: rechargeURL,
@@ -445,22 +618,21 @@ func (s *BalanceNotifyService) resolveSubsiteTenantForUser(ctx context.Context, 
 	return nil
 }
 
-func (s *BalanceNotifyService) sendBalanceLowEmailWithContextSync(ctx context.Context, user *User, newBalance, threshold float64, siteName, rechargeURL, deductionKey string) bool {
-	target := s.resolveBalanceLowEmailTarget(ctx, user, siteName, rechargeURL)
-	if len(target.recipients) == 0 {
-		slog.Warn("sendBalanceLowEmails: no recipients", "user_id", user.ID)
-		return false
-	}
-	slog.Info("CheckBalanceAfterDeduction: sending notification",
-		"user_id", user.ID, "recipients", target.recipients, "new_balance", newBalance, "threshold", threshold)
-	s.sendBalanceLowEmails(target.recipients, user.ID, user.Username, user.Email, newBalance, threshold, target.effectiveSiteName, target.effectiveRecharge, target.fallbackRechargeURL, deductionKey, target.subsiteTenant)
-	return true
-}
-
-func (s *BalanceNotifyService) dispatchBalanceLowWithContext(ctx context.Context, user *User, newBalance, threshold float64, siteName, rechargeURL, deductionKey string, sendPush, sendEmail bool, pushClaimedAt time.Time) {
+func (s *BalanceNotifyService) dispatchBalanceLowWithContext(ctx context.Context, user *User, newBalance, threshold float64, siteName, rechargeURL string, sendPush, sendEmail bool, pushClaimedAt, emailClaimedAt time.Time) {
 	var target balanceLowEmailTarget
 	if sendEmail {
 		target = s.resolveBalanceLowEmailTarget(ctx, user, siteName, rechargeURL)
+		if len(target.recipients) == 0 {
+			s.emailAlerts.release(user.ID, emailClaimedAt)
+			s.noEmailCache.mark(user.ID, s.settlementNow(), balanceNotifyNoEmailCacheTTL)
+			slog.Warn("sendBalanceLowEmails: no recipients", "user_id", user.ID)
+			sendEmail = false
+		} else {
+			s.noEmailCache.delete(user.ID)
+		}
+	}
+	if !sendPush && !sendEmail {
+		return
 	}
 	slog.Info("CheckBalanceAfterDeduction: sending notification",
 		"user_id", user.ID, "recipients", target.recipients, "new_balance", newBalance, "threshold", threshold, "push", sendPush, "email", sendEmail)
@@ -473,7 +645,7 @@ func (s *BalanceNotifyService) dispatchBalanceLowWithContext(ctx context.Context
 		}()
 		// Push first: it reaches a phone and needs no SMTP configuration.
 		if sendPush {
-			cdCtx, cdCancel := context.WithTimeout(context.Background(), balanceLowInsufficientTimeout)
+			cdCtx, cdCancel := context.WithTimeout(context.Background(), balanceLowCooldownAcquireTimeout)
 			allowed := s.acquireClusterPushCooldown(cdCtx, userSnapshot.ID, pushClaimedAt)
 			cdCancel()
 			if allowed {
@@ -483,7 +655,12 @@ func (s *BalanceNotifyService) dispatchBalanceLowWithContext(ctx context.Context
 			}
 		}
 		if sendEmail {
-			s.sendBalanceLowEmails(target.recipients, userSnapshot.ID, userSnapshot.Username, userSnapshot.Email, newBalance, threshold, target.effectiveSiteName, target.effectiveRecharge, target.fallbackRechargeURL, deductionKey, target.subsiteTenant)
+			cdCtx, cdCancel := context.WithTimeout(context.Background(), balanceLowCooldownAcquireTimeout)
+			allowed := s.acquireClusterEmailCooldown(cdCtx, userSnapshot.ID, emailClaimedAt)
+			cdCancel()
+			if allowed {
+				s.sendBalanceLowEmails(target.recipients, userSnapshot.ID, userSnapshot.Username, userSnapshot.Email, newBalance, threshold, target.effectiveSiteName, target.effectiveRecharge, target.fallbackRechargeURL, target.subsiteTenant)
+			}
 		}
 	}()
 }
@@ -495,7 +672,7 @@ func (s *BalanceNotifyService) dispatchLowBalancePushAsync(userID int64, newBala
 				slog.Error("panic in balance push notification", "recover", r)
 			}
 		}()
-		cdCtx, cdCancel := context.WithTimeout(context.Background(), balanceLowInsufficientTimeout)
+		cdCtx, cdCancel := context.WithTimeout(context.Background(), balanceLowCooldownAcquireTimeout)
 		allowed := s.acquireClusterPushCooldown(cdCtx, userID, claimedAt)
 		cdCancel()
 		if !allowed {
@@ -520,10 +697,11 @@ func (s *BalanceNotifyService) pushUserBalanceLowCtx(ctx context.Context, user *
 	if notifier == nil {
 		return
 	}
-	err := notifier.PushToUser(ctx, user.ID,
-		"余额不足",
-		fmt.Sprintf("当前余额 %.2f，已低于提醒阈值 %.2f，请及时充值", newBalance, threshold),
-		"balance")
+	body := fmt.Sprintf("当前余额 %.2f，已低于提醒阈值 %.2f，请及时充值", newBalance, threshold)
+	if newBalance == threshold {
+		body = fmt.Sprintf("当前余额 %.2f，已达到提醒阈值 %.2f，请及时充值", newBalance, threshold)
+	}
+	err := notifier.PushToUser(ctx, user.ID, "余额不足", body, "balance")
 	if err != nil {
 		slog.Warn("balance push failed", "user_id", user.ID, "error", err)
 	}
@@ -732,8 +910,26 @@ func (s *BalanceNotifyService) collectBalanceNotifyRecipients(user *User) []stri
 	return filterVerifiedEmails(BuildNotifyEmailEntries(user))
 }
 
+// collectRoutableBalanceNotifyRecipients filters out reserved unroutable synthetic
+// domains (*.local, *.test, *.invalid, *.example, localhost) so accounts without
+// deliverable email addresses never waste cooldowns, DB reads, or SMTP connections.
+func (s *BalanceNotifyService) collectRoutableBalanceNotifyRecipients(user *User) []string {
+	all := s.collectBalanceNotifyRecipients(user)
+	if len(all) == 0 {
+		return nil
+	}
+	routable := make([]string, 0, len(all))
+	for _, addr := range all {
+		if isUnroutableSyntheticEmailDomain(addr) {
+			continue
+		}
+		routable = append(routable, addr)
+	}
+	return routable
+}
+
 // sendBalanceLowEmails sends balance low notification to all recipients.
-func (s *BalanceNotifyService) sendBalanceLowEmails(recipients []string, userID int64, userName, userEmail string, balance, threshold float64, siteName, rechargeURL, fallbackRechargeURL, deductionKey string, subsiteTenant *SubsiteTenant) {
+func (s *BalanceNotifyService) sendBalanceLowEmails(recipients []string, userID int64, userName, userEmail string, balance, threshold float64, siteName, rechargeURL, fallbackRechargeURL string, subsiteTenant *SubsiteTenant) {
 	if s.emailService == nil || len(recipients) == 0 {
 		slog.Warn("sendBalanceLowEmails: no recipients", "user_id", userID)
 		return
@@ -755,9 +951,10 @@ func (s *BalanceNotifyService) sendBalanceLowEmails(recipients []string, userID 
 			RecipientEmail: to,
 			RecipientName:  displayName,
 			UserID:         userID,
-			SourceType:     "balance_low",
-			SourceID:       firstNonEmpty(strconv.FormatInt(userID, 10), userEmail),
-			ReminderKey:    balanceLowReminderKey(deductionKey),
+			// Leave SourceType/SourceID/ReminderKey empty so cooldown-governed
+			// 1-minute reminders do not append unbounded delivery receipt rows to
+			// PostgreSQL settings; deduplication is handled by Redis SET NX PX
+			// (balance_notify:low_email_cd:<userID>) + the in-process tracker.
 			Variables: map[string]string{
 				"current_balance": fmt.Sprintf("%.2f", balance),
 				"threshold":       fmt.Sprintf("%.2f", threshold),
@@ -771,7 +968,7 @@ func (s *BalanceNotifyService) sendBalanceLowEmails(recipients []string, userID 
 		})
 		cancel()
 		if err != nil {
-			slog.Warn("failed to send balance low notification", "recipient_hash", notificationEmailHash(to), "user_id", userID, "balance", balance, "error", err)
+			slog.Error("failed to send balance low notification", "recipient_hash", notificationEmailHash(to), "user_id", userID, "balance", balance, "error", err)
 		} else if sent {
 			slog.Info("balance low notification email sent", "recipient_hash", notificationEmailHash(to), "user_id", userID)
 		}

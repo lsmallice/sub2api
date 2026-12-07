@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -193,6 +194,32 @@ func isOpenAIRequestScopedCapacityShed(upstreamMsg string, upstreamBody []byte) 
 	return isOpenAIUpstreamCapacityShedEvent(upstreamBody) ||
 		isOpenAICapacityShedMessage(upstreamMsg) ||
 		(!gjson.ValidBytes(upstreamBody) && isOpenAICapacityShedMessage(string(upstreamBody)))
+}
+
+const openAIRequestScopedRetryMaxDelay = 8 * time.Second
+
+func openAICapacityShedAllowsSameAccountRetry(upstreamRetryAfter time.Duration) bool {
+	return upstreamRetryAfter <= 0 || upstreamRetryAfter <= openAIRequestScopedRetryMaxDelay
+}
+
+func openAIRetryAfterBodyForStatus(statusCode int, responseBody []byte) []byte {
+	// HTTP 429 JSON error bodies can carry account-level rate-limit reset durations
+	// rather than request-scoped capacity-shed backoff hints; inspect headers only on 429.
+	if statusCode == http.StatusTooManyRequests {
+		return nil
+	}
+	return responseBody
+}
+
+func openAIRequestScopedRetryDelay(responseHeaders http.Header, responseBody []byte) time.Duration {
+	delay, ok := parseUpstreamRetryAfterDelay(responseHeaders, responseBody)
+	if !ok || delay <= 0 {
+		return 0
+	}
+	if delay > openAIRequestScopedRetryMaxDelay {
+		return openAIRequestScopedRetryMaxDelay
+	}
+	return delay
 }
 
 func isOpenAIContextWindowError(upstreamMsg string, upstreamBody []byte) bool {
@@ -563,7 +590,7 @@ func newOpenAIUpstreamFailoverError(
 	// rotation, but never the same-account retry, and never blame the account.
 	requestBodyBudget := IsUpstreamRequestBodyBudgetExhausted(responseBody)
 	class := ClassifyUpstreamFailure(statusCode, responseHeaders, responseBody, nil)
-	if isUpstreamRouteNotFound(statusCode, responseBody) {
+	if isUpstreamRouteNotFound(statusCode, responseBody) || isUpstreamCorruptedGzipRequestBody400(statusCode, responseBody) {
 		retryableOnSameAccount = false
 		requestScopedCapacity = false
 	}
@@ -575,12 +602,22 @@ func newOpenAIUpstreamFailoverError(
 		retryableOnSameAccount = false
 		requestScopedCapacity = false
 	}
+	var upstreamRetryAfter time.Duration
+	retryAfterBody := openAIRetryAfterBodyForStatus(statusCode, responseBody)
+	if requestScopedCapacity {
+		upstreamRetryAfter, _ = parseUpstreamRetryAfterDelay(responseHeaders, retryAfterBody)
+	}
+	capacitySameAccountRetry := requestScopedCapacity && openAICapacityShedAllowsSameAccountRetry(upstreamRetryAfter)
 	failoverErr := &UpstreamFailoverError{
 		StatusCode:             statusCode,
 		ResponseBody:           responseBody,
 		ResponseHeaders:        responseHeaders.Clone(),
-		RetryableOnSameAccount: retryableOnSameAccount || requestScopedCapacity,
+		RetryableOnSameAccount: retryableOnSameAccount || capacitySameAccountRetry,
 		RequestScopedTransient: requestScopedCapacity || class.Kind == UpstreamFailureWAF || requestBodyBudget,
+		UpstreamRetryAfter:     upstreamRetryAfter,
+	}
+	if requestScopedCapacity {
+		failoverErr.SameAccountRetryDelay = openAIRequestScopedRetryDelay(responseHeaders, retryAfterBody)
 	}
 	if isOpenAIRequestBodyTooLargeError(statusCode, upstreamMsg, responseBody) {
 		failoverErr.RetryableOnSameAccount = false
@@ -591,7 +628,14 @@ func newOpenAIUpstreamFailoverError(
 		failoverErr.ClientStatusCode = http.StatusRequestEntityTooLarge
 		failoverErr.ClientMessage = OpenAIRequestBodyTooLargeClientMessage
 	}
-	if requestBodyBudget {
+	if isUpstreamCorruptedGzipRequestBody400(statusCode, responseBody) {
+		failoverErr.RetryableOnSameAccount = false
+		failoverErr.RequestScopedTransient = false
+		failoverErr.Scope = GatewayFailureScopeAccount
+		failoverErr.NextAccountAction = NextAccountRetry
+		failoverErr.ClientStatusCode = http.StatusBadGateway
+		failoverErr.ClientMessage = UpstreamCorruptedGzipClientMessage
+	} else if requestBodyBudget {
 		failoverErr.RetryableOnSameAccount = false
 		failoverErr.RequestScopedTransient = true
 		failoverErr.Scope = GatewayFailureScopeRequest
@@ -646,6 +690,11 @@ func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorWithClassificationHe
 	retryableOnSameAccount bool,
 ) *UpstreamFailoverError {
 	oauth429Retry := s.shouldRetryOpenAIOAuth429OnSameAccountWithResponse(account, statusCode, shouldDisable, classificationHeaders, responseBody)
+	if oauth429Retry && isOpenAIRequestScopedCapacityShed(upstreamMsg, responseBody) {
+		if upstreamRetryAfter, ok := parseUpstreamRetryAfterDelay(responseHeaders, openAIRetryAfterBodyForStatus(statusCode, responseBody)); ok && !openAICapacityShedAllowsSameAccountRetry(upstreamRetryAfter) {
+			oauth429Retry = false
+		}
+	}
 	failoverErr := newOpenAIUpstreamFailoverError(
 		statusCode,
 		responseHeaders,
@@ -870,6 +919,29 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBodyForContext(c, resp.StatusCode, body))
 		return nil, fmt.Errorf("grok content policy rejection: %s", clientMsg)
 	}
+	{
+		meta, _ := loadDeepSeekSafetyRequestMeta(c)
+		billingModel := meta.BillingModel
+		if billingModel == "" && len(requestedModel) > 0 {
+			billingModel = strings.TrimSpace(requestedModel[0])
+		}
+		upstreamModel := meta.UpstreamModel
+		if upstreamModel == "" && len(requestBody) > 0 {
+			upstreamModel = strings.TrimSpace(gjson.GetBytes(requestBody, "model").String())
+		}
+		if isDeepSeekSafetyInputBlocked400(account, billingModel, upstreamModel, resp.StatusCode, body) {
+			meta.BillingModel = firstNonEmpty(meta.BillingModel, billingModel)
+			meta.UpstreamModel = firstNonEmpty(meta.UpstreamModel, upstreamModel)
+			return s.handleDeepSeekSafetyInputBlocked400(c, resp, account, requestBody, body, meta, func(c *gin.Context, clientMsg string) {
+				c.JSON(http.StatusBadRequest, gin.H{
+					"error": gin.H{
+						"type":    "invalid_request_error",
+						"message": ClientUpstreamErrorMessageForContext(c, clientMsg),
+					},
+				})
+			})
+		}
+	}
 
 	rawUpstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
 	upstreamMsg := sanitizeUpstreamErrorMessage(rawUpstreamMsg)
@@ -1031,6 +1103,19 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		clientUpstreamMsg = rawUpstreamMsg
 	}
 	if clientFailure {
+		// xAI reports an oversized prompt as a flat invalid-argument body that the
+		// shared extractor cannot read; keep the explicit reason as the OpenAI code
+		// and the context window Grok Build needs to compact and resend.
+		if account != nil && account.Platform == PlatformGrok {
+			if exceeded, ok := detectGrokContextLengthExceeded(resp.StatusCode, body); ok {
+				setOpsUpstreamError(c, resp.StatusCode, exceeded.Message, upstreamDetail)
+				if window := grokContextWindowForClient(resp.Header, exceeded.Window); window > 0 {
+					c.Header(grokContextWindowHeader, strconv.FormatInt(window, 10))
+				}
+				writeOpenAIContextLengthExceededError(c, resp.StatusCode, exceeded.Message)
+				return nil, fmt.Errorf("upstream error: %d context_length_exceeded message=%s", resp.StatusCode, exceeded.Message)
+			}
+		}
 		writeOpenAIUpstreamClientError(c, resp.StatusCode, body, clientUpstreamMsg)
 		// Unhydratable replayed ciphertext is a payload problem, not account
 		// health: the client still sees the upstream 400, but callers must not
@@ -1117,6 +1202,21 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		}
 		c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBodyForContext(c, resp.StatusCode, body))
 		return nil, fmt.Errorf("grok content policy rejection: %s", clientMsg)
+	}
+	{
+		meta, _ := loadDeepSeekSafetyRequestMeta(c)
+		billingModel := meta.BillingModel
+		if billingModel == "" && len(requestedModel) > 0 {
+			billingModel = strings.TrimSpace(requestedModel[0])
+		}
+		upstreamModel := meta.UpstreamModel
+		if isDeepSeekSafetyInputBlocked400(account, billingModel, upstreamModel, resp.StatusCode, body) {
+			meta.BillingModel = firstNonEmpty(meta.BillingModel, billingModel)
+			meta.UpstreamModel = firstNonEmpty(meta.UpstreamModel, upstreamModel)
+			return s.handleDeepSeekSafetyInputBlocked400(c, resp, account, meta.RequestBody, body, meta, func(c *gin.Context, clientMsg string) {
+				writeError(c, http.StatusBadRequest, "invalid_request_error", clientMsg)
+			})
+		}
 	}
 
 	rawUpstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))

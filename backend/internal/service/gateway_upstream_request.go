@@ -20,7 +20,7 @@ import (
 )
 
 func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token, tokenType, modelID string, reqStream bool, mimicClaudeCode bool) (*http.Request, []byte, error) {
-	body = stripDeferredToolCacheControl(body)
+	body = stripDeferredToolCacheControlCtx(c, body)
 	if account.Platform == PlatformAnthropic && account.Type == AccountTypeServiceAccount {
 		req, err := s.buildUpstreamRequestAnthropicVertex(ctx, c, account, body, token, modelID, reqStream)
 		return req, body, err
@@ -219,6 +219,10 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		}
 	}
 
+	// 仅当客户端显式传入非空合法 X-Anthropic-sig-self 时透传（OAuth mimic 亦适用，
+	// 该头非指纹头且绝不默认注入，确保 curl / SDK / Claude Code 行为一致）。
+	copyAnthropicSigSelfHeader(req.Header, clientHeaders)
+
 	// 账号级请求头覆写（仅 anthropic/openai api_key 账号启用时生效；OAuth 路径 no-op）。
 	// 放在所有 header 逻辑之后，确保配置值对同名头拥有最终决定权。
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
@@ -227,19 +231,27 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	}
 
 	// === DEBUG: 打印上游转发请求（headers + body 摘要），与 CLIENT_ORIGINAL 对比 ===
-	s.debugLogGatewaySnapshot("UPSTREAM_FORWARD", req.Header, body, map[string]string{
-		"url":                 req.URL.String(),
-		"token_type":          tokenType,
-		"mimic_claude_code":   strconv.FormatBool(mimicClaudeCode),
-		"fingerprint_applied": strconv.FormatBool(fingerprint != nil),
-		"enable_fp":           strconv.FormatBool(enableFP),
-		"enable_mpt":          strconv.FormatBool(enableMPT),
-	})
+	if s.debugGatewayBodyEnabled() {
+		s.debugLogGatewaySnapshot("UPSTREAM_FORWARD", req.Header, body, map[string]string{
+			"url":                 req.URL.String(),
+			"token_type":          tokenType,
+			"mimic_claude_code":   strconv.FormatBool(mimicClaudeCode),
+			"fingerprint_applied": strconv.FormatBool(fingerprint != nil),
+			"enable_fp":           strconv.FormatBool(enableFP),
+			"enable_mpt":          strconv.FormatBool(enableMPT),
+		})
+	}
 
-	// Always capture a compact fingerprint line for later error diagnostics.
-	// We only print it when needed (or when the explicit debug flag is enabled).
+	// Capture lazy inputs for later error diagnostics without scanning the body
+	// or formatting headers on the successful hot path.
 	if c != nil && tokenType == "oauth" {
-		c.Set(claudeMimicDebugInfoKey, buildClaudeMimicDebugLine(req, body, account, tokenType, mimicClaudeCode))
+		c.Set(claudeMimicDebugInfoKey, claudeMimicDebugSnapshot{
+			req:             req,
+			body:            body,
+			account:         account,
+			tokenType:       tokenType,
+			mimicClaudeCode: mimicClaudeCode,
+		})
 	}
 	if s.debugClaudeMimicEnabled() {
 		logClaudeMimicDebug(req, body, account, tokenType, mimicClaudeCode)
@@ -366,12 +378,14 @@ func (s *GatewayService) buildUpstreamRequestAnthropicVertex(
 		setHeaderRaw(req.Header, "anthropic-beta", finalBeta)
 	}
 
-	s.debugLogGatewaySnapshot("UPSTREAM_FORWARD_VERTEX_ANTHROPIC", req.Header, vertexBody, map[string]string{
-		"url":        req.URL.String(),
-		"token_type": "service_account",
-		"model":      modelID,
-		"stream":     strconv.FormatBool(reqStream),
-	})
+	if s.debugGatewayBodyEnabled() {
+		s.debugLogGatewaySnapshot("UPSTREAM_FORWARD_VERTEX_ANTHROPIC", req.Header, vertexBody, map[string]string{
+			"url":        req.URL.String(),
+			"token_type": "service_account",
+			"model":      modelID,
+			"stream":     strconv.FormatBool(reqStream),
+		})
+	}
 
 	return req, nil
 }

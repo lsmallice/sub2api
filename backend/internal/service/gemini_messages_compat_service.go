@@ -265,7 +265,7 @@ func (s *GeminiMessagesCompatService) tryStickySessionHit(
 	// 刷新会话 TTL 并返回账号
 	// Refresh session TTL and return account
 	_ = s.cache.RefreshSessionTTL(ctx, derefGroupID(groupID), cacheKey, geminiStickySessionTTL)
-	return account
+	return s.isolateSelectedAccount(account)
 }
 
 // isAccountUsableForRequest 检查账号是否可用于当前请求。
@@ -458,7 +458,7 @@ func (s *GeminiMessagesCompatService) GetAntigravityGatewayService() *Antigravit
 
 func (s *GeminiMessagesCompatService) getSchedulableAccount(ctx context.Context, accountID int64) (*Account, error) {
 	if s.schedulerSnapshot != nil {
-		account, err := s.schedulerSnapshot.getAccountForRequest(ctx, accountID)
+		account, err := s.schedulerSnapshot.getAccountForRequestReadOnly(ctx, accountID)
 		if err != nil || account == nil {
 			return account, err
 		}
@@ -472,6 +472,13 @@ func (s *GeminiMessagesCompatService) getSchedulableAccount(ctx context.Context,
 		return account, nil
 	}
 	return s.accountRepo.GetByID(ctx, accountID)
+}
+
+func (s *GeminiMessagesCompatService) isolateSelectedAccount(account *Account) *Account {
+	if account == nil || s == nil || s.schedulerSnapshot == nil {
+		return account
+	}
+	return isolateSelectedSnapshotAccount(account)
 }
 
 func (s *GeminiMessagesCompatService) hydrateSelectedAccount(ctx context.Context, account *Account) (*Account, error) {
@@ -887,7 +894,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 				if clientErr == nil && c != nil && c.Request != nil {
 					clientErr = c.Request.Context().Err()
 				}
-				if attemptTrace.dispatched() {
+				if geminiClientCancelDispatched(ctx, c, err, attemptTrace) {
 					return geminiClientGoneForwardResult(
 						"gemini_usage.client_gone_estimated", account, body, originalModel, mappedModel, req.Stream, startTime,
 					), clientErr
@@ -1259,7 +1266,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	} else {
 		if useUpstreamStream {
 			collectCtx, _ := balancePreauthorizationGuardForRequest(ctx, c)
-			collected, usageObj, stats, err := collectGeminiSSEObservedWithContext(collectCtx, resp.Body, true, nil)
+			collected, usageObj, stats, err := collectGeminiSSEObservedWithLimit(collectCtx, resp.Body, true, resolveGeminiSSELineLimit(s.cfg), nil)
 			if stats.dataEvents == 0 && !stats.fallback.Truncated() {
 				stats.errorSignal, _ = detectGeminiResponseSignalInBody(stats.fallback.Bytes())
 				stats.nonBillableUpstreamError = stats.errorSignal.Kind == geminiSignalError
@@ -1574,7 +1581,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 				if clientErr == nil && c != nil && c.Request != nil {
 					clientErr = c.Request.Context().Err()
 				}
-				if action != "countTokens" && attemptTrace.dispatched() {
+				if action != "countTokens" && geminiClientCancelDispatched(ctx, c, err, attemptTrace) {
 					return geminiClientGoneForwardResult(
 						"gemini_usage.client_gone_estimated", account, body, originalModel, mappedModel, stream, startTime,
 					), clientErr
@@ -1907,7 +1914,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		if useUpstreamStream {
 			var best geminiResponseSignal
 			collectCtx, _ := balancePreauthorizationGuardForRequest(ctx, c)
-			collected, usageObj, stats, err := collectGeminiSSEObservedWithContext(collectCtx, resp.Body, isOAuth, func(rawBytes []byte) {
+			collected, usageObj, stats, err := collectGeminiSSEObservedWithLimit(collectCtx, resp.Body, isOAuth, resolveGeminiSSELineLimit(s.cfg), func(rawBytes []byte) {
 				if observeGrounding != nil {
 					observeGrounding(rawBytes)
 				}
@@ -2460,8 +2467,11 @@ func (w *geminiWriteTracker) WriteString(s string) (int, error) {
 }
 
 func (s *GeminiMessagesCompatService) handleNonStreamingResponse(c *gin.Context, resp *http.Response, originalModel string) (*ClaudeUsage, geminiResponseSignal, error) {
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, anthropicTooLargeError)
 	if err != nil {
+		if errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
+			return nil, geminiResponseSignal{}, err
+		}
 		return nil, geminiResponseSignal{}, s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", "Failed to read upstream response")
 	}
 
@@ -2562,11 +2572,11 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	nextBlockIndex := 0
 	openBlockIndex := -1
 	openBlockType := ""
-	seenText := ""
+	var seenText geminiTextDelta
 	openToolIndex := -1
 	openToolID := ""
 	openToolName := ""
-	seenToolJSON := ""
+	var seenToolJSON geminiTextDelta
 
 	var meter geminiOutputMeter
 	goneResult := func() (*geminiStreamResult, error) {
@@ -2595,13 +2605,14 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 		}, wrapStreamOutputHoldTopUpFailure(topUpErr)
 	}
 
+	lineLimit := resolveGeminiSSELineLimit(s.cfg)
 	reader := bufio.NewReader(resp.Body)
 	var parser openAICompatSSEFrameParser
 	for {
 		if tracker.failed || geminiClientGone(c) {
 			return goneResult()
 		}
-		line, readErr := readSSELineStringLimited(reader, sseScannerTokenMax)
+		line, readErr := readSSELineStringLimited(reader, lineLimit)
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			if tracker.failed || geminiClientGone(c) {
 				return goneResult()
@@ -2675,11 +2686,10 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					})
 					openToolIndex = -1
 					openToolName = ""
-					seenToolJSON = ""
+					seenToolJSON.reset()
 				}
 
-				delta, newSeen := computeGeminiTextDelta(seenText, text)
-				seenText = newSeen
+				delta := seenText.next(text)
 				if delta == "" {
 					continue
 				}
@@ -2760,7 +2770,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					})
 					openToolIndex = -1
 					openToolName = ""
-					seenToolJSON = ""
+					seenToolJSON.reset()
 				}
 
 				observedToolBytes := 0
@@ -2799,8 +2809,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					}
 				}
 
-				delta, newSeen := computeGeminiTextDelta(seenToolJSON, argsJSONText)
-				seenToolJSON = newSeen
+				delta := seenToolJSON.next(argsJSONText)
 				meter.addText(delta)
 				observedToolBytes += len(delta)
 				if delta != "" {
@@ -2981,6 +2990,10 @@ type geminiSSECollectStats struct {
 // active BalancePreauthorizationGuard on ctx so low-balance buffered streams
 // abort immediately rather than draining unbounded upstream output.
 func collectGeminiSSEObservedWithContext(ctx context.Context, body io.Reader, isOAuth bool, observe func(rawBytes []byte)) (map[string]any, *ClaudeUsage, geminiSSECollectStats, error) {
+	return collectGeminiSSEObservedWithLimit(ctx, body, isOAuth, sseScannerTokenMax, observe)
+}
+
+func collectGeminiSSEObservedWithLimit(ctx context.Context, body io.Reader, isOAuth bool, maxLineSize int, observe func(rawBytes []byte)) (map[string]any, *ClaudeUsage, geminiSSECollectStats, error) {
 	streamBalanceGuard, _ := BalancePreauthorizationGuardFromContext(ctx)
 	reader := bufio.NewReader(body)
 	var parser openAICompatSSEFrameParser
@@ -2992,7 +3005,7 @@ func collectGeminiSSEObservedWithContext(ctx context.Context, body io.Reader, is
 	sawFinishReason := false
 
 	for {
-		line, readErr := readSSELineStringLimited(reader, sseScannerTokenMax)
+		line, readErr := readSSELineStringLimited(reader, maxLineSize)
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			// Drop a truncated line, but retain errors and usage from complete events.
 			return nil, usage, stats, readErr
@@ -3299,6 +3312,211 @@ func (s *GeminiMessagesCompatService) handleNativeNonStreamingResponse(c *gin.Co
 	return &ClaudeUsage{}, nil
 }
 
+// geminiNativeSSEKeepaliveFrame is an empty JSON object SSE event used as a
+// keepalive ping on Gemini native streaming endpoints. Standard SSE comments
+// (":\n\n") crash Google's official Go (google.golang.org/genai), Python
+// (google-genai), and legacy JS (@google/generative-ai) SDKs, while bare blank
+// lines ("\n\n") break legacy @google/generative-ai's /^data: (.*)\n\n/ parser.
+// An empty JSON object ("data: {}\n\n") is accepted cleanly by all four official
+// Google SDKs as an empty GenerateContentResponse with no candidates or usage.
+const geminiNativeSSEKeepaliveFrame = "data: {}\n\n"
+
+var (
+	geminiNativeSSEKeepaliveBytes  = []byte(geminiNativeSSEKeepaliveFrame)
+	geminiNativeSSEDataPrefixBytes = []byte("data: ")
+	geminiNativeSSEDoubleLFBytes   = []byte("\n\n")
+	geminiNativeSSESingleLFBytes   = []byte("\n")
+	geminiMalformedFnCallNeedle    = []byte("MALFORMED_FUNCTION_CALL")
+	geminiPromptFeedbackNeedle     = []byte(`"promptFeedback"`)
+	geminiBlockReasonNeedle        = []byte(`"blockReason"`)
+)
+
+func isGeminiSSEMetadataLine(trimmed string) bool {
+	return strings.HasPrefix(trimmed, "id:") || strings.HasPrefix(trimmed, "retry:")
+}
+
+// isGeminiEmptyKeepalivePayload reports whether raw is an empty JSON object
+// ("{}") used as an SDK-compatible Gemini SSE keepalive frame.
+func isGeminiEmptyKeepalivePayload(raw []byte) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return false
+	}
+	return len(bytes.TrimSpace(trimmed[1:len(trimmed)-1])) == 0
+}
+
+type geminiNativeSSELineKind uint8
+
+const (
+	geminiSSELineSkip  geminiNativeSSELineKind = iota // stripped comment, buffered event:error, or suppressed stray blank line
+	geminiSSELineEmit                                 // emit out in a single Write (event header, blank terminator, or empty/[DONE] data)
+	geminiSSELineData                                 // non-empty, non-[DONE] data payload to observe & emit
+	geminiSSELineOther                                // non-SSE fallback line (trimmed in payload; framed bytes in out)
+)
+
+// geminiNativeSSEFramer owns the SSE comment/metadata handling, event-block
+// framing, error-event state, terminal keepalive suppression, and reusable
+// single-Write scratch buffer shared across Gemini native streaming handlers.
+type geminiNativeSSEFramer struct {
+	appendNewline          bool // true for bufio.Scanner lines (\r?\n stripped); false for raw \n-terminated lines
+	translateCommentToPing bool // true when no local keepalive timer runs (translate standalone comments to data: {}\n\n)
+	suppressKeepalive      bool // true after terminal finishReason or promptFeedback.blockReason
+	eventType              string
+	pendingErrorHeader     string
+	inEventBlock           bool
+	scratch                []byte
+}
+
+// MidEvent reports whether an SSE event block or buffered error header is open;
+// keepalive timers skip while true so a keepalive frame never splits an event.
+func (f *geminiNativeSSEFramer) MidEvent() bool {
+	return f.inEventBlock || f.pendingErrorHeader != ""
+}
+
+// SuppressKeepalive reports whether terminal Gemini output (finishReason or
+// promptFeedback.blockReason) has already been observed, so synthetic keepalive
+// frames must no longer be emitted (preserving legacy SDK last-chunk semantics).
+func (f *geminiNativeSSEFramer) SuppressKeepalive() bool {
+	return f.suppressKeepalive
+}
+
+// ObserveTerminal marks the stream as having emitted a terminal finishReason or
+// top-level promptFeedback.blockReason chunk so no trailing synthetic data: {}
+// is emitted (preserving legacy @google/generative-ai last-chunk semantics).
+func (f *geminiNativeSSEFramer) ObserveTerminal(raw []byte, hasFinishReason bool) {
+	if f.suppressKeepalive {
+		return
+	}
+	if hasFinishReason {
+		f.suppressKeepalive = true
+		return
+	}
+	if bytes.Contains(raw, geminiPromptFeedbackNeedle) && bytes.Contains(raw, geminiBlockReasonNeedle) {
+		reason := strings.ToUpper(strings.TrimSpace(gjson.GetBytes(raw, "promptFeedback.blockReason").String()))
+		if reason != "" && reason != "BLOCKED_REASON_UNSPECIFIED" {
+			f.suppressKeepalive = true
+		}
+	}
+}
+
+// IsErrorEvent reports whether the current event block is a named "error" event.
+func (f *geminiNativeSSEFramer) IsErrorEvent() bool {
+	return f.eventType == "error" || f.pendingErrorHeader != ""
+}
+
+// EventType returns the active SSE event type for the current block ("" if none).
+func (f *geminiNativeSSEFramer) EventType() string {
+	return f.eventType
+}
+
+func (f *geminiNativeSSEFramer) frameRawLine(line string) []byte {
+	f.scratch = f.scratch[:0]
+	if f.pendingErrorHeader != "" {
+		f.scratch = append(f.scratch, f.pendingErrorHeader...)
+		f.pendingErrorHeader = ""
+	}
+	if f.appendNewline {
+		f.scratch = append(f.scratch, strings.TrimRight(line, "\r\n")...)
+		f.scratch = append(f.scratch, '\n')
+		return f.scratch
+	}
+	// Normalize CRLF ("\r\n") framing terminators to LF ("\n") while preserving
+	// payload bytes verbatim so downstream SSE delimiters stay consistent with
+	// geminiNativeSSEKeepaliveBytes ("\n\n") — preventing go-genai's scan()
+	// ("\n\n" checked before "\r\n\r\n") from concatenating a CRLF data event
+	// with a subsequent LF keepalive frame.
+	if strings.HasSuffix(line, "\r\n") {
+		f.scratch = append(f.scratch, line[:len(line)-2]...)
+		f.scratch = append(f.scratch, '\n')
+	} else {
+		f.scratch = append(f.scratch, line...)
+	}
+	return f.scratch
+}
+
+// Classify parses one upstream SSE line and updates framing state. Every
+// returned []byte slice reuses f.scratch for a single downstream Write call.
+func (f *geminiNativeSSEFramer) Classify(line string) (kind geminiNativeSSELineKind, payload string, out []byte) {
+	trimmed := strings.TrimRight(line, "\r\n")
+	if eventType, ok := extractOpenAISSEEventLine(trimmed); ok {
+		f.eventType = eventType
+		if eventType == "error" {
+			if f.appendNewline {
+				f.pendingErrorHeader = trimmed + "\n"
+			} else if strings.HasSuffix(line, "\r\n") {
+				f.pendingErrorHeader = line[:len(line)-2] + "\n"
+			} else {
+				f.pendingErrorHeader = line
+			}
+			return geminiSSELineSkip, "", nil
+		}
+		// Preserve field order: the last event field in this frame wins.
+		out = f.frameRawLine(line)
+		f.inEventBlock = true
+		return geminiSSELineEmit, "", out
+	}
+	if strings.HasPrefix(trimmed, ":") {
+		// Official Google Go (google.golang.org/genai), Python (google-genai), and
+		// legacy JS (@google/generative-ai) SDKs crash on SSE comment lines.
+		// When no local keepalive timer is active, translate standalone upstream
+		// comment heartbeats (outside active events and before terminal output)
+		// to SDK-safe "data: {}\n\n" so downstream proxies do not idle-timeout.
+		if f.translateCommentToPing && !f.MidEvent() && !f.suppressKeepalive {
+			return geminiSSELineEmit, "", geminiNativeSSEKeepaliveBytes
+		}
+		return geminiSSELineSkip, "", nil
+	}
+	if isGeminiSSEMetadataLine(trimmed) {
+		// Official Google SDKs reject or drop frames prefixed with id:/retry:;
+		// strip them without polluting fallback empty-stream detection or active event state.
+		return geminiSSELineSkip, "", nil
+	}
+	if trimmed == "" {
+		f.eventType = ""
+		if f.pendingErrorHeader != "" || f.inEventBlock {
+			out = f.frameRawLine(line)
+			f.inEventBlock = false
+			return geminiSSELineEmit, "", out
+		}
+		return geminiSSELineSkip, "", nil
+	}
+	if strings.HasPrefix(trimmed, "data:") {
+		p := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+		if p == "" || p == "[DONE]" {
+			out = f.frameRawLine(line)
+			f.inEventBlock = true
+			return geminiSSELineEmit, "", out
+		}
+		return geminiSSELineData, p, nil
+	}
+	out = f.frameRawLine(line)
+	f.inEventBlock = true
+	return geminiSSELineOther, trimmed, out
+}
+
+// FrameDataTerminated builds "<pendingErrorHeader>data: <data>\n\n" into
+// f.scratch for a single downstream Write and marks the event block closed.
+func (f *geminiNativeSSEFramer) FrameDataTerminated(data []byte) []byte {
+	f.scratch = f.scratch[:0]
+	if f.pendingErrorHeader != "" {
+		f.scratch = append(f.scratch, f.pendingErrorHeader...)
+		f.pendingErrorHeader = ""
+	}
+	f.scratch = append(f.scratch, geminiNativeSSEDataPrefixBytes...)
+	f.scratch = append(f.scratch, data...)
+	f.scratch = append(f.scratch, geminiNativeSSEDoubleLFBytes...)
+	f.inEventBlock = false
+	return f.scratch
+}
+
+// FrameDataPassthrough builds "<pendingErrorHeader><line>" (plus "\n" when
+// appendNewline is set) into f.scratch for a single downstream Write and keeps
+// the event block open awaiting its terminating blank line.
+func (f *geminiNativeSSEFramer) FrameDataPassthrough(line string) []byte {
+	f.inEventBlock = true
+	return f.frameRawLine(line)
+}
+
 func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Context, resp *http.Response, startTime time.Time, isOAuth bool, account *Account, upstreamRequestID string, observeGrounding func([]byte)) (*geminiNativeStreamResult, error) {
 	if s.cfg != nil && s.cfg.Gateway.GeminiDebugResponseHeaders {
 		logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] ========== Streaming Response Headers ==========")
@@ -3332,9 +3550,10 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 		return nil, errors.New("streaming not supported")
 	}
 
+	lineLimit := resolveGeminiSSELineLimit(s.cfg)
 	readLimit := resolveUpstreamResponseReadLimit(s.cfg)
-	if readLimit <= 0 || readLimit > int64(sseScannerTokenMax) {
-		readLimit = int64(sseScannerTokenMax)
+	if readLimit <= 0 || readLimit > int64(lineLimit) {
+		readLimit = int64(lineLimit)
 	}
 	reader := bufio.NewReader(newUpstreamErrorFrameReader(resp.Body, readLimit))
 	usage := &ClaudeUsage{}
@@ -3347,16 +3566,15 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 	nonBillableUpstreamError := false
 	sawDataEvent := false
 	fallback := &geminiSSEFallbackBody{}
-	pendingErrorHeader := ""
-	upstreamEventType := ""
+	framer := geminiNativeSSEFramer{translateCommentToPing: true}
 	// A failed client write means the client left. The stream then ends at once and the
 	// caller's deferred body close hangs up on the upstream, instead of draining it.
 	clientGone := false
-	emit := func(text string) {
-		if clientGone {
+	emitBytes := func(data []byte) {
+		if clientGone || len(data) == 0 {
 			return
 		}
-		if _, err := io.WriteString(c.Writer, text); err != nil {
+		if _, err := c.Writer.Write(data); err != nil {
 			clientGone = true
 			return
 		}
@@ -3386,124 +3604,108 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 		if clientGone || geminiClientGone(c) {
 			return goneResult()
 		}
-		line, err := readSSELineStringLimited(reader, sseScannerTokenMax)
+		line, err := readSSELineStringLimited(reader, lineLimit)
 		if err != nil && !errors.Is(err, io.EOF) && (clientGone || geminiClientGone(c)) {
 			// A line cut short by the disconnect is dropped: a truncated usageMetadata
 			// would parse into a smaller number than the upstream reported.
 			return goneResult()
 		}
 		if len(line) > 0 {
-			trimmed := strings.TrimRight(line, "\r\n")
-			if eventType, ok := extractOpenAISSEEventLine(trimmed); ok {
-				upstreamEventType = eventType
-				if eventType == "error" {
-					pendingErrorHeader = line
-				} else {
-					// Preserve field order: the last event field in this frame wins.
-					emit(pendingErrorHeader + line)
-					pendingErrorHeader = ""
-				}
-				continue
-			}
-			if strings.HasPrefix(trimmed, ":") {
-				emit(line)
-				continue
-			}
-			if trimmed == "" {
-				upstreamEventType = ""
-			}
-			if strings.HasPrefix(trimmed, "data:") {
-				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
-				// Keepalive / done markers
-				if payload == "" || payload == "[DONE]" {
-					emit(pendingErrorHeader + line)
-					pendingErrorHeader = ""
-				} else {
-					var rawToWrite string
-					rawToWrite = payload
-
-					var rawBytes []byte
-					if isOAuth {
-						innerBytes, err := unwrapGeminiResponse([]byte(payload))
-						if err == nil {
-							rawToWrite = string(innerBytes)
-							rawBytes = innerBytes
-						}
-					} else {
-						rawBytes = []byte(payload)
-					}
-
-					sawDataEvent = true
-					sig, ok := detectGeminiResponseSignal(rawBytes, upstreamEventType)
-					nonBillableUpstreamError = geminiNativeErrorBillingSignal(nonBillableUpstreamError, sig)
-					if ok && sig.Kind > best.Kind {
-						best = sig
-					}
-					if geminiChunkHasFinishReason(rawBytes) {
-						sawFinishReason = true
-					}
-					if u := extractGeminiUsage(rawBytes); u != nil {
-						usage = u
-					}
-					if observeGrounding != nil {
-						observeGrounding(rawBytes)
-					}
-					observedBytes := meter.observe(rawBytes)
-					observer.ObserveGemini(rawBytes)
-					observeGeminiImageOutputs(c, rawBytes)
-					if upstreamFinancialFailureEnvelope(rawBytes) {
-						s.markGeminiResponseSignal(c, account, best, true, upstreamRequestID)
-						WriteUpstreamFinancialError(c, best.Status, rawBytes)
-						return &geminiNativeStreamResult{usage: usage, firstTokenMs: firstTokenMs, nonBillableUpstreamError: true}, nil
-					}
-
-					if firstTokenMs == nil {
-						ms := int(time.Since(startTime).Milliseconds())
-						firstTokenMs = &ms
-					}
-
-					clientBytes := sanitizeClientUpstreamErrorBodyForContext(c, http.StatusOK, []byte(rawToWrite))
-					if pendingErrorHeader != "" && ContextShouldRedactUpstreamErrors(c) {
-						clientBytes = clientprivacy.JSON([]byte(rawToWrite))
-					}
-					eventTerminated := false
-					if isOAuth || !bytes.Equal(clientBytes, []byte(rawToWrite)) {
-						// SSE format requires double newline (\n\n) to separate events
-						emit(fmt.Sprintf("%sdata: %s\n\n", pendingErrorHeader, clientBytes))
-						eventTerminated = true
-					} else {
-						// Pass-through for AI Studio responses.
-						emit(pendingErrorHeader + line)
-					}
-					pendingErrorHeader = ""
-					if observedBytes > 0 {
-						if topUpErr := streamBalanceGuard.ObserveStreamingOutput(streamCtx, observedBytes); topUpErr != nil {
-							if !eventTerminated {
-								emit("\n")
-							}
-							_ = resp.Body.Close()
-							accountID := int64(0)
-							if account != nil {
-								accountID = account.ID
-							}
-							logger.LegacyPrintf("service.gemini_messages_compat", "Stream output hold top-up failed, aborting upstream (native): account=%d error=%v", accountID, topUpErr)
-							return &geminiNativeStreamResult{
-								usage:                    usage,
-								firstTokenMs:             firstTokenMs,
-								outputTokens:             meter.tokens(),
-								hasFinalOutput:           sawFinishReason && usage.OutputTokens > 0,
-								nonBillableUpstreamError: false,
-								balanceAborted:           true,
-							}, wrapStreamOutputHoldTopUpFailure(topUpErr)
-						}
-					}
-				}
-			} else {
+			kind, payload, framed := framer.Classify(line)
+			switch kind {
+			case geminiSSELineSkip:
+			case geminiSSELineEmit:
+				emitBytes(framed)
+			case geminiSSELineOther:
 				if !sawDataEvent {
-					fallback.AddLine(trimmed)
+					fallback.AddLine(payload)
 				}
-				emit(pendingErrorHeader + line)
-				pendingErrorHeader = ""
+				emitBytes(framed)
+			case geminiSSELineData:
+				payloadBytes := []byte(payload)
+				rawToWriteBytes := payloadBytes
+				var rawBytes []byte
+				if isOAuth {
+					innerBytes, unwrapErr := unwrapGeminiResponse(payloadBytes)
+					if unwrapErr == nil {
+						rawToWriteBytes = innerBytes
+						rawBytes = innerBytes
+					}
+				} else {
+					rawBytes = payloadBytes
+				}
+
+				isKeepaliveObj := !framer.IsErrorEvent() && isGeminiEmptyKeepalivePayload(rawBytes)
+				if isKeepaliveObj && framer.SuppressKeepalive() {
+					continue
+				}
+				if !isKeepaliveObj {
+					sawDataEvent = true
+				}
+				sig, ok := detectGeminiResponseSignal(rawBytes, framer.EventType())
+				nonBillableUpstreamError = geminiNativeErrorBillingSignal(nonBillableUpstreamError, sig)
+				if ok && sig.Kind > best.Kind {
+					best = sig
+				}
+				hasFinish := geminiChunkHasFinishReason(rawBytes)
+				if hasFinish {
+					sawFinishReason = true
+				}
+				framer.ObserveTerminal(rawBytes, hasFinish)
+				if u := extractGeminiUsage(rawBytes); u != nil {
+					usage = u
+				}
+				if observeGrounding != nil {
+					observeGrounding(rawBytes)
+				}
+				observedBytes := meter.observe(rawBytes)
+				observer.ObserveGemini(rawBytes)
+				observeGeminiImageOutputs(c, rawBytes)
+				if upstreamFinancialFailureEnvelope(rawBytes) {
+					s.markGeminiResponseSignal(c, account, best, true, upstreamRequestID)
+					WriteUpstreamFinancialError(c, best.Status, rawBytes)
+					return &geminiNativeStreamResult{usage: usage, firstTokenMs: firstTokenMs, nonBillableUpstreamError: true}, nil
+				}
+
+				if firstTokenMs == nil && !isKeepaliveObj {
+					ms := int(time.Since(startTime).Milliseconds())
+					firstTokenMs = &ms
+				}
+
+				clientBytes := sanitizeClientUpstreamErrorBodyForContext(c, http.StatusOK, rawToWriteBytes)
+				if framer.IsErrorEvent() && ContextShouldRedactUpstreamErrors(c) {
+					clientBytes = clientprivacy.JSON(rawToWriteBytes)
+				}
+				eventTerminated := false
+				if isOAuth || !bytes.Equal(clientBytes, rawToWriteBytes) {
+					// SSE format requires double newline (\n\n) to separate events
+					emitBytes(framer.FrameDataTerminated(clientBytes))
+					eventTerminated = true
+				} else {
+					// Pass-through for AI Studio responses.
+					emitBytes(framer.FrameDataPassthrough(line))
+				}
+				if observedBytes > 0 {
+					if topUpErr := streamBalanceGuard.ObserveStreamingOutput(streamCtx, observedBytes); topUpErr != nil {
+						if !eventTerminated {
+							emitBytes(geminiNativeSSESingleLFBytes)
+						}
+						_ = resp.Body.Close()
+						accountID := int64(0)
+						if account != nil {
+							accountID = account.ID
+						}
+						logger.LegacyPrintf("service.gemini_messages_compat", "Stream output hold top-up failed, aborting upstream (native): account=%d error=%v", accountID, topUpErr)
+						return &geminiNativeStreamResult{
+							usage:                    usage,
+							firstTokenMs:             firstTokenMs,
+							outputTokens:             meter.tokens(),
+							hasFinalOutput:           sawFinishReason && usage.OutputTokens > 0,
+							nonBillableUpstreamError: false,
+							balanceAborted:           true,
+						}, wrapStreamOutputHoldTopUpFailure(topUpErr)
+					}
+				}
 			}
 		}
 
@@ -3960,22 +4162,38 @@ func extractGeminiParts(geminiResp map[string]any) []map[string]any {
 	return nil
 }
 
-func computeGeminiTextDelta(seen, incoming string) (delta, newSeen string) {
+// geminiTextDelta tracks the text already emitted for one stream block. Only the
+// storage differs from concatenating strings: appends are amortized, so
+// delta-mode streams no longer copy the whole prefix on every chunk.
+type geminiTextDelta struct {
+	seen strings.Builder
+}
+
+// next returns the part of incoming that has not been emitted yet.
+func (d *geminiTextDelta) next(incoming string) string {
 	incoming = strings.TrimSuffix(incoming, "\u0000")
 	if incoming == "" {
-		return "", seen
+		return ""
 	}
+	seen := d.seen.String()
 
 	// Cumulative mode: incoming contains full text so far.
 	if strings.HasPrefix(incoming, seen) {
-		return strings.TrimPrefix(incoming, seen), incoming
+		delta := incoming[len(seen):]
+		_, _ = d.seen.WriteString(delta)
+		return delta
 	}
 	// Duplicate/rewind: ignore.
 	if strings.HasPrefix(seen, incoming) {
-		return "", seen
+		return ""
 	}
 	// Delta mode: treat incoming as incremental chunk.
-	return incoming, seen + incoming
+	_, _ = d.seen.WriteString(incoming)
+	return incoming
+}
+
+func (d *geminiTextDelta) reset() {
+	d.seen.Reset()
 }
 
 func mapGeminiFinishReasonToClaudeStopReason(finishReason string) string {
@@ -4153,20 +4371,20 @@ func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[str
 							},
 						},
 					})
-				case "image":
-					if src, ok := bm["source"].(map[string]any); ok {
-						if srcType, _ := src["type"].(string); srcType == "base64" {
-							mediaType, _ := src["media_type"].(string)
-							data, _ := src["data"].(string)
-							if mediaType != "" && data != "" {
-								parts = append(parts, map[string]any{
-									"inlineData": map[string]any{
-										"mimeType": mediaType,
-										"data":     data,
-									},
-								})
+					if innerBlocks, ok := bm["content"].([]any); ok {
+						for _, inner := range innerBlocks {
+							innerMap, ok := inner.(map[string]any)
+							if !ok || innerMap["type"] != "image" {
+								continue
+							}
+							if part := claudeImageBlockToGeminiPart(innerMap); part != nil {
+								parts = append(parts, part)
 							}
 						}
+					}
+				case "image":
+					if part := claudeImageBlockToGeminiPart(bm); part != nil {
+						parts = append(parts, part)
 					}
 				default:
 					// best-effort: preserve unknown blocks as text
@@ -4185,6 +4403,98 @@ func convertClaudeMessagesToGeminiContents(messages any, toolUseIDToName map[str
 		})
 	}
 	return out, nil
+}
+
+// parseBase64DataURILenient parses both canonical data:<mime>;base64,<payload>
+// and empty-MIME data:;base64,<payload> URIs, sniffing the MIME type from the
+// decoded prefix when omitted.
+func parseBase64DataURILenient(raw string) (mimeType string, data string, ok bool) {
+	if m, d, parsed := parseBase64DataURI(raw); parsed {
+		return m, d, true
+	}
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < len("data:") || !strings.EqualFold(trimmed[:len("data:")], "data:") {
+		return "", "", false
+	}
+	rest := trimmed[len("data:"):]
+	lowerRest := strings.ToLower(rest)
+	semi := strings.Index(lowerRest, ";base64,")
+	if semi < 0 || strings.TrimSpace(rest[:semi]) != "" {
+		return "", "", false
+	}
+	payload := strings.TrimSpace(rest[semi+len(";base64,"):])
+	if payload == "" {
+		return "", "", false
+	}
+	return detectBase64ImageMIMEType(payload, "image/png"), payload, true
+}
+
+func claudeImageBlockToGeminiPart(bm map[string]any) map[string]any {
+	src, ok := bm["source"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	srcType, _ := src["type"].(string)
+	switch strings.ToLower(strings.TrimSpace(srcType)) {
+	case "base64":
+		mediaType, _ := src["media_type"].(string)
+		data, _ := src["data"].(string)
+		mediaType = strings.TrimSpace(mediaType)
+		data = strings.TrimSpace(data)
+		if parsedMime, parsedData, ok := parseBase64DataURILenient(data); ok {
+			if mediaType == "" {
+				mediaType = parsedMime
+			}
+			data = parsedData
+		} else if len(data) >= len("data:") && strings.EqualFold(data[:len("data:")], "data:") {
+			return nil
+		}
+		if data == "" {
+			return nil
+		}
+		if mediaType == "" {
+			mediaType = detectBase64ImageMIMEType(data, "image/png")
+		}
+		return map[string]any{
+			"inlineData": map[string]any{
+				"mimeType": mediaType,
+				"data":     data,
+			},
+		}
+	case "url":
+		rawURL, _ := src["url"].(string)
+		rawURL = strings.TrimSpace(rawURL)
+		if rawURL == "" {
+			return nil
+		}
+		if parsedMime, parsedData, ok := parseBase64DataURILenient(rawURL); ok {
+			return map[string]any{
+				"inlineData": map[string]any{
+					"mimeType": parsedMime,
+					"data":     parsedData,
+				},
+			}
+		}
+		lowerURL := strings.ToLower(rawURL)
+		if strings.HasPrefix(lowerURL, "https://") || strings.HasPrefix(lowerURL, "http://") {
+			mimeType, _ := src["media_type"].(string)
+			mimeType = strings.TrimSpace(mimeType)
+			if mimeType == "" {
+				mimeType = inferImageMIMETypeFromURL(rawURL)
+			}
+			if mimeType == "" {
+				// Vertex AI requires FileData.mimeType; default safely without outbound probing.
+				mimeType = "image/jpeg"
+			}
+			return map[string]any{
+				"fileData": map[string]any{
+					"mimeType": mimeType,
+					"fileUri":  rawURL,
+				},
+			}
+		}
+	}
+	return nil
 }
 
 func extractClaudeContentText(v any) string {

@@ -67,6 +67,10 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
 	}
+	if err := prevalidateKimiResponsesMediaBeforeConversion(account, upstreamModel, body); err != nil {
+		writeKimiMediaValidationError(c, kimiMediaEndpointResponses, err)
+		return nil, err
+	}
 	if openai.RequiresResponsesForToolCalls(upstreamModel) && len(effectiveTools) > 0 {
 		if s.accountRepo != nil {
 			return nil, newOpenAIResponsesToolsUnsupportedFailoverError(upstreamModel)
@@ -83,6 +87,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	chatReq, err := apicompat.ResponsesToChatCompletionsRequestWithOptions(&responsesReq, &apicompat.ResponsesToChatOptions{
 		ReasoningContentByID:   s.reasoningContentByID,
 		PreserveThinkingSwitch: account.Platform == PlatformDeepseek,
+		PreserveSafetyCheck:    account.Platform == PlatformDeepseek,
 	})
 	if err != nil {
 		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -112,6 +117,12 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	// /v1/responses 降级到 raw CC 的出站与 forwardAsRawChatCompletions 共用同一个
 	// 独立 Ollama Cloud token 钩子；chatReq.Model 已是模型映射后的 upstreamModel。
 	chatBody = clampOllamaCloudUpstreamMaxTokens(account, chatBody)
+	if inlinedBody, inlined, inlineErr := inlineKimiMediaURLsForRequest(ctx, c, account, upstreamModel, chatBody, kimiMediaEndpointChatCompletions, s.cfg); inlineErr != nil {
+		writeKimiMediaValidationError(c, kimiMediaEndpointResponses, inlineErr)
+		return nil, inlineErr
+	} else if inlined {
+		chatBody = inlinedBody
+	}
 	// Keep the final outbound tier for usage-time reconciliation. A policy
 	// filter that removes the field therefore leaves this nil.
 	serviceTier := extractOpenAIServiceTierFromBody(c, chatBody)
@@ -156,9 +167,20 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
 			return nil, clientErr
 		}
-		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
+		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel, billingModel); foErr != nil {
 			return nil, foErr
 		}
+		stashDeepSeekSafetyRequestMeta(c, deepSeekSafetyRequestMeta{
+			RequestBody:      firstNonEmptyBytes(takeDeepSeekSafetySentBody(c), chatBody),
+			OriginalModel:    originalModel,
+			BillingModel:     billingModel,
+			UpstreamModel:    upstreamModel,
+			UpstreamEndpoint: "/v1/chat/completions",
+			Stream:           clientStream,
+			StartTime:        startTime,
+			ReasoningEffort:  reasoningEffort,
+			ServiceTier:      resolvedOpenAIUpstreamServiceTier(c, serviceTier),
+		})
 		return s.handleErrorResponse(ctx, resp, c, account, chatBody, billingModel)
 	}
 

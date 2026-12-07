@@ -20,11 +20,11 @@ import (
 //     map, so this key must be in the preserved managed-key list below or any
 //     later edit would silently drop it.
 //
-// Execution contract: this value is CONFIGURATION ONLY. No server-side scheduler
-// reads it today; nothing will fetch upstream models on a timer. The immediate
-// sync still requires the admin-triggered POST
-// /admin/accounts/:id/models/sync-upstream. Clients must not present the
-// interval as active until a runner exists.
+// Execution contract: read by ModelWhitelistAutoSyncService (periodic runner +
+// manual RunNow / RunManyNow triggers). Accounts without an explicit config
+// default to enabled unless opted out (for example via explicit model_mapping
+// on create). The global switch and default interval live in SettingService
+// (SettingKeyModelWhitelistAutoSyncSettings).
 const ModelWhitelistAutoSyncExtraKey = "model_whitelist_auto_sync"
 
 // ModelWhitelistAutoSyncModeWhitelist is the only supported mirror mode: the
@@ -181,6 +181,10 @@ func managedAccountExtraKeysPreservedOnUpdate() []string {
 		OpenAIAutoResetCreditStateExtraKey,
 		ModelWhitelistAutoSyncExtraKey,
 		ModelWhitelistAutoSyncStateExtraKey,
+		UpstreamRateGuardExtraKey,
+		UpstreamRateGuardPauseExtraKey,
+		UpstreamBalanceAlertExtraKey,
+		UpstreamBalanceAlertStateExtraKey,
 	}
 }
 
@@ -190,11 +194,21 @@ func preserveManagedAccountExtra(account *Account, normalizedExtra map[string]an
 	if account == nil || normalizedExtra == nil {
 		return
 	}
+	delete(normalizedExtra, UpstreamBalanceAlertStateExtraKey)
 	for _, key := range managedAccountExtraKeysPreservedOnUpdate() {
-		// An explicitly supplied auto-sync config is an intentional admin update.
-		// Preserve runtime snapshots and other managed keys, but honor the toggle.
-		if key == ModelWhitelistAutoSyncExtraKey {
+		// Explicitly supplied administrator configs are intentional updates.
+		// Preserve runtime snapshots and server-owned pause markers, while
+		// honoring explicit edits to opt-in policy keys.
+		if key == ModelWhitelistAutoSyncExtraKey || key == UpstreamRateGuardExtraKey || key == UpstreamBalanceAlertExtraKey {
 			if _, provided := normalizedExtra[key]; provided {
+				continue
+			}
+		}
+		if key == UpstreamBalanceAlertStateExtraKey {
+			// Only preserve runtime alert state while the effective config stays enabled;
+			// disabling or clearing upstream_balance_alert resets alerting state cleanly.
+			cfg, ok := UpstreamBalanceAlertConfigFromExtra(normalizedExtra)
+			if !ok || !cfg.Enabled {
 				continue
 			}
 		}

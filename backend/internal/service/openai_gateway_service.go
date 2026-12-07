@@ -330,6 +330,8 @@ type OpenAIForwardResult struct {
 	VideoResolution string
 	// VideoDurationSeconds 是提交时请求的生成时长（xAI 按输出秒数计费），已归一化到 1-15 秒。
 	VideoDurationSeconds int
+	// VideoWithAudio 标记该视频请求是否开启音频生成，供渠道视频定价应用音频加价或倍率。
+	VideoWithAudio bool
 	// WebSearchCalls 是 Codex alpha/search 网页搜索调用次数（每次成功请求为 1）。
 	// 上游不返回 usage 字段，>0 时走按次计费（分组单价 × 次数 × 倍率）。
 	WebSearchCalls int
@@ -533,6 +535,7 @@ type OpenAIGatewayService struct {
 	openaiModelTransientFailOpenCount   atomic.Int64
 	openaiProxyStreamCircuit            *openAIProxyStreamCircuit
 	openaiProxyStreamFailOpenLogAt      atomic.Int64
+	modelAvailabilityDiagCache          modelAvailabilityDiagnosisCache
 	codexQuotaOverdraftOnce             sync.Once
 	codexQuotaOverdraft                 *CodexQuotaOverdraftCoordinator
 	codexQuotaOverdraftFallbackThrottle *accountWriteThrottle
@@ -723,6 +726,7 @@ func (s *OpenAIGatewayService) isCodexImageGenerationBridgeEnabled(ctx context.C
 }
 
 func (s *OpenAIGatewayService) checkChannelPricingRestriction(ctx context.Context, groupID *int64, requestedModel string) bool {
+	requestedModel = channelPricingRequestedModelFromContext(ctx, requestedModel)
 	if groupID == nil || s.channelService == nil || requestedModel == "" {
 		return false
 	}
@@ -1378,7 +1382,7 @@ func hashSensitiveValueForLog(raw string) string {
 // GetAccessToken gets the access token for an OpenAI account
 func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Account) (string, string, error) {
 	if account.IsShadow() {
-		credAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)
+		credAccount, err := resolveCredentialAccountReadOnly(ctx, s.accountRepo, account)
 		if err != nil {
 			return "", "", err
 		}

@@ -95,6 +95,7 @@ export interface User {
   concurrency: number // Allowed concurrent requests
   rpm_limit?: number // User-level RPM cap (0 = unlimited); effective as fallback when group has no rpm_limit
   status: 'active' | 'disabled' // Account status
+  balance_disabled?: boolean // True when balance spending is independently frozen
   allowed_groups: number[] | null // Allowed group IDs (null = all non-exclusive groups)
   balance_notify_enabled: boolean
   balance_notify_threshold: number | null
@@ -333,6 +334,7 @@ export interface PublicSettings {
   service_quota_enabled?: boolean
   affiliate_enabled: boolean
   allow_user_view_error_requests?: boolean
+  usage_user_ranking_enabled?: boolean
   theme_primary?: string
   theme_neutral?: string
   theme_radius?: number
@@ -348,6 +350,7 @@ export interface PublicSettings {
   oauth_custom_providers?: string[]
   subsite_footer_text?: string
   subsite_contact_url?: string
+  subsite_enabled?: boolean
   subsite_self_apply_enabled?: boolean
   teams_enabled?: boolean
 }
@@ -1476,6 +1479,7 @@ export interface UpstreamBalanceSnapshot {
 export interface UpstreamBillingProbeSettings {
   enabled: boolean
   interval_minutes: number
+  balance_interval_minutes?: number
 }
 
 export interface UpstreamBillingProbeResult {
@@ -1487,6 +1491,7 @@ export interface UpstreamBillingProbeResult {
 export interface UpstreamBillingRateSnapshotItem {
   account_id: number
   snapshot?: UpstreamBillingProbeSnapshot | null
+  balance_alert_state?: UpstreamBalanceAlertState | null
 }
 
 export interface UpstreamBillingRatesResponse {
@@ -1546,6 +1551,88 @@ export interface OllamaCloudUsageSettings {
   debounce_minutes: number
 }
 
+export type UpstreamRateGuardMode = 'selling_price' | 'custom' | 'both'
+
+export interface UpstreamRateGuardConfig {
+  enabled: boolean
+  mode: UpstreamRateGuardMode
+  max_rate_multiplier?: number | null
+  auto_resume?: boolean
+}
+
+export interface UpstreamRateGuardPause {
+  at?: string
+  reason: 'exceeded_selling_price' | 'exceeded_custom_threshold' | string
+  upstream_rate: number
+  rate_source?: 'upstream_probe' | 'account_rate_multiplier' | string
+  threshold: number
+  group_id?: number | null
+  group_name?: string
+}
+
+export interface UpstreamBalanceAlertConfig {
+  enabled: boolean
+  threshold?: number | null
+  cooldown_minutes?: number
+  notify_email?: boolean
+  notify_bark?: boolean
+  custom_emails?: string[]
+}
+
+export interface UpstreamBalanceAlertState {
+  alerting: boolean
+  recovery_pending?: boolean
+  last_notified_at?: string
+  last_balance?: number | null
+  unit?: string
+  observed_at?: string
+  last_recovered_at?: string
+  last_error?: string
+}
+
+export interface ModelWhitelistAutoSyncSettings {
+  enabled: boolean
+  default_interval_hours: number
+}
+
+export interface ModelWhitelistAutoSyncConfig {
+  enabled: boolean
+  interval_hours: number
+  mode: 'whitelist'
+}
+
+export interface ModelWhitelistAutoSyncState {
+  last_run_at?: string
+  last_success_at?: string
+  next_run_at?: string
+  last_error?: string
+  last_error_at?: string
+  last_skipped_reason?: string
+  consecutive_failures?: number
+  last_applied_models?: number
+}
+
+export interface ModelWhitelistAutoSyncStatusResponse {
+  account_id: number
+  supported: boolean
+  reason?: string
+  config: ModelWhitelistAutoSyncConfig
+  has_config: boolean
+  state?: ModelWhitelistAutoSyncState | null
+  runner_available: boolean
+  global_settings?: ModelWhitelistAutoSyncSettings | null
+}
+
+export interface ModelWhitelistAutoSyncRunResult {
+  account_id: number
+  applied: boolean
+  skipped_reason?: string
+  models?: string[]
+  model_count: number
+  error?: string
+  state?: ModelWhitelistAutoSyncState | null
+}
+
 export interface Account {
   id: number
   name: string
@@ -1574,6 +1661,13 @@ export interface Account {
     upstream_billing_probe_enabled?: boolean
     upstream_billing_rate_sync_enabled?: boolean
     upstream_billing_probe?: UpstreamBillingProbeSnapshot
+    upstream_rate_guard?: UpstreamRateGuardConfig
+    upstream_rate_guard_pause?: UpstreamRateGuardPause
+    upstream_balance_alert?: UpstreamBalanceAlertConfig
+    upstream_balance_alert_state?: UpstreamBalanceAlertState
+    model_whitelist_auto_sync?: ModelWhitelistAutoSyncConfig
+    model_whitelist_auto_sync_state?: ModelWhitelistAutoSyncState
+    schedulable_manual_off?: { at?: string; by?: number | null; source?: string }
     codex_reset_credit_snapshot?: {
       available_count?: number
       credits?: { expires_at?: string }[]
@@ -1722,6 +1816,7 @@ export interface WindowStats {
 
 export interface UsageProgress {
   utilization: number // Percentage (0-100+, 100 = 100%)
+  utilization_unknown?: boolean
   resets_at: string | null
   remaining_seconds: number
   window_stats?: WindowStats | null // 窗口期统计（从窗口开始到当前的使用量）
@@ -1823,9 +1918,9 @@ export interface AccountUsageInfo {
   // 状态标记（后端自动推导）
   needs_verify?: boolean    // 需要人工验证（forbidden_type=validation）
   is_banned?: boolean       // 账号被封（forbidden_type=violation）
-  needs_reauth?: boolean    // token 失效需重新授权（401）
+  needs_reauth?: boolean    // 已确认需要重新授权
 
-  // 机器可读错误码：forbidden / unauthenticated / rate_limited / network_error
+  // 机器可读错误码：forbidden / unauthenticated / access_token_expired / rate_limited / network_error / quota_refresh_failed
   error_code?: string
 
   error?: string            // usage 获取失败时的错误信息
@@ -2403,6 +2498,7 @@ export interface EndpointStat {
   total_tokens: number
   cost: number
   actual_cost: number
+  account_cost?: number
 }
 
 export interface GroupStat {

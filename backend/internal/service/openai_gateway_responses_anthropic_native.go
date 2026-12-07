@@ -63,22 +63,28 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 	}
 	clientStream := responsesReq.Stream
 
-	// 3. Convert Responses → Anthropic。国产 Anthropic 协议端点（DeepSeek / Kimi / 智谱 /
+	// 3. Model mapping（OpenAI 网关统一入口的映射语义，提前解析以便默认 max_tokens 按目标模型生效）
+	billingModel := resolveOpenAIForwardModel(account, originalModel, defaultMappedModel)
+	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
+	if err := prevalidateKimiResponsesMediaBeforeConversion(account, upstreamModel, adaptedBody); err != nil {
+		writeKimiMediaValidationError(c, kimiMediaEndpointResponses, err)
+		return nil, err
+	}
+
+	// 4. Convert Responses → Anthropic。国产 Anthropic 协议端点（DeepSeek / Kimi / 智谱 /
 	// MiniMax）保持 2.3.153 的转换口径：reasoning.effort 映射成 thinking/output_config，
 	// 只放行 Anthropic 白名单顶层键，其余未映射字段丢弃。整包透传是透明账号
 	// （accounts.extra.anthropic_passthrough，仅 Anthropic API Key）的账号级选择，见
 	// ForwardAsResponses。
 	anthropicReq, passthroughFields, err := apicompat.ResponsesToAnthropicRequestWithPassthrough(&responsesReq, adaptedBody, &apicompat.ResponsesToAnthropicOptions{
 		PreserveReasoningText: account.Platform == PlatformDeepseek,
+		PreserveSafetyCheck:   account.Platform == PlatformDeepseek,
+		TargetModel:           upstreamModel,
 	})
 	if err != nil {
 		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", "Failed to convert request")
 		return nil, fmt.Errorf("convert responses to anthropic: %w", err)
 	}
-
-	// 4. Model mapping（OpenAI 网关统一入口的映射语义）
-	billingModel := resolveOpenAIForwardModel(account, originalModel, defaultMappedModel)
-	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
 	anthropicReq.Model = upstreamModel
 
 	reasoningEffort := ExtractResponsesReasoningEffortFromBody(body, upstreamModel, billingModel, originalModel)
@@ -110,6 +116,12 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 	// reasoning.effort 落成 enabled+budget_tokens，出站前按模型名修正。
 	// 改写开关默认关闭：关闭时不碰 thinking，原样透传。
 	anthropicBody = s.settingService.RewriteAnthropicThinkingForModel(ctx, anthropicBody, upstreamModel)
+	if inlinedBody, inlined, inlineErr := inlineKimiMediaURLsForRequest(ctx, c, account, upstreamModel, anthropicBody, kimiMediaEndpointMessages, s.cfg); inlineErr != nil {
+		writeKimiMediaValidationError(c, kimiMediaEndpointResponses, inlineErr)
+		return nil, inlineErr
+	} else if inlined {
+		anthropicBody = inlinedBody
+	}
 
 	apiKey := strings.TrimSpace(account.GetOpenAIProtocolAPIKey())
 	if apiKey == "" {
@@ -155,8 +167,25 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
 			return nil, clientErr
 		}
-		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
+		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel, billingModel); foErr != nil {
 			return nil, foErr
+		}
+		if isDeepSeekSafetyInputBlocked400(account, billingModel, upstreamModel, resp.StatusCode, respBody) {
+			defer GuardUpstreamFinancialError(c, resp.StatusCode, respBody)()
+			redactedBody := s.redactAgentIdentitySensitiveBody(ctx, account, respBody)
+			return s.handleDeepSeekSafetyInputBlocked400(c, resp, account, anthropicBody, redactedBody, deepSeekSafetyRequestMeta{
+				RequestBody:      anthropicBody,
+				OriginalModel:    originalModel,
+				BillingModel:     billingModel,
+				UpstreamModel:    upstreamModel,
+				UpstreamEndpoint: "/v1/messages",
+				Stream:           clientStream,
+				HasStream:        true,
+				StartTime:        startTime,
+				ReasoningEffort:  reasoningEffort,
+			}, func(c *gin.Context, clientMsg string) {
+				writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", clientMsg)
+			})
 		}
 		writeResponsesError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", upstreamMsg)
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
@@ -328,9 +357,17 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 		if event.Type == "message_delta" {
 			if event.Usage != nil {
 				mergeAnthropicUsage(&usage, *event.Usage)
+				if finalResp != nil {
+					finalResp.Usage.Merge(*event.Usage)
+				}
 			}
-			if event.Delta != nil && event.Delta.StopReason != "" && finalResp != nil {
-				finalResp.StopReason = apicompat.AnthropicStopReasonPtr(event.Delta.StopReason)
+			if event.Delta != nil && finalResp != nil {
+				if event.Delta.StopReason != "" {
+					finalResp.StopReason = apicompat.AnthropicStopReasonPtr(event.Delta.StopReason)
+				}
+				if event.Delta.StopDetails != nil {
+					finalResp.StopDetails = event.Delta.StopDetails
+				}
 			}
 		}
 		if event.Type == "content_block_start" && event.ContentBlock != nil && finalResp != nil {
@@ -401,6 +438,10 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 		MarkResponseCommitted(c)
 		return result, fmt.Errorf("upstream response failed: %s", message)
 	}
+	if errors.Is(readErr, errOpenAISSEPanic) && !sawMessageStop {
+		applyAnthropicNativeIncompleteUsage(c, result, &tally, "responses_native_anthropic_buffered", originalModel, requestID, watch.Gone(), errOpenAISSEPanic)
+		return result, errOpenAISSEPanic
+	}
 	if watch.Gone() && !sawMessageStop {
 		replaceUpTo := 0
 		if !tally.sawFinalOutput {
@@ -422,7 +463,9 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 		return nil, fmt.Errorf("upstream stream ended without response")
 	}
 
+	outputTokensDetails := finalResp.Usage.OutputTokensDetails
 	finalResp.Usage = claudeUsageToAnthropicUsage(usage)
+	finalResp.Usage.OutputTokensDetails = outputTokensDetails
 
 	responsesResp := apicompat.AnthropicToResponsesResponse(finalResp)
 	responsesResp.Model = originalModel
@@ -678,6 +721,11 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 
 	if outcome.failed {
 		return resultWithUsage(), writeCompatUpstreamStreamError(c, "responses", originalModel, outcome.source)
+	}
+	if errors.Is(readErr, errOpenAISSEPanic) && !sawMessageStop {
+		res := resultWithUsage()
+		applyAnthropicNativeIncompleteUsage(c, res, &tally, "responses_native_anthropic_stream", originalModel, requestID, clientDisconnected || watch.Gone(), errOpenAISSEPanic)
+		return res, errOpenAISSEPanic
 	}
 	if gone := clientDisconnected || watch.Gone(); gone && !sawMessageStop {
 		res := resultWithUsage()

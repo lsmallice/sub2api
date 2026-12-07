@@ -56,12 +56,11 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	}
 	body, err := readLenientJSONRequestBodyWithPrealloc(c.Request, h.cfg)
 	if err != nil {
-		if maxErr, ok := extractMaxBytesError(err); ok {
-			h.errorResponse(c, http.StatusRequestEntityTooLarge, "invalid_request_error", buildBodyTooLargeMessage(maxErr.Limit))
+		if handleRequestBodyReadError(c, reqLog, err) {
 			return
 		}
-		logRequestBodyReadFailure(reqLog, c.Request, err)
-		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to read request body")
+		status, message := requestBodyReadFailure(reqLog, c.Request, err)
+		h.errorResponse(c, status, "invalid_request_error", message)
 		return
 	}
 	if len(body) == 0 {
@@ -521,13 +520,14 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 							recordLastFailoverErrForContext(c, &lastFailoverErr, failoverErr)
 							sameAccountRetryCount[account.ID]++
 							retryDelay := sameAccountRetryWait(failoverErr, sameAccountRetryCount[account.ID])
-							reqLog.Warn("openai_chat_completions.pool_mode_same_account_retry",
+							retryFields := appendUpstreamRetryAfterField([]zap.Field{
 								zap.Int64("account_id", account.ID),
 								zap.Int("upstream_status", failoverErr.StatusCode),
 								zap.Int("retry_limit", retryLimit),
 								zap.Int("retry_count", sameAccountRetryCount[account.ID]),
 								zap.Duration("retry_delay", retryDelay),
-							)
+							}, failoverErr)
+							reqLog.Warn("openai_chat_completions.pool_mode_same_account_retry", retryFields...)
 							retainedUsage.retain(openAISettleUsage(result, submitChatUsage))
 							select {
 							case <-c.Request.Context().Done():
@@ -564,12 +564,13 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
 						return
 					}
-					reqLog.Warn("openai_chat_completions.upstream_failover_switching",
+					switchFields := appendUpstreamRetryAfterField([]zap.Field{
 						zap.Int64("account_id", account.ID),
 						zap.Int("upstream_status", failoverErr.StatusCode),
 						zap.Int("switch_count", switchCount),
 						zap.Int("max_switches", maxAccountSwitches),
-					)
+					}, failoverErr)
+					reqLog.Warn("openai_chat_completions.upstream_failover_switching", switchFields...)
 					retainedUsage.retain(openAISettleUsage(result, submitChatUsage))
 					continue
 				}
@@ -590,7 +591,9 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					retainedUsage.settle(openAISettleUsage(result, submitChatUsage))
 					return
 				}
-				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, reqModel, false, nil), false, nil, err)
+				if openAIForwardFailureCountsAsAccountFailure(err) {
+					h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, reqModel, false, nil), false, nil, err)
+				}
 				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
 				wroteFallback := false
 				if !upstreamErrorAlreadyCommunicated {

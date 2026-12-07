@@ -92,6 +92,15 @@ func (s *SubsiteConsoleService) SetSelfOperatedR4Deps(
 	s.rateLimitSvc = rateLimitSvc
 }
 
+// UpstreamBillingProbeService exposes the attached UpstreamBillingProbeService
+// for read-only self-operated channel upstream pricing sync.
+func (s *SubsiteConsoleService) UpstreamBillingProbeService() *UpstreamBillingProbeService {
+	if s == nil {
+		return nil
+	}
+	return s.upstreamBillingProbeSvc
+}
+
 func NewSubsiteConsoleService(
 	subsiteService *SubsiteService,
 	userRepo UserRepository,
@@ -2403,17 +2412,18 @@ func (s *SubsiteConsoleService) AdminCreateSubsite(ctx context.Context, adminUse
 	now := time.Now().UTC()
 	approver := adminUserID
 	sub := &Subsite{
-		OwnerUserID:           owner.ID,
-		Status:                SubsiteStatusActive,
-		SiteName:              cleanName,
-		ShowMainAnnouncements: true,
-		AutoApproveDomains:    autoApproveDomains,
-		RebateMode:            rebateMode,
-		MaxMarkupRatio:        maxMarkup,
-		CommissionFreezeDays:  freezeDays,
-		DailyTransferLimit:    dailyTransferLimit,
-		ApprovedAt:            &now,
-		ApprovedBy:            &approver,
+		OwnerUserID:             owner.ID,
+		Status:                  SubsiteStatusActive,
+		SiteName:                cleanName,
+		ShowMainAnnouncements:   true,
+		ShowSelfOperatedMonitor: true,
+		AutoApproveDomains:      autoApproveDomains,
+		RebateMode:              rebateMode,
+		MaxMarkupRatio:          maxMarkup,
+		CommissionFreezeDays:    freezeDays,
+		DailyTransferLimit:      dailyTransferLimit,
+		ApprovedAt:              &now,
+		ApprovedBy:              &approver,
 	}
 	if err := repo.CreateSubsite(ctx, sub); err != nil {
 		return nil, err
@@ -2586,6 +2596,9 @@ func (s *SubsiteConsoleService) AdminUpdateDistributableGroup(ctx context.Contex
 			s.authCache.InvalidateAuthCacheByUserID(ctx, uid)
 		}
 	}
+	if !matchedGroup.SubsiteDistributable && distributable {
+		s.subsiteService.TriggerAutoSyncDistributableGroups(ctx, []int64{groupID}, "AdminUpdateDistributableGroup")
+	}
 	all, err := repo.ListAllGroupsForSubsiteAdmin(ctx)
 	if err != nil {
 		return nil, err
@@ -2676,15 +2689,53 @@ func (s *SubsiteConsoleService) AdminBatchUpdateDistributableGroups(ctx context.
 			s.authCache.InvalidateAuthCacheByUserID(ctx, uid)
 		}
 	}
+	enabledGroupIDs := make([]int64, 0, len(items))
+	for _, item := range items {
+		if item.SubsiteDistributable && !groupsByID[item.GroupID].SubsiteDistributable {
+			enabledGroupIDs = append(enabledGroupIDs, item.GroupID)
+		}
+	}
+	if len(enabledGroupIDs) > 0 {
+		s.subsiteService.TriggerAutoSyncDistributableGroups(ctx, enabledGroupIDs, "AdminBatchUpdateDistributableGroups")
+	}
 	return repo.ListAllGroupsForSubsiteAdmin(ctx)
 }
 
 // --- Self-service Subsite Application (R3 / PR2) ---
 
+func (s *SubsiteConsoleService) ensureSubsiteFeatureEnabled(ctx context.Context) error {
+	if s == nil {
+		return ErrServiceUnavailable
+	}
+	if s.settingService != nil {
+		enabled, err := s.settingService.IsSubsiteEnabled(ctx)
+		if err != nil {
+			return err
+		}
+		if !enabled {
+			return ErrSubsiteDisabled
+		}
+		return nil
+	}
+	if s.subsiteService != nil {
+		enabled, err := s.subsiteService.IsSubsiteEnabled(ctx)
+		if err != nil {
+			return err
+		}
+		if !enabled {
+			return ErrSubsiteDisabled
+		}
+	}
+	return nil
+}
+
 func (s *SubsiteConsoleService) GetMySubsiteApplicationStatus(ctx context.Context, userID int64) (*SubsiteApplicationStatusView, error) {
 	repo := s.repo()
 	if repo == nil || s.userRepo == nil || s.subsiteService == nil {
 		return nil, ErrServiceUnavailable
+	}
+	if err := s.ensureSubsiteFeatureEnabled(ctx); err != nil {
+		return nil, err
 	}
 	if userID <= 0 {
 		return nil, ErrUserNotFound
@@ -2778,6 +2829,9 @@ func (s *SubsiteConsoleService) SubmitSubsiteApplication(ctx context.Context, us
 	repo := s.repo()
 	if repo == nil || s.userRepo == nil || s.subsiteService == nil {
 		return nil, ErrServiceUnavailable
+	}
+	if err := s.ensureSubsiteFeatureEnabled(ctx); err != nil {
+		return nil, err
 	}
 	if userID <= 0 {
 		return nil, ErrUserNotFound
@@ -3321,20 +3375,30 @@ func (s *SubsiteConsoleService) ListOwnerAffiliateUserRates(
 		if err != nil {
 			return nil, nil, err
 		}
+		parsedSearchID, hasParsedSearchID := parsePositiveSubsiteSearchID(filter.Search)
 		matched := make([]SubsiteAffiliateUserRateView, 0, len(hydrated))
+		var exactMatched []SubsiteAffiliateUserRateView
 		for _, item := range hydrated {
 			if statusTrim != "" && strings.ToLower(strings.TrimSpace(item.Status)) != statusTrim {
 				continue
 			}
 			if searchTrim != "" {
 				uidStr := strconv.FormatInt(item.UserID, 10)
-				if !strings.Contains(strings.ToLower(item.Email), searchTrim) &&
-					!strings.Contains(strings.ToLower(item.Username), searchTrim) &&
-					!strings.Contains(uidStr, searchTrim) {
+				idMatch := (hasParsedSearchID && item.UserID == parsedSearchID) || strings.Contains(uidStr, searchTrim)
+				if !idMatch &&
+					!strings.Contains(strings.ToLower(item.Email), searchTrim) &&
+					!strings.Contains(strings.ToLower(item.Username), searchTrim) {
 					continue
 				}
 			}
-			matched = append(matched, item)
+			if hasParsedSearchID && item.UserID == parsedSearchID {
+				exactMatched = append(exactMatched, item)
+			} else {
+				matched = append(matched, item)
+			}
+		}
+		if len(exactMatched) > 0 {
+			matched = append(exactMatched, matched...)
 		}
 		page := filter.Page
 		if page <= 0 {

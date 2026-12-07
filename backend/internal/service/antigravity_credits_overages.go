@@ -84,10 +84,11 @@ func (s *AntigravityGatewayService) clearCreditsExhausted(ctx context.Context, a
 	if _, exists := rawLimits[creditsExhaustedKey]; !exists {
 		return
 	}
-	delete(rawLimits, creditsExhaustedKey)
-	account.Extra[modelRateLimitsKey] = rawLimits
+	updatedLimits := cloneSnapshotJSONMap(rawLimits)
+	delete(updatedLimits, creditsExhaustedKey)
+	account.Extra[modelRateLimitsKey] = updatedLimits
 	if err := s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{
-		modelRateLimitsKey: rawLimits,
+		modelRateLimitsKey: updatedLimits,
 	}); err != nil {
 		logger.LegacyPrintf("service.antigravity_gateway", "clear credits exhausted failed: account=%d err=%v", account.ID, err)
 	}
@@ -204,7 +205,7 @@ func (s *AntigravityGatewayService) attemptCreditsOveragesRetry(
 		return &creditsOveragesRetryResult{
 			handled:    true,
 			err:        geminiClientErr(p.ctx, p.c, err),
-			dispatched: creditsAttemptTrace.dispatched(),
+			dispatched: geminiClientCancelDispatched(p.ctx, p.c, err, creditsAttemptTrace),
 		}
 	}
 	if err == nil && creditsResp != nil && creditsResp.StatusCode < 400 {

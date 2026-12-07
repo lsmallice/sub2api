@@ -23,6 +23,10 @@ const (
 	// messages ("team:<teamID>:<epoch>") so every gateway instance can evict all
 	// L1 snapshots for a disabled/changed team without needing DB key-hash listings.
 	AuthCacheTeamInvalidationPrefix = "team:"
+	// AuthCacheUserInvalidationPrefix namespaces user-wide pubsub invalidation
+	// messages ("user:<userID>:<epoch>") so personal-key snapshots started before
+	// a balance freeze or status change cannot repopulate stale auth entries.
+	AuthCacheUserInvalidationPrefix = "user:"
 )
 
 // TeamAuthEpochCache is an optional extension on APIKeyCache providing a shared
@@ -31,6 +35,37 @@ const (
 type TeamAuthEpochCache interface {
 	GetTeamAuthEpoch(ctx context.Context, teamID int64) (int64, error)
 	BumpTeamAuthEpoch(ctx context.Context, teamID int64) (int64, error)
+}
+
+// UserAuthEpochCache is an optional extension on APIKeyCache providing a shared
+// monotonic per-user auth invalidation epoch in Redis so personal-key fills
+// racing a balance freeze cannot publish stale BalanceDisabled=false snapshots.
+type UserAuthEpochCache interface {
+	GetUserAuthEpoch(ctx context.Context, userID int64) (int64, error)
+	BumpUserAuthEpoch(ctx context.Context, userID int64) (int64, error)
+}
+
+func formatUserAuthCacheInvalidation(userID, epoch int64) string {
+	return AuthCacheUserInvalidationPrefix + strconv.FormatInt(userID, 10) + ":" + strconv.FormatInt(epoch, 10)
+}
+
+func parseUserAuthCacheInvalidation(payload string) (userID int64, epoch int64, ok bool) {
+	if !strings.HasPrefix(payload, AuthCacheUserInvalidationPrefix) {
+		return 0, 0, false
+	}
+	rest := strings.TrimPrefix(payload, AuthCacheUserInvalidationPrefix)
+	parts := strings.SplitN(rest, ":", 2)
+	uid, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || uid <= 0 {
+		return 0, 0, false
+	}
+	var ep int64
+	if len(parts) == 2 && parts[1] != "" {
+		if parsed, err := strconv.ParseInt(parts[1], 10, 64); err == nil && parsed > 0 {
+			ep = parsed
+		}
+	}
+	return uid, ep, true
 }
 
 func formatTeamAuthCacheInvalidation(teamID, epoch int64) string {
@@ -152,6 +187,14 @@ func (s *APIKeyService) StartAuthCacheInvalidationSubscriber(ctx context.Context
 	s.authInvalidationStart.Do(func() {
 		subscriberCtx, cancel := context.WithCancel(ctx)
 		subscriberCtx = withAuthCacheSubscriptionReady(subscriberCtx, func() {
+			if s.authInvalidationFailures.Load() > 0 {
+				if s.authCacheL1 != nil {
+					s.authCacheL1.Clear()
+				}
+				if s.authNegativeCacheL1 != nil {
+					s.authNegativeCacheL1.Clear()
+				}
+			}
 			s.authInvalidationConnected.Store(true)
 		})
 		s.authInvalidationCancel = cancel
@@ -201,6 +244,13 @@ func (s *APIKeyService) invalidateLocalAuthCache(cacheKey string) {
 		s.bumpLocalTeamAuthGen(teamID)
 		if epoch > 0 {
 			s.advanceLocalTeamAuthEpoch(teamID, epoch)
+		}
+		return
+	}
+	if userID, epoch, ok := parseUserAuthCacheInvalidation(cacheKey); ok {
+		s.bumpLocalUserAuthGen(userID)
+		if epoch > 0 {
+			s.advanceLocalUserAuthEpoch(userID, epoch)
 		}
 		return
 	}
@@ -289,6 +339,86 @@ func (s *APIKeyService) isTeamAuthSnapshotFreshLocal(snapshot *APIKeyAuthSnapsho
 	return true
 }
 
+func (s *APIKeyService) getLocalUserAuthGen(userID int64) int64 {
+	if s == nil || userID <= 0 {
+		return 0
+	}
+	v, ok := s.userAuthLocalGen.Load(userID)
+	if !ok {
+		return 0
+	}
+	counter, ok := v.(*atomic.Int64)
+	if !ok || counter == nil {
+		return 0
+	}
+	return counter.Load()
+}
+
+func (s *APIKeyService) bumpLocalUserAuthGen(userID int64) int64 {
+	if s == nil || userID <= 0 {
+		return 0
+	}
+	s.userInvalidationSeq.Add(1)
+	v, _ := s.userAuthLocalGen.LoadOrStore(userID, &atomic.Int64{})
+	if counter, ok := v.(*atomic.Int64); ok && counter != nil {
+		return counter.Add(1)
+	}
+	return 0
+}
+
+func (s *APIKeyService) getLocalUserAuthEpoch(userID int64) int64 {
+	if s == nil || userID <= 0 {
+		return 0
+	}
+	v, ok := s.userAuthMinEpoch.Load(userID)
+	if !ok {
+		return 0
+	}
+	counter, ok := v.(*atomic.Int64)
+	if !ok || counter == nil {
+		return 0
+	}
+	return counter.Load()
+}
+
+func (s *APIKeyService) advanceLocalUserAuthEpoch(userID, epoch int64) {
+	if s == nil || userID <= 0 || epoch <= 0 {
+		return
+	}
+	v, _ := s.userAuthMinEpoch.LoadOrStore(userID, &atomic.Int64{})
+	counter, ok := v.(*atomic.Int64)
+	if !ok || counter == nil {
+		return
+	}
+	for {
+		cur := counter.Load()
+		if cur >= epoch {
+			return
+		}
+		if counter.CompareAndSwap(cur, epoch) {
+			s.userInvalidationSeq.Add(1)
+			return
+		}
+	}
+}
+
+func (s *APIKeyService) isUserAuthSnapshotFreshLocal(snapshot *APIKeyAuthSnapshot) bool {
+	if snapshot == nil || snapshot.UserID <= 0 {
+		return true
+	}
+	if snapshot.TeamID != nil && *snapshot.TeamID > 0 {
+		return true
+	}
+	uid := snapshot.UserID
+	if snapshot.userLocalAuthGen < s.getLocalUserAuthGen(uid) {
+		return false
+	}
+	if snapshot.UserAuthEpoch < s.getLocalUserAuthEpoch(uid) {
+		return false
+	}
+	return true
+}
+
 type AuthCacheInvalidationSubscriberHealth struct {
 	Connected bool   `json:"connected"`
 	Failures  uint64 `json:"failures"`
@@ -328,18 +458,21 @@ func (s *APIKeyService) authTeamCacheKey(key string) string {
 	return HashTeamAPIKey(key)
 }
 
-func (s *APIKeyService) getAuthCacheEntryForPlaintext(ctx context.Context, key, personalCacheKey string) (*APIKeyAuthCacheEntry, bool) {
-	teamCacheKey := s.authTeamCacheKey(key)
+func (s *APIKeyService) getAuthCacheEntryL1ForPlaintext(key, personalCacheKey string) (*APIKeyAuthCacheEntry, string, bool) {
 	if s.authCacheL1 != nil {
 		if val, ok := s.authCacheL1.Get(personalCacheKey); ok {
 			if entry, ok := val.(*APIKeyAuthCacheEntry); ok {
-				return entry, true
+				if s.isUserAuthSnapshotFreshLocal(entry.Snapshot) {
+					return entry, personalCacheKey, true
+				}
+				s.authCacheL1.Del(personalCacheKey)
 			}
 		}
+		teamCacheKey := s.authTeamCacheKey(key)
 		if val, ok := s.authCacheL1.Get(teamCacheKey); ok {
 			if entry, ok := val.(*APIKeyAuthCacheEntry); ok {
 				if s.isTeamAuthSnapshotFreshLocal(entry.Snapshot) {
-					return entry, true
+					return entry, teamCacheKey, true
 				}
 				s.authCacheL1.Del(teamCacheKey)
 			}
@@ -348,41 +481,78 @@ func (s *APIKeyService) getAuthCacheEntryForPlaintext(ctx context.Context, key, 
 	if s.authNegativeCacheL1 != nil {
 		if val, ok := s.authNegativeCacheL1.Get(personalCacheKey); ok {
 			if entry, ok := val.(*APIKeyAuthCacheEntry); ok && entry.NotFound {
-				return entry, true
+				return entry, personalCacheKey, true
 			}
 		}
 	}
+	return nil, "", false
+}
+
+func (s *APIKeyService) getAuthCacheEntryL2ForPlaintext(ctx context.Context, key, personalCacheKey string) (*APIKeyAuthCacheEntry, string, bool) {
 	if s.cache == nil || !s.authCfg.l2Enabled() {
-		return nil, false
+		return nil, "", false
 	}
 	if entry, err := s.cache.GetAuthCache(ctx, personalCacheKey); err == nil {
+		if entry != nil && entry.Snapshot != nil && entry.Snapshot.UserID > 0 && (entry.Snapshot.TeamID == nil || *entry.Snapshot.TeamID <= 0) {
+			uid := entry.Snapshot.UserID
+			if entry.Snapshot.UserAuthEpoch < s.getLocalUserAuthEpoch(uid) {
+				return nil, "", false
+			}
+			if epochCache, ok := s.cache.(UserAuthEpochCache); ok {
+				redisEpoch, epochErr := epochCache.GetUserAuthEpoch(ctx, uid)
+				if epochErr != nil {
+					return nil, "", false
+				}
+				if redisEpoch > s.getLocalUserAuthEpoch(uid) {
+					s.advanceLocalUserAuthEpoch(uid, redisEpoch)
+				}
+				if entry.Snapshot.UserAuthEpoch < redisEpoch {
+					return nil, "", false
+				}
+			}
+			entry.Snapshot.userLocalAuthGen = s.getLocalUserAuthGen(uid)
+		}
+		prepareAuthCacheEntryForL1(entry)
 		s.setAuthCacheL1(personalCacheKey, entry)
-		return entry, true
+		return entry, personalCacheKey, true
 	}
+	teamCacheKey := s.authTeamCacheKey(key)
 	if entry, err := s.cache.GetAuthCache(ctx, teamCacheKey); err == nil {
 		if entry != nil && entry.Snapshot != nil && entry.Snapshot.TeamID != nil && *entry.Snapshot.TeamID > 0 {
 			tid := *entry.Snapshot.TeamID
 			if entry.Snapshot.TeamAuthEpoch < s.getLocalTeamAuthEpoch(tid) {
-				return nil, false
+				return nil, "", false
 			}
 			if epochCache, ok := s.cache.(TeamAuthEpochCache); ok {
 				redisEpoch, epochErr := epochCache.GetTeamAuthEpoch(ctx, tid)
 				if epochErr != nil {
-					return nil, false
+					return nil, "", false
 				}
 				if redisEpoch > s.getLocalTeamAuthEpoch(tid) {
 					s.advanceLocalTeamAuthEpoch(tid, redisEpoch)
 				}
 				if entry.Snapshot.TeamAuthEpoch < redisEpoch {
-					return nil, false
+					return nil, "", false
 				}
 			}
 			entry.Snapshot.teamLocalAuthGen = s.getLocalTeamAuthGen(tid)
 		}
+		prepareAuthCacheEntryForL1(entry)
 		s.setAuthCacheL1(teamCacheKey, entry)
-		return entry, true
+		return entry, teamCacheKey, true
 	}
-	return nil, false
+	return nil, "", false
+}
+
+func prepareAuthCacheEntryForL1(entry *APIKeyAuthCacheEntry) {
+	if entry == nil || entry.Snapshot == nil || entry.Snapshot.Group == nil {
+		return
+	}
+	g := entry.Snapshot.Group
+	if !g.videoModelPricesNormalized {
+		g.VideoModelPrices = NormalizeVideoModelPrices(g.VideoModelPrices)
+		g.videoModelPricesNormalized = true
+	}
 }
 
 func (s *APIKeyService) setAuthCacheL1(cacheKey string, entry *APIKeyAuthCacheEntry) {
@@ -431,6 +601,7 @@ func (s *APIKeyService) deleteAuthCache(ctx context.Context, cacheKey string) {
 
 func (s *APIKeyService) loadAuthCacheEntry(ctx context.Context, key, cacheKey string) (*APIKeyAuthCacheEntry, error) {
 	preLocalSeq := s.teamInvalidationSeq.Load()
+	preUserLocalSeq := s.userInvalidationSeq.Load()
 	apiKey, err := s.lookupAPIKeyForAuth(ctx, key)
 	if err != nil {
 		if errors.Is(err, ErrAPIKeyNotFound) {
@@ -447,6 +618,8 @@ func (s *APIKeyService) loadAuthCacheEntry(ctx context.Context, key, cacheKey st
 	}
 	var teamAuthEpoch int64
 	var teamLocalGen int64
+	var userAuthEpoch int64
+	var userLocalGen int64
 	canCache := true
 	if apiKey.TeamID != nil && *apiKey.TeamID > 0 {
 		tid := *apiKey.TeamID
@@ -482,6 +655,46 @@ func (s *APIKeyService) loadAuthCacheEntry(ctx context.Context, key, cacheKey st
 		if s.teamInvalidationSeq.Load() != preLocalSeq {
 			canCache = false
 		}
+	} else if apiKey.UserID > 0 {
+		uid := apiKey.UserID
+		userLocalGen = s.getLocalUserAuthGen(uid)
+		if epochCache, ok := s.cache.(UserAuthEpochCache); ok {
+			ep, epErr := epochCache.GetUserAuthEpoch(ctx, uid)
+			if epErr != nil {
+				canCache = false
+			} else {
+				userAuthEpoch = ep
+				if ep > s.getLocalUserAuthEpoch(uid) {
+					s.advanceLocalUserAuthEpoch(uid, ep)
+					preUserLocalSeq = s.userInvalidationSeq.Load()
+					userLocalGen = s.getLocalUserAuthGen(uid)
+					// A remote user invalidation (e.g. balance freeze) advanced the Redis
+					// epoch before this lookup completed; reload once from DB so the newer
+					// epoch is never stamped onto a stale pre-freeze snapshot.
+					refreshed, refreshErr := s.lookupAPIKeyForAuth(ctx, key)
+					if refreshErr != nil {
+						if errors.Is(refreshErr, ErrAPIKeyNotFound) {
+							return &APIKeyAuthCacheEntry{NotFound: true}, nil
+						}
+						return nil, fmt.Errorf("get api key: %w", refreshErr)
+					}
+					apiKey = refreshed
+					ep2, ep2Err := epochCache.GetUserAuthEpoch(ctx, uid)
+					if ep2Err != nil || ep2 != userAuthEpoch {
+						canCache = false
+					}
+				} else if localFloor := s.getLocalUserAuthEpoch(uid); ep < localFloor {
+					// Redis lost its epoch counter (restart/flush) while this node holds
+					// a higher local floor. Suppress shared L2 caching during recovery so
+					// a pre-invalidation snapshot can never be stamped with localFloor and
+					// survive a concurrent invalidation in shared cache (CWE-863).
+					canCache = false
+				}
+			}
+		}
+		if s.userInvalidationSeq.Load() != preUserLocalSeq {
+			canCache = false
+		}
 	}
 	apiKey.Key = key
 	apiKey.EnsureKeyHash()
@@ -492,6 +705,9 @@ func (s *APIKeyService) loadAuthCacheEntry(ctx context.Context, key, cacheKey st
 	if apiKey.TeamID != nil && *apiKey.TeamID > 0 {
 		snapshot.TeamAuthEpoch = teamAuthEpoch
 		snapshot.teamLocalAuthGen = teamLocalGen
+	} else if apiKey.UserID > 0 {
+		snapshot.UserAuthEpoch = userAuthEpoch
+		snapshot.userLocalAuthGen = userLocalGen
 	}
 	entry := &APIKeyAuthCacheEntry{Snapshot: snapshot}
 	// Team API keys are cached under their domain-separated key_hash (HashTeamAPIKey)
@@ -501,7 +717,8 @@ func (s *APIKeyService) loadAuthCacheEntry(ctx context.Context, key, cacheKey st
 	if apiKey.TeamID != nil && *apiKey.TeamID > 0 {
 		targetCacheKey = s.authTeamCacheKey(key)
 	}
-	if canCache && (apiKey.TeamID == nil || *apiKey.TeamID <= 0 || s.teamInvalidationSeq.Load() == preLocalSeq) {
+	isTeam := apiKey.TeamID != nil && *apiKey.TeamID > 0
+	if canCache && ((isTeam && s.teamInvalidationSeq.Load() == preLocalSeq) || (!isTeam && s.userInvalidationSeq.Load() == preUserLocalSeq)) {
 		s.setAuthCacheEntry(ctx, targetCacheKey, entry, s.authCfg.l2TTL)
 	}
 	return entry, nil
@@ -531,7 +748,7 @@ func (s *APIKeyService) lookupAPIKeyForAuth(ctx context.Context, key string) (*A
 	return s.apiKeyRepo.GetByKeyForAuth(ctx, key)
 }
 
-func (s *APIKeyService) applyAuthCacheEntry(key string, entry *APIKeyAuthCacheEntry) (*APIKey, bool, error) {
+func (s *APIKeyService) applyAuthCacheEntry(key string, entry *APIKeyAuthCacheEntry, precomputedKeyHash ...string) (*APIKey, bool, error) {
 	if entry == nil {
 		return nil, false, nil
 	}
@@ -569,7 +786,7 @@ func (s *APIKeyService) applyAuthCacheEntry(key string, entry *APIKeyAuthCacheEn
 	if entry.Snapshot.TeamID != nil && *entry.Snapshot.TeamID > 0 && entry.Snapshot.Team == nil {
 		return nil, false, nil
 	}
-	return s.snapshotToAPIKey(key, entry.Snapshot), true, nil
+	return s.snapshotToAPIKey(key, entry.Snapshot, precomputedKeyHash...), true, nil
 }
 
 func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) *APIKeyAuthSnapshot {
@@ -616,6 +833,7 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 			TotalRecharged:                    apiKey.User.TotalRecharged,
 			RPMLimit:                          apiKey.User.RPMLimit,
 			SubsiteID:                         cloneInt64Pointer(apiKey.User.SubsiteID),
+			BalanceDisabled:                   apiKey.User.BalanceDisabled,
 		},
 	}
 
@@ -624,17 +842,12 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 		override, err := s.userGroupRateRepo.GetRPMOverrideByUserAndGroup(ctx, apiKey.UserID, *apiKey.GroupID)
 		if err == nil {
 			snapshot.User.UserGroupRPMOverride = override
-			snapshot.User.UserGroupRPMOverrideLoaded = true
+			snapshot.User.UserGroupRPMOverrideGroupID = *apiKey.GroupID
 		} else {
-			// Mark the optional override as resolved even when the control-plane
-			// lookup is temporarily unavailable.  Leaving this bit false causes
-			// every request that hits the auth snapshot to repeat the same
-			// PostgreSQL query in BillingCacheService.checkRPM, turning a transient
-			// database error into a per-request retry storm.  The auth snapshot TTL
-			// and invalidation path provide a bounded retry window; during that
-			// window the existing group/user RPM limits remain enforced (fail-open
-			// only for the missing optional override, matching the old error path).
-			snapshot.User.UserGroupRPMOverrideLoaded = true
+			// Mark the optional override as resolved for THIS group even when the
+			// control-plane lookup is temporarily unavailable, preventing a per-request
+			// DB retry storm while keeping other groups isolated via GroupID matching.
+			snapshot.User.UserGroupRPMOverrideGroupID = *apiKey.GroupID
 		}
 	}
 	if apiKey.Group != nil {
@@ -663,6 +876,7 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 			VideoPrice720P:                    apiKey.Group.VideoPrice720P,
 			VideoPrice1080P:                   apiKey.Group.VideoPrice1080P,
 			VideoModelPrices:                  NormalizeVideoModelPrices(apiKey.Group.VideoModelPrices),
+			videoModelPricesNormalized:        true,
 			WebSearchPricePerCall:             apiKey.Group.WebSearchPricePerCall,
 			ToolRateIndependent:               apiKey.Group.ToolRateIndependent,
 			ToolRateMultiplier:                apiKey.Group.ToolRateMultiplier,
@@ -747,9 +961,15 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 	return snapshot
 }
 
-func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapshot) *APIKey {
+func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapshot, precomputedKeyHash ...string) *APIKey {
 	if snapshot == nil {
 		return nil
+	}
+	var keyHash string
+	if len(precomputedKeyHash) > 0 && precomputedKeyHash[0] != "" {
+		keyHash = precomputedKeyHash[0]
+	} else {
+		keyHash = HashAPIKeyForScope(key, snapshot.TeamID)
 	}
 	apiKey := &APIKey{
 		ID:            snapshot.APIKeyID,
@@ -759,7 +979,7 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 		RouteGroupIDs: snapshot.RouteGroupIDs,
 		Key:           key,
 		// 缓存键与落库 key_hash 一致：个人 key 为 sha256(明文)，团队 key 为域分离摘要。
-		KeyHash:     HashAPIKeyForScope(key, snapshot.TeamID),
+		KeyHash:     keyHash,
 		KeyPrefix:   APIKeyPrefixFromPlaintext(key),
 		Name:        snapshot.Name,
 		Status:      snapshot.Status,
@@ -793,37 +1013,43 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			TotalRecharged:                    snapshot.User.TotalRecharged,
 			RPMLimit:                          snapshot.User.RPMLimit,
 			UserGroupRPMOverride:              snapshot.User.UserGroupRPMOverride,
-			UserGroupRPMOverrideLoaded:        snapshot.User.UserGroupRPMOverrideLoaded,
+			UserGroupRPMOverrideGroupID:       snapshot.User.UserGroupRPMOverrideGroupID,
 			SubsiteID:                         cloneInt64Pointer(snapshot.User.SubsiteID),
+			BalanceDisabled:                   snapshot.User.BalanceDisabled,
 		},
 	}
 	if snapshot.Group != nil {
 		apiKey.Group = &Group{
-			ID:                              snapshot.Group.ID,
-			Name:                            snapshot.Group.Name,
-			Platform:                        snapshot.Group.Platform,
-			IsExclusive:                     snapshot.Group.IsExclusive,
-			Status:                          snapshot.Group.Status,
-			Hydrated:                        true,
-			SubscriptionType:                snapshot.Group.SubscriptionType,
-			DailyResetMode:                  NormalizeDailyResetMode(snapshot.Group.DailyResetMode),
-			RateMultiplier:                  snapshot.Group.RateMultiplier,
-			DailyLimitUSD:                   snapshot.Group.DailyLimitUSD,
-			WeeklyLimitUSD:                  snapshot.Group.WeeklyLimitUSD,
-			MonthlyLimitUSD:                 snapshot.Group.MonthlyLimitUSD,
-			AllowImageGeneration:            snapshot.Group.AllowImageGeneration,
-			AllowBatchImageGeneration:       snapshot.Group.AllowBatchImageGeneration,
-			ImageRateIndependent:            snapshot.Group.ImageRateIndependent,
-			ImageRateMultiplier:             snapshot.Group.ImageRateMultiplier,
-			ImagePrice1K:                    snapshot.Group.ImagePrice1K,
-			ImagePrice2K:                    snapshot.Group.ImagePrice2K,
-			ImagePrice4K:                    snapshot.Group.ImagePrice4K,
-			VideoRateIndependent:            snapshot.Group.VideoRateIndependent,
-			VideoRateMultiplier:             snapshot.Group.VideoRateMultiplier,
-			VideoPrice480P:                  snapshot.Group.VideoPrice480P,
-			VideoPrice720P:                  snapshot.Group.VideoPrice720P,
-			VideoPrice1080P:                 snapshot.Group.VideoPrice1080P,
-			VideoModelPrices:                NormalizeVideoModelPrices(snapshot.Group.VideoModelPrices),
+			ID:                        snapshot.Group.ID,
+			Name:                      snapshot.Group.Name,
+			Platform:                  snapshot.Group.Platform,
+			IsExclusive:               snapshot.Group.IsExclusive,
+			Status:                    snapshot.Group.Status,
+			Hydrated:                  true,
+			SubscriptionType:          snapshot.Group.SubscriptionType,
+			DailyResetMode:            NormalizeDailyResetMode(snapshot.Group.DailyResetMode),
+			RateMultiplier:            snapshot.Group.RateMultiplier,
+			DailyLimitUSD:             snapshot.Group.DailyLimitUSD,
+			WeeklyLimitUSD:            snapshot.Group.WeeklyLimitUSD,
+			MonthlyLimitUSD:           snapshot.Group.MonthlyLimitUSD,
+			AllowImageGeneration:      snapshot.Group.AllowImageGeneration,
+			AllowBatchImageGeneration: snapshot.Group.AllowBatchImageGeneration,
+			ImageRateIndependent:      snapshot.Group.ImageRateIndependent,
+			ImageRateMultiplier:       snapshot.Group.ImageRateMultiplier,
+			ImagePrice1K:              snapshot.Group.ImagePrice1K,
+			ImagePrice2K:              snapshot.Group.ImagePrice2K,
+			ImagePrice4K:              snapshot.Group.ImagePrice4K,
+			VideoRateIndependent:      snapshot.Group.VideoRateIndependent,
+			VideoRateMultiplier:       snapshot.Group.VideoRateMultiplier,
+			VideoPrice480P:            snapshot.Group.VideoPrice480P,
+			VideoPrice720P:            snapshot.Group.VideoPrice720P,
+			VideoPrice1080P:           snapshot.Group.VideoPrice1080P,
+			VideoModelPrices: func() map[string]map[string]float64 {
+				if snapshot.Group.videoModelPricesNormalized {
+					return snapshot.Group.VideoModelPrices
+				}
+				return NormalizeVideoModelPrices(snapshot.Group.VideoModelPrices)
+			}(),
 			WebSearchPricePerCall:           snapshot.Group.WebSearchPricePerCall,
 			ToolRateIndependent:             snapshot.Group.ToolRateIndependent,
 			ToolRateMultiplier:              snapshot.Group.ToolRateMultiplier,

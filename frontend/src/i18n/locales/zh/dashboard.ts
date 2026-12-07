@@ -481,7 +481,8 @@ export default {
       gemini: {
         description:
           '将以下环境变量添加到您的终端配置文件或直接在终端中运行，以配置 Gemini CLI 访问。',
-        modelComment: '如果你有 Gemini 3 权限可以填：gemini-3-pro-preview',
+        modelLabel: 'Gemini 模型',
+        modelComment: '可替换为当前密钥可用模型（上方下拉选择或查看模型广场）',
         note: '这些环境变量将在当前终端会话中生效。如需永久配置，请将其添加到 ~/.bashrc、~/.zshrc 或相应的配置文件中。'
       },
       grok: {
@@ -862,6 +863,22 @@ export default {
       detailCoordinates: '坐标',
     },
     tabs: { usage: '用量明细', errors: '错误请求', ranking: '用户排行' },
+    ranking: {
+      subtitle: '按当前时间范围与筛选统计的脱敏用量排行（已隐藏他人完整账号信息）',
+      selfBadge: '我',
+      selfRankSummary: '当前我的排名：第 {rank} 名',
+      userCount: '共 {count} 位上榜',
+      empty: '当前时间范围内暂无排行数据',
+      columns: {
+        user: '用户（脱敏）',
+        requests: '请求数',
+        inputTokens: '输入 Token',
+        outputTokens: '输出 Token',
+        cacheTokens: '缓存 Token',
+        totalTokens: '总 Token',
+        cost: '实付费用'
+      }
+    },
     errors: {
       time: '时间', model: '模型', endpoint: '端点', status: '状态码',
       category: '分类', platform: '平台', message: '错误信息',

@@ -1300,21 +1300,46 @@ func normalizeOpenAIParallelToolCallsWithoutTools(c *gin.Context, body []byte, r
 	return normalized, true, nil
 }
 
-// openAIRequestBodyHasTools 同时识别顶层 tools 和 input[].additional_tools。
+func gjsonArrayNonEmpty(arr gjson.Result) bool {
+	if !arr.IsArray() {
+		return false
+	}
+	nonEmpty := false
+	arr.ForEach(func(_, _ gjson.Result) bool {
+		nonEmpty = true
+		return false
+	})
+	return nonEmpty
+}
+
+// openAIRequestBodyHasTools 同时识别顶层 tools 和 input[].additional_tools（含单对象 input 兼容）。
 func openAIRequestBodyHasTools(c *gin.Context, body []byte) bool {
 	top := RequestBodyTop(c, body)
-	if tools := top.Get("tools"); tools.IsArray() && len(tools.Array()) > 0 {
+	if gjsonArrayNonEmpty(top.Get("tools")) {
 		return true
 	}
-	for _, item := range top.Get("input").Array() {
-		if strings.TrimSpace(item.Get("type").String()) != "additional_tools" {
-			continue
-		}
-		if tools := item.Get("tools"); tools.IsArray() && len(tools.Array()) > 0 {
-			return true
-		}
+	input := top.Get("input")
+	if !input.Exists() || !jsonMayContainText(input.Raw, "additional_tools") {
+		return false
 	}
-	return false
+	checkItem := func(item gjson.Result) bool {
+		if strings.TrimSpace(item.Get("type").String()) != "additional_tools" {
+			return false
+		}
+		return gjsonArrayNonEmpty(item.Get("tools"))
+	}
+	if !input.IsArray() {
+		return checkItem(input)
+	}
+	found := false
+	input.ForEach(func(_, item gjson.Result) bool {
+		if checkItem(item) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 // normalizeOpenAIResponsesReasoningContentReplay removes non-portable
@@ -3593,6 +3618,8 @@ func supportsOpenAIReasoningEffortMax(model string) bool {
 	normalized := strings.ToLower(lastOpenAIModelSegment(model))
 	normalized = strings.ReplaceAll(normalized, "_", "-")
 	switch {
+	case normalized == "minimax-m4":
+		return true
 	case strings.HasPrefix(normalized, "deepseek-v4"), strings.HasPrefix(normalized, "deepseek-flash"):
 		// deepseek-flash（DeepSeek-V4.1-Flash）与 v4 系同用 low/high/max。官方 #6783 把 flash 丢掉了，二开要留。
 		return true
@@ -3600,7 +3627,7 @@ func supportsOpenAIReasoningEffortMax(model string) bool {
 		return true
 	case strings.HasPrefix(normalized, "kimi-"), strings.HasPrefix(normalized, "moonshot-"):
 		return true
-	case normalized == "k3" || strings.HasPrefix(normalized, "k3-"):
+	case normalized == "k3" || strings.HasPrefix(normalized, "k3-") || isKimiK31Model(normalized):
 		return true
 	default:
 		return false

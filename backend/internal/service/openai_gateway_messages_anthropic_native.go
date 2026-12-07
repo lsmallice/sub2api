@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -100,6 +101,12 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeAnthropicEndpoint(
 		body = StripEmptyTextBlocks(body)
 		body = FilterWebSearchHistoryBlocks(body, upstreamModel)
 	}
+	if inlinedBody, inlined, inlineErr := inlineKimiMediaURLsForRequest(ctx, c, account, upstreamModel, body, kimiMediaEndpointMessages, s.cfg); inlineErr != nil {
+		writeKimiMediaValidationError(c, kimiMediaEndpointMessages, inlineErr)
+		return nil, inlineErr
+	} else if inlined {
+		body = inlinedBody
+	}
 
 	logger.LegacyPrintf("service.gateway", "[CN Anthropic 直通] account=%d(%s) platform=%s model=%s upstream=%s stream=%v",
 		account.ID, account.Name, account.Platform, originalModel, upstreamModel, clientStream)
@@ -148,9 +155,19 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeAnthropicEndpoint(
 		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
 			return nil, clientErr
 		}
-		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
+		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel, billingModel); foErr != nil {
 			return nil, foErr
 		}
+		stashDeepSeekSafetyRequestMeta(c, deepSeekSafetyRequestMeta{
+			RequestBody:      rewrittenBody,
+			OriginalModel:    originalModel,
+			BillingModel:     billingModel,
+			UpstreamModel:    upstreamModel,
+			UpstreamEndpoint: "/v1/messages",
+			Stream:           clientStream,
+			StartTime:        startTime,
+			ReasoningEffort:  reasoningEffort,
+		})
 		// 非 failover 错误：经共享 compat handler 以 Anthropic 格式回写
 		// （透传规则、ops 记录、cyber_policy 与 CC 回退路径一致）。
 		return s.handleAnthropicErrorResponse(resp, c, account, billingModel)
@@ -253,6 +270,10 @@ func (s *OpenAIGatewayService) buildNativeAnthropicUpstreamRequest(
 	}
 
 	applyExtendedCacheTTLBetaHeader(req.Header, body)
+
+	if c != nil && c.Request != nil {
+		copyAnthropicSigSelfHeader(req.Header, c.Request.Header)
+	}
 
 	// 账号级请求头覆写（最终生效，覆盖上面所有来源的同名头）
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
@@ -496,6 +517,17 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 	go func(scanBuf *sseScannerBuf64K) {
 		defer putSSEScannerBuf64K(scanBuf)
 		defer close(events)
+		// Must run before close(events): LIFO; a send on a closed channel would panic.
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				var acctID int64
+				if account != nil {
+					acctID = account.ID
+				}
+				logOpenAISSEReaderPanic("messages_anthropic_native", acctID, originalModel, recovered)
+				_ = sendEvent(scanEvent{err: errOpenAISSEPanic})
+			}
+		}()
 		for scanner.Scan() {
 			atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
 			if !sendEvent(scanEvent{line: scanner.Text()}) {
@@ -615,6 +647,10 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 						flusher.Flush()
 					}
 					return buildResult(), nil
+				}
+				if errors.Is(ev.err, errOpenAISSEPanic) {
+					discardOrClosePartialEvent()
+					return finishIncomplete(errOpenAISSEPanic)
 				}
 				discardOrClosePartialEvent()
 				if clientDisconnected || watch.Gone() {
@@ -903,55 +939,40 @@ func (s *OpenAIGatewayService) nativeAnthropicStreamResult(
 }
 
 // compatAnthropicTally accumulates what a native Anthropic stream has produced (text,
-// thinking, tool names and tool input JSON). A stream that ends before message_delta
-// reports the final usage is billed for its output from an estimate over this content.
+// thinking, redacted_thinking, compaction, tool names and tool input JSON) in O(1)
+// memory without retaining the streamed text. A stream that ends before message_delta
+// reports a positive final output count is billed from an estimate over this content.
 type compatAnthropicTally struct {
-	text     strings.Builder
-	thinking strings.Builder
-	tools    strings.Builder
-	// sawFinalOutput is set once message_delta carried an output token count, the real
-	// one; message_start only carries a placeholder.
+	text                   apicompat.TrimmedTextTokenMeter
+	thinking               apicompat.TrimmedTextTokenMeter
+	tools                  apicompat.TrimmedTextTokenMeter
+	redactedThinkingTokens int
+	// sawFinalOutput is set once message_delta carried a positive output token count,
+	// the real one; message_start only carries a placeholder.
 	sawFinalOutput bool
 }
 
-// AddData reads one SSE data payload and returns the billable output bytes added.
+// AddData reads one SSE data payload in a single zero-allocation pass and returns
+// the billable output bytes added.
 func (t *compatAnthropicTally) AddData(data string) int {
-	switch gjson.Get(data, "type").String() {
-	case "content_block_start":
-		block := gjson.Get(data, "content_block")
-		switch block.Get("type").String() {
-		case "text":
-			s := block.Get("text").String()
-			_, _ = t.text.WriteString(s)
-			return len(s)
-		case "thinking":
-			s := block.Get("thinking").String()
-			_, _ = t.thinking.WriteString(s)
-			return len(s)
-		case "tool_use", "server_tool_use":
-			s := block.Get("name").String()
-			_, _ = t.tools.WriteString(s)
-			return len(s)
-		}
-	case "content_block_delta":
-		delta := gjson.Get(data, "delta")
-		switch delta.Get("type").String() {
-		case "text_delta":
-			s := delta.Get("text").String()
-			_, _ = t.text.WriteString(s)
-			return len(s)
-		case "thinking_delta":
-			s := delta.Get("thinking").String()
-			_, _ = t.thinking.WriteString(s)
-			return len(s)
-		case "input_json_delta":
-			s := delta.Get("partial_json").String()
-			_, _ = t.tools.WriteString(s)
-			return len(s)
-		}
-	case "message_delta":
-		if v := gjson.Get(data, "usage.output_tokens"); v.Exists() && v.Type != gjson.Null {
-			t.sawFinalOutput = true
+	if t == nil || data == "" || data == "[DONE]" {
+		return 0
+	}
+	obs := apicompat.ObserveAnthropicSSEPayload(unsafe.Slice(unsafe.StringData(data), len(data)))
+	if obs.SawFinalOutput {
+		t.sawFinalOutput = true
+	}
+	switch obs.Kind {
+	case apicompat.AnthropicOutputText:
+		return t.text.AddAnthropicObservation(obs)
+	case apicompat.AnthropicOutputThinking:
+		return t.thinking.AddAnthropicObservation(obs)
+	case apicompat.AnthropicOutputTool:
+		return t.tools.AddAnthropicObservation(obs)
+	case apicompat.AnthropicOutputEncrypted:
+		if toks := obs.EncryptedTokens(); toks > 0 {
+			t.redactedThinkingTokens += toks
+			return toks * 4
 		}
 	}
 	return 0
@@ -960,9 +981,10 @@ func (t *compatAnthropicTally) AddData(data string) int {
 // EstimateTokens estimates the output tokens of everything tallied; 0 when nothing was
 // produced.
 func (t *compatAnthropicTally) EstimateTokens() int {
-	return estimateTokensForText(t.text.String()) +
-		estimateTokensForText(t.thinking.String()) +
-		estimateTokensForText(t.tools.String())
+	if t == nil {
+		return 0
+	}
+	return t.text.Tokens() + t.thinking.Tokens() + t.tools.Tokens() + t.redactedThinkingTokens
 }
 
 // claudeUsageToOpenAIUsage 把 Anthropic 格式 usage 映射到 OpenAI 网关统一的

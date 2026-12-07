@@ -21,9 +21,10 @@ import type { IPRiskSnapshot } from '../src/features/ip-risk/api'
 import type { AuditPage } from '../src/features/ip-audit/api'
 import type { KeyRotationGateStatus } from '../src/api/keyRotationGate'
 import type { KeyQueueSnapshot } from '../src/api/keys'
-import type { DepositNetworkStatus } from '../src/api/crypto'
+import type { DepositNetworkStatus, SharedDepositOrder } from '../src/api/crypto'
 import type {
   AdminAddressSummary,
+  AdminSharedOrder,
   ChainStatusReport,
   CreditRateMode,
   CryptoConfig,
@@ -51,25 +52,43 @@ import { operationsPreviewRead } from './operations-fixtures'
 // wallet. One address serves every network because the channel derives one HD
 // address per user, exactly like production.
 const demoDepositAddress = '0x' + '12'.repeat(20)
+const demoSharedReceiveAddress = '0x' + 'ab'.repeat(20)
 
 // Local preview fixture: a real generated artwork so the hover player shows a
 // lifelike animation instead of a placeholder.
 const qualityDemoArtwork = readFileSync(new URL('./quality-demo-artwork.html', import.meta.url), 'utf8')
 const qualityDemoEvents = [
-  { id: 906, minutesAgo: 6, status: 'success', errorMessage: '' },
-  { id: 905, minutesAgo: 14, status: 'degraded', errorMessage: 'feet do not plausibly contact crank pedals; pedaling and wheel motion are not coordinated' },
-  { id: 904, minutesAgo: 26, status: 'success', errorMessage: '' },
-  { id: 903, minutesAgo: 41, status: 'success', errorMessage: '' },
-  { id: 902, minutesAgo: 58, status: 'success', errorMessage: '' },
-  { id: 901, minutesAgo: 73, status: 'degraded', errorMessage: 'bicycle structure is disconnected or incomplete' },
+  { id: 914, minutesAgo: 6, provider: 'chanshui' as const, model: 'gpt-6-astra', status: 'success' as const, score: 100, candidate: 'gpt-6-astra', errorMessage: '' },
+  { id: 913, minutesAgo: 19, provider: 'pelican' as const, model: 'gpt-5.6-sol', status: 'degraded' as const, score: 0, candidate: '', errorMessage: 'feet do not plausibly contact crank pedals; pedaling and wheel motion are not coordinated' },
+  { id: 912, minutesAgo: 35, provider: 'chanshui' as const, model: 'claude-opus-5-5', status: 'success' as const, score: 96, candidate: 'claude-opus-5-5', errorMessage: '' },
+  { id: 911, minutesAgo: 54, provider: 'pelican' as const, model: 'gpt-5.6-sol', status: 'success' as const, score: 0, candidate: '', errorMessage: '' },
+  { id: 910, minutesAgo: 82, provider: 'chanshui' as const, model: 'gpt-6-astra', status: 'degraded' as const, score: 42, candidate: 'gpt-5.6-luna', errorMessage: 'reasoning depth and tool-call structure diverged from baseline' },
+  { id: 909, minutesAgo: 120, provider: 'pelican' as const, model: 'gpt-5.6-sol', status: 'success' as const, score: 0, candidate: '', errorMessage: '' },
+  { id: 908, minutesAgo: 185, provider: 'chanshui' as const, model: 'claude-sonnet-5-5', status: 'success' as const, score: 98, candidate: 'claude-sonnet-5-5', errorMessage: '' },
+  { id: 907, minutesAgo: 260, provider: 'pelican' as const, model: 'gpt-5.6-sol', status: 'success' as const, score: 0, candidate: '', errorMessage: '' },
+  { id: 906, minutesAgo: 420, provider: 'chanshui' as const, model: 'gpt-6-astra', status: 'success' as const, score: 95, candidate: 'gpt-6-astra', errorMessage: '' },
+  { id: 905, minutesAgo: 780, provider: 'pelican' as const, model: 'gpt-5.6-sol', status: 'degraded' as const, score: 0, candidate: '', errorMessage: 'bicycle structure is disconnected or incomplete' },
+  { id: 904, minutesAgo: 1480, provider: 'chanshui' as const, model: 'claude-opus-5-5', status: 'success' as const, score: 99, candidate: 'claude-opus-5-5', errorMessage: '' },
+  { id: 903, minutesAgo: 1620, provider: 'pelican' as const, model: 'gpt-5.6-sol', status: 'success' as const, score: 0, candidate: '', errorMessage: '' },
+  { id: 902, minutesAgo: 1790, provider: 'chanshui' as const, model: 'gpt-6-astra', status: 'success' as const, score: 97, candidate: 'gpt-6-astra', errorMessage: '' },
+  { id: 901, minutesAgo: 1940, provider: 'pelican' as const, model: 'gpt-5.6-sol', status: 'degraded' as const, score: 0, candidate: '', errorMessage: 'wheel spokes misaligned and frame proportions distorted' },
 ].map((entry, index) => ({
   id: entry.id,
   group_id: 1,
   account_id: 29170 - index,
-  model_id: index === 0 ? 'gpt-6-astra' : 'gpt-5.6-sol',
-  quality_provider: index === 0 ? 'chanshui' : 'pelican',
+  model_id: entry.model,
+  quality_provider: entry.provider,
   // Synthetic public summary; no external audit request or private report.
-  audit_summary: index === 0 ? { score: 100, candidate_model: 'gpt-6-astra', sections: [{ name: 'fingerprint', status: '', score: null }] } : undefined,
+  audit_summary: entry.provider === 'chanshui'
+    ? {
+        score: entry.score,
+        candidate_model: entry.candidate,
+        sections: [
+          { name: 'fingerprint', status: '', score: null },
+          { name: 'thinking', status: entry.status === 'degraded' ? 'degraded' : 'pass', score: entry.score },
+        ],
+      }
+    : undefined,
   status: entry.status,
   error_message: entry.errorMessage,
   created_at: new Date(Date.now() - entry.minutesAgo * 60_000).toISOString(),
@@ -88,6 +107,21 @@ export class PreviewError extends Error {
     public reason?: string,
     public metadata?: Record<string, unknown>,
   ) { super(message) }
+}
+
+function parsePositiveSearchId(raw: string | null | undefined): number | null {
+  const trimmed = (raw ?? '').trim()
+  const match = /^#?([1-9]\d*)$/.exec(trimmed)
+  if (!match) return null
+  const parsed = Number(match[1])
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null
+}
+
+function prioritizeExactId<T extends { id: number }>(items: T[], exactId: number | null): T[] {
+  if (exactId === null) return items
+  const idx = items.findIndex(item => item.id === exactId)
+  if (idx <= 0) return items
+  return [items[idx], ...items.slice(0, idx), ...items.slice(idx + 1)]
 }
 
 function integer(value: string | null, fallback: number, max: number) {
@@ -164,7 +198,67 @@ export function createMockApi(now = new Date()) {
   const teamsMock = createTeamsMock(now, data.user, data.groups, data.adminUsers)
   const customUsageConfigs = new Map<number, CustomUsageConfig>()
   const customUsageCache = new Map<number, CustomUsageResult>()
+  let demoModelWhitelistAutoSyncSettings = { enabled: true, default_interval_hours: 6 }
   const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
+  const sharedContracts: Record<string, Record<string, string>> = {
+    bsc: { USDT: '0x55d398326f99059ff775485246999027b3197955', USDC: '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d' },
+    ethereum: { USDT: '0xdac17f958d2ee523a2206206994597c13d831ec7', USDC: '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48' },
+    polygon: { USDT: '0xc2132d05d31c914a87c6611c10748aeb04b58e8f', USDC: '0x3c499c542cef5e3811e1192ce70d8cc03d5c3359' },
+    base: { USDC: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913' },
+  }
+  const sharedMeta: Record<string, { conf: number; eta: number }> = {
+    bsc: { conf: 3, eta: 35 }, ethereum: { conf: 12, eta: 90 }, polygon: { conf: 30, eta: 120 },
+    plasma: { conf: 5, eta: 45 }, arbitrum: { conf: 5, eta: 40 }, base: { conf: 5, eta: 40 }, xlayer: { conf: 5, eta: 45 },
+  }
+  const demoCryptoConfig: CryptoConfig = {
+    enabled: true, chains: ['ethereum', 'bsc', 'polygon'], rpc: {}, rpc_configured: ['ethereum', 'bsc', 'polygon'],
+    sweep_global_threshold: 50, sweep_min_per_address: { ethereum: 10, bsc: 5, polygon: 5 },
+    gas_topup: { ethereum: 0.008, bsc: 0.002, polygon: 0.5 }, hot_wallet_evm: demoDepositAddress, hot_wallet_solana: '',
+    hot_index: 0, sweep_auto: false, auto_gas_on_deposit: true, sweep_concurrency: 4,
+    confirmations: { ethereum: 12, bsc: 3, polygon: 30 }, scan_range: { ethereum: 500, bsc: 1000, polygon: 1000 },
+    scan_concurrency: { ethereum: 2, bsc: 2, polygon: 2 }, scan_interval_seconds: 5, scan_interval_by_chain: { ethereum: 12 },
+    observe_head_enabled: true, observe_head_interval_seconds: 5, recent_replay_interval_seconds: 20,
+    recent_replay_window: 2000, recent_replay_batch_blocks: 500, get_logs_address_batch_size: 200,
+    credited_recheck_interval_seconds: 60, provisional_recheck_interval_seconds: 10, credited_recheck_window_minutes: 60,
+    idle_guard_interval_seconds: 5, chain_proof_ttl_seconds: 300, node_status_tick_seconds: 15, node_status_cache_ttl_seconds: 5,
+    credit_min_amount: 0.001, credit_max_amount: 10000, credit_multiplier: 6.7, credit_bonus_percent: 1,
+    credit_rate_mode: 'okx_c2c', okx_c2c_price_url: '', native_price_url: '',
+    shared_address: {
+      enabled: true,
+      chains: Object.fromEntries(['bsc', 'ethereum', 'polygon'].map(c => [c, { enabled: true, receive_address: demoSharedReceiveAddress, tokens: ['USDT', 'USDC'] }])),
+      min_amount: 10, max_amount: 5000, order_ttl_minutes: 15, amount_step: '0.01',
+      max_active_orders_per_user: 1, user_cooldown_seconds: 60, slot_reuse_cooldown_minutes: 15,
+    },
+  }
+  const makeSharedOrder = (o: Partial<AdminSharedOrder> & Pick<AdminSharedOrder, 'id' | 'order_no' | 'user_id' | 'chain' | 'token_symbol' | 'base_amount' | 'payable_amount' | 'expected_credit' | 'status' | 'expires_at' | 'created_at'>): AdminSharedOrder => ({
+    receive_address: demoSharedReceiveAddress, token_contract: sharedContracts[o.chain]?.[o.token_symbol] ?? '0x' + '55'.repeat(20),
+    credit_rate: '6.68317', credit_base_rate: '6.617', credit_bonus_percent: '1', credit_rate_source: 'okx_c2c',
+    tx_hash: '', log_index: -1, confirmations: 0, required_confirmations: sharedMeta[o.chain]?.conf ?? 5, ...o,
+  })
+  let nextDemoSharedOrderId = 5003
+  const demoSharedOrders: AdminSharedOrder[] = [
+    makeSharedOrder({
+      id: 5002, order_no: 'CSU20261205A1B2C3D4E5F60002', user_id: data.user.id, user_email: data.user.email,
+      chain: 'bsc', token_symbol: 'USDT', base_amount: '50', payable_amount: '50.02', expected_credit: '334.292163',
+      status: 'paid', tx_hash: '0x' + 'd4'.repeat(32), log_index: 4, from_address: '0x' + '99'.repeat(20), block_number: 49_811_920,
+      confirmations: 3, expires_at: new Date(now.getTime() - 25 * 60_000).toISOString(),
+      paid_at: new Date(now.getTime() - 32 * 60_000).toISOString(), created_at: new Date(now.getTime() - 40 * 60_000).toISOString(),
+    }),
+    makeSharedOrder({
+      id: 5001, order_no: 'CSU20261205A1B2C3D4E5F60001', user_id: data.adminUsers[1]?.id ?? 102, user_email: data.adminUsers[1]?.email ?? 'member@example.test',
+      chain: 'ethereum', token_symbol: 'USDC', base_amount: '100', payable_amount: '100.03', expected_credit: '668.517495',
+      status: 'confirming', tx_hash: '0x' + 'e5'.repeat(32), log_index: 1, from_address: '0x' + '88'.repeat(20), block_number: 21_480_115,
+      confirmations: 6, expires_at: new Date(Date.now() + 8 * 60_000).toISOString(), created_at: new Date(Date.now() - 5 * 60_000).toISOString(),
+    }),
+  ]
+  const expireDemoSharedOrders = () => {
+    const nowMs = Date.now()
+    for (const o of demoSharedOrders) if (o.status === 'pending' && Date.parse(o.expires_at) <= nowMs) o.status = 'expired'
+  }
+  const toUserSharedOrder = (order: AdminSharedOrder): SharedDepositOrder => {
+    const { user_email: _e, manual_confirm_note: _n, ...rest } = copy(order)
+    return { ...rest, server_time: new Date().toISOString() }
+  }
   const customUsageAccount = (id: number) => {
     const account = data.adminAccounts.find(item => item.id === id)
     if (!account) throw new PreviewError(404, '本地演示账号不存在')
@@ -516,12 +610,12 @@ export function createMockApi(now = new Date()) {
   const demoKeySecrets = new Map<string, number>()
   const demoSecretSeals = new Map<number, Record<string, unknown>>()
   const platformDemoModels: Record<string, string[]> = {
-    anthropic: ['claude-sonnet-4-6', 'claude-opus-4-6', 'claude-haiku-4-5-20251001'],
-    openai: ['gpt-5.4', 'gpt-5.4-mini', 'gpt-5'],
-    gemini: ['gemini-2.5-pro', 'gemini-2.5-flash'],
-    grok: ['grok-4', 'grok-4-fast'],
-    deepseek: ['deepseek-chat', 'deepseek-reasoner'],
-    kimi: ['kimi-k2'],
+    anthropic: ['claude-sonnet-5-5', 'claude-opus-5-5', 'claude-sonnet-4-6'],
+    openai: ['gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-5.6-sol'],
+    gemini: ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-3.8-flash'],
+    grok: ['grok-4.7', 'grok-4.6', 'grok-4.5'],
+    deepseek: ['deepseek-v4.1-flash', 'deepseek-v4-pro'],
+    kimi: ['kimi-k3.1-pro', 'kimi-k3'],
   }
   const modelsForBearer = (authorization?: string): string[] => {
     const token = (authorization || '').replace(/^Bearer\s+/i, '').trim()
@@ -734,6 +828,52 @@ export function createMockApi(now = new Date()) {
       return true
     })
   }
+  let dashboardRefreshCount = 0
+  function isDashboardManualRefresh(query: URLSearchParams) {
+    const refresh = query.get('refresh')?.trim().toLowerCase()
+    const nocache = query.get('nocache')?.trim().toLowerCase()
+    return refresh === 'true' || refresh === '1' || nocache === 'true' || nocache === '1'
+  }
+  function currentDashboardTimestamp() {
+    return dashboardRefreshCount > 0
+      ? new Date(now.getTime() + dashboardRefreshCount * 1000).toISOString()
+      : data.now
+  }
+  function maybeRecordManualDashboardRefresh(query: URLSearchParams) {
+    if (!isDashboardManualRefresh(query)) return
+    dashboardRefreshCount += 1
+    const base = data.adminUsage[data.adminUsage.length - 1]
+    if (!base) return
+    const nextId = base.id + dashboardRefreshCount
+    const input = 12_400 + dashboardRefreshCount * 500
+    const output = 3_200 + dashboardRefreshCount * 150
+    const cacheRead = 6_400
+    const cacheCreation = 400
+    const inputCost = input * 3 / 1_000_000
+    const outputCost = output * 12 / 1_000_000
+    const cacheReadCost = cacheRead * 0.3 / 1_000_000
+    const cacheCreationCost = cacheCreation * 3.75 / 1_000_000
+    const totalCost = inputCost + outputCost + cacheReadCost + cacheCreationCost
+    data.adminUsage.push({
+      ...base,
+      id: nextId,
+      request_id: `admin-preview-refresh-${dashboardRefreshCount}`,
+      upstream_request_id: `upstream-refresh-${dashboardRefreshCount}`,
+      input_tokens: input,
+      output_tokens: output,
+      cache_read_tokens: cacheRead,
+      cache_creation_tokens: cacheCreation,
+      cache_creation_5m_tokens: cacheCreation,
+      input_cost: inputCost,
+      output_cost: outputCost,
+      cache_read_cost: cacheReadCost,
+      cache_creation_cost: cacheCreationCost,
+      total_cost: totalCost,
+      actual_cost: totalCost,
+      account_stats_cost: totalCost * (base.account_rate_multiplier ?? 1),
+      created_at: data.now,
+    })
+  }
   function adminCharts(query: URLSearchParams) {
     const rows = filteredAdminUsage(query)
     const timezone = timezoneOf(query)
@@ -753,7 +893,7 @@ export function createMockApi(now = new Date()) {
       account_cost: items.reduce((sum, row) => sum + (row.account_stats_cost ?? row.total_cost), 0),
     }))
     return {
-      generated_at: data.now,
+      generated_at: currentDashboardTimestamp(),
       start_date: query.get('start_date') || dateLabel(data.adminUsage[0].created_at, timezone),
       end_date: query.get('end_date') || dateLabel(data.now, timezone),
       granularity,
@@ -775,7 +915,7 @@ export function createMockApi(now = new Date()) {
       hourly_active_users: new Set(todayRows.filter(row => Date.parse(row.created_at) > now.getTime() - 60 * 60_000).map(row => row.user_id)).size,
       users_with_balance: data.adminUsers.filter(user => (user.balance ?? 0) > 0).length,
       users_with_balance_total: data.adminUsers.reduce((sum, user) => sum + Math.max(user.balance ?? 0, 0), 0),
-      stats_updated_at: data.now,
+      stats_updated_at: currentDashboardTimestamp(),
       stats_stale: false,
       total_api_keys: data.adminKeys.length,
       active_api_keys: data.adminKeys.filter(key => key.status === 'active').length,
@@ -1411,6 +1551,69 @@ export function createMockApi(now = new Date()) {
           return [String(id), copy(customUsageCache.get(id) ?? { enabled: config.enabled, configured: !!config.configured, interval_minutes: config.interval_minutes, unit: '' })]
         })) }
       }
+      if (path === '/api/v1/admin/accounts/model-whitelist-auto-sync/settings') {
+        if (method === 'GET') return copy(demoModelWhitelistAutoSyncSettings)
+        if (method === 'PUT') {
+          const enabled = typeof body.enabled === 'boolean' ? body.enabled : demoModelWhitelistAutoSyncSettings.enabled
+          const rawHours = Number(body.default_interval_hours)
+          if (!Number.isInteger(rawHours) || rawHours < 1 || rawHours > 720) {
+            throw new PreviewError(400, 'default_interval_hours must be between 1 and 720')
+          }
+          demoModelWhitelistAutoSyncSettings = { enabled, default_interval_hours: rawHours }
+          return copy(demoModelWhitelistAutoSyncSettings)
+        }
+      }
+      const autoSyncStatusMatch = path.match(/^\/api\/v1\/admin\/accounts\/(\d+)\/model-whitelist-auto-sync$/)
+      if (autoSyncStatusMatch && method === 'GET') {
+        const id = Number(autoSyncStatusMatch[1])
+        const account = data.adminAccounts.find(item => item.id === id)
+        if (!account) throw new PreviewError(404, '本地演示账号不存在')
+        const supported = account.type === 'apikey'
+        const rawCfg = (account.extra as Record<string, unknown> | undefined)?.model_whitelist_auto_sync as Record<string, unknown> | undefined
+        const hasConfig = Boolean(rawCfg && typeof rawCfg === 'object')
+        const config = hasConfig
+          ? {
+              enabled: rawCfg?.enabled !== false,
+              interval_hours: typeof rawCfg?.interval_hours === 'number' ? rawCfg.interval_hours : demoModelWhitelistAutoSyncSettings.default_interval_hours,
+              mode: 'whitelist' as const,
+            }
+          : {
+              enabled: supported,
+              interval_hours: demoModelWhitelistAutoSyncSettings.default_interval_hours,
+              mode: 'whitelist' as const,
+            }
+        const state = ((account.extra as Record<string, unknown> | undefined)?.model_whitelist_auto_sync_state as Record<string, unknown> | undefined) ?? null
+        return {
+          account_id: id,
+          supported,
+          reason: supported ? '' : 'not_apikey_account',
+          config,
+          has_config: hasConfig,
+          state: state ? copy(state) : null,
+          runner_available: true,
+          global_settings: copy(demoModelWhitelistAutoSyncSettings),
+        }
+      }
+      const autoSyncRunMatch = path.match(/^\/api\/v1\/admin\/accounts\/(\d+)\/model-whitelist-auto-sync\/run$/)
+      if (autoSyncRunMatch && method === 'POST') {
+        const id = Number(autoSyncRunMatch[1])
+        const account = data.adminAccounts.find(item => item.id === id)
+        if (!account) throw new PreviewError(404, '本地演示账号不存在')
+        const models = ['gpt-5', 'gpt-5-mini', 'claude-sonnet-4-5']
+        const nextRunAt = new Date(now.getTime() + demoModelWhitelistAutoSyncSettings.default_interval_hours * 3_600_000).toISOString()
+        const state = {
+          last_run_at: data.now,
+          last_success_at: data.now,
+          next_run_at: nextRunAt,
+          last_applied_models: models.length,
+        }
+        account.extra = { ...(account.extra ?? {}), model_whitelist_auto_sync_state: state }
+        return { account_id: id, applied: true, models, model_count: models.length, state }
+      }
+      if (method === 'POST' && path === '/api/v1/admin/accounts/model-whitelist-auto-sync/run') {
+        const ids = Array.isArray(body.account_ids) ? body.account_ids.map(Number).filter(id => Number.isInteger(id) && id > 0) : []
+        return { results: ids.map(id => ({ account_id: id, applied: true, models: ['gpt-5', 'claude-sonnet-4-5'], model_count: 2 })) }
+      }
       if (method === 'GET' && path === '/api/v1/user/bonus-wallet') {
         const bonusSummary = subsiteMock.handle('GET', '/api/v1/user/subsite-bonus', query, body, headers)
         if (bonusSummary !== undefined) return bonusSummary
@@ -1426,6 +1629,7 @@ export function createMockApi(now = new Date()) {
         if (path === '/api/v1/settings/public') {
           return {
             ...settings,
+            usage_user_ranking_enabled: true,
             affiliate_enabled: settings.affiliate_enabled && subsiteMock.getAffiliateEnabled(),
             subsite_self_apply_enabled: subsiteMock.getSelfApplyEnabled(),
           }
@@ -2026,47 +2230,23 @@ export function createMockApi(now = new Date()) {
           return { data: report }
         }
         if (path === '/api/v1/admin/crypto/config') {
-          const cfg: CryptoConfig = {
-            enabled: true,
-            chains: ['ethereum', 'bsc', 'polygon'],
-            rpc: {},
-            rpc_configured: ['ethereum', 'bsc', 'polygon'],
-            sweep_global_threshold: 50,
-            sweep_min_per_address: { ethereum: 10, bsc: 5, polygon: 5 },
-            gas_topup: { ethereum: 0.008, bsc: 0.002, polygon: 0.5 },
-            hot_wallet_evm: demoDepositAddress,
-            hot_wallet_solana: '',
-            hot_index: 0,
-            sweep_auto: false,
-            auto_gas_on_deposit: true,
-            sweep_concurrency: 4,
-            confirmations: { ethereum: 12, bsc: 3, polygon: 30 },
-            scan_range: { ethereum: 500, bsc: 1000, polygon: 1000 },
-            scan_concurrency: { ethereum: 2, bsc: 2, polygon: 2 },
-            scan_interval_seconds: 5,
-            scan_interval_by_chain: { ethereum: 12 },
-            observe_head_enabled: true,
-            observe_head_interval_seconds: 5,
-            recent_replay_interval_seconds: 20,
-            recent_replay_window: 2000,
-            recent_replay_batch_blocks: 500,
-            get_logs_address_batch_size: 200,
-            credited_recheck_interval_seconds: 60,
-            provisional_recheck_interval_seconds: 10,
-            credited_recheck_window_minutes: 60,
-            idle_guard_interval_seconds: 5,
-            chain_proof_ttl_seconds: 300,
-            node_status_tick_seconds: 15,
-            node_status_cache_ttl_seconds: 5,
-            credit_min_amount: 0.001,
-            credit_max_amount: 10000,
-            credit_multiplier: 6.7,
-            credit_bonus_percent: 1,
-            credit_rate_mode: 'okx_c2c',
-            okx_c2c_price_url: '',
-            native_price_url: '',
+          return { data: copy(demoCryptoConfig) }
+        }
+        if (path === '/api/v1/admin/crypto/security/status') {
+          return { enabled: true, feature_enabled: true, can_setup: true, read_only: false }
+        }
+        if (path === '/api/v1/admin/crypto/shared-orders') {
+          expireDemoSharedOrders()
+          const st = (query.get('status') || '').trim(), ch = (query.get('chain') || '').trim(), q = (query.get('search') || '').trim().toLowerCase()
+          const currentPage = integer(query.get('page'), 1, 1_000_000), pageSize = integer(query.get('page_size'), 20, 100)
+          const filtered = demoSharedOrders.filter(o => (!st || o.status === st) && (!ch || o.chain === ch) && (!q || `${o.order_no} ${o.user_id} ${o.user_email ?? ''} ${o.tx_hash} ${o.payable_amount} ${o.base_amount}`.toLowerCase().includes(q)))
+          const count = (fn: (o: AdminSharedOrder) => boolean) => demoSharedOrders.filter(fn).length
+          const summary = {
+            pending_count: count(o => o.status === 'pending'), confirming_count: count(o => o.status === 'confirming'),
+            paid_count: count(o => o.status === 'paid'), closed_count: count(o => o.status === 'expired' || o.status === 'cancelled'),
+            total_paid_usdt: demoSharedOrders.filter(o => o.status === 'paid').reduce((s, o) => s + (Number(o.payable_amount) || 0), 0).toFixed(2),
           }
-          return { data: cfg }
+          return { data: { items: copy(filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize)), total: filtered.length, page: currentPage, page_size: pageSize, summary } }
         }
         if (path === '/api/v1/admin/crypto/rate') {
           const requestedMode = (query.get('mode') === 'custom' || query.get('mode') === 'okx_c2c'
@@ -2191,11 +2371,17 @@ export function createMockApi(now = new Date()) {
           return { data: addr }
         }
         if (path === '/api/v1/admin/crypto/hot-wallet') return { data: [] }
-        if (path === '/api/v1/admin/dashboard/stats') return adminDashboardStats()
+        if (path === '/api/v1/admin/dashboard/stats') {
+          maybeRecordManualDashboardRefresh(query)
+          return adminDashboardStats()
+        }
         if (path === '/api/v1/admin/dashboard/realtime') return {
           active_requests: 7, requests_per_minute: 42, average_response_time: 1380, error_rate: 0.018,
         }
         if (path === '/api/v1/admin/dashboard/snapshot-v2') {
+          if (query.get('include_stats') !== 'false') {
+            maybeRecordManualDashboardRefresh(query)
+          }
           const snapshot = adminCharts(query)
           return {
             ...snapshot,
@@ -2233,14 +2419,17 @@ export function createMockApi(now = new Date()) {
           })), start_date: ranking.start_date, end_date: ranking.end_date }
         }
         if (path === '/api/v1/admin/accounts') {
-          const search = query.get('search')?.toLowerCase()
+          const rawSearch = query.get('search')?.trim() ?? ''
+          const search = rawSearch.toLowerCase()
+          const searchId = parsePositiveSearchId(rawSearch)
           const items = data.adminAccounts.filter(account =>
-            (!search || `${account.name} ${account.notes ?? ''}`.toLowerCase().includes(search)) &&
+            (!search || (searchId !== null && account.id === searchId) || `${account.name} ${account.notes ?? ''}`.toLowerCase().includes(search)) &&
             (!query.get('platform') || account.platform === query.get('platform')) &&
             (!query.get('type') || account.type === query.get('type')) &&
             (!query.get('status') || account.status === query.get('status')) &&
             (!query.get('group') || account.group_ids?.includes(Number(query.get('group')))))
-          return page(sort(items, query, ['id', 'name', 'platform', 'type', 'status', 'priority', 'created_at', 'last_used_at'], 'id'), query)
+          const sorted = sort(items, query, ['id', 'name', 'platform', 'type', 'status', 'priority', 'created_at', 'last_used_at'], 'id')
+          return page(prioritizeExactId(sorted, searchId), query)
         }
         if (path === '/api/v1/admin/accounts/upstream-billing-rates') {
           const result = page(data.adminAccounts.map(account => ({
@@ -2367,16 +2556,19 @@ export function createMockApi(now = new Date()) {
           return group
         }
         if (path === '/api/v1/admin/users') {
-          const search = query.get('search')?.toLowerCase()
+          const rawSearch = query.get('search')?.trim() ?? ''
+          const search = rawSearch.toLowerCase()
+          const searchId = parsePositiveSearchId(rawSearch)
           const groupName = query.get('group_name')?.toLowerCase()
           const keyGroup = Number(query.get('api_key_group_id') || 0)
           const items = data.adminUsers.filter(user =>
-            (!search || `${user.email} ${user.username} ${user.notes}`.toLowerCase().includes(search)) &&
+            (!search || (searchId !== null && user.id === searchId) || `${user.email} ${user.username} ${user.notes}`.toLowerCase().includes(search)) &&
             (!query.get('status') || user.status === query.get('status')) &&
             (!query.get('role') || user.role === query.get('role')) &&
             (!groupName || data.adminGroups.some(group => user.allowed_groups?.includes(group.id) && group.name.toLowerCase().includes(groupName))) &&
             (!keyGroup || data.adminKeys.some(key => key.user_id === user.id && key.group_ids?.includes(keyGroup))))
-          return page(sort(items, query, ['id', 'email', 'username', 'balance', 'status', 'role', 'created_at', 'last_active_at'], 'id'), query)
+          const sorted = sort(items, query, ['id', 'email', 'username', 'balance', 'status', 'role', 'created_at', 'last_active_at'], 'id')
+          return page(prioritizeExactId(sorted, searchId), query)
         }
         const userApiKeys = path.match(/^\/api\/v1\/admin\/users\/(\d+)\/api-keys$/)
         if (userApiKeys) return page(data.adminKeys.filter(key => key.user_id === Number(userApiKeys[1])), query)
@@ -2414,13 +2606,16 @@ export function createMockApi(now = new Date()) {
           return { ...summarize(rows), total_account_cost: rows.reduce((sum, row) => sum + (row.account_stats_cost ?? row.total_cost), 0), endpoints, upstream_endpoints: [], endpoint_paths: [] }
         }
         if (path === '/api/v1/admin/usage/search-users') {
-          const keyword = (query.get('q') ?? '').trim().toLowerCase()
-          return data.adminUsers.filter(user =>
+          const rawKeyword = (query.get('q') ?? '').trim()
+          const keyword = rawKeyword.toLowerCase()
+          const searchId = parsePositiveSearchId(rawKeyword)
+          const matched = data.adminUsers.filter(user =>
             !keyword ||
+            (searchId !== null && user.id === searchId) ||
             user.email.toLowerCase().includes(keyword) ||
-            (user.username || '').toLowerCase().includes(keyword) ||
-            String(user.id) === keyword
-          ).slice(0, 30)
+            (user.username || '').toLowerCase().includes(keyword)
+          )
+          return prioritizeExactId(matched, searchId).slice(0, 30)
             .map(user => ({ id: user.id, email: user.email, username: user.username || '', deleted: Boolean(user.deleted_at) }))
         }
         if (path === '/api/v1/admin/usage/search-api-keys') {
@@ -3004,34 +3199,48 @@ export function createMockApi(now = new Date()) {
         // asset, a native coin is market-priced (rate null, display-only quote)
         // and there is no response-wide rate any more.
         if (path === '/api/v1/crypto/deposit-info') {
-          const stable = { market_priced: false, rate: 6.68317 }
+          const base = demoCryptoConfig.credit_rate_mode === 'okx_c2c' ? 6.617 : demoCryptoConfig.credit_multiplier
+          const effectiveRate = Number((base * (1 + (demoCryptoConfig.credit_bonus_percent ?? 0) / 100)).toFixed(5))
+          const stable = { market_priced: false, rate: effectiveRate }
           const rateUpdatedAt = new Date(Math.max(now.getTime(), Date.now()) - 2 * 60_000).toISOString()
+          const sharedCfg = demoCryptoConfig.shared_address
+          const sharedChains = Object.entries(sharedCfg?.chains ?? {})
+            .filter(([, e]) => e.enabled && e.receive_address && e.tokens.length > 0)
+            .map(([chain, e]) => ({ chain, tokens: [...e.tokens], confirmations: sharedMeta[chain]?.conf ?? 5, eta_seconds: sharedMeta[chain]?.eta ?? 45 }))
+          const sharedActive = Boolean(sharedCfg?.enabled && sharedChains.length > 0), hdActive = Boolean(demoCryptoConfig.enabled)
           return { data: {
-            enabled: true,
-            chains: [
-              { chain: 'ethereum', address: demoDepositAddress, tokens: ['USDT', 'USDC', 'ETH'],
-                assets: [
-                  { symbol: 'ETH', native: true, market_priced: true, rate: null, reference_price_usd: '3210.12' },
-                  { symbol: 'USDT', native: false, ...stable },
-                  { symbol: 'USDC', native: false, ...stable }
-                ] },
-              { chain: 'bsc', address: demoDepositAddress, tokens: ['USDT', 'USDC', 'BNB'],
-                assets: [
-                  { symbol: 'BNB', native: true, market_priced: true, rate: null, reference_price_usd: '640.5' },
-                  { symbol: 'USDT', native: false, ...stable },
-                  { symbol: 'USDC', native: false, ...stable }
-                ] },
-              { chain: 'polygon', address: demoDepositAddress, tokens: ['USDT', 'USDC'],
-                assets: [
-                  { symbol: 'USDT', native: false, ...stable },
-                  { symbol: 'USDC', native: false, ...stable }
-                ] }
-            ],
-            min_amount: 0.001, max_amount: 10000,
-            rate_source: 'okx_c2c',
-            rate_updated_at: rateUpdatedAt,
-            bonus_percent: 1
+            enabled: hdActive || sharedActive, hd_enabled: hdActive,
+            chains: hdActive ? [
+              { chain: 'ethereum', address: demoDepositAddress, tokens: ['USDT', 'USDC', 'ETH'], assets: [{ symbol: 'ETH', native: true, market_priced: true, rate: null, reference_price_usd: '3210.12' }, { symbol: 'USDT', native: false, ...stable }, { symbol: 'USDC', native: false, ...stable }] },
+              { chain: 'bsc', address: demoDepositAddress, tokens: ['USDT', 'USDC', 'BNB'], assets: [{ symbol: 'BNB', native: true, market_priced: true, rate: null, reference_price_usd: '640.5' }, { symbol: 'USDT', native: false, ...stable }, { symbol: 'USDC', native: false, ...stable }] },
+              { chain: 'polygon', address: demoDepositAddress, tokens: ['USDT', 'USDC'], assets: [{ symbol: 'USDT', native: false, ...stable }, { symbol: 'USDC', native: false, ...stable }] }
+            ] : [],
+            shared_address: {
+              enabled: sharedActive, min_amount: sharedCfg?.min_amount ?? 10, max_amount: sharedCfg?.max_amount ?? 5000,
+              order_ttl_minutes: sharedCfg?.order_ttl_minutes ?? 15, amount_step: sharedCfg?.amount_step ?? '0.01',
+              max_active_orders_per_user: sharedCfg?.max_active_orders_per_user ?? 1, rate_source: demoCryptoConfig.credit_rate_mode ?? 'okx_c2c',
+              rate: effectiveRate, bonus_percent: demoCryptoConfig.credit_bonus_percent ?? 0, rate_updated_at: rateUpdatedAt, chains: sharedChains,
+            },
+            min_amount: demoCryptoConfig.credit_min_amount, max_amount: demoCryptoConfig.credit_max_amount,
+            rate_source: demoCryptoConfig.credit_rate_mode ?? 'okx_c2c', rate_updated_at: rateUpdatedAt, bonus_percent: demoCryptoConfig.credit_bonus_percent ?? 0
           } }
+        }
+        if (path === '/api/v1/crypto/shared-orders/active') {
+          expireDemoSharedOrders()
+          return { data: { orders: demoSharedOrders.filter(o => o.user_id === data.user.id && (o.status === 'pending' || o.status === 'confirming')).map(toUserSharedOrder), server_time: new Date().toISOString() } }
+        }
+        if (path === '/api/v1/crypto/shared-orders') {
+          expireDemoSharedOrders()
+          const st = (query.get('status') || '').trim(), limit = integer(query.get('limit'), 20, 100), offset = Math.max(0, Number(query.get('offset') || 0) || 0)
+          const mine = demoSharedOrders.filter(o => o.user_id === data.user.id && (!st || o.status === st))
+          return { data: { items: mine.slice(offset, offset + limit).map(toUserSharedOrder), total: mine.length, server_time: new Date().toISOString() } }
+        }
+        const userSharedOrderMatch = path.match(/^\/api\/v1\/crypto\/shared-orders\/(\d+)$/)
+        if (userSharedOrderMatch) {
+          expireDemoSharedOrders()
+          const found = demoSharedOrders.find(o => o.id === Number(userSharedOrderMatch[1]) && o.user_id === data.user.id)
+          if (!found) throw new PreviewError(404, '本地演示共享订单不存在')
+          return { data: toUserSharedOrder(found) }
         }
         if (path === '/api/v1/crypto/deposit-history') {
           const hash = (seed: string) => '0x' + seed.repeat(64).slice(0, 64)
@@ -3339,6 +3548,20 @@ export function createMockApi(now = new Date()) {
             rpm: recent.total_requests / 5, tpm: recent.total_tokens / 5, by_platform: byPlatform }
         }
         if (['/api/v1/usage/dashboard/trend', '/api/v1/usage/dashboard/models', '/api/v1/usage/dashboard/snapshot-v2'].includes(path)) return charts(query)
+        if (path === '/api/v1/usage/dashboard/ranking') {
+          const start = query.get('start_date') || new Date(now.getTime() - 6 * 86_400_000).toISOString().slice(0, 10)
+          const end = query.get('end_date') || now.toISOString().slice(0, 10)
+          return {
+            self_rank: 2,
+            start_date: start,
+            end_date: end,
+            users: [
+              { rank: 1, display_label: 'a***e@e***.test', is_self: false, requests: 186, input_tokens: 420_000, output_tokens: 185_000, cache_tokens: 92_000, total_tokens: 697_000, actual_cost: 12.48 },
+              { rank: 2, display_label: 'c***w@e***.test', is_self: true, requests: 94, input_tokens: 210_000, output_tokens: 88_000, cache_tokens: 41_000, total_tokens: 339_000, actual_cost: 5.92 },
+              { rank: 3, display_label: 'd***v@e***.test', is_self: false, requests: 52, input_tokens: 118_000, output_tokens: 46_000, cache_tokens: 19_000, total_tokens: 183_000, actual_cost: 3.15 },
+            ],
+          }
+        }
         const daily = path.match(/^\/api\/v1\/user\/api-keys\/(\d+)\/usage\/daily$/)
         if (daily) {
           const days = integer(query.get('days'), 30, 90)
@@ -3411,6 +3634,71 @@ export function createMockApi(now = new Date()) {
           return [String(id), { api_key_id: id, total_actual_cost: summarize(rows).total_actual_cost,
             today_actual_cost: summarize(rows.filter(row => dateLabel(row.created_at, 'UTC') === today)).total_actual_cost }]
         })) }
+      }
+      if (method === 'POST' && path === '/api/v1/admin/crypto/security/operation-intent') return { accepted: true }
+      if (method === 'POST' && path === '/api/v1/admin/crypto/security/verify') {
+        return { data: { credential: 'local-demo-crypto-grant-credential-32bytes', expires_at: new Date(Date.now() + 5 * 60_000).toISOString(), expires_in: 300 } }
+      }
+      if (method === 'PUT' && path === '/api/v1/admin/crypto/config') {
+        Object.assign(demoCryptoConfig, copy(body))
+        return { data: { saved: true, applied: true } }
+      }
+      const adminSharedMatch = path.match(/^\/api\/v1\/admin\/crypto\/shared-orders\/(\d+)\/(confirm|cancel)$/)
+      if (method === 'POST' && adminSharedMatch) {
+        const order = demoSharedOrders.find(o => o.id === Number(adminSharedMatch[1]))
+        if (!order) throw new PreviewError(404, '本地演示共享订单不存在')
+        if (adminSharedMatch[2] === 'cancel') {
+          if (order.status !== 'pending') throw new PreviewError(409, '仅待支付订单可以取消')
+          order.status = 'cancelled'; order.cancelled_at = new Date().toISOString()
+          return { data: copy(order) }
+        }
+        if (order.status === 'paid') throw new PreviewError(409, '订单已完成入账')
+        const txHash = typeof body.tx_hash === 'string' ? body.tx_hash.trim() : ''
+        if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) throw new PreviewError(422, '请输入合法的 0x 交易哈希')
+        Object.assign(order, {
+          status: 'paid', tx_hash: txHash, log_index: typeof body.log_index === 'number' && Number.isInteger(body.log_index) ? body.log_index : 0,
+          manual_confirm_note: typeof body.note === 'string' ? body.note.trim() : '', confirmations: order.required_confirmations || 3, paid_at: new Date().toISOString(),
+        })
+        if (order.user_id === data.user.id) data.user.balance = Number((data.user.balance + (Number(order.expected_credit) || 0)).toFixed(4))
+        return { data: copy(order) }
+      }
+      if (method === 'POST' && path === '/api/v1/crypto/shared-orders') {
+        expireDemoSharedOrders()
+        const sharedCfg = demoCryptoConfig.shared_address
+        if (!sharedCfg?.enabled) throw new PreviewError(403, '共享地址模式未开启')
+        const chain = String(body.chain || '').trim().toLowerCase(), token = String(body.token || '').trim().toUpperCase()
+        const chainCfg = sharedCfg.chains?.[chain]
+        if (!chainCfg?.enabled || !chainCfg.receive_address || !chainCfg.tokens.includes(token)) throw new PreviewError(422, '所选链路或代币未启用')
+        const baseAmount = Number(body.amount)
+        if (!Number.isFinite(baseAmount) || baseAmount < sharedCfg.min_amount || baseAmount > sharedCfg.max_amount) throw new PreviewError(422, `充值金额必须在 ${sharedCfg.min_amount} – ${sharedCfg.max_amount} 之间`)
+        if (demoSharedOrders.filter(o => o.user_id === data.user.id && (o.status === 'pending' || o.status === 'confirming')).length >= sharedCfg.max_active_orders_per_user) {
+          throw new PreviewError(409, '您当前已有进行中的待支付订单，请先完成支付或取消')
+        }
+        const step = Number(sharedCfg.amount_step) || 0.01, decimals = sharedCfg.amount_step === '0.0001' ? 4 : sharedCfg.amount_step === '0.001' ? 3 : 2
+        const used = new Set(demoSharedOrders.filter(o => o.chain === chain && o.token_symbol === token && (o.status === 'pending' || o.status === 'confirming')).map(o => o.payable_amount))
+        let payable = (baseAmount + step).toFixed(decimals)
+        for (let k = 1; k <= 100; k++) { const c = (baseAmount + step * k).toFixed(decimals); if (!used.has(c)) { payable = c; break } }
+        const baseRate = demoCryptoConfig.credit_rate_mode === 'okx_c2c' ? 6.617 : demoCryptoConfig.credit_multiplier
+        const bonusPct = demoCryptoConfig.credit_bonus_percent ?? 0, effRate = Number((baseRate * (1 + bonusPct / 100)).toFixed(6))
+        const id = nextDemoSharedOrderId++
+        const created = makeSharedOrder({
+          id, order_no: `CSU${Date.now().toString(16).toUpperCase()}${String(id).padStart(6, '0')}`,
+          user_id: data.user.id, user_email: data.user.email, chain, token_symbol: token, receive_address: chainCfg.receive_address,
+          base_amount: String(body.amount).trim(), payable_amount: payable, credit_rate: String(effRate), credit_base_rate: String(baseRate),
+          credit_bonus_percent: String(bonusPct), credit_rate_source: demoCryptoConfig.credit_rate_mode ?? 'okx_c2c',
+          expected_credit: Number((Number(payable) * effRate).toFixed(6)).toString(), status: 'pending',
+          expires_at: new Date(Date.now() + sharedCfg.order_ttl_minutes * 60_000).toISOString(), created_at: new Date().toISOString(),
+        })
+        demoSharedOrders.unshift(created)
+        return { data: toUserSharedOrder(created) }
+      }
+      const userSharedCancel = path.match(/^\/api\/v1\/crypto\/shared-orders\/(\d+)\/cancel$/)
+      if (method === 'POST' && userSharedCancel) {
+        const order = demoSharedOrders.find(o => o.id === Number(userSharedCancel[1]) && o.user_id === data.user.id)
+        if (!order) throw new PreviewError(404, '本地演示共享订单不存在')
+        if (order.status !== 'pending') throw new PreviewError(409, '订单已在确认或已结束，无法取消')
+        order.status = 'cancelled'; order.cancelled_at = new Date().toISOString()
+        return { data: toUserSharedOrder(order) }
       }
       if (method === 'POST' && path === '/api/v1/payment/orders') {
         const amount = body.amount
@@ -3964,10 +4252,15 @@ export function createMockApi(now = new Date()) {
       }
       if (method === 'PUT' && path === '/api/v1/admin/settings') {
         const hasInvoicePatch = Object.keys(body).some(k => k.startsWith('invoice_'))
-        if (!('payment_recharge_center_enabled' in body) && !hasInvoicePatch) throw new PreviewError(405, '演示不支持修改其他系统设置')
+        const hasSubsiteEnabledPatch = 'subsite_enabled' in body
+        if (!('payment_recharge_center_enabled' in body) && !hasInvoicePatch && !hasSubsiteEnabledPatch) throw new PreviewError(405, '演示不支持修改其他系统设置')
         if ('payment_recharge_center_enabled' in body) {
           if (typeof body.payment_recharge_center_enabled !== 'boolean') throw new PreviewError(422, '页面开关必须是布尔值')
           data.checkoutInfo.recharge_center_enabled = body.payment_recharge_center_enabled
+        }
+        if (hasSubsiteEnabledPatch) {
+          if (typeof body.subsite_enabled !== 'boolean') throw new PreviewError(422, '分站开关必须是布尔值')
+          settings.subsite_enabled = body.subsite_enabled
         }
         if (typeof body.invoice_enabled === 'boolean') {
           demoInvoiceConfig.invoice_enabled = body.invoice_enabled

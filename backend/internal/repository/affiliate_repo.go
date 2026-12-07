@@ -1687,7 +1687,7 @@ LEFT JOIN user_affiliate_ledger ual
       AND ual.action = 'accrue'
 WHERE ua.inviter_id = $1
 GROUP BY ua.user_id, u.email, u.username, ua.created_at
-ORDER BY ua.created_at DESC
+ORDER BY ua.created_at DESC, ua.user_id DESC
 LIMIT $2`, inviterID, limit)
 	if err != nil {
 		return nil, err
@@ -1735,7 +1735,7 @@ JOIN user_affiliates inviter_aff ON inviter_aff.user_id = ua.inviter_id
 		"aff_code":     "COALESCE(NULLIF(ua.invited_via_code, ''), inviter_aff.aff_code)",
 		"total_rebate": "total_rebate",
 		"created_at":   "ua.created_at",
-	}, "ua.created_at")
+	}, "ua.created_at", "ua.user_id")
 	listArgs := append(append([]any(nil), args...), filter.PageSize, (filter.Page-1)*filter.PageSize)
 	listSQL := `
 SELECT ua.inviter_id,
@@ -1857,7 +1857,7 @@ WHERE ual.action = 'accrue'
 		"payment_type":  "po.payment_type",
 		"order_status":  "po.status",
 		"created_at":    "ual.created_at",
-	}, "ual.created_at")
+	}, "ual.created_at", "ual.id")
 	listArgs := append(append([]any(nil), args...), filter.PageSize, (filter.Page-1)*filter.PageSize)
 	listSQL := `
 SELECT po.id,
@@ -1974,7 +1974,7 @@ WHERE ual.action = 'transfer'`
 		"frozen_quota_after":    "ual.aff_frozen_quota_after",
 		"history_quota_after":   "ual.aff_history_quota_after",
 		"created_at":            "ual.created_at",
-	}, "ual.created_at")
+	}, "ual.created_at", "ual.id")
 	listArgs := append(append([]any(nil), args...), filter.PageSize, (filter.Page-1)*filter.PageSize)
 	listSQL := `
 SELECT ual.id,
@@ -2136,7 +2136,7 @@ func buildAffiliateRecordWhere(filter service.AffiliateRecordFilter, timeColumn 
 	return "WHERE " + strings.Join(clauses, " AND "), args
 }
 
-func buildAffiliateRecordOrderBy(filter service.AffiliateRecordFilter, sortColumns map[string]string, fallbackColumn string) string {
+func buildAffiliateRecordOrderBy(filter service.AffiliateRecordFilter, sortColumns map[string]string, fallbackColumn, tieBreakerColumn string) string {
 	column := sortColumns[filter.SortBy]
 	if column == "" {
 		column = fallbackColumn
@@ -2145,7 +2145,11 @@ func buildAffiliateRecordOrderBy(filter service.AffiliateRecordFilter, sortColum
 	if !filter.SortDesc {
 		direction = "ASC"
 	}
-	return "ORDER BY " + column + " " + direction + " NULLS LAST"
+	orderBy := "ORDER BY " + column + " " + direction + " NULLS LAST"
+	if tieBreakerColumn != "" && tieBreakerColumn != column {
+		orderBy += ", " + tieBreakerColumn + " " + direction
+	}
+	return orderBy
 }
 
 func queryAffiliateRecordCount(ctx context.Context, client affiliateQueryExecer, query string, args ...any) (int64, error) {
@@ -2751,10 +2755,18 @@ FROM user_affiliates ua
 JOIN users u ON u.id = ua.user_id
 WHERE (ua.aff_code_custom = true OR ua.aff_rebate_rate_percent IS NOT NULL)`
 	var countArgs []any
+	orderBy := "ua.updated_at DESC, ua.user_id DESC"
 	if search != "" {
-		baseFrom += `
+		if parsedID, ok := parsePositiveSearchID(search); ok {
+			baseFrom += `
+  AND (u.id = $2 OR u.email ILIKE $1 OR u.username ILIKE $1)`
+			countArgs = []any{"%" + search + "%", parsedID}
+			orderBy = "(u.id = $2) DESC, ua.updated_at DESC, ua.user_id DESC"
+		} else {
+			baseFrom += `
   AND (u.email ILIKE $1 OR u.username ILIKE $1)`
-		countArgs = []any{"%" + search + "%"}
+			countArgs = []any{"%" + search + "%"}
+		}
 	}
 
 	client := clientFromContext(ctx, r.client)
@@ -2771,8 +2783,8 @@ SELECT ua.user_id,
        ua.aff_code_custom,
        ua.aff_rebate_rate_percent,
        ua.aff_count` + baseFrom + fmt.Sprintf(`
-ORDER BY ua.updated_at DESC
-LIMIT $%d OFFSET $%d`, len(listArgs)-1, len(listArgs))
+ORDER BY %s
+LIMIT $%d OFFSET $%d`, orderBy, len(listArgs)-1, len(listArgs))
 
 	fetchRows := func(qctx context.Context) ([]service.AffiliateAdminEntry, error) {
 		rows, err := client.QueryContext(qctx, listQuery, listArgs...)

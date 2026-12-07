@@ -4,7 +4,7 @@ import "time"
 
 // APIKeyAuthCacheSchemaVersion namespaces L2 entries as well as validating
 // payloads. Different rolling-release writers must not replace each other.
-const APIKeyAuthCacheSchemaVersion = 28
+const APIKeyAuthCacheSchemaVersion = 30
 
 // APIKeyAuthSnapshot API Key 认证缓存快照（仅包含认证所需字段）
 type APIKeyAuthSnapshot struct {
@@ -17,6 +17,8 @@ type APIKeyAuthSnapshot struct {
 	TeamIdentityLoaded bool                          `json:"team_identity_loaded"`
 	TeamAuthEpoch      int64                         `json:"team_auth_epoch,omitempty"`
 	teamLocalAuthGen   int64                         `json:"-"`
+	UserAuthEpoch      int64                         `json:"user_auth_epoch,omitempty"`
+	userLocalAuthGen   int64                         `json:"-"`
 	RouteGroupIDs      []int64                       `json:"route_group_ids,omitempty"`
 	Name               string                        `json:"name"`
 	Status             string                        `json:"status"`
@@ -71,15 +73,18 @@ type APIKeyAuthUserSnapshot struct {
 	// UserGroupRPMOverride 该 API Key 对应的 (user, group) 专属 RPM 覆盖值。
 	// nil = 无 override；0 = 不限流；>0 = 专属上限。
 	UserGroupRPMOverride *int `json:"user_group_rpm_override,omitempty"`
-	// UserGroupRPMOverrideLoaded distinguishes a confirmed nil override from a
-	// failed lookup. Without this bit, every cached key with no override would
-	// trigger a PostgreSQL lookup on every /v1 request.
-	UserGroupRPMOverrideLoaded bool `json:"user_group_rpm_override_loaded"`
+	// UserGroupRPMOverrideGroupID scopes UserGroupRPMOverride to the specific
+	// group ID resolved when building this snapshot (0 = unresolved). Prevents
+	// fallback/smart-route requests targeting another group from reusing it.
+	UserGroupRPMOverrideGroupID int64 `json:"user_group_rpm_override_group_id,omitempty"`
 
 	// SubsiteID preserves permanent user->subsite attribution on cached gateway
 	// requests so multi-tenant rate resolution and spread billing never fall
 	// back to PostgreSQL or miss subsite billing on main-site requests.
 	SubsiteID *int64 `json:"subsite_id,omitempty"`
+
+	// BalanceDisabled blocks balance/bonus API consumption while preserving user login.
+	BalanceDisabled bool `json:"balance_disabled,omitempty"`
 }
 
 // APIKeyAuthGroupSnapshot 分组快照
@@ -108,12 +113,16 @@ type APIKeyAuthGroupSnapshot struct {
 	VideoPrice720P            *float64                      `json:"video_price_720p,omitempty"`
 	VideoPrice1080P           *float64                      `json:"video_price_1080p,omitempty"`
 	VideoModelPrices          map[string]map[string]float64 `json:"video_model_prices,omitempty"`
-	WebSearchPricePerCall     *float64                      `json:"web_search_price_per_call,omitempty"`
-	ToolRateIndependent       bool                          `json:"tool_rate_independent"`
-	ToolRateMultiplier        float64                       `json:"tool_rate_multiplier"`
-	SearchPricePer1k          *float64                      `json:"search_price_per_1k,omitempty"`
-	FetchPricePer1k           *float64                      `json:"fetch_price_per_1k,omitempty"`
-	OCRPricePer1kPages        *float64                      `json:"ocr_price_per_1k_pages,omitempty"`
+	// videoModelPricesNormalized marks snapshots whose VideoModelPrices have
+	// already been canonicalized in this process (either on snapshot build or
+	// once on L2 load) so L1 hits reuse the map without re-sorting/re-allocating.
+	videoModelPricesNormalized bool
+	WebSearchPricePerCall      *float64 `json:"web_search_price_per_call,omitempty"`
+	ToolRateIndependent        bool     `json:"tool_rate_independent"`
+	ToolRateMultiplier         float64  `json:"tool_rate_multiplier"`
+	SearchPricePer1k           *float64 `json:"search_price_per_1k,omitempty"`
+	FetchPricePer1k            *float64 `json:"fetch_price_per_1k,omitempty"`
+	OCRPricePer1kPages         *float64 `json:"ocr_price_per_1k_pages,omitempty"`
 	// ToolPricingConfigLoaded distinguishes snapshots written by binaries that
 	// include ToolRateIndependent / ToolRateMultiplier / FetchPricePer1k from
 	// older shared-Redis snapshots written during blue-green rollout.

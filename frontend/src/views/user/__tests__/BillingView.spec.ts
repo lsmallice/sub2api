@@ -634,11 +634,11 @@ describe('BillingView', () => {
     const rechargeText = wrapper.get('[data-testid="billing-recharges-section"]').text()
     expect(rechargeText).toContain('ORD-ONLINE-51005')
     expect(rechargeText).not.toContain('ORD-CRYPTO-SHADOW')
-    expect(rechargeText).toContain('USDT (ethereum)')
+    expect(rechargeText).toContain('USDT (Ethereum (ERC20))')
 
     const ledgerSection = wrapper.get('[data-testid="billing-ledger-section"]')
     expect(ledgerSection.text()).toContain('ORD-ONLINE-51005')
-    expect(ledgerSection.text()).toContain('USDT · ethereum')
+    expect(ledgerSection.text()).toContain('USDT · Ethereum (ERC20)')
     expect(ledgerSection.text()).toContain('RDM-BAL-40')
     expect(ledgerSection.text()).toContain('Admin Topup 60')
     expect(ledgerSection.text()).not.toContain('ORD-CRYPTO-SHADOW')
@@ -662,7 +662,7 @@ describe('BillingView', () => {
     expect(ledgerSection.text()).not.toContain('Admin Topup 60')
 
     await pickFilter('billing.ledger.filterCrypto')
-    expect(ledgerSection.text()).toContain('USDT · ethereum')
+    expect(ledgerSection.text()).toContain('USDT · Ethereum (ERC20)')
     expect(ledgerSection.text()).not.toContain('ORD-ONLINE-51005')
 
     await pickFilter('billing.ledger.filterRedeem')
@@ -934,5 +934,30 @@ describe('BillingView', () => {
     expect(wrapper.text()).toContain('DEMO-ADMIN-60')
     expect(wrapper.text()).toContain('invoice.redeemTypes.admin_balance')
     expect(wrapper.text()).not.toContain('3% + 1%')
+  })
+
+  it('renders unified multi-channel quick recharge grid in balance card gated by payment_enabled and crypto_enabled', async () => {
+    appState.cachedPublicSettings = {
+      payment_enabled: true,
+      crypto_enabled: true,
+      invoice_enabled: false,
+    }
+    const first = await mountBilling()
+    expect(first.wrapper.find('[data-testid="billing-recharge-channels"]').exists()).toBe(true)
+    expect(first.wrapper.get('[data-testid="billing-recharge-cta"]').attributes('href')).toBe('/purchase')
+    expect(first.wrapper.get('[data-testid="billing-crypto-cta"]').attributes('href')).toBe('/deposit')
+    expect(first.wrapper.get('[data-testid="billing-redeem-cta"]').attributes('href')).toBe('/redeem')
+    first.wrapper.unmount()
+
+    appStoreSingleton = null
+    appState.cachedPublicSettings = {
+      payment_enabled: false,
+      crypto_enabled: false,
+      invoice_enabled: false,
+    }
+    const second = await mountBilling()
+    expect(second.wrapper.find('[data-testid="billing-recharge-cta"]').exists()).toBe(false)
+    expect(second.wrapper.find('[data-testid="billing-crypto-cta"]').exists()).toBe(false)
+    expect(second.wrapper.find('[data-testid="billing-redeem-cta"]').exists()).toBe(true)
   })
 })

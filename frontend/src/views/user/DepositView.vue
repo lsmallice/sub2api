@@ -3,7 +3,17 @@
     <div class="deposit-view">
       <UserPageHeader class="deposit-view__header" flush :title="t('deposit.title')" :description="t('deposit.description')">
         <template #actions>
-          <UBadge v-if="info?.enabled && !loading && !depositBlocked" color="success" variant="subtle" icon="i-lucide-shield-check">{{ t('deposit.exclusiveAddress') }}</UBadge>
+          <UBadge
+            v-if="anyDepositEnabled && !loading && !depositBlocked && activeDepositMode === 'shared'"
+            color="primary"
+            variant="subtle"
+            icon="i-lucide-layers"
+            data-testid="deposit-shared-mode-badge"
+          >{{ t('deposit.sharedOrderMode') }}</UBadge>
+          <UBadge v-else-if="anyDepositEnabled && !loading && !depositBlocked" color="success" variant="subtle" icon="i-lucide-shield-check">{{ t('deposit.exclusiveAddress') }}</UBadge>
+          <UButton v-if="hasRouter && !authStore.isSimpleMode" to="/billing" color="neutral" variant="outline" icon="i-lucide-receipt-text">
+            {{ t('billing.rechargeChannels.viewBilling') }}
+          </UButton>
         </template>
       </UserPageHeader>
 
@@ -11,10 +21,63 @@
         <KeyRotationGateNotice :status="keyRotationStatus" />
       </div>
       <template v-else>
+        <RechargeMethodNav
+          active="crypto"
+          class="mb-4"
+          :payment-enabled="paymentMethodEnabled"
+          :crypto-enabled="true"
+          :redeem-enabled="redeemMethodEnabled"
+        />
         <KeyRotationRiskAckBanner v-if="riskAckActive" :status="keyRotationStatus" class="mb-4" />
+
+        <!-- Dual-mode segmented switcher when both HD exclusive address and Shared-Address order modes are enabled -->
+        <div
+          v-if="bothModesEnabled && !loading && !loadError"
+          class="mb-4 inline-flex w-full max-w-md rounded-xl border border-default bg-elevated/60 p-1 sm:w-auto"
+          role="tablist"
+          :aria-label="t('deposit.modeSwitcherLabel')"
+          data-testid="deposit-mode-switcher"
+        >
+          <UButton
+            type="button"
+            role="tab"
+            color="neutral"
+            variant="ghost"
+            :aria-selected="activeDepositMode === 'hd'"
+            data-testid="deposit-mode-hd"
+            class="flex min-h-10 flex-1 items-center justify-center gap-1.5 rounded-lg px-3.5 text-sm font-medium transition-colors cursor-pointer sm:flex-initial"
+            :class="
+              activeDepositMode === 'hd'
+                ? 'bg-default text-highlighted shadow-xs ring-1 ring-default hover:bg-default active:bg-default'
+                : 'text-muted hover:text-highlighted hover:bg-transparent'
+            "
+            @click="switchDepositMode('hd')"
+          >
+            <UIcon name="i-lucide-shield-check" class="size-4 shrink-0" aria-hidden="true" />
+            <span>{{ t('deposit.modeExclusive') }}</span>
+          </UButton>
+          <UButton
+            type="button"
+            role="tab"
+            color="neutral"
+            variant="ghost"
+            :aria-selected="activeDepositMode === 'shared'"
+            data-testid="deposit-mode-shared"
+            class="flex min-h-10 flex-1 items-center justify-center gap-1.5 rounded-lg px-3.5 text-sm font-medium transition-colors cursor-pointer sm:flex-initial"
+            :class="
+              activeDepositMode === 'shared'
+                ? 'bg-default text-highlighted shadow-xs ring-1 ring-default hover:bg-default active:bg-default'
+                : 'text-muted hover:text-highlighted hover:bg-transparent'
+            "
+            @click="switchDepositMode('shared')"
+          >
+            <UIcon name="i-lucide-layers" class="size-4 shrink-0" aria-hidden="true" />
+            <span>{{ t('deposit.modeShared') }}</span>
+          </UButton>
+        </div>
         <!-- 首屏骨架：地址/二维码和右侧说明的版式先占位，避免白屏后整块跳变。 -->
         <div
-          v-if="loading"
+          v-if="showDepositSkeleton"
           class="deposit-view__layout"
           role="status"
           aria-busy="true"
@@ -41,16 +104,24 @@
             </div>
           </aside>
         </div>
+        <div v-else-if="loading && !info" class="min-h-64" aria-busy="true" />
         <div v-else-if="loadError" class="card deposit-view__empty" role="alert">
           <strong>{{ t('deposit.loadFailed') }}</strong>
           <p>{{ t('deposit.loadFailedHint') }}</p>
-          <UButton color="neutral" variant="outline" @click="load">{{ t('deposit.retry') }}</UButton>
+          <UButton color="neutral" variant="outline" @click="load()">{{ t('deposit.retry') }}</UButton>
         </div>
-        <div v-else-if="!info?.enabled" class="card deposit-view__empty">
+        <div v-else-if="!info || !anyDepositEnabled" class="card deposit-view__empty">
           <Icon name="wallet" size="md" />
           <strong>{{ t('deposit.disabled') }}</strong>
           <p>{{ t('deposit.disabledHint') }}</p>
         </div>
+        <SharedDepositCheckout
+          v-else-if="activeDepositMode === 'shared' && sharedInfo"
+          :shared-info="sharedInfo"
+          :network-statuses="networkStatuses"
+          @refresh-networks="refreshNetworkStatuses"
+          @key-rotation-denied="markKeyRotationRequired()"
+        />
         <div v-else class="deposit-view__layout">
           <section class="card deposit-view__funding" :aria-label="t('deposit.yourAddress')">
             <div class="deposit-view__section-head deposit-view__section-head--network">
@@ -189,11 +260,12 @@
              隐藏左侧圆形图标板（无需头像式圆圈），启用新记录弹出加入动画；
              明细（原因、回滚提示、客服入口、确认进度、交易哈希）走 item-details 插槽。 -->
         <TransactionListCard
+          v-if="showHdHistory"
           class="deposit-view__history"
           :title="t('deposit.history')"
           :subtitle="canPollHistory ? (pendingRows.length ? t('deposit.autoRefreshPending') : t('deposit.autoRefresh')) : ''"
           :items="historyItems"
-          :loading="initialHistoryLoading"
+          :loading="showHistoryLoading"
           :skeleton-rows="3"
           :show-icon="false"
           :animate-items="true"
@@ -316,11 +388,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, inject, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { routeLocationKey, routerKey } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import QRCode from 'qrcode'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import UserPageHeader from '@/components/user/UserPageHeader.vue'
+import RechargeMethodNav from '@/components/payment/RechargeMethodNav.vue'
 import Icon from '@/components/icons/Icon.vue'
 import KeyRotationGateNotice from '@/components/user/KeyRotationGateNotice.vue'
 import KeyRotationRiskAckBanner from '@/components/user/KeyRotationRiskAckBanner.vue'
@@ -334,6 +408,14 @@ import {
 import { isKeyRotationRequiredError } from '@/api/keyRotationGate'
 import { useClipboard } from '@/composables/useClipboard'
 import { markKeyRotationRequired, useKeyRotationGate } from '@/composables/useKeyRotationGate'
+import { useDelayedLoading } from '@/composables/useDelayedLoading'
+import {
+  getViewCache,
+  getViewCacheGeneration,
+  invalidateViewCache,
+  isViewCacheGenerationCurrent,
+  setViewCache,
+} from '@/utils/viewCache'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { explorerTxURL } from '@/utils/cryptoExplorer'
@@ -356,10 +438,19 @@ import {
   type DepositNetworkBadge,
 } from '@/utils/depositNetwork'
 
+const SharedDepositCheckout = defineAsyncComponent(
+  () => import('@/components/deposit/SharedDepositCheckout.vue')
+)
+
 const { t } = useI18n()
 const { copyToClipboard } = useClipboard()
 const appStore = useAppStore()
 const authStore = useAuthStore()
+const routerInstance = inject(routerKey, null)
+const routeLocation = inject(routeLocationKey, null)
+const hasRouter = routerInstance !== null
+const paymentMethodEnabled = computed(() => appStore.cachedPublicSettings?.payment_enabled !== false && !authStore.isSimpleMode)
+const redeemMethodEnabled = computed(() => !authStore.isSimpleMode)
 // 密钥轮换门禁：未完成整改时 USDT/链上充值入口整体替换为整改卡片。
 const { required: depositBlocked, status: keyRotationStatus } = useKeyRotationGate()
 const riskAckActive = computed(
@@ -395,14 +486,29 @@ interface AssetOption {
   reference_price_usd?: string | null
 }
 
-const info = ref<DepositInfo | null>(null)
-const history = ref<DepositRecord[]>([])
-const loading = ref(true)
-const initialHistoryLoading = ref(true)
-const historyLoadedOnce = ref(false)
+const DEPOSIT_INFO_CACHE_KEY = 'user:deposit:info'
+const DEPOSIT_HISTORY_CACHE_KEY = 'user:deposit:history'
+const DEPOSIT_NETWORK_CACHE_KEY = 'user:deposit:network'
+const cachedInfo = getViewCache<DepositInfo>(DEPOSIT_INFO_CACHE_KEY)
+const cachedHistory = getViewCache<DepositRecord[]>(DEPOSIT_HISTORY_CACHE_KEY)
+const cachedNetwork = getViewCache<DepositNetworkStatus[]>(DEPOSIT_NETWORK_CACHE_KEY)
+
+const info = ref<DepositInfo | null>(cachedInfo ?? null)
+const history = ref<DepositRecord[]>(cachedHistory ?? [])
+const loading = ref(!cachedInfo)
+const initialHistoryLoading = ref(!cachedHistory)
+const historyLoadedOnce = ref(Boolean(cachedHistory))
+const showDepositSkeleton = useDelayedLoading(loading, {
+  delayMs: 180,
+  hasData: () => info.value !== null,
+})
+const showHistoryLoading = useDelayedLoading(initialHistoryLoading, {
+  delayMs: 180,
+  hasData: () => historyLoadedOnce.value,
+})
 const manualRefreshingHistory = ref(false)
 const freshRecordIds = ref<Set<string>>(new Set())
-const selectedChain = ref('')
+const selectedChain = ref(cachedInfo?.chains?.[0]?.chain ?? '')
 const selectedAsset = ref('')
 const copied = ref(false)
 const copyError = ref(false)
@@ -410,8 +516,46 @@ const copiedTxKey = ref('')
 const qrError = ref(false)
 const loadError = ref(false)
 const historyError = ref(false)
+const sharedInfo = computed(() => info.value?.shared_address ?? null)
+const sharedEnabled = computed(() => Boolean(sharedInfo.value?.enabled))
+const hdEnabled = computed(() => {
+  if (!info.value) return false
+  if (typeof info.value.hd_enabled === 'boolean') return info.value.hd_enabled
+  return Boolean(info.value.enabled)
+})
+const anyDepositEnabled = computed(() => hdEnabled.value || sharedEnabled.value)
+const bothModesEnabled = computed(() => hdEnabled.value && sharedEnabled.value)
+const selectedDepositMode = ref<'hd' | 'shared'>(
+  routeLocation?.query?.mode === 'shared' ? 'shared' : 'hd'
+)
+const activeDepositMode = computed<'hd' | 'shared'>(() => {
+  if (sharedEnabled.value && !hdEnabled.value) return 'shared'
+  if (hdEnabled.value && !sharedEnabled.value) return 'hd'
+  return selectedDepositMode.value
+})
+const showHdHistory = computed(() =>
+  !sharedEnabled.value || activeDepositMode.value === 'hd' || !anyDepositEnabled.value || loading.value || loadError.value
+)
+
+function switchDepositMode(mode: 'hd' | 'shared') {
+  selectedDepositMode.value = mode
+  if (routerInstance && routeLocation) {
+    const nextQuery = { ...routeLocation.query, mode }
+    void routerInstance.replace({ query: nextQuery }).catch(() => undefined)
+  }
+}
+
+watch(
+  () => routeLocation?.query?.mode,
+  (mode) => {
+    if (mode === 'shared' || mode === 'hd') {
+      selectedDepositMode.value = mode
+    }
+  }
+)
+
 const canPollHistory = computed(() =>
-  !depositBlocked.value && !loading.value && info.value?.enabled === true && !historyError.value
+  !depositBlocked.value && !loading.value && hdEnabled.value && activeDepositMode.value === 'hd' && !historyError.value
 )
 let disposed = false
 let historyInFlight = false
@@ -422,7 +566,9 @@ const qrCanvas = ref<HTMLCanvasElement | null>(null)
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 
 const current = computed(() => info.value?.chains.find((c) => c.chain === selectedChain.value))
-const networkStatuses = shallowRef<DepositNetworkStatus[]>([])
+const networkStatuses = shallowRef<DepositNetworkStatus[]>(
+  cachedNetwork ? pruneNetworkStatuses(cachedNetwork, Date.now()).rows : []
+)
 const networkStatusRequest = shallowRef<AbortController | null>(null)
 let networkExpiryTimer: ReturnType<typeof setTimeout> | null = null
 // Only rows the backend still vouches for: an expired row is not evidence and
@@ -748,7 +894,8 @@ function chainLabel(chain: string): string {
 
 function formatTime(iso: string): string {
   if (!iso) return '—'
-  return new Date(iso).toLocaleString()
+  const d = new Date(iso)
+  return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString()
 }
 
 // Credited amounts are exact balance units (0.01 USDT × 6.7 = 0.067). A
@@ -898,6 +1045,8 @@ function announceCredited(previous: DepositRecord[], next: DepositRecord[]) {
   const wasPending = new Set(previous.filter(r => r.status === 'pending' && r.tx_hash).map(depositKey))
   const landed = next.filter(r => r.status === 'credited' && r.tx_hash && wasPending.has(depositKey(r)))
   if (!landed.length) return
+  invalidateViewCache('user:billing')
+  invalidateViewCache('user:dashboard')
   for (const r of landed.filter(hasKnownCredit)) appStore.showSuccess(t('deposit.creditedToast', { amount: fmtCredited(r.credited) }))
   void authStore.refreshUser({ force: true }).catch(() => undefined)
 }
@@ -924,9 +1073,11 @@ async function refreshHistory(options: { manual?: boolean } = {}) {
   stopPolling()
   historyInFlight = true
   if (options.manual) manualRefreshingHistory.value = true
+  const cacheGen = getViewCacheGeneration()
   try {
     const next = await getDepositHistory()
-    if (disposed || depositBlocked.value) return
+    if (disposed || depositBlocked.value || !isViewCacheGenerationCurrent(cacheGen)) return
+    setViewCache(DEPOSIT_HISTORY_CACHE_KEY, next, { generation: cacheGen })
     const hadLoaded = historyLoadedOnce.value
     historyLoadedOnce.value = true
     if (historyError.value) historyError.value = false
@@ -937,9 +1088,13 @@ async function refreshHistory(options: { manual?: boolean } = {}) {
     history.value = next
     if (addedKeys.length) markFreshRecords(addedKeys)
   } catch (error) {
-    if (disposed) return
-    if (isKeyRotationRequiredError(error)) markKeyRotationRequired()
-    else historyError.value = true
+    if (disposed || !isViewCacheGenerationCurrent(cacheGen)) return
+    if (isKeyRotationRequiredError(error)) {
+      markKeyRotationRequired()
+      invalidateViewCache('user:deposit')
+    } else {
+      historyError.value = true
+    }
   } finally {
     historyInFlight = false
     initialHistoryLoading.value = false
@@ -977,11 +1132,14 @@ async function refreshNetworkStatuses() {
   if (disposed || depositBlocked.value || networkStatusRequest.value) return
   const request = new AbortController()
   networkStatusRequest.value = request
+  const cacheGen = getViewCacheGeneration()
   try {
     const next = await getDepositNetworkStatus(request.signal)
-    if (!disposed && !depositBlocked.value && !request.signal.aborted) acceptNetworkStatuses(next)
+    if (disposed || depositBlocked.value || request.signal.aborted || !isViewCacheGenerationCurrent(cacheGen)) return
+    if (next.length) setViewCache(DEPOSIT_NETWORK_CACHE_KEY, next, { generation: cacheGen })
+    acceptNetworkStatuses(next)
   } catch (error) {
-    if (disposed || request.signal.aborted) return
+    if (disposed || request.signal.aborted || !isViewCacheGenerationCurrent(cacheGen)) return
     if (isKeyRotationRequiredError(error)) markKeyRotationRequired()
     // A background refresh that fails is silent: the existing observations keep
     // running until their expiry, and the user is never told a working network
@@ -1024,16 +1182,19 @@ async function refreshDepositRate() {
   if (disposed || depositBlocked.value || loading.value || !isOkxC2CRate.value || rateRefreshInFlight) return
   stopRateRefresh()
   rateRefreshInFlight = true
+  const cacheGen = getViewCacheGeneration()
   try {
     const next = await getDepositInfo()
-    if (disposed || depositBlocked.value) return
+    if (disposed || depositBlocked.value || !isViewCacheGenerationCurrent(cacheGen)) return
+    setViewCache(DEPOSIT_INFO_CACHE_KEY, next, { generation: cacheGen })
     info.value = next
     if (!next.chains.some(c => c.chain === selectedChain.value)) {
       selectedChain.value = next.chains[0]?.chain ?? ''
     }
   } catch (error) {
-    if (disposed) return
-    if (isKeyRotationRequiredError(error)) markKeyRotationRequired()
+    if (!disposed && isViewCacheGenerationCurrent(cacheGen) && isKeyRotationRequiredError(error)) {
+      markKeyRotationRequired()
+    }
   } finally {
     rateRefreshInFlight = false
     scheduleRateRefresh()
@@ -1053,35 +1214,58 @@ function onVisibilityChange() {
   if (canPollHistory.value) void refreshHistory()
 }
 
-async function load() {
+async function load(silent = false) {
+  const isSilent = silent === true
   stopPolling()
   stopRateRefresh()
-  loading.value = true
+  if (!isSilent) {
+    loading.value = true
+  }
   loadError.value = false
   void refreshNetworkStatuses()
+  const cacheGen = getViewCacheGeneration()
   try {
     const next = await getDepositInfo()
-    if (disposed) return
+    if (disposed || !isViewCacheGenerationCurrent(cacheGen)) return
+    setViewCache(DEPOSIT_INFO_CACHE_KEY, next, { generation: cacheGen })
     info.value = next
     if (!info.value.chains.some(c => c.chain === selectedChain.value)) {
       selectedChain.value = info.value.chains[0]?.chain ?? ''
     }
   } catch (error) {
-    if (disposed) return
-    info.value = null
-    if (isKeyRotationRequiredError(error)) markKeyRotationRequired()
-    else loadError.value = true
+    if (disposed || !isViewCacheGenerationCurrent(cacheGen)) return
+    if (isKeyRotationRequiredError(error)) {
+      info.value = null
+      markKeyRotationRequired()
+      invalidateViewCache('user:deposit')
+    } else if (!isSilent || !info.value) {
+      info.value = null
+      loadError.value = true
+    }
   } finally {
-    loading.value = false
+    if (!disposed) loading.value = false
   }
+  if (disposed) return
   scheduleRateRefresh()
   // Wait for deposit-info to reach the existing gate before reading history.
-  // Closed funding and ordinary read errors still allow the history request.
-  void refreshHistory()
+  // Skip HD deposit-history fetch when landing directly in Shared-Address mode.
+  if (activeDepositMode.value === 'hd' || !anyDepositEnabled.value || loadError.value) {
+    void refreshHistory()
+  }
 }
+
+watch(activeDepositMode, (mode) => {
+  if (mode === 'hd') {
+    if (!historyLoadedOnce.value) void refreshHistory()
+    else if (canPollHistory.value) schedulePoll()
+  } else {
+    stopPolling()
+  }
+})
 
 watch(depositBlocked, (blocked) => {
   if (blocked) {
+    invalidateViewCache('user:deposit')
     stopPolling()
     stopRateRefresh()
     resetNetworkStatuses()
@@ -1111,7 +1295,10 @@ watch([current, qrCanvas], () => {
 onMounted(() => {
   document.addEventListener('visibilitychange', onVisibilityChange)
   window.addEventListener('focus', onWindowFocus)
-  void load()
+  if (networkStatuses.value.length > 0) {
+    applyNetworkStatuses(networkStatuses.value)
+  }
+  void load(Boolean(cachedInfo))
 })
 
 onUnmounted(() => {
@@ -1236,19 +1423,33 @@ a.deposit-view__hash { text-decoration: none; transition: color 140ms var(--ease
 .deposit-view button:focus-visible { outline: 2px solid var(--signal-accent, var(--ui-primary)); outline-offset: 3px; }
 @media (max-width: 1100px) { .deposit-view__layout { grid-template-columns: minmax(0, 1fr); } .deposit-view__terms { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; } }
 @media (max-width: 640px) {
-  /* 底部安全区：iPhone 上最后一屏内容 / 复制按钮不被 Home 指示条压住。 */
-  .deposit-view { padding: 1rem .75rem calc(1rem + env(safe-area-inset-bottom)); }
-  .deposit-view__funding, .deposit-view__guide { padding: 1.125rem; border-radius: .875rem; }
-  .deposit-view__chains { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .deposit-view__chain { padding: .65rem .4rem; font-size: .75rem; }
-  .deposit-view__assets { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  /* 底部安全区：iPhone 上最后一屏内容 / 复制按钮不被 Home 指示条压住；压缩上方间距确保首屏可见二维码、地址与复制按钮。 */
+  .deposit-view { padding: .625rem .75rem calc(1rem + env(safe-area-inset-bottom)); }
+  .deposit-view__header { margin-bottom: .75rem; }
+  .deposit-view__funding, .deposit-view__guide { padding: .875rem; border-radius: .875rem; }
+  .deposit-view__section-head { gap: .5rem; margin-bottom: .625rem; }
+  .deposit-view__section-head--address { padding-top: .875rem; margin-top: .875rem; }
+  .deposit-view__funding:has(.deposit-view__assets) .deposit-view__section-head--address .deposit-view__token { display: none; }
+  .deposit-view__chains { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .4rem; }
+  .deposit-view__chain { padding: .5rem .625rem; font-size: .75rem; }
+  .deposit-view__chain:last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .deposit-view__eta-notice { padding: .5rem .75rem; margin-top: .5rem; line-height: 1.45; }
+  .deposit-view__assets { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .5rem; }
+  .deposit-view__asset { flex: 1 1 auto; padding: .45rem .625rem; font-size: .75rem; }
   .deposit-view__chain,
   .deposit-view__asset,
   .deposit-view__network-refresh,
-  .deposit-view__hash-copy { min-height: 2.75rem; }
-  .deposit-view__hash-copy { min-width: 2.75rem; }
-  .deposit-view__address-block { grid-template-columns: minmax(0, 1fr); }
+  .deposit-view__hash-copy { min-height: 2.5rem; }
+  .deposit-view__hash-copy { min-width: 2.5rem; }
+  .deposit-view__address-block { grid-template-columns: minmax(0, 1fr); gap: .75rem; }
   .deposit-view__qr-wrap { justify-self: center; }
+  .deposit-view__qr { width: 9.75rem; min-height: 9.75rem; }
+  .deposit-view__qr-wrap p { margin-top: .375rem; }
+  .deposit-view__label { margin: 0 0 .375rem; }
+  .deposit-view__address { padding: .625rem .75rem; font-size: .75rem; line-height: 1.5; }
+  .deposit-view__copy { margin-top: .5rem; }
+  .deposit-view__copy-status { margin-top: .5rem; line-height: 1.45; }
+  .deposit-view__notice { padding: .625rem .75rem; margin-top: .875rem; line-height: 1.5; }
   .deposit-view__terms { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .deposit-view__terms > div { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .25rem 1rem; }
   .deposit-view__terms dt { flex: 0 1 auto; min-width: 0; overflow-wrap: break-word; }

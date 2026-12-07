@@ -440,6 +440,7 @@ func TestSubsiteWhiteLabel_OutboundEmailsFromNameAndFallbacks(t *testing.T) {
 		ID:                   subUserID,
 		Email:                "u@orbit-user.example.com",
 		Username:             "orbituser",
+		Status:               StatusActive,
 		SubsiteID:            &subID,
 		BalanceNotifyEnabled: true,
 	}
@@ -461,6 +462,7 @@ func TestSubsiteWhiteLabel_OutboundEmailsFromNameAndFallbacks(t *testing.T) {
 		ID:                   mainUserID,
 		Email:                "main@main-user.example.com",
 		Username:             "mainuser",
+		Status:               StatusActive,
 		BalanceNotifyEnabled: true,
 	}
 	beforeCount = smtpSrv.messageCount()
@@ -476,14 +478,17 @@ func TestSubsiteWhiteLabel_OutboundEmailsFromNameAndFallbacks(t *testing.T) {
 
 	// 8. BalanceNotifyService merge-settlement worker (ObserveBalanceSettlements, background ctx):
 	//    subsite user gets Orbit Studio + https://orbit.example.test/purchase (never main site).
+	//    Use a fresh BalanceNotifyService instance so step 6's 1-minute per-user email cooldown
+	//    on subUserID does not suppress step 8's independent settlement-worker assertion.
+	settlementBalSvc := NewBalanceNotifyService(fallbackEmailSvc, settingRepo, nil)
 	settlementUserRepo := &wlUserRepoStub{
 		byID: map[int64]*User{
 			subUserID: subUser,
 		},
 	}
-	balSvc.SetUserReader(settlementUserRepo)
+	settlementBalSvc.SetUserReader(settlementUserRepo)
 	beforeCount = smtpSrv.messageCount()
-	balSvc.ObserveBalanceSettlements(context.Background(), []UsageBalanceSettlementResult{
+	settlementBalSvc.ObserveBalanceSettlements(context.Background(), []UsageBalanceSettlementResult{
 		{
 			UserID:        subUserID,
 			Amount:        6.0,

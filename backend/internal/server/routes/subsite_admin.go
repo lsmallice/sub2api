@@ -90,6 +90,8 @@ func RegisterSubsiteAdminRoutesWithSettings(
 
 	// Distributable Groups & L1 Pricing
 	group.GET("/groups", h.SubsiteAdmin.ListGroups)
+	group.GET("/groups/auto-sync-rule", h.SubsiteAdmin.GetGroupAutoSyncRule)
+	group.PUT("/groups/auto-sync-rule", stepUp, h.SubsiteAdmin.UpdateGroupAutoSyncRule)
 	group.GET("/assignable-groups", h.SubsiteAdmin.ListAssignableGroups)
 	group.PUT("/groups/batch", h.SubsiteAdmin.BatchUpdateGroups)
 	group.PUT("/groups/:group_id", h.SubsiteAdmin.UpdateGroup)
@@ -109,6 +111,8 @@ func RegisterSubsiteAdminRoutesWithSettings(
 	group.POST("/users/:id/bonus-clawback", stepUp, h.SubsiteAdmin.ClawbackUserBonus)
 	group.POST("/users/:id/balance-clawback", stepUp, h.SubsiteAdmin.ClawbackUserBalance)
 	group.PUT("/users/:id/status", h.SubsiteAdmin.UpdateUserStatus)
+	group.PUT("/users/:id/balance-disabled", stepUp, h.SubsiteAdmin.UpdateUserBalanceDisabled)
+	group.POST("/users/:id/disable-and-reclaim", stepUp, h.SubsiteAdmin.DisableUserAndReclaim)
 	group.PUT("/users/:id/allowed-groups", h.SubsiteAdmin.UpdateUserAllowedGroups)
 	group.PUT("/users/:id/group-rates/:group_id", h.SubsiteAdmin.SetUserGroupRate)
 	group.DELETE("/users/:id/group-rates/:group_id", h.SubsiteAdmin.DeleteUserGroupRate)
@@ -131,6 +135,7 @@ func RegisterSubsiteAdminRoutesWithSettings(
 	usage.GET("/stats", h.SubsiteAdmin.GetUsageStats)
 	usage.GET("/dashboard/trend", h.SubsiteAdmin.GetUsageTrend)
 	usage.GET("/dashboard/models", h.SubsiteAdmin.GetUsageModels)
+	usage.GET("/dashboard/user-breakdown", h.SubsiteAdmin.GetUsageUserBreakdown)
 	usage.GET("/export", stepUp, h.SubsiteAdmin.ExportUsage)
 	usage.GET("/users", h.SubsiteAdmin.SearchUsageUsers)
 	usage.GET("/api-keys", h.SubsiteAdmin.SearchUsageAPIKeys)
@@ -218,6 +223,7 @@ func RegisterSubsiteAdminRoutesWithSettings(
 	selfChannels.GET("", h.SubsiteAdmin.ListSelfOperatedChannels)
 	selfChannels.GET("/model-pricing", h.SubsiteAdmin.GetSelfOperatedChannelModelDefaultPricing)
 	selfChannels.GET("/pricing/sync-models", h.SubsiteAdmin.SyncSelfOperatedChannelPricingModels)
+	selfChannels.POST("/pricing/sync-upstream-time-pricing", heavy, h.SubsiteAdmin.SyncSelfOperatedChannelUpstreamTimePricing)
 	selfChannels.GET("/:id", h.SubsiteAdmin.GetSelfOperatedChannel)
 	selfChannels.POST("", stepUp, h.SubsiteAdmin.CreateSelfOperatedChannel)
 	selfChannels.POST("/batch", stepUp, h.SubsiteAdmin.BatchSelfOperatedChannels)

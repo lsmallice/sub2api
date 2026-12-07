@@ -55,6 +55,8 @@ func TestRequestErrorContractClassification(t *testing.T) {
 			{"unknown", map[string]any{"message": "upstream rejected request"}, false},
 			{"cyber", map[string]any{"type": "invalid_request_error", "code": "cyber_policy", "message": "This content was flagged for possible cybersecurity risk."}, false},
 			{"bio", map[string]any{"type": "invalid_request_error", "code": "bio_policy", "message": "This content was flagged for possible biological risk."}, false},
+			{"deepseek_safety", map[string]any{"type": "invalid_request_error", "message": "Content Exists Risk"}, false},
+			{"upstream_gzip", map[string]any{"type": "invalid_request_error", "message": "invalid character '\\x1f' looking for beginning of value"}, false},
 		} {
 			t.Run(typ+"/"+tc.name, func(t *testing.T) {
 				payload := requestErrorFixture(t, typ, tc.fields)

@@ -1,4 +1,5 @@
 import type { Router } from 'vue-router'
+import { getActivePinia } from 'pinia'
 import { useAuthStore } from '@/stores/auth'
 import { useAppStore } from '@/stores/app'
 import { useNavigationLoadingState } from '@/composables/useNavigationLoading'
@@ -8,10 +9,13 @@ import { applyDocumentTitle } from './documentTitle'
 import { isRestrictedInSimpleMode } from './simpleMode'
 import { isChunkLoadError, recoverFromChunkLoadError } from '@/utils/chunkLoadError'
 import { sanitizeRedirectPath } from '@/utils/url'
-import { ensureLocaleScopes, resolveRouteLocaleScopes } from '@/i18n/scopes'
+import { areLocaleScopesLoaded, ensureLocaleScopes, resolveRouteLocaleScopes } from '@/i18n/scopes'
+
+type AdminComplianceStoreFactory = typeof import('@/stores/adminCompliance').useAdminComplianceStore
 
 export function installNavigationGuards(router: Router, restoreAuth = true) {
 let authInitialized = false
+let adminComplianceStoreFactory: AdminComplianceStoreFactory | null = null
 
 // 初始化导航加载状态和预加载
 const navigationLoading = useNavigationLoadingState()
@@ -61,6 +65,10 @@ router.beforeEach(async (to, _from, next) => {
   // Silently hide main-site-only routes on isolated tenant hosts BEFORE loading
   // any scoped locale chunks or lazy route views (never reveal main-site-only copy).
   if (to.meta.mainSiteOnly === true) {
+    if (authStore.isSubsiteUser) {
+      next(authStore.isAuthenticated ? '/dashboard' : '/home')
+      return
+    }
     if (!appStore.publicSettingsLoaded || appStore.publicSettingsNeedsRevalidate) {
       try {
         await appStore.fetchPublicSettings()
@@ -75,11 +83,12 @@ router.beforeEach(async (to, _from, next) => {
   }
 
   // Load route/role-scoped locale chunks on demand before resolving titles or mounting views.
+  // Skip async hops completely when every required scope is already loaded for the active locale.
   const requiresAuth = to.meta.requiresAuth !== false // Default to true
   const requiresAdmin = to.meta.requiresAdmin === true
   const isTenantIsolated = appStore.isSubsite || authStore.isSubsiteUser
   const localeScopes = resolveRouteLocaleScopes(to.path, authStore.isAuthenticated, authStore.isAdmin, isTenantIsolated)
-  if (localeScopes.length > 0) {
+  if (localeScopes.length > 0 && !areLocaleScopesLoaded(localeScopes)) {
     try {
       await ensureLocaleScopes(localeScopes)
     } catch (error) {
@@ -195,15 +204,23 @@ router.beforeEach(async (to, _from, next) => {
   }
 
   if (requiresAdmin && authStore.isAdmin && !authStore.isAdminObserver) {
-    const { useAdminComplianceStore } = await import('@/stores/adminCompliance')
-    const adminComplianceStore = useAdminComplianceStore()
-    if (!adminComplianceStore.initialized) {
-      try {
-        await adminComplianceStore.fetchStatus()
-      } catch (error) {
-        const err = error as { status?: number; code?: string; metadata?: Record<string, string> }
-        if (err.status === 423 && err.code === 'ADMIN_COMPLIANCE_ACK_REQUIRED') {
-          adminComplianceStore.requireAcknowledgement(err.metadata)
+    const cachedComplianceState = getActivePinia()?.state.value?.adminCompliance as
+      | { initialized?: boolean }
+      | undefined
+    if (!cachedComplianceState?.initialized) {
+      if (!adminComplianceStoreFactory) {
+        const mod = await import('@/stores/adminCompliance')
+        adminComplianceStoreFactory = mod.useAdminComplianceStore
+      }
+      const adminComplianceStore = adminComplianceStoreFactory()
+      if (!adminComplianceStore.initialized) {
+        try {
+          await adminComplianceStore.fetchStatus()
+        } catch (error) {
+          const err = error as { status?: number; code?: string; metadata?: Record<string, string> }
+          if (err.status === 423 && err.code === 'ADMIN_COMPLIANCE_ACK_REQUIRED') {
+            adminComplianceStore.requireAcknowledgement(err.metadata)
+          }
         }
       }
     }
@@ -218,7 +235,7 @@ router.beforeEach(async (to, _from, next) => {
   // /api/v1/settings/public 校准后才能用于拦截判定——否则另一个实例已开启的
   // crypto_enabled 会被旧注入值永久拦在 /deposit 之外。
   if (
-    (to.meta.requiresPayment || to.meta.requiresInvoice || to.meta.requiresRiskControl || to.meta.requiresCrypto || to.meta.requiresTeams) &&
+    (to.meta.requiresPayment || to.meta.requiresInvoice || to.meta.requiresRiskControl || to.meta.requiresCrypto || to.meta.requiresTeams || to.meta.requiresSubsite) &&
     (!appStore.publicSettingsLoaded || appStore.publicSettingsNeedsRevalidate)
   ) {
     try {
@@ -280,6 +297,15 @@ router.beforeEach(async (to, _from, next) => {
     return
   }
 
+  if (
+    to.meta.requiresSubsite &&
+    appStore.publicSettingsLoaded &&
+    appStore.cachedPublicSettings?.subsite_enabled === false
+  ) {
+    next(authStore.isAdmin ? '/admin/dashboard' : '/dashboard')
+    return
+  }
+
   // 简易模式下限制访问某些页面
   if (authStore.isSimpleMode && isRestrictedInSimpleMode(to.path)) {
     // 简易模式下访问受限页面,重定向到仪表板
@@ -318,6 +344,7 @@ router.afterEach(() => {
  */
 router.onError((error) => {
   if (typeof window === 'undefined') return
+  navigationLoading.endNavigation()
   if (!isChunkLoadError(error)) {
     console.error('Router error:', error)
     return

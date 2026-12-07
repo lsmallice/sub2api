@@ -19,6 +19,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/tidwall/gjson"
@@ -516,7 +517,7 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 	// credential scope error. This avoids requiring env-var tweaks in a fixed deploy.
 	if isClaudeCodeCredentialScopeError(upstreamMsg) && c != nil {
 		if v, ok := c.Get(claudeMimicDebugInfoKey); ok {
-			if line, ok := v.(string); ok && strings.TrimSpace(line) != "" {
+			if line := resolveClaudeMimicDebugInfo(v); strings.TrimSpace(line) != "" {
 				logger.LegacyPrintf("service.gateway", "[ClaudeMimicDebugOnError] status=%d request_id=%s %s",
 					resp.StatusCode,
 					resp.Header.Get("x-request-id"),
@@ -644,6 +645,13 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 		}
 		return nil, fmt.Errorf("upstream error: %d message=%s", resp.StatusCode, summary)
 	default:
+		// Bedrock 内容过滤是请求级的确定性结果，按请求错误返回，客户端不应原样重试。
+		if account.IsBedrock() && isBedrockContentFilterError(resp.StatusCode, body) && upstreamMsg != "" {
+			statusCode = http.StatusBadRequest
+			errType = "invalid_request_error"
+			errMsg = upstreamMsg
+			break
+		}
 		statusCode, errType, _, errMsg = WrapUpstreamErrorForClientWithContext(c, resp.StatusCode, body)
 		if !IsUpstreamFinancialError(resp.StatusCode, body) && !IsUpstreamRequestBodyBudgetExhausted(body) {
 			if ContextShouldRedactUpstreamErrors(c) {
@@ -714,7 +722,7 @@ func (s *GatewayService) handleRetryExhaustedError(ctx context.Context, resp *ht
 
 	if isClaudeCodeCredentialScopeError(upstreamMsg) && c != nil {
 		if v, ok := c.Get(claudeMimicDebugInfoKey); ok {
-			if line, ok := v.(string); ok && strings.TrimSpace(line) != "" {
+			if line := resolveClaudeMimicDebugInfo(v); strings.TrimSpace(line) != "" {
 				logger.LegacyPrintf("service.gateway", "[ClaudeMimicDebugOnError] status=%d request_id=%s %s",
 					resp.StatusCode,
 					resp.Header.Get("x-request-id"),
@@ -972,12 +980,16 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	attachSSEScannerBuffer(scanner, scanBuf[:], maxLineSize)
 
 	type scanEvent struct {
-		line string
-		err  error
+		line       []byte
+		err        error
+		ringEndPos uint64
 	}
 	// 独立 goroutine 读取上游，避免读取阻塞导致超时/keepalive无法处理
 	events := make(chan scanEvent, 16)
 	done := make(chan struct{})
+	scanDone := make(chan struct{})
+	lineRing := getOpenAISSELineRing()
+	var ringConsumed atomic.Uint64
 	sendEvent := func(ev scanEvent) bool {
 		select {
 		case events <- ev:
@@ -988,20 +1000,31 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	}
 	var lastReadAt int64
 	atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
-	go func(scanBuf *sseScannerBuf64K) {
+	go func(scanBuf *sseScannerBuf64K, ring *openAISSELineRing) {
+		defer close(scanDone)
 		defer putSSEScannerBuf64K(scanBuf)
 		defer close(events)
+		var ringWrite uint64
 		for scanner.Scan() {
 			atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
-			if !sendEvent(scanEvent{line: scanner.Text()}) {
+			line, endPos := ring.copyLine(scanner.Bytes(), false, &ringWrite, &ringConsumed, canonicalAnthropicSSEEventLineBytes)
+			if !sendEvent(scanEvent{line: line, ringEndPos: endPos}) {
 				return
 			}
 		}
 		if err := scanner.Err(); err != nil {
 			_ = sendEvent(scanEvent{err: err})
 		}
-	}(scanBuf)
-	defer close(done)
+	}(scanBuf, lineRing)
+	defer func() {
+		close(done)
+		_ = resp.Body.Close()
+		select {
+		case <-scanDone:
+			putOpenAISSELineRing(lineRing)
+		case <-time.After(openAIStreamScannerShutdownTimeout):
+		}
+	}()
 
 	streamInterval := time.Duration(0)
 	if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
@@ -1024,27 +1047,17 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		keepaliveInterval = time.Duration(s.cfg.Gateway.StreamKeepaliveInterval) * time.Second
 	}
 	var keepaliveTimer *time.Timer
+	var keepaliveCh <-chan time.Time
 	if keepaliveInterval > 0 {
 		keepaliveTimer = time.NewTimer(keepaliveInterval)
 		defer keepaliveTimer.Stop()
-	}
-	var keepaliveCh <-chan time.Time
-	if keepaliveTimer != nil {
 		keepaliveCh = keepaliveTimer.C
 	}
 	lastDataAt := time.Now()
-	resetKeepaliveTimer := func() {
-		if keepaliveTimer == nil {
-			return
-		}
-		if !keepaliveTimer.Stop() {
-			select {
-			case <-keepaliveTimer.C:
-			default:
-			}
-		}
-		keepaliveTimer.Reset(keepaliveInterval)
-	}
+	toolRewrite := toolNameRewriteFromContext(c)
+	firstEventFlushed := false
+	unflushedOutput := false
+	var pendingRingEndPos uint64
 
 	// 仅发送一次错误事件，避免多次写入导致协议混乱（写失败时尽力通知客户端）。
 	// 事件格式遵循 Anthropic SSE 标准：{"type":"error","error":{"type":<reason>,"message":<message>}}
@@ -1074,6 +1087,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			return false
 		}
 		flusher.Flush()
+		MarkResponseCommitted(c)
 		if !clientOutputCommitted {
 			clientOutputCommitted = true
 			TriggerRequestBodyRelease(ctx, c, account)
@@ -1160,7 +1174,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		}
 
 		if eventName == "error" {
-			return nil, dataLine != "", false, nil, &sseStreamErrorEventError{RawData: dataLine}
+			return nil, dataLine != "", false, nil, &sseStreamErrorEventError{RawData: strings.Clone(dataLine)}
 		}
 
 		if dataLine == "" {
@@ -1206,7 +1220,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				}
 				if useNoopDeltaKeepalive && fast.hasIndex && claudeCodeKeepaliveFieldForDeltaType(fast.deltaType) != "" {
 					noopDeltaKeepaliveBlockIndex = fast.index
-					noopDeltaKeepaliveDeltaType = fast.deltaType
+					noopDeltaKeepaliveDeltaType = strings.Clone(fast.deltaType)
 				}
 			case "content_block_start":
 				lastObservedOutputBytes, sseUnescapeBuf = observeAnthropicFastStartProgress(progress, fast.blockType, fast.blockPayloadRaw, sseUnescapeBuf)
@@ -1245,7 +1259,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		if lifecycle, ok := parseAnthropicSSELifecycleEvent(dataBytes); ok {
 			eventType := lifecycle.Type
 			if eventType == "error" || upstreamFinancialFailureEnvelopeText(dataLine) {
-				return nil, true, false, nil, &sseStreamErrorEventError{RawData: dataLine}
+				return nil, true, false, nil, &sseStreamErrorEventError{RawData: strings.Clone(dataLine)}
 			}
 			if eventType == "message_start" || eventType == "message_delta" {
 				overrideTarget, hasOverride := s.resolveCacheTTLUsageOverrideTarget(ctx, getAPIKeyFromContext(c), account)
@@ -1253,7 +1267,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 					if eventType == "message_start" || lifecycle.Model != "" || (lifecycle.Message != nil && lifecycle.Message.Model != "") {
 						observer.ObserveAnthropic(dataBytes)
 					}
-					if eventType == "message_delta" && lifecycle.Usage != nil && lifecycle.Usage.OutputTokens.isNumber {
+					if eventType == "message_delta" && lifecycle.Usage != nil && lifecycle.Usage.OutputTokens.isNumber && lifecycle.Usage.OutputTokens.val > 0 {
 						progress.outputReported = true
 					}
 					if eventName == "" {
@@ -1276,7 +1290,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 
 		eventType, _ := event["type"].(string)
 		if eventType == "error" || upstreamFinancialFailureEnvelopeText(dataLine) {
-			return nil, true, false, nil, &sseStreamErrorEventError{RawData: dataLine}
+			return nil, true, false, nil, &sseStreamErrorEventError{RawData: strings.Clone(dataLine)}
 		}
 		observer.ObserveAnthropic(dataBytes)
 		lastObservedOutputBytes = progress.observeData(dataLine)
@@ -1384,12 +1398,15 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	}
 
 	for {
-		if !clientDisconnected && clientWatch.isGone() {
+		if !clientDisconnected && clientWatch.isGoneFast() {
 			markClientGone("request context ended")
 		}
 		select {
 		case ev, ok := <-events:
 			if !ok {
+				if unflushedOutput && !clientDisconnected {
+					flusher.Flush()
+				}
 				// 上游完成，返回结果
 				if !sawTerminalEvent {
 					if clientDisconnected || clientWatch.isGone() {
@@ -1401,6 +1418,9 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 			}
 			if ev.err != nil {
+				if unflushedOutput && !clientDisconnected {
+					flusher.Flush()
+				}
 				if sawTerminalEvent {
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 				}
@@ -1410,8 +1430,9 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 					markClientGone("request context ended")
 					return goneResult(ev.err)
 				}
-				// 检测 context 取消（上游 context 被租约方取消等）
-				if errors.Is(ev.err, context.Canceled) || errors.Is(ev.err, context.DeadlineExceeded) {
+				// 客户端未断开却收到 context.DeadlineExceeded：属于上游/传输超时而非客户端断开，
+				// 交由下方上游读错误路径处理（尚未写任何输出时走 failover 不计费，已写输出按真实产出结算）。
+				if errors.Is(ev.err, context.Canceled) {
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, fmt.Errorf("stream usage incomplete: %w", ev.err)
 				}
 				// 客户端未断开，正常的错误处理
@@ -1445,17 +1466,30 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				sendErrorEvent("stream_read_error", disconnectMsg)
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, fmt.Errorf("stream read error: %w", ev.err)
 			}
-			line := ev.line
+			line := jsonView(ev.line)
 			trimmed := strings.TrimSpace(line)
 
 			if trimmed == "" {
 				if len(pendingEventLines) == 0 {
+					if ev.ringEndPos != 0 {
+						ringConsumed.Store(ev.ringEndPos)
+					}
 					continue
 				}
 
 				outputBlock, hasData, isDone, usagePatch, err := processSSEEvent(pendingEventLines)
 				pendingEventLines = pendingEventLines[:0]
+				if ev.ringEndPos != 0 {
+					ringConsumed.Store(ev.ringEndPos)
+					pendingRingEndPos = 0
+				} else if pendingRingEndPos != 0 {
+					ringConsumed.Store(pendingRingEndPos)
+					pendingRingEndPos = 0
+				}
 				if err != nil {
+					if unflushedOutput && !clientDisconnected {
+						flusher.Flush()
+					}
 					if clientDisconnected {
 						return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true, nonBillableUpstreamError: true}, nil
 					}
@@ -1494,16 +1528,21 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				if len(outputBlock) > 0 {
 					wroteBlock := false
 					if !clientDisconnected {
-						restored := reverseToolNamesIfPresent(c, outputBlock)
+						restored := restoreToolNamesInBytes(outputBlock, toolRewrite)
 						if _, werr := w.Write(restored); werr != nil {
 							// 立即关闭上游，不再排空。不 break：本事件携带的 usage 仍要合并，
 							// 已读入队列的帧也继续处理；后续写入由 clientDisconnected 守卫跳过。
 							markClientGone("client write failed")
 						} else {
-							flusher.Flush()
 							wroteBlock = true
 							lastDataAt = time.Now()
-							resetKeepaliveTimer()
+							if len(events) == 0 || !firstEventFlushed || sawTerminalEvent || isDone {
+								flusher.Flush()
+								firstEventFlushed = true
+								unflushedOutput = false
+							} else {
+								unflushedOutput = true
+							}
 							// 输出块计量：累加已发可见/思考/工具输出字节作 token 上界，跨预扣窗口时补扣。
 							// 补扣失败中止上游流并返回错误，避免继续产生无法结算的输出
 							// 成本。tracker 为 nil 时逐块零开销。
@@ -1511,6 +1550,9 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 							lastObservedOutputBytes = 0
 							if observedBytes > 0 {
 								if topUpErr := streamBalanceGuard.ObserveStreamingOutput(streamBalanceGuardCtx, observedBytes); topUpErr != nil {
+									if unflushedOutput {
+										flusher.Flush()
+									}
 									if hasData {
 										if firstTokenMs == nil && !isDone {
 											ms := int(time.Since(startTime).Milliseconds())
@@ -1560,6 +1602,13 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			}
 
 			pendingEventLines = append(pendingEventLines, line)
+			if ev.ringEndPos != 0 {
+				pendingRingEndPos = ev.ringEndPos
+			}
+			if unflushedOutput && !clientDisconnected && len(events) == 0 {
+				flusher.Flush()
+				unflushedOutput = false
+			}
 
 		case <-intervalCh:
 			lastRead := time.Unix(0, atomic.LoadInt64(&lastReadAt))
@@ -1579,10 +1628,11 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 
 		case <-keepaliveCh:
 			if clientDisconnected {
+				keepaliveCh = nil
 				continue
 			}
-			if time.Since(lastDataAt) < keepaliveInterval {
-				resetKeepaliveTimer()
+			if elapsed := time.Since(lastDataAt); elapsed < keepaliveInterval {
+				keepaliveTimer.Reset(keepaliveInterval - elapsed)
 				continue
 			}
 			keepaliveBlock := "event: ping\ndata: {\"type\": \"ping\"}\n\n"
@@ -1593,15 +1643,17 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			}
 			if _, werr := fmt.Fprint(w, keepaliveBlock); werr != nil {
 				markClientGone("keepalive write failed")
+				keepaliveCh = nil
 				continue
 			}
 			flusher.Flush()
+			unflushedOutput = false
 			if !clientOutputCommitted {
 				clientOutputCommitted = true
 				TriggerRequestBodyRelease(ctx, c, account)
 			}
 			lastDataAt = time.Now()
-			resetKeepaliveTimer()
+			keepaliveTimer.Reset(keepaliveInterval)
 		}
 	}
 
@@ -2010,7 +2062,15 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 
 	// 解析usage
 	var response struct {
-		Usage ClaudeUsage `json:"usage"`
+		StopReason string `json:"stop_reason"`
+		Usage      struct {
+			ClaudeUsage
+			CacheCreation *struct {
+				Ephemeral5mInputTokens *int `json:"ephemeral_5m_input_tokens"`
+				Ephemeral1hInputTokens *int `json:"ephemeral_1h_input_tokens"`
+			} `json:"cache_creation"`
+			CachedTokens int `json:"cached_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(body, &response); err != nil {
 		if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
@@ -2018,38 +2078,40 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 		}
 		return nil, fmt.Errorf("parse response: %w", err)
 	}
+	usage := response.Usage.ClaudeUsage
 	// 违规拒答：只看顶层结构化 stop_reason，不看正文。
-	response.Usage.noteStopReason(gjson.GetBytes(body, "stop_reason").String())
+	usage.noteStopReason(response.StopReason)
 
 	// 解析嵌套的 cache_creation 对象中的 5m/1h 明细
-	cc5m := gjson.GetBytes(body, "usage.cache_creation.ephemeral_5m_input_tokens")
-	cc1h := gjson.GetBytes(body, "usage.cache_creation.ephemeral_1h_input_tokens")
-	if cc5m.Exists() || cc1h.Exists() {
-		response.Usage.CacheCreation5mTokens = clampNonNegativeInt(int(cc5m.Int()))
-		response.Usage.CacheCreation1hTokens = clampNonNegativeInt(int(cc1h.Int()))
-	}
-	clampNonNegativeClaudeUsage(&response.Usage)
-
-	// 兼容 Kimi cached_tokens → cache_read_input_tokens
-	if response.Usage.CacheReadInputTokens == 0 {
-		cachedTokens := gjson.GetBytes(body, "usage.cached_tokens").Int()
-		if cachedTokens > 0 {
-			response.Usage.CacheReadInputTokens = int(cachedTokens)
-			if newBody, err := sjson.SetBytes(body, "usage.cache_read_input_tokens", cachedTokens); err == nil {
-				body = newBody
-			}
+	if cc := response.Usage.CacheCreation; cc != nil && (cc.Ephemeral5mInputTokens != nil || cc.Ephemeral1hInputTokens != nil) {
+		if cc.Ephemeral5mInputTokens != nil {
+			usage.CacheCreation5mTokens = clampNonNegativeInt(*cc.Ephemeral5mInputTokens)
+		}
+		if cc.Ephemeral1hInputTokens != nil {
+			usage.CacheCreation1hTokens = clampNonNegativeInt(*cc.Ephemeral1hInputTokens)
 		}
 	}
+	clampNonNegativeClaudeUsage(&usage)
+
+	// 兼容 Kimi cached_tokens → cache_read_input_tokens
+	if usage.CacheReadInputTokens == 0 && response.Usage.CachedTokens > 0 {
+		cachedTokens := response.Usage.CachedTokens
+		usage.CacheReadInputTokens = cachedTokens
+		if newBody, err := sjson.SetBytes(body, "usage.cache_read_input_tokens", cachedTokens); err == nil {
+			body = newBody
+		}
+	}
+	response.Usage.ClaudeUsage = usage
 
 	// Cache TTL Override: 重写 non-streaming 响应中的 cache_creation 分类。
 	// 优先级：密钥 > 账号 > 全局（见 resolveCacheTTLUsageOverrideTarget）。
 	if overrideTarget, ok := s.resolveCacheTTLUsageOverrideTarget(ctx, getAPIKeyFromContext(c), account); ok {
-		if applyCacheTTLOverride(&response.Usage, overrideTarget) {
+		if applyCacheTTLOverride(&usage, overrideTarget) {
 			// 同步更新 body JSON 中的嵌套 cache_creation 对象
-			if newBody, err := sjson.SetBytes(body, "usage.cache_creation.ephemeral_5m_input_tokens", response.Usage.CacheCreation5mTokens); err == nil {
+			if newBody, err := sjson.SetBytes(body, "usage.cache_creation.ephemeral_5m_input_tokens", usage.CacheCreation5mTokens); err == nil {
 				body = newBody
 			}
-			if newBody, err := sjson.SetBytes(body, "usage.cache_creation.ephemeral_1h_input_tokens", response.Usage.CacheCreation1hTokens); err == nil {
+			if newBody, err := sjson.SetBytes(body, "usage.cache_creation.ephemeral_1h_input_tokens", usage.CacheCreation1hTokens); err == nil {
 				body = newBody
 			}
 		}
@@ -2075,7 +2137,7 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBodyForContext(c, resp.StatusCode, body))
 	s.rateLimitService.observeModelTransientSuccess(ctx, c, account, mappedModel, body)
 
-	return &anthropicNonStreamingResult{ClaudeUsage: &response.Usage, nonBillableUpstreamError: anthropicNonStreamingUpstreamError(body)}, nil
+	return &anthropicNonStreamingResult{ClaudeUsage: &usage, nonBillableUpstreamError: anthropicNonStreamingUpstreamError(body)}, nil
 }
 
 // replaceModelInResponseBody 替换响应体中的model字段
@@ -2208,6 +2270,7 @@ func scanAnthropicFastSSEFrame(dataLine string, dataBytes []byte) (anthropicFast
 				textRaw          string
 				thinkingRaw      string
 				partialRaw       string
+				contentRaw       string
 			)
 			deltaOK := jsonForEachMember(deltaRaw, func(key, val string) bool {
 				switch key {
@@ -2241,6 +2304,12 @@ func scanAnthropicFastSSEFrame(dataLine string, dataBytes []byte) (anthropicFast
 						return false
 					}
 					partialRaw = val
+				case "content":
+					if contentRaw != "" {
+						deltaScanInvalid = true
+						return false
+					}
+					contentRaw = val
 				}
 				return true
 			})
@@ -2254,6 +2323,8 @@ func scanAnthropicFastSSEFrame(dataLine string, dataBytes []byte) (anthropicFast
 				out.deltaPayloadRaw = thinkingRaw
 			case "input_json_delta":
 				out.deltaPayloadRaw = partialRaw
+			case "compaction_delta":
+				out.deltaPayloadRaw = contentRaw
 			}
 		} else if seenDelta && deltaRaw != "null" {
 			return out, false
@@ -2275,6 +2346,8 @@ func scanAnthropicFastSSEFrame(dataLine string, dataBytes []byte) (anthropicFast
 				textRaw          string
 				thinkingRaw      string
 				nameRaw          string
+				contentRaw       string
+				dataRaw          string
 			)
 			blockOK := jsonForEachMember(blockRaw, func(key, val string) bool {
 				switch key {
@@ -2308,6 +2381,18 @@ func scanAnthropicFastSSEFrame(dataLine string, dataBytes []byte) (anthropicFast
 						return false
 					}
 					nameRaw = val
+				case "content":
+					if contentRaw != "" {
+						blockScanInvalid = true
+						return false
+					}
+					contentRaw = val
+				case "data":
+					if dataRaw != "" {
+						blockScanInvalid = true
+						return false
+					}
+					dataRaw = val
 				}
 				return true
 			})
@@ -2319,8 +2404,12 @@ func scanAnthropicFastSSEFrame(dataLine string, dataBytes []byte) (anthropicFast
 				out.blockPayloadRaw = textRaw
 			case "thinking":
 				out.blockPayloadRaw = thinkingRaw
-			case "tool_use", "server_tool_use":
+			case "tool_use", "server_tool_use", "mcp_tool_use":
 				out.blockPayloadRaw = nameRaw
+			case "compaction":
+				out.blockPayloadRaw = contentRaw
+			case "redacted_thinking":
+				out.blockPayloadRaw = dataRaw
 			}
 		} else if seenBlock && blockRaw != "null" {
 			return out, false
@@ -2349,11 +2438,7 @@ func observeAnthropicFastMeterPayload(meter *anthropicOutputMeter, raw string, s
 		return 0, scratch
 	}
 	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
-		inner := raw[1 : len(raw)-1]
-		if strings.IndexByte(inner, '\\') < 0 {
-			meter.add(inner)
-			return len(inner), scratch
-		}
+		return meter.addJSONRaw(unsafe.Slice(unsafe.StringData(raw), len(raw))), scratch
 	}
 	decoded := appendGJSONRawAsString(scratch[:0], raw)
 	if len(decoded) > 0 {
@@ -2367,7 +2452,7 @@ func observeAnthropicFastDeltaProgress(progress *anthropicStreamProgress, deltaT
 		return 0, scratch
 	}
 	switch deltaType {
-	case "text_delta":
+	case "text_delta", "compaction_delta":
 		return observeAnthropicFastMeterPayload(&progress.text, payloadRaw, scratch)
 	case "thinking_delta":
 		return observeAnthropicFastMeterPayload(&progress.thinking, payloadRaw, scratch)
@@ -2383,12 +2468,21 @@ func observeAnthropicFastStartProgress(progress *anthropicStreamProgress, blockT
 		return 0, scratch
 	}
 	switch blockType {
-	case "text":
+	case "text", "compaction":
 		return observeAnthropicFastMeterPayload(&progress.text, payloadRaw, scratch)
 	case "thinking":
 		return observeAnthropicFastMeterPayload(&progress.thinking, payloadRaw, scratch)
-	case "tool_use", "server_tool_use":
+	case "tool_use", "server_tool_use", "mcp_tool_use":
 		return observeAnthropicFastMeterPayload(&progress.tool, payloadRaw, scratch)
+	case "redacted_thinking":
+		if len(payloadRaw) >= 2 && payloadRaw[0] == '"' && payloadRaw[len(payloadRaw)-1] == '"' {
+			decLen := apicompat.JSONStringDecodedLen(unsafe.Slice(unsafe.StringData(payloadRaw), len(payloadRaw)))
+			if toks := apicompat.EstimateEncryptedBlobTokens(decLen); toks > 0 {
+				progress.redactedThinkingTokens += toks
+				return toks * 4, scratch
+			}
+		}
+		return 0, scratch
 	default:
 		return 0, scratch
 	}

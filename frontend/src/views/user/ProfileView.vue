@@ -20,7 +20,7 @@
           size="sm"
           class="min-w-0 flex-1"
           :ui="{
-            list: 'overflow-x-auto overflow-y-hidden border-b-0 p-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden',
+            list: 'overflow-x-auto overflow-y-hidden border-b-0 p-0 pe-6 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden max-sm:[mask-image:linear-gradient(to_right,black_calc(100%-24px),transparent)] sm:pe-0',
             trigger: 'shrink-0 py-3',
             indicator: 'bottom-0',
           }"
@@ -253,6 +253,33 @@ const oidcOAuthEnabled = ref(false)
 const oidcOAuthProviderName = ref('OIDC')
 const passkeyEnabled = ref(false)
 
+function applyPublicSettings(settings: typeof appStore.cachedPublicSettings): void {
+  if (!settings) {
+    return
+  }
+  contactInfo.value = settings.contact_info || ''
+  balanceLowNotifyEnabled.value = settings.balance_low_notify_enabled ?? false
+  systemDefaultThreshold.value = settings.balance_low_notify_threshold ?? 0
+  githubOAuthEnabled.value = settings.github_oauth_enabled ?? false
+  googleOAuthEnabled.value = settings.google_oauth_enabled ?? false
+  linuxdoOAuthEnabled.value = settings.linuxdo_oauth_enabled ?? false
+  dingtalkOAuthEnabled.value = settings.dingtalk_oauth_enabled ?? false
+  wechatOAuthEnabled.value = isWeChatWebOAuthEnabled(settings)
+  wechatOAuthOpenEnabled.value = typeof settings.wechat_oauth_open_enabled === 'boolean'
+    ? settings.wechat_oauth_open_enabled
+    : undefined
+  wechatOAuthMPEnabled.value = typeof settings.wechat_oauth_mp_enabled === 'boolean'
+    ? settings.wechat_oauth_mp_enabled
+    : undefined
+  oidcOAuthEnabled.value = settings.oidc_oauth_enabled ?? false
+  oidcOAuthProviderName.value = settings.oidc_oauth_provider_name || 'OIDC'
+  passkeyEnabled.value = settings.passkey_enabled === true
+}
+
+// Hydrate synchronously from cachedPublicSettings so OAuth/passkey/notify cards
+// render immediately on 0ms revisits without late pop-in.
+applyPublicSettings(appStore.cachedPublicSettings)
+
 onMounted(async () => {
   syncTabFromRoute()
   await nextTick()
@@ -264,26 +291,7 @@ onMounted(async () => {
 
   const settingsLoad = appStore.fetchPublicSettings()
     .then((settings) => {
-      if (!settings) {
-        return
-      }
-      contactInfo.value = settings.contact_info || ''
-      balanceLowNotifyEnabled.value = settings.balance_low_notify_enabled ?? false
-      systemDefaultThreshold.value = settings.balance_low_notify_threshold ?? 0
-      githubOAuthEnabled.value = settings.github_oauth_enabled ?? false
-      googleOAuthEnabled.value = settings.google_oauth_enabled ?? false
-      linuxdoOAuthEnabled.value = settings.linuxdo_oauth_enabled ?? false
-      dingtalkOAuthEnabled.value = settings.dingtalk_oauth_enabled ?? false
-      wechatOAuthEnabled.value = isWeChatWebOAuthEnabled(settings)
-      wechatOAuthOpenEnabled.value = typeof settings.wechat_oauth_open_enabled === 'boolean'
-        ? settings.wechat_oauth_open_enabled
-        : undefined
-      wechatOAuthMPEnabled.value = typeof settings.wechat_oauth_mp_enabled === 'boolean'
-        ? settings.wechat_oauth_mp_enabled
-        : undefined
-      oidcOAuthEnabled.value = settings.oidc_oauth_enabled ?? false
-      oidcOAuthProviderName.value = settings.oidc_oauth_provider_name || 'OIDC'
-      passkeyEnabled.value = settings.passkey_enabled === true
+      applyPublicSettings(settings)
     })
     .catch((error) => {
       console.error('Failed to load settings:', error)

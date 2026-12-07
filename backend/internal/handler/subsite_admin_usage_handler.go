@@ -211,21 +211,53 @@ func (h *SubsiteAdminHandler) resolveOwnedUsageChannelIDs(ctx context.Context, s
 	if h == nil || h.channelSvc == nil || subsiteID <= 0 || len(records) == 0 {
 		return nil
 	}
-	checked := make(map[int64]bool)
-	var owned map[int64]struct{}
+	needed := make(map[int64]struct{})
 	for i := range records {
 		r := &records[i]
 		if r.SubsiteID == nil || *r.SubsiteID != subsiteID || r.ChannelID == nil || *r.ChannelID <= 0 {
 			continue
 		}
-		cid := *r.ChannelID
-		if _, seen := checked[cid]; seen {
-			continue
+		needed[*r.ChannelID] = struct{}{}
+	}
+	if len(needed) == 0 {
+		return nil
+	}
+
+	var owned map[int64]struct{}
+	// Load all channels owned by this subsite in one query instead of N+1 GetByIDForSubsite calls.
+	const subsiteChannelBatchLimit = 500
+	channels, pageRes, err := h.channelSvc.ListForSubsite(ctx, subsiteID, pagination.PaginationParams{
+		Page:     1,
+		PageSize: subsiteChannelBatchLimit,
+	}, "", "")
+	if err == nil {
+		for i := range channels {
+			ch := &channels[i]
+			if ch.SubsiteID == nil || *ch.SubsiteID != subsiteID {
+				continue
+			}
+			if _, want := needed[ch.ID]; want {
+				if owned == nil {
+					owned = make(map[int64]struct{}, len(needed))
+				}
+				owned[ch.ID] = struct{}{}
+			}
 		}
-		ch, err := h.channelSvc.GetByIDForSubsite(ctx, subsiteID, cid)
-		isOwned := err == nil && ch != nil && ch.SubsiteID != nil && *ch.SubsiteID == subsiteID
-		checked[cid] = isOwned
-		if isOwned {
+		// If the single batch returned all channels of this subsite (99.9% of subsites), we are done.
+		if pageRes == nil || pageRes.Total <= int64(len(channels)) {
+			return owned
+		}
+	}
+
+	// Fallback for either ListForSubsite error or >500 owned channels: verify remaining candidate IDs.
+	for cid := range needed {
+		if owned != nil {
+			if _, already := owned[cid]; already {
+				continue
+			}
+		}
+		ch, getErr := h.channelSvc.GetByIDForSubsite(ctx, subsiteID, cid)
+		if getErr == nil && ch != nil && ch.SubsiteID != nil && *ch.SubsiteID == subsiteID {
 			if owned == nil {
 				owned = make(map[int64]struct{})
 			}
@@ -350,10 +382,13 @@ func (h *SubsiteAdminHandler) parseSubsiteUsageFilters(c *gin.Context, subsite *
 		var st time.Time
 		switch strings.TrimSpace(c.DefaultQuery("period", "today")) {
 		case "week", "7d":
+			now = now.Truncate(5 * time.Minute)
 			st = now.AddDate(0, 0, -7)
 		case "month", "30d":
+			now = now.Truncate(5 * time.Minute)
 			st = now.AddDate(0, -1, 0)
 		default:
+			now = now.Truncate(time.Minute)
 			st = timezone.StartOfDayInUserLocation(now, userTZ)
 		}
 		et := now
@@ -446,7 +481,7 @@ func (h *SubsiteAdminHandler) resolveSubsiteUsageChartFilters(
 	}
 
 	userTZ := strings.TrimSpace(c.Query("timezone"))
-	now := timezone.NowInUserLocation(userTZ)
+	now := timezone.NowInUserLocation(userTZ).Truncate(time.Minute)
 	var startTime, endTime time.Time
 	if filters.StartTime != nil {
 		startTime = *filters.StartTime
@@ -455,6 +490,7 @@ func (h *SubsiteAdminHandler) resolveSubsiteUsageChartFilters(
 		case "today":
 			startTime = timezone.StartOfDayInUserLocation(now, userTZ)
 		case "month", "30d":
+			now = now.Truncate(5 * time.Minute)
 			startTime = now.AddDate(0, -1, 0)
 		default:
 			startTime = timezone.StartOfDayInUserLocation(now.AddDate(0, 0, -7), userTZ)
@@ -573,6 +609,87 @@ func (h *SubsiteAdminHandler) GetUsageModels(c *gin.Context) {
 	}
 	response.Success(c, gin.H{
 		"models":     out,
+		"start_date": startTime.Format("2006-01-02"),
+		"end_date":   endTime.Add(-time.Second).Format("2006-01-02"),
+	})
+}
+
+// SubsiteUserBreakdownItemDTO mirrors admin user breakdown without exposing
+// upstream wholesale account_cost to subsite owners.
+type SubsiteUserBreakdownItemDTO struct {
+	UserID       int64   `json:"user_id"`
+	Email        string  `json:"email"`
+	Requests     int64   `json:"requests"`
+	InputTokens  int64   `json:"input_tokens"`
+	OutputTokens int64   `json:"output_tokens"`
+	CacheTokens  int64   `json:"cache_tokens"`
+	TotalTokens  int64   `json:"total_tokens"`
+	Cost         float64 `json:"cost"`
+	ActualCost   float64 `json:"actual_cost"`
+}
+
+// GetUsageUserBreakdown GET /api/v1/subsite-admin/usage/dashboard/user-breakdown
+func (h *SubsiteAdminHandler) GetUsageUserBreakdown(c *gin.Context) {
+	subsite, _, ok := h.requireSubsite(c)
+	if !ok {
+		return
+	}
+	if h.usageSvc == nil {
+		response.ErrorFrom(c, service.ErrServiceUnavailable)
+		return
+	}
+	filters, startTime, endTime, valid := h.resolveSubsiteUsageChartFilters(c, subsite)
+	if !valid {
+		return
+	}
+	subID := subsite.ID
+	sortBy := strings.TrimSpace(c.Query("sort_by"))
+	if sortBy == "" {
+		sortBy = "total_tokens"
+	}
+	limit := 50
+	if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 200 {
+			limit = n
+		}
+	}
+
+	dim := usagestats.UserBreakdownDimension{
+		GroupID:            filters.GroupID,
+		Model:              filters.Model,
+		ModelType:          usagestats.ModelSourceRequested,
+		UserID:             filters.UserID,
+		APIKeyID:           filters.APIKeyID,
+		AccountID:          0,
+		RequestType:        filters.RequestType,
+		Stream:             filters.Stream,
+		NativeCompactionV2: filters.NativeCompactionV2,
+		BillingType:        filters.BillingType,
+		SortBy:             sortBy,
+		UserSubsiteID:      &subID,
+	}
+
+	stats, err := h.usageSvc.GetUserBreakdownStats(c.Request.Context(), startTime, endTime, dim, limit)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	out := make([]SubsiteUserBreakdownItemDTO, 0, len(stats))
+	for _, item := range stats {
+		out = append(out, SubsiteUserBreakdownItemDTO{
+			UserID:       item.UserID,
+			Email:        item.Email,
+			Requests:     item.Requests,
+			InputTokens:  item.InputTokens,
+			OutputTokens: item.OutputTokens,
+			CacheTokens:  item.CacheTokens,
+			TotalTokens:  item.TotalTokens,
+			Cost:         item.Cost,
+			ActualCost:   item.ActualCost,
+		})
+	}
+	response.Success(c, gin.H{
+		"users":      out,
 		"start_date": startTime.Format("2006-01-02"),
 		"end_date":   endTime.Add(-time.Second).Format("2006-01-02"),
 	})

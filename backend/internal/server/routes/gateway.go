@@ -35,8 +35,9 @@ func RegisterGatewayRoutes(
 	cfg *config.Config,
 	redisClients ...*redis.Client,
 ) {
-	bodyLimit := middleware.RequestBodyLimit(cfg.Gateway.MaxBodySize)
-	textBodyLimit := middleware.RequestBodyLimit(cfg.Gateway.TextMaxBodySize)
+	bodyMemoryBudget := pkghttputil.NewBodyMemoryBudget(cfg.Gateway.RequestBodyMemoryBudgetBytes)
+	bodyLimit := middleware.RequestBodyLimit(cfg.Gateway.MaxBodySize, bodyMemoryBudget)
+	textBodyLimit := middleware.RequestBodyLimit(cfg.Gateway.TextMaxBodySize, bodyMemoryBudget)
 	clientRequestID := middleware.ClientRequestID()
 	opsErrorLogger := handler.OpsErrorLoggerMiddleware(opsService)
 	endpointNorm := handler.InboundEndpointMiddleware()
@@ -112,6 +113,13 @@ func RegisterGatewayRoutes(
 		// 判定集中在 service.IsOpenAIResponsesCompatibleGatewayPlatform，路由与测试
 		// 共用同一份平台集合，避免「新增平台只改一处」的漂移。
 		return service.IsOpenAIResponsesCompatibleGatewayPlatform(getGroupPlatform(c))
+	}
+	messagesHandler := func(c *gin.Context) {
+		if isOpenAIResponsesCompatibleGatewayPlatform(c) {
+			h.OpenAIGateway.Messages(c)
+			return
+		}
+		h.Gateway.Messages(c)
 	}
 	countTokensHandler := func(c *gin.Context) {
 		switch getGroupPlatform(c) {
@@ -267,13 +275,7 @@ func RegisterGatewayRoutes(
 	gateway.Use(requireGroupAnthropic)
 	{
 		// /v1/messages: auto-route based on group platform
-		gateway.POST("/messages", func(c *gin.Context) {
-			if isOpenAIResponsesCompatibleGatewayPlatform(c) {
-				h.OpenAIGateway.Messages(c)
-				return
-			}
-			h.Gateway.Messages(c)
-		})
+		gateway.POST("/messages", messagesHandler)
 		// System One carries only JSON text, so it uses the text body limit.
 		gateway.POST("/systemone", textBodyLimit, h.Gateway.SystemOne)
 		// /v1/messages/count_tokens: OpenAI bridges upstream, Grok estimates
@@ -422,14 +424,19 @@ func RegisterGatewayRoutes(
 	})
 	rootRoute(http.MethodGet, "/models", bodyLimit, modelsHandler)
 	rootRoute(http.MethodGet, "/models/:model", bodyLimit, h.Gateway.Models)
-	rootRoute(http.MethodPost, "/messages", bodyLimit, func(c *gin.Context) {
-		if isOpenAIResponsesCompatibleGatewayPlatform(c) {
-			h.OpenAIGateway.Messages(c)
-			return
-		}
-		h.Gateway.Messages(c)
-	})
+	rootRoute(http.MethodPost, "/messages", bodyLimit, messagesHandler)
 	rootRoute(http.MethodPost, "/messages/count_tokens", bodyLimit, countTokensHandler)
+	// Anthropic SDK base_url 兼容前缀（例如 DeepSeek 官方文档 https://<host>/anthropic
+	// 发出的 POST /anthropic/v1/messages 及 /anthropic/messages、count_tokens 别名），
+	// 完全复用 /v1/messages 的中间件链与按分组平台分发逻辑。
+	anthropicV1 := r.Group("/anthropic/v1")
+	anthropicV1.Use(bodyLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), regional, capture, ipSharing, ipNotice, groupModelAllowlist, rejectConflictingFields, compositeTarget, requireGroupAnthropic)
+	{
+		anthropicV1.POST("/messages", messagesHandler)
+		anthropicV1.POST("/messages/count_tokens", countTokensHandler)
+	}
+	rootRoute(http.MethodPost, "/anthropic/messages", bodyLimit, messagesHandler)
+	rootRoute(http.MethodPost, "/anthropic/messages/count_tokens", bodyLimit, countTokensHandler)
 	codexDirect := r.Group("/backend-api/codex")
 	codexDirect.Use(bodyLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), regional, capture, ipSharing, ipNotice, groupModelAllowlist, rejectConflictingFields, compositeTarget, requireGroupAnthropic)
 	{
@@ -631,15 +638,10 @@ func prepareCompositeTargetPlatform(c *gin.Context, resolver *service.CompositeR
 
 	body, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
 	if err != nil {
-		status := http.StatusBadRequest
-		message := "Failed to read request body"
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			status = http.StatusRequestEntityTooLarge
-			message = "Request body is too large"
+		if middleware.RejectRequestBodyReadError(c, "middleware.composite_route", err) {
+			return false
 		}
-		c.JSON(status, gin.H{"error": gin.H{"type": "invalid_request_error", "message": message}})
-		c.Abort()
+		middleware.AbortWithRequestBodyReadFailure(c, "middleware.composite_route", err)
 		return false
 	}
 

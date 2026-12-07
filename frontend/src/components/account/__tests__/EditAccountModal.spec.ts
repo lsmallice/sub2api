@@ -30,7 +30,16 @@ vi.mock('@/api/admin', () => ({
     accounts: {
       update: updateAccountMock,
       checkMixedChannelRisk: checkMixedChannelRiskMock,
-      revealAPIKey: revealAPIKeyMock
+      revealAPIKey: revealAPIKeyMock,
+      getModelWhitelistAutoSync: vi.fn().mockResolvedValue({
+        account_id: 1,
+        supported: true,
+        config: { enabled: false, interval_hours: 1, mode: 'whitelist' },
+        has_config: false,
+        runner_available: true,
+        global_settings: { enabled: true, default_interval_hours: 1 }
+      }),
+      runModelWhitelistAutoSync: vi.fn()
     },
     settings: {
       getWebSearchEmulationConfig: vi.fn().mockResolvedValue({ enabled: false, providers: [] }),
@@ -2091,6 +2100,169 @@ describe('EditAccountModal section nav', () => {
     expect(wrapper.find('[data-testid="edit-api-key-visibility"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="edit-api-key-copy"]').exists()).toBe(false)
     expect(revealAPIKeyMock).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('does not clobber unconfigured model_whitelist_auto_sync on unrelated apikey edits and saves explicit changes', async () => {
+    updateAccountMock.mockReset().mockResolvedValue(buildAccount())
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+
+    // Unconfigured apikey account inherits global default_interval_hours and must NOT stamp interval_hours: 1 on save.
+    const unconfiguredAcc = buildAccount()
+    unconfiguredAcc.extra = {}
+    const unconfiguredWrapper = mountModal(unconfiguredAcc)
+    await flushPromises()
+    await unconfiguredWrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.model_whitelist_auto_sync).toBeUndefined()
+    unconfiguredWrapper.unmount()
+
+    // Explicit per-account interval change is persisted verbatim.
+    updateAccountMock.mockReset().mockResolvedValue(buildAccount())
+    const configuredAcc = buildAccount()
+    configuredAcc.extra = {
+      model_whitelist_auto_sync: {
+        enabled: true,
+        interval_hours: 12,
+        mode: 'whitelist'
+      }
+    }
+    const apiWrapper = mountModal(configuredAcc)
+    await flushPromises()
+    await apiWrapper.get('[data-testid="model-auto-sync-interval"]').setValue('24')
+    await flushPromises()
+    await apiWrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.model_whitelist_auto_sync).toEqual({
+      enabled: true,
+      interval_hours: 24,
+      mode: 'whitelist'
+    })
+    apiWrapper.unmount()
+
+    // Switching back to Follow global default clears the explicit override with null.
+    updateAccountMock.mockReset().mockResolvedValue(buildAccount())
+    const resetWrapper = mountModal(configuredAcc)
+    await flushPromises()
+    await resetWrapper.get('[data-testid="model-auto-sync-interval"]').setValue('default')
+    await flushPromises()
+    await resetWrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.model_whitelist_auto_sync).toBeNull()
+    resetWrapper.unmount()
+
+    // Non-apikey accounts never write model_whitelist_auto_sync.
+    updateAccountMock.mockReset().mockResolvedValue(buildAccount())
+    const oauthAcc = buildAccount()
+    oauthAcc.type = 'oauth'
+    oauthAcc.credentials = { access_token: 'hidden' }
+    oauthAcc.extra = {}
+    const oauthWrapper = mountModal(oauthAcc)
+    await flushPromises()
+    await oauthWrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.model_whitelist_auto_sync).toBeUndefined()
+    oauthWrapper.unmount()
+  })
+
+  it('submits upstream_rate_guard config when enabled with custom threshold', async () => {
+    updateAccountMock.mockReset().mockResolvedValue(buildAccount())
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+
+    const account = buildAccount()
+    account.extra = {
+      upstream_rate_guard: {
+        enabled: true,
+        mode: 'custom',
+        max_rate_multiplier: 1.35,
+        auto_resume: false
+      }
+    }
+    const wrapper = mountModal(account)
+    await flushPromises()
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.upstream_rate_guard).toEqual({
+      enabled: true,
+      mode: 'custom',
+      max_rate_multiplier: 1.35,
+      auto_resume: false
+    })
+    wrapper.unmount()
+  })
+
+  it('hydrates and submits upstream_balance_alert config while stripping server state', async () => {
+    updateAccountMock.mockReset().mockResolvedValue(buildAccount())
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+
+    const account = buildAccount()
+    account.extra = {
+      upstream_balance_alert: {
+        enabled: true,
+        threshold: 25,
+        cooldown_minutes: 120,
+        notify_email: true,
+        notify_bark: false,
+        custom_emails: ['ops@example.com']
+      },
+      upstream_balance_alert_state: {
+        alerting: true,
+        last_balance: 5,
+        unit: 'USD',
+        last_notified_at: '2026-12-06T10:00:00Z'
+      }
+    }
+    const wrapper = mountModal(account)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="upstream-balance-alert-card"]').exists()).toBe(true)
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.upstream_balance_alert).toEqual({
+      enabled: true,
+      threshold: 25,
+      cooldown_minutes: 120,
+      notify_email: true,
+      notify_bark: false,
+      custom_emails: ['ops@example.com']
+    })
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.upstream_balance_alert_state).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('passes live probe balance unit to UpstreamBalanceAlertCard when alert state is absent', async () => {
+    const account = buildAccount()
+    account.extra = {
+      upstream_billing_probe: {
+        status: 'ok',
+        last_attempt_at: '2026-12-06T10:00:00Z',
+        next_probe_at: '2026-12-06T10:30:00Z',
+        balance: {
+          status: 'ok',
+          last_attempt_at: '2026-12-06T10:00:00Z',
+          data: { remaining: 88, unit: 'CNY' }
+        }
+      },
+      upstream_balance_alert: {
+        enabled: true,
+        threshold: 25,
+        cooldown_minutes: 60,
+        notify_email: true,
+        notify_bark: true,
+        custom_emails: []
+      }
+    }
+    const wrapper = mountModal(account)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="upstream-balance-alert-card"]').text()).toContain('< ¥25')
     wrapper.unmount()
   })
 

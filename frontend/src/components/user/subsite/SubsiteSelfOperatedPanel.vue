@@ -654,13 +654,38 @@
           </template>
 
           <template #cell-upstream_balance="{ row }">
-            <UpstreamBalanceCell
-              :account="toBillingCellAccount(row)"
-              :now="upstreamBillingNow"
-              :probing="probingUpstreamBilling.has(row.id)"
-              :read-only="readOnly"
-              @probe="handleProbeUpstreamBilling(row)"
-            />
+            <div class="flex flex-col items-end gap-1">
+              <UpstreamBalanceCell
+                :account="toBillingCellAccount(row)"
+                :now="upstreamBillingNow"
+                :probing="probingUpstreamBilling.has(row.id)"
+                :read-only="readOnly"
+                @probe="handleProbeUpstreamBilling(row)"
+              />
+              <UBadge
+                v-if="row.extra?.upstream_balance_alert_state?.alerting"
+                color="warning"
+                variant="subtle"
+                size="xs"
+                icon="i-lucide-triangle-alert"
+                :title="balanceAlertTooltip(row)"
+                :data-testid="`self-operated-account-balance-alerting-${row.id}`"
+              >
+                {{ t('subsiteAdmin.selfOperated.accounts.balanceAlert.tableAlertingBadge') }}
+              </UBadge>
+              <UBadge
+                v-else-if="row.extra?.upstream_balance_alert?.enabled && row.extra?.upstream_balance_alert?.threshold != null"
+                color="neutral"
+                variant="outline"
+                size="xs"
+                icon="i-lucide-bell"
+                class="tabular-nums"
+                :title="balanceAlertArmedTooltip(row)"
+                :data-testid="`self-operated-account-balance-alert-badge-${row.id}`"
+              >
+                &lt; {{ formatBalanceAlertAmount(row.extra.upstream_balance_alert.threshold, resolveBalanceAlertUnit(row)) }}
+              </UBadge>
+            </div>
           </template>
 
           <template #cell-groups="{ row }">
@@ -779,13 +804,35 @@
 
     <!-- ==================== SUBTAB D: SELF-OPERATED CHANNEL MONITOR ==================== -->
     <div v-else-if="activeSubtab === 'monitor'" class="surface-card overflow-hidden p-4 sm:p-5">
-      <div class="mb-4">
-        <h2 class="text-base font-semibold text-highlighted">
-          {{ t('subsiteAdmin.selfOperated.monitor.title') }}
-        </h2>
-        <p class="mt-1 text-xs leading-5 text-muted">
-          {{ t('subsiteAdmin.selfOperated.monitor.description') }}
-        </p>
+      <div class="mb-4 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+        <div>
+          <h2 class="text-base font-semibold text-highlighted">
+            {{ t('subsiteAdmin.selfOperated.monitor.title') }}
+          </h2>
+          <p class="mt-1 text-xs leading-5 text-muted">
+            {{ t('subsiteAdmin.selfOperated.monitor.description') }}
+          </p>
+        </div>
+        <div
+          class="flex shrink-0 items-center justify-between gap-3 rounded-xl border border-default bg-elevated/50 px-3.5 py-2.5 sm:justify-start"
+          data-testid="self-operated-monitor-customer-visible-card"
+        >
+          <div class="min-w-0">
+            <div class="text-xs font-medium text-highlighted">
+              {{ t('subsiteAdmin.selfOperated.monitor.customerVisibleLabel') }}
+            </div>
+            <p class="text-[11px] leading-4 text-muted">
+              {{ t('subsiteAdmin.selfOperated.monitor.customerVisibleHint') }}
+            </p>
+          </div>
+          <USwitch
+            :model-value="showSelfOperatedMonitorToCustomers"
+            :disabled="readOnly || savingMonitorCustomerVisibility"
+            :aria-label="t('subsiteAdmin.selfOperated.monitor.customerVisibleLabel')"
+            data-testid="self-operated-monitor-customer-visible-switch"
+            @update:model-value="toggleMonitorCustomerVisibility"
+          />
+        </div>
       </div>
       <MonitorDashboardPanel
         ref="monitorPanelRef"
@@ -806,7 +853,7 @@
     <!-- ==================== DIALOG: CREATE / EDIT SELF-OPERATED GROUP ==================== -->
     <BaseDialog
       :show="groupDialogOpen"
-      width="normal"
+      width="wide"
       :title="editingGroup ? t('subsiteAdmin.selfOperated.groups.editTitle') : t('subsiteAdmin.selfOperated.groups.createTitle')"
       @close="groupDialogOpen = false"
     >
@@ -880,6 +927,11 @@
             <UInput v-model="groupForm.monthly_limit_usd" type="number" min="0" step="any" class="w-full" placeholder="—" />
           </UFormField>
         </div>
+
+        <SubsiteGroupMediaPricingSection
+          v-model="groupForm.media_pricing"
+          :platform="groupForm.platform"
+        />
 
         <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-default bg-muted/20 px-3.5 py-2.5">
           <div class="min-w-0 flex-1 space-y-0.5">
@@ -1176,8 +1228,9 @@
           <ModelWhitelistSelector
             v-model="previewSyncedModels"
             :platform="accountForm.platform"
-            :account-id="editingAccount?.id"
-            :sync-credentials="editingAccount ? undefined : previewSyncCredentials"
+            :account-id="hasUnsavedSyncKey ? undefined : editingAccount?.id"
+            :sync-credentials="effectiveAccountSyncCredentials"
+            :sync-blocked-reason="editSyncBlockedReason"
             :sync-upstream-models-fn="subsiteAdminAPI.syncSelfOperatedAccountModels"
             :sync-upstream-preview-fn="subsiteAdminAPI.syncSelfOperatedAccountModelsPreview"
           />
@@ -1235,6 +1288,15 @@
             />
           </UFormField>
         </div>
+
+        <UpstreamBalanceAlertCard
+          v-if="accountForm.type === 'apikey'"
+          v-model:config="accountForm.upstream_balance_alert"
+          :state="editingAccountBalanceAlertState"
+          :unit="editingAccountBalanceAlertUnit"
+          :disabled="readOnly"
+          i18n-prefix="subsiteAdmin.selfOperated.accounts.balanceAlert"
+        />
 
         <UFormField :label="t('subsiteAdmin.selfOperated.accounts.notesLabel')">
           <UInput v-model.trim="accountForm.notes" class="w-full" maxlength="300" />
@@ -1505,6 +1567,7 @@ import AccountStatusIndicator from '@/components/account/AccountStatusIndicator.
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
 import UpstreamBillingRateCell from '@/components/account/UpstreamBillingRateCell.vue'
 import UpstreamBalanceCell from '@/components/account/UpstreamBalanceCell.vue'
+import UpstreamBalanceAlertCard from '@/components/account/UpstreamBalanceAlertCard.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import DataTable from '@/components/common/DataTable.vue'
@@ -1518,12 +1581,16 @@ import Icon from '@/components/icons/Icon.vue'
 import MonitorDashboardPanel from '@/features/channel-monitor-v2/MonitorDashboardPanel.vue'
 import SubsiteAccountModelsModal from './SubsiteAccountModelsModal.vue'
 import SubsiteBatchBar from './SubsiteBatchBar.vue'
+import SubsiteGroupMediaPricingSection, {
+  type SubsiteGroupMediaPricingForm,
+} from './SubsiteGroupMediaPricingSection.vue'
 import type { Column } from '@/components/common/types'
 import { CONCRETE_PLATFORM_OPTIONS } from '@/constants/platforms'
 import { useClipboard } from '@/composables/useClipboard'
 import { useTableSelection } from '@/composables/useTableSelection'
 import { useAppStore } from '@/stores'
-import type { Account, Group, GroupPlatform } from '@/types'
+import type { Account, Group, GroupPlatform, UpstreamBalanceAlertConfig, UpstreamBalanceAlertState } from '@/types'
+import { formatDateTime } from '@/utils/format'
 import type { BatchTestAccount } from '@/utils/accountModelTest'
 import { formatMultiplier } from '@/utils/formatters'
 import { fetchPaginatedItems } from '@/utils/paginatedItems'
@@ -1582,6 +1649,10 @@ const batchProbingBilling = ref(false)
 const pendingAnomalyOverride = ref<PendingAnomalyOverride | null>(null)
 const channelsPanelRef = ref<InstanceType<typeof ChannelManagementPanel> | null>(null)
 const monitorPanelRef = ref<InstanceType<typeof MonitorDashboardPanel> | null>(null)
+const showSelfOperatedMonitorToCustomers = ref(true)
+const monitorCustomerVisibilityLoaded = ref(false)
+const savingMonitorCustomerVisibility = ref(false)
+let monitorCustomerVisibilitySeq = 0
 let upstreamBillingAbortController: AbortController | null = null
 let upstreamBillingTimer: ReturnType<typeof setInterval> | null = null
 let upstreamBillingEpoch = 0
@@ -1598,6 +1669,7 @@ const subsiteChannelsAdapter: ChannelsAdapter = {
   deleteChannel: (id) => subsiteAdminAPI.deleteSelfOperatedChannel(id),
   getModelDefaultPricing: (model) => subsiteAdminAPI.getSelfOperatedChannelModelPricing(model),
   syncPricingModels: (platform) => subsiteAdminAPI.syncSelfOperatedChannelPricingModels(platform),
+  syncUpstreamTimePricing: (req) => subsiteAdminAPI.syncSelfOperatedChannelUpstreamTimePricing(req),
   listGroups: async () => {
     const items = await fetchPaginatedItems(
       (page, pageSize) => subsiteAdminAPI.listSelfOperatedGroups({ page, page_size: pageSize }),
@@ -1664,6 +1736,68 @@ const accountsQuery = reactive({
 let groupsSearchTimer: ReturnType<typeof setTimeout> | null = null
 let accountsSearchTimer: ReturnType<typeof setTimeout> | null = null
 
+function createEmptyGroupMediaPricing(): SubsiteGroupMediaPricingForm {
+  return {
+    image_price_1k: '',
+    image_price_2k: '',
+    image_price_4k: '',
+    video_price_480p: '',
+    video_price_720p: '',
+    video_price_1080p: '',
+    video_model_prices: {},
+  }
+}
+
+function groupToMediaPricingForm(group: SubsiteSelfOperatedGroup): SubsiteGroupMediaPricingForm {
+  const videoModels: Record<string, Record<string, string>> = {}
+  for (const [family, tiers] of Object.entries(group.video_model_prices || {})) {
+    if (!family || !tiers || typeof tiers !== 'object') continue
+    const strTiers: Record<string, string> = {}
+    for (const [tier, price] of Object.entries(tiers)) {
+      if (price != null && Number.isFinite(Number(price))) {
+        strTiers[tier] = String(price)
+      }
+    }
+    if (Object.keys(strTiers).length > 0) {
+      videoModels[family] = strTiers
+    }
+  }
+  return {
+    image_price_1k: group.image_price_1k != null ? String(group.image_price_1k) : '',
+    image_price_2k: group.image_price_2k != null ? String(group.image_price_2k) : '',
+    image_price_4k: group.image_price_4k != null ? String(group.image_price_4k) : '',
+    video_price_480p: group.video_price_480p != null ? String(group.video_price_480p) : '',
+    video_price_720p: group.video_price_720p != null ? String(group.video_price_720p) : '',
+    video_price_1080p: group.video_price_1080p != null ? String(group.video_price_1080p) : '',
+    video_model_prices: videoModels,
+  }
+}
+
+function serializeGroupVideoModelPrices(
+  raw: Record<string, Record<string, string>>,
+): { value: Record<string, Record<string, number>>; valid: boolean } {
+  const out: Record<string, Record<string, number>> = {}
+  for (const [rawFamily, tiers] of Object.entries(raw || {})) {
+    const family = rawFamily.trim().toLowerCase()
+    if (!family || !tiers) continue
+    const parsedTiers: Record<string, number> = {}
+    for (const [rawTier, rawVal] of Object.entries(tiers)) {
+      const tier = rawTier.trim().toLowerCase()
+      const trimmed = String(rawVal ?? '').trim()
+      if (!tier || trimmed === '') continue
+      const num = Number(trimmed)
+      if (!Number.isFinite(num) || num < 0 || num > 999999) {
+        return { value: {}, valid: false }
+      }
+      parsedTiers[tier] = num
+    }
+    if (Object.keys(parsedTiers).length > 0) {
+      out[family] = parsedTiers
+    }
+  }
+  return { value: out, valid: true }
+}
+
 const groupDialogOpen = ref(false)
 const editingGroup = ref<SubsiteSelfOperatedGroup | null>(null)
 const groupForm = reactive({
@@ -1676,6 +1810,7 @@ const groupForm = reactive({
   daily_limit_usd: '',
   weekly_limit_usd: '',
   monthly_limit_usd: '',
+  media_pricing: createEmptyGroupMediaPricing(),
 })
 
 const pendingModeSwitch = ref<{
@@ -1770,6 +1905,62 @@ const pendingBatchConfirm = ref<PendingSelfOperatedBatchConfirm | null>(null)
 const accountDialogOpen = ref(false)
 const editingAccount = ref<SubsiteSelfOperatedAccount | null>(null)
 const pendingDeleteAccount = ref<SubsiteSelfOperatedAccount | null>(null)
+const defaultBalanceAlertConfig = (): UpstreamBalanceAlertConfig => ({
+  enabled: false,
+  threshold: null,
+  cooldown_minutes: 60,
+  notify_email: true,
+  notify_bark: true,
+  custom_emails: [],
+})
+
+const initialHadBalanceAlert = ref(false)
+const editingAccountBalanceAlertState = computed<UpstreamBalanceAlertState | null>(() => {
+  const raw = editingAccount.value?.extra?.upstream_balance_alert_state
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as UpstreamBalanceAlertState) : null
+})
+
+const editingAccountBalanceAlertUnit = computed<string | undefined>(() => {
+  const raw = editingAccount.value?.extra?.upstream_billing_probe?.balance?.data?.unit
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined
+})
+
+function resolveBalanceAlertUnit(row?: SubsiteSelfOperatedAccount | null): string | undefined {
+  const fromState = row?.extra?.upstream_balance_alert_state?.unit
+  if (typeof fromState === 'string' && fromState.trim()) return fromState.trim()
+  const fromProbe = row?.extra?.upstream_billing_probe?.balance?.data?.unit
+  if (typeof fromProbe === 'string' && fromProbe.trim()) return fromProbe.trim()
+  return undefined
+}
+
+function formatBalanceAlertAmount(value: number, unit?: string): string {
+  const formatted = Number(value.toFixed(4)).toString()
+  const u = (unit || 'USD').trim().toUpperCase()
+  if (u === 'USD' || u === '') return `$${formatted}`
+  if (u === 'CNY' || u === 'RMB') return `¥${formatted}`
+  return `${formatted} ${unit}`
+}
+
+function balanceAlertTooltip(row: SubsiteSelfOperatedAccount): string {
+  const cfg = row.extra?.upstream_balance_alert
+  const state = row.extra?.upstream_balance_alert_state
+  const threshold =
+    cfg?.threshold != null && Number.isFinite(cfg.threshold)
+      ? formatBalanceAlertAmount(cfg.threshold, resolveBalanceAlertUnit(row))
+      : '-'
+  const time = state?.last_notified_at ? formatDateTime(state.last_notified_at) : '-'
+  return t('subsiteAdmin.selfOperated.accounts.balanceAlert.tableAlertingTooltip', { threshold, time })
+}
+
+function balanceAlertArmedTooltip(row: SubsiteSelfOperatedAccount): string {
+  const cfg = row.extra?.upstream_balance_alert
+  const threshold =
+    cfg?.threshold != null && Number.isFinite(cfg.threshold)
+      ? formatBalanceAlertAmount(cfg.threshold, resolveBalanceAlertUnit(row))
+      : '-'
+  return t('subsiteAdmin.selfOperated.accounts.balanceAlert.tableArmedTooltip', { threshold })
+}
+
 const accountForm = reactive({
   name: '',
   platform: 'anthropic',
@@ -1785,18 +1976,86 @@ const accountForm = reactive({
   schedulable: true,
   upstream_billing_probe_enabled: false,
   upstream_billing_rate_sync_enabled: false,
+  upstream_balance_alert: defaultBalanceAlertConfig(),
 })
 
 const effectiveAccountRateSyncLocked = computed(
   () => accountForm.type === 'apikey' && accountForm.upstream_billing_rate_sync_enabled,
 )
 
-const previewSyncCredentials = computed(() => ({
-  platform: accountForm.platform,
-  type: accountForm.type,
-  api_key: accountForm.apiKey.trim() || accountForm.token.trim(),
-  base_url: accountForm.baseUrl.trim() || undefined,
-}))
+function parseExtraSyncFields(): {
+  api_key?: string
+  base_url?: string
+  account_id?: string
+  api_protocol?: string
+  api_base_urls?: Record<string, string>
+} {
+  const raw = accountForm.extraCredsJson.trim()
+  if (!raw) return {}
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const obj = parsed as Record<string, unknown>
+    const out: {
+      api_key?: string
+      base_url?: string
+      account_id?: string
+      api_protocol?: string
+      api_base_urls?: Record<string, string>
+    } = {}
+    if (typeof obj.api_key === 'string' && obj.api_key.trim()) out.api_key = obj.api_key.trim()
+    if (typeof obj.base_url === 'string' && obj.base_url.trim()) out.base_url = obj.base_url.trim()
+    if (typeof obj.account_id === 'string' && obj.account_id.trim()) out.account_id = obj.account_id.trim()
+    if (typeof obj.api_protocol === 'string' && obj.api_protocol.trim()) out.api_protocol = obj.api_protocol.trim()
+    if (obj.api_base_urls && typeof obj.api_base_urls === 'object' && !Array.isArray(obj.api_base_urls)) {
+      const urls: Record<string, string> = {}
+      for (const [k, v] of Object.entries(obj.api_base_urls as Record<string, unknown>)) {
+        if (typeof v === 'string' && v.trim()) urls[k.trim()] = v.trim()
+      }
+      if (Object.keys(urls).length > 0) out.api_base_urls = urls
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+const previewSyncCredentials = computed(() => {
+  const extra = parseExtraSyncFields()
+  const savedAccountIDValue = editingAccount.value?.credentials?.account_id
+  const savedAccountID = typeof savedAccountIDValue === 'string' ? savedAccountIDValue.trim() : ''
+  const accountID = extra.account_id || savedAccountID
+  return {
+    platform: accountForm.platform,
+    type: accountForm.type,
+    api_key: accountForm.apiKey.trim() || accountForm.token.trim() || extra.api_key || '',
+    base_url: accountForm.baseUrl.trim() || extra.base_url || undefined,
+    ...(accountID ? { account_id: accountID } : {}),
+    ...(extra.api_protocol ? { api_protocol: extra.api_protocol } : {}),
+    ...(extra.api_base_urls ? { api_base_urls: extra.api_base_urls } : {}),
+  }
+})
+
+const isPreviewSyncAccountType = computed(
+  () => accountForm.type === 'apikey' || accountForm.type === 'upstream' || accountForm.type === 'cloudflare',
+)
+
+const hasUnsavedSyncKey = computed(
+  () => isPreviewSyncAccountType.value && Boolean(previewSyncCredentials.value.api_key),
+)
+
+const effectiveAccountSyncCredentials = computed(() => {
+  if (!editingAccount.value) return previewSyncCredentials.value
+  return hasUnsavedSyncKey.value ? previewSyncCredentials.value : undefined
+})
+
+const editSyncBlockedReason = computed(() => {
+  if (!editingAccount.value || !isPreviewSyncAccountType.value || hasUnsavedSyncKey.value) return undefined
+  if (accountForm.baseUrl.trim() !== initialEditBaseUrl.value) {
+    return t('admin.accounts.syncUpstreamModelsReenterKeyForBaseUrl')
+  }
+  return undefined
+})
 
 function handleFormProbeToggle(val: boolean) {
   accountForm.upstream_billing_probe_enabled = Boolean(val)
@@ -2404,7 +2663,11 @@ async function refreshUpstreamBillingRates() {
         if (!item) return acc
         const nextSnapshot = item.snapshot ?? null
         const prevSnapshot = acc.extra?.upstream_billing_probe ?? null
-        if (JSON.stringify(prevSnapshot) === JSON.stringify(nextSnapshot)) return acc
+        const nextAlertState = item.balance_alert_state ?? null
+        const prevAlertState = acc.extra?.upstream_balance_alert_state ?? null
+        const snapshotChanged = JSON.stringify(prevSnapshot) !== JSON.stringify(nextSnapshot)
+        const alertStateChanged = JSON.stringify(prevAlertState) !== JSON.stringify(nextAlertState)
+        if (!snapshotChanged && !alertStateChanged) return acc
         if (
           acc.extra?.upstream_billing_rate_sync_enabled === true &&
           nextSnapshot?.synced_rate_multiplier !== prevSnapshot?.synced_rate_multiplier
@@ -2414,6 +2677,8 @@ async function refreshUpstreamBillingRates() {
         const nextExtra = { ...(acc.extra ?? {}) }
         if (nextSnapshot) nextExtra.upstream_billing_probe = nextSnapshot
         else delete nextExtra.upstream_billing_probe
+        if (nextAlertState) nextExtra.upstream_balance_alert_state = nextAlertState
+        else delete nextExtra.upstream_balance_alert_state
         changed = true
         return {
           ...acc,
@@ -2438,6 +2703,59 @@ async function refreshUpstreamBillingRates() {
   }
 }
 
+async function loadMonitorCustomerVisibility(force = false) {
+  if (savingMonitorCustomerVisibility.value || typeof subsiteAdminAPI.getBrand !== 'function') return
+  if (!force && monitorCustomerVisibilityLoaded.value) return
+  const seq = ++monitorCustomerVisibilitySeq
+  try {
+    const brand = await subsiteAdminAPI.getBrand()
+    if (seq !== monitorCustomerVisibilitySeq) return
+    if (brand && typeof brand.show_self_operated_monitor === 'boolean') {
+      showSelfOperatedMonitorToCustomers.value = brand.show_self_operated_monitor
+    }
+    monitorCustomerVisibilityLoaded.value = true
+  } catch {
+    // Non-blocking: monitor panel still loads with default/previous state.
+  }
+}
+
+async function toggleMonitorCustomerVisibility(next: boolean) {
+  if (props.readOnly || savingMonitorCustomerVisibility.value || typeof subsiteAdminAPI.updateBrand !== 'function') return
+  // Invalidate any in-flight initial GET so a delayed read can never overwrite a newer save.
+  const saveSeq = ++monitorCustomerVisibilitySeq
+  const prev = showSelfOperatedMonitorToCustomers.value
+  showSelfOperatedMonitorToCustomers.value = next
+  savingMonitorCustomerVisibility.value = true
+  let saveFailed = false
+  try {
+    const updated = await subsiteAdminAPI.updateBrand({ show_self_operated_monitor: next })
+    if (saveSeq !== monitorCustomerVisibilitySeq) return
+    showSelfOperatedMonitorToCustomers.value = updated?.show_self_operated_monitor ?? next
+    monitorCustomerVisibilityLoaded.value = true
+    appStore.showSuccess(
+      showSelfOperatedMonitorToCustomers.value
+        ? t('subsiteAdmin.selfOperated.monitor.customerVisibleSavedOn')
+        : t('subsiteAdmin.selfOperated.monitor.customerVisibleSavedOff'),
+    )
+  } catch (err) {
+    saveFailed = true
+    if (saveSeq === monitorCustomerVisibilitySeq) {
+      showSelfOperatedMonitorToCustomers.value = prev
+    }
+    appStore.showError(
+      extractSubsiteErrorMessage(err, t('subsiteAdmin.selfOperated.monitor.customerVisibleSaveFailed'), t),
+    )
+  } finally {
+    savingMonitorCustomerVisibility.value = false
+  }
+  // Reconcile persisted state after a failed PUT (handles committed write + failed read-back
+  // or a failure while the initial GET had been superseded).
+  if (saveFailed) {
+    monitorCustomerVisibilityLoaded.value = false
+    void loadMonitorCustomerVisibility(true)
+  }
+}
+
 async function switchSubtab(next: SelfOperatedSubtab) {
   if (activeSubtab.value !== next) {
     invalidateUpstreamBillingPolls(false)
@@ -2445,6 +2763,7 @@ async function switchSubtab(next: SelfOperatedSubtab) {
   activeSubtab.value = next
   if (next === 'groups' && !groupsLoaded.value) await loadGroups()
   else if (next === 'accounts' && !accountsLoaded.value) await loadAccounts()
+  else if (next === 'monitor') void loadMonitorCustomerVisibility()
 }
 
 async function ensureLoaded() {
@@ -2517,6 +2836,16 @@ function parseOptionalLimit(val: string | number): number | null {
   return Number.isFinite(num) && num > 0 ? num : null
 }
 
+function parseOptionalMediaPrice(val: string | number): { value: number | null; valid: boolean } {
+  const trimmed = String(val ?? '').trim()
+  if (trimmed === '') return { value: null, valid: true }
+  const num = Number(trimmed)
+  if (!Number.isFinite(num) || num < 0 || num > 999999) {
+    return { value: null, valid: false }
+  }
+  return { value: num, valid: true }
+}
+
 function goToChannelsFromGroupModal() {
   groupDialogOpen.value = false
   void switchSubtab('channels')
@@ -2533,6 +2862,7 @@ function openCreateGroupDialog() {
   groupForm.daily_limit_usd = ''
   groupForm.weekly_limit_usd = ''
   groupForm.monthly_limit_usd = ''
+  groupForm.media_pricing = createEmptyGroupMediaPricing()
   groupDialogOpen.value = true
 }
 
@@ -2547,6 +2877,7 @@ function openEditGroupDialog(group: SubsiteSelfOperatedGroup) {
   groupForm.daily_limit_usd = group.daily_limit_usd != null ? String(group.daily_limit_usd) : ''
   groupForm.weekly_limit_usd = group.weekly_limit_usd != null ? String(group.weekly_limit_usd) : ''
   groupForm.monthly_limit_usd = group.monthly_limit_usd != null ? String(group.monthly_limit_usd) : ''
+  groupForm.media_pricing = groupToMediaPricingForm(group)
   groupDialogOpen.value = true
 }
 
@@ -2555,6 +2886,28 @@ async function handleSaveGroup() {
   if (!groupForm.name.trim() || !groupForm.platform || !Number.isFinite(groupForm.rate_multiplier) || groupForm.rate_multiplier <= 0) {
     appStore.showError(t('subsiteAdmin.selfOperated.groups.invalidInput'))
     return
+  }
+
+  const img1k = parseOptionalMediaPrice(groupForm.media_pricing.image_price_1k)
+  const img2k = parseOptionalMediaPrice(groupForm.media_pricing.image_price_2k)
+  const img4k = parseOptionalMediaPrice(groupForm.media_pricing.image_price_4k)
+  const vid480 = parseOptionalMediaPrice(groupForm.media_pricing.video_price_480p)
+  const vid720 = parseOptionalMediaPrice(groupForm.media_pricing.video_price_720p)
+  const vid1080 = parseOptionalMediaPrice(groupForm.media_pricing.video_price_1080p)
+  const vidModels = serializeGroupVideoModelPrices(groupForm.media_pricing.video_model_prices)
+  if (!img1k.valid || !img2k.valid || !img4k.valid || !vid480.valid || !vid720.valid || !vid1080.valid || !vidModels.valid) {
+    appStore.showError(t('subsiteAdmin.selfOperated.groups.invalidInput'))
+    return
+  }
+
+  const mediaPayload = {
+    image_price_1k: img1k.value,
+    image_price_2k: img2k.value,
+    image_price_4k: img4k.value,
+    video_price_480p: vid480.value,
+    video_price_720p: vid720.value,
+    video_price_1080p: vid1080.value,
+    video_model_prices: vidModels.value,
   }
 
   savingGroup.value = true
@@ -2569,6 +2922,7 @@ async function handleSaveGroup() {
         daily_limit_usd: parseOptionalLimit(groupForm.daily_limit_usd),
         weekly_limit_usd: parseOptionalLimit(groupForm.weekly_limit_usd),
         monthly_limit_usd: parseOptionalLimit(groupForm.monthly_limit_usd),
+        ...mediaPayload,
       })
       appStore.showSuccess(t('subsiteAdmin.selfOperated.groups.saveSuccess'))
     } else {
@@ -2582,6 +2936,7 @@ async function handleSaveGroup() {
         daily_limit_usd: parseOptionalLimit(groupForm.daily_limit_usd),
         weekly_limit_usd: parseOptionalLimit(groupForm.weekly_limit_usd),
         monthly_limit_usd: parseOptionalLimit(groupForm.monthly_limit_usd),
+        ...mediaPayload,
       })
       appStore.showSuccess(t('subsiteAdmin.selfOperated.groups.createSuccess'))
     }
@@ -2816,6 +3171,8 @@ function openCreateAccountDialog() {
   accountForm.schedulable = true
   accountForm.upstream_billing_probe_enabled = false
   accountForm.upstream_billing_rate_sync_enabled = false
+  accountForm.upstream_balance_alert = defaultBalanceAlertConfig()
+  initialHadBalanceAlert.value = false
   initialEditProbeEnabled.value = false
   initialEditRateSyncEnabled.value = false
   accountDialogOpen.value = true
@@ -2845,6 +3202,28 @@ function openEditAccountDialog(account: SubsiteSelfOperatedAccount) {
   const rateSyncEnabled = account.extra?.upstream_billing_rate_sync_enabled === true
   accountForm.upstream_billing_probe_enabled = probeEnabled
   accountForm.upstream_billing_rate_sync_enabled = rateSyncEnabled
+  const rawBalanceAlert = account.extra?.upstream_balance_alert
+  initialHadBalanceAlert.value = Boolean(rawBalanceAlert && typeof rawBalanceAlert === 'object')
+  if (rawBalanceAlert && typeof rawBalanceAlert === 'object') {
+    accountForm.upstream_balance_alert = {
+      enabled: rawBalanceAlert.enabled === true,
+      threshold:
+        typeof rawBalanceAlert.threshold === 'number' && Number.isFinite(rawBalanceAlert.threshold)
+          ? rawBalanceAlert.threshold
+          : null,
+      cooldown_minutes:
+        typeof rawBalanceAlert.cooldown_minutes === 'number' && Number.isFinite(rawBalanceAlert.cooldown_minutes)
+          ? rawBalanceAlert.cooldown_minutes
+          : 60,
+      notify_email: rawBalanceAlert.notify_email !== false,
+      notify_bark: rawBalanceAlert.notify_bark !== false,
+      custom_emails: Array.isArray(rawBalanceAlert.custom_emails)
+        ? rawBalanceAlert.custom_emails.filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+        : [],
+    }
+  } else {
+    accountForm.upstream_balance_alert = defaultBalanceAlertConfig()
+  }
   initialEditProbeEnabled.value = probeEnabled
   initialEditRateSyncEnabled.value = rateSyncEnabled
   accountDialogOpen.value = true
@@ -2900,6 +3279,47 @@ async function handleSaveAccount(options?: { openTestAfterSave?: boolean } | Eve
   }
 
   const modelMapping = buildModelMappingPayload()
+
+  let balanceAlertPayload: Record<string, unknown> | undefined
+  if (
+    accountForm.type === 'apikey' &&
+    (accountForm.upstream_balance_alert.enabled || (editingAccount.value && initialHadBalanceAlert.value))
+  ) {
+    const cfg = accountForm.upstream_balance_alert
+    const notifyEmail = cfg.notify_email !== false
+    const notifyBark = cfg.notify_bark !== false
+    if (cfg.enabled) {
+      if (
+        cfg.threshold == null ||
+        !Number.isFinite(cfg.threshold) ||
+        cfg.threshold < 0 ||
+        cfg.threshold > 10000000
+      ) {
+        appStore.showError(t('subsiteAdmin.selfOperated.accounts.balanceAlert.thresholdRequired'))
+        return
+      }
+      if (!notifyEmail && !notifyBark) {
+        appStore.showError(t('subsiteAdmin.selfOperated.accounts.balanceAlert.channelRequired'))
+        return
+      }
+    }
+    balanceAlertPayload = {
+      enabled: cfg.enabled,
+      cooldown_minutes:
+        typeof cfg.cooldown_minutes === 'number' && Number.isFinite(cfg.cooldown_minutes)
+          ? Math.max(5, Math.min(10080, Math.round(cfg.cooldown_minutes)))
+          : 60,
+      notify_email: notifyEmail,
+      notify_bark: notifyBark,
+    }
+    if (cfg.threshold != null && Number.isFinite(cfg.threshold) && cfg.threshold >= 0) {
+      balanceAlertPayload.threshold = cfg.threshold
+    }
+    if (Array.isArray(cfg.custom_emails) && cfg.custom_emails.length > 0) {
+      balanceAlertPayload.custom_emails = cfg.custom_emails
+    }
+  }
+
   savingAccount.value = true
   try {
     let createdAccount: SubsiteSelfOperatedAccount | null = null
@@ -2908,11 +3328,24 @@ async function handleSaveAccount(options?: { openTestAfterSave?: boolean } | Eve
         accountForm.type === 'apikey' &&
         (accountForm.upstream_billing_probe_enabled !== initialEditProbeEnabled.value ||
           accountForm.upstream_billing_rate_sync_enabled !== initialEditRateSyncEnabled.value)
+      let updateExtra: Record<string, unknown> | undefined
+      if (balanceAlertPayload) {
+        const preservedExtra: Record<string, unknown> = { ...(editingAccount.value.extra ?? {}) }
+        delete preservedExtra.upstream_billing_probe
+        delete preservedExtra.upstream_billing_probe_enabled
+        delete preservedExtra.upstream_billing_rate_sync_enabled
+        delete preservedExtra.upstream_balance_alert_state
+        updateExtra = {
+          ...preservedExtra,
+          upstream_balance_alert: balanceAlertPayload,
+        }
+      }
       await subsiteAdminAPI.updateSelfOperatedAccount(editingAccount.value.id, {
         name: accountForm.name.trim(),
         type: accountForm.type,
         ...(Object.keys(creds).length > 0 ? { credentials: creds } : {}),
         ...(isModelMappingDirty() ? { model_mapping: modelMapping } : {}),
+        ...(updateExtra ? { extra: updateExtra } : {}),
         concurrency: accountForm.concurrency,
         priority: accountForm.priority,
         ...(effectiveAccountRateSyncLocked.value
@@ -2935,6 +3368,7 @@ async function handleSaveAccount(options?: { openTestAfterSave?: boolean } | Eve
         type: accountForm.type,
         credentials: creds,
         ...(Object.keys(modelMapping).length > 0 ? { model_mapping: modelMapping } : {}),
+        ...(balanceAlertPayload ? { extra: { upstream_balance_alert: balanceAlertPayload } } : {}),
         concurrency: accountForm.concurrency,
         priority: accountForm.priority,
         rate_multiplier: accountForm.rate_multiplier,

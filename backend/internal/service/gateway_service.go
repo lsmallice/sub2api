@@ -319,6 +319,30 @@ func extractSystemPreviewFromBody(body []byte) string {
 	}
 }
 
+type claudeMimicDebugSnapshot struct {
+	req             *http.Request
+	body            []byte
+	account         *Account
+	tokenType       string
+	mimicClaudeCode bool
+}
+
+func resolveClaudeMimicDebugInfo(v any) string {
+	switch val := v.(type) {
+	case string:
+		return val
+	case claudeMimicDebugSnapshot:
+		return buildClaudeMimicDebugLine(val.req, val.body, val.account, val.tokenType, val.mimicClaudeCode)
+	case *claudeMimicDebugSnapshot:
+		if val == nil {
+			return ""
+		}
+		return buildClaudeMimicDebugLine(val.req, val.body, val.account, val.tokenType, val.mimicClaudeCode)
+	default:
+		return ""
+	}
+}
+
 func buildClaudeMimicDebugLine(req *http.Request, body []byte, account *Account, tokenType string, mimicClaudeCode bool) string {
 	if req == nil {
 		return ""
@@ -770,6 +794,7 @@ type UpstreamFailoverError struct {
 	ForceCacheBilling        bool          // Antigravity 粘性会话切换时设为 true
 	RetryableOnSameAccount   bool          // 临时性错误（如 Google 间歇性 400、空响应），应在同一账号上重试 N 次再切换
 	SameAccountRetryDelay    time.Duration // 同账号重试的最小间隔；零值使用 handler 默认值
+	UpstreamRetryAfter       time.Duration // 上游原始 Retry-After 建议时长（未截断），用于决策与可观测日志
 	SameAccountRetryDeadline time.Time     // 同账号重试截止时间；零值表示仅受 retryLimit 限制
 	SameAccountRetryMax      int           // 可选的错误级同账号重试上限，低于 handler 默认预算时优先采用
 	RequestScopedTransient   bool          // 故障因素与账号无关（如上游按客户端身份/模型容量降载）：可同账号重试，但不得据此对账号做临时封禁
@@ -873,37 +898,38 @@ func (s *GatewayService) TempUnscheduleRetryableError(ctx context.Context, accou
 
 // GatewayService handles API gateway operations
 type GatewayService struct {
-	accountRepo           AccountRepository
-	groupRepo             GroupRepository
-	usageLogRepo          UsageLogRepository
-	usageBillingRepo      UsageBillingRepository
-	userRepo              UserRepository
-	userSubRepo           UserSubscriptionRepository
-	userGroupRateRepo     UserGroupRateRepository
-	cache                 GatewayCache
-	digestStore           *DigestSessionStore
-	cfg                   *config.Config
-	schedulerSnapshot     *SchedulerSnapshotService
-	routeQuality          *GroupRouteQualityCache
-	billingService        *BillingService
-	rateLimitService      *RateLimitService
-	billingCacheService   *BillingCacheService
-	authCacheInvalidator  atomic.Pointer[APIKeyAuthCacheInvalidator]
-	identityService       *IdentityService
-	httpUpstream          HTTPUpstream
-	deferredService       *DeferredService
-	concurrencyService    *ConcurrencyService
-	claudeTokenProvider   *ClaudeTokenProvider
-	sessionLimitCache     SessionLimitCache // 会话数量限制缓存（Anthropic OAuth/SetupToken 及显式 max_sessions 的 API Key）
-	rpmCache              RPMCache          // RPM 计数缓存（Anthropic OAuth/SetupToken）
-	userGroupRateResolver *userGroupRateResolver
-	userGroupRateCache    *gocache.Cache
-	userGroupRateSF       singleflight.Group
-	modelsListCache       *gocache.Cache
-	modelsListCacheTTL    time.Duration
-	modelsListSF          singleflight.Group
-	platformsListCache    *gocache.Cache
-	platformsListCacheTTL time.Duration
+	accountRepo                AccountRepository
+	groupRepo                  GroupRepository
+	usageLogRepo               UsageLogRepository
+	usageBillingRepo           UsageBillingRepository
+	userRepo                   UserRepository
+	userSubRepo                UserSubscriptionRepository
+	userGroupRateRepo          UserGroupRateRepository
+	cache                      GatewayCache
+	digestStore                *DigestSessionStore
+	cfg                        *config.Config
+	schedulerSnapshot          *SchedulerSnapshotService
+	routeQuality               *GroupRouteQualityCache
+	billingService             *BillingService
+	rateLimitService           *RateLimitService
+	billingCacheService        *BillingCacheService
+	authCacheInvalidator       atomic.Pointer[APIKeyAuthCacheInvalidator]
+	identityService            *IdentityService
+	httpUpstream               HTTPUpstream
+	deferredService            *DeferredService
+	concurrencyService         *ConcurrencyService
+	claudeTokenProvider        *ClaudeTokenProvider
+	sessionLimitCache          SessionLimitCache // 会话数量限制缓存（Anthropic OAuth/SetupToken 及显式 max_sessions 的 API Key）
+	rpmCache                   RPMCache          // RPM 计数缓存（Anthropic OAuth/SetupToken）
+	userGroupRateResolver      *userGroupRateResolver
+	userGroupRateCache         *gocache.Cache
+	userGroupRateSF            singleflight.Group
+	modelsListCache            *gocache.Cache
+	modelsListCacheTTL         time.Duration
+	modelsListSF               singleflight.Group
+	modelAvailabilityDiagCache modelAvailabilityDiagnosisCache
+	platformsListCache         *gocache.Cache
+	platformsListCacheTTL      time.Duration
 	// usageQuotaFlushSF coalesces best-effort platform-quota persistence. Redis
 	// remains the request-time source; the durable write is intentionally bounded
 	// and cannot create one goroutine/transaction per completed request.
@@ -1048,6 +1074,14 @@ func NewGatewayService(
 	return svc
 }
 
+// ChannelService returns the attached ChannelService (may be nil in unit tests).
+func (s *GatewayService) ChannelService() *ChannelService {
+	if s == nil {
+		return nil
+	}
+	return s.channelService
+}
+
 // GenerateSessionHash 从预解析请求计算粘性会话 hash
 func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 	if parsed == nil {
@@ -1058,7 +1092,7 @@ func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 	if parsed.MetadataUserID != "" {
 		uid := ParseMetadataUserID(parsed.MetadataUserID)
 		if uid != nil && uid.SessionID != "" {
-			slog.Info("sticky.hash_source",
+			slog.Debug("sticky.hash_source",
 				"source", "metadata_user_id",
 				"session_id", uid.SessionID,
 				"device_id", uid.DeviceID,
@@ -1066,7 +1100,7 @@ func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 			)
 			return uid.SessionID
 		}
-		slog.Info("sticky.hash_metadata_parse_failed",
+		slog.Debug("sticky.hash_metadata_parse_failed",
 			"metadata_user_id", parsed.MetadataUserID,
 			"parsed_nil", uid == nil,
 		)
@@ -1076,7 +1110,7 @@ func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 	cacheableContent := s.extractCacheableContent(parsed)
 	if cacheableContent != "" {
 		hash := s.hashContent(cacheableContent)
-		slog.Info("sticky.hash_source",
+		slog.Debug("sticky.hash_source",
 			"source", "cacheable_content",
 			"hash", hash,
 		)
@@ -1084,30 +1118,31 @@ func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 	}
 
 	// 3. 最后 fallback: 使用 session上下文 + system + 所有消息的完整摘要串
-	var combined strings.Builder
+	// 直接流式喂入 xxhash.Digest，避免大上下文拼接出数百 KB 临时字符串。
+	var hasher xxhashCountingWriter
+	hasher.h.Reset()
 	// 混入请求上下文区分因子，避免不同用户相同消息产生相同 hash
 	if parsed.SessionContext != nil {
-		_, _ = combined.WriteString(parsed.SessionContext.ClientIP)
-		_, _ = combined.WriteString(":")
-		_, _ = combined.WriteString(NormalizeSessionUserAgent(parsed.SessionContext.UserAgent))
-		_, _ = combined.WriteString(":")
-		_, _ = combined.WriteString(strconv.FormatInt(parsed.SessionContext.APIKeyID, 10))
-		_, _ = combined.WriteString("|")
+		hasher.writeString(parsed.SessionContext.ClientIP)
+		hasher.writeString(":")
+		hasher.writeString(NormalizeSessionUserAgent(parsed.SessionContext.UserAgent))
+		hasher.writeString(":")
+		var keyIDBuf [24]byte
+		hasher.writeBytes(strconv.AppendInt(keyIDBuf[:0], parsed.SessionContext.APIKeyID, 10))
+		hasher.writeString("|")
 	}
-	if systemText := extractTextFromSystemRaw(parsed.SystemRaw()); systemText != "" {
-		_, _ = combined.WriteString(systemText)
+	writeTextFromSystemRaw(&hasher, parsed.SystemRaw())
+	contentStart := hasher.n
+	writeMessageTextsFromRaw(&hasher, parsed.MessagesRaw())
+	if hasher.n == contentStart {
+		writeResponsesSessionAnchorFromRaw(&hasher, parsed.InputRaw())
 	}
-	contentStart := combined.Len()
-	appendMessageTextsFromRaw(&combined, parsed.MessagesRaw())
-	if combined.Len() == contentStart {
-		appendResponsesSessionAnchorFromRaw(&combined, parsed.InputRaw())
-	}
-	if combined.Len() > 0 {
-		hash := s.hashContent(combined.String())
-		slog.Info("sticky.hash_source",
+	if hasher.n > 0 {
+		hash := strconv.FormatUint(hasher.h.Sum64(), 36)
+		slog.Debug("sticky.hash_source",
 			"source", "message_content_fallback",
 			"hash", hash,
-			"content_len", combined.Len(),
+			"content_len", hasher.n,
 		)
 		return hash
 	}
@@ -1313,6 +1348,9 @@ func (s *GatewayService) extractCacheableContent(parsed *ParsedRequest) string {
 }
 
 func parseRawJSONView(raw []byte) gjson.Result {
+	if len(raw) >= 3 && raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf {
+		raw = raw[3:]
+	}
 	if len(raw) == 0 {
 		return gjson.Result{}
 	}
@@ -1320,25 +1358,65 @@ func parseRawJSONView(raw []byte) gjson.Result {
 	return gjson.Parse(*(*string)(unsafe.Pointer(&raw)))
 }
 
-func extractTextFromSystemRaw(raw []byte) string {
+type xxhashCountingWriter struct {
+	h xxhash.Digest
+	n int
+}
+
+func (w *xxhashCountingWriter) writeString(s string) {
+	if len(s) == 0 {
+		return
+	}
+	w.n += len(s)
+	_, _ = w.h.WriteString(s)
+}
+
+func (w *xxhashCountingWriter) writeBytes(b []byte) {
+	if len(b) == 0 {
+		return
+	}
+	w.n += len(b)
+	_, _ = w.h.Write(b)
+}
+
+func writeTextFromSystemRaw(w *xxhashCountingWriter, raw []byte) {
+	if w == nil || len(raw) == 0 {
+		return
+	}
 	system := parseRawJSONView(raw)
 	switch system.Type {
 	case gjson.String:
-		return system.String()
+		w.writeString(system.String())
 	case gjson.JSON:
 		if !system.IsArray() {
-			return ""
+			return
 		}
-		var builder strings.Builder
 		system.ForEach(func(_, part gjson.Result) bool {
 			if text := part.Get("text").String(); text != "" {
-				_, _ = builder.WriteString(text)
+				w.writeString(text)
 			}
 			return true
 		})
-		return builder.String()
 	}
-	return ""
+}
+
+func writeTextFromContentRaw(w *xxhashCountingWriter, content gjson.Result) {
+	switch content.Type {
+	case gjson.String:
+		w.writeString(content.String())
+	case gjson.JSON:
+		if !content.IsArray() {
+			return
+		}
+		content.ForEach(func(_, part gjson.Result) bool {
+			if part.Get("type").String() == "text" {
+				if text := part.Get("text").String(); text != "" {
+					w.writeString(text)
+				}
+			}
+			return true
+		})
+	}
 }
 
 func extractTextFromContentRaw(content gjson.Result) string {
@@ -1363,8 +1441,8 @@ func extractTextFromContentRaw(content gjson.Result) string {
 	return ""
 }
 
-func appendMessageTextsFromRaw(builder *strings.Builder, raw []byte) {
-	if builder == nil || len(raw) == 0 {
+func writeMessageTextsFromRaw(w *xxhashCountingWriter, raw []byte) {
+	if w == nil || len(raw) == 0 {
 		return
 	}
 	messages := parseRawJSONView(raw)
@@ -1373,29 +1451,31 @@ func appendMessageTextsFromRaw(builder *strings.Builder, raw []byte) {
 	}
 	messages.ForEach(func(_, msg gjson.Result) bool {
 		if content := msg.Get("content"); content.Exists() {
-			_, _ = builder.WriteString(extractTextFromContentRaw(content))
+			writeTextFromContentRaw(w, content)
 			return true
 		}
-		parts := msg.Get("parts")
-		if parts.IsArray() {
-			parts.ForEach(func(_, part gjson.Result) bool {
-				if text := part.Get("text").String(); text != "" {
-					_, _ = builder.WriteString(text)
-				}
-				return true
-			})
+		if jsonMayContainText(msg.Raw, "parts") {
+			parts := msg.Get("parts")
+			if parts.IsArray() {
+				parts.ForEach(func(_, part gjson.Result) bool {
+					if text := part.Get("text").String(); text != "" {
+						w.writeString(text)
+					}
+					return true
+				})
+			}
 		}
 		return true
 	})
 }
 
-func appendResponsesSessionAnchorFromRaw(builder *strings.Builder, raw []byte) {
-	if builder == nil || len(raw) == 0 {
+func writeResponsesSessionAnchorFromRaw(w *xxhashCountingWriter, raw []byte) {
+	if w == nil || len(raw) == 0 {
 		return
 	}
 	input := parseRawJSONView(raw)
 	if input.Type == gjson.String {
-		_, _ = builder.WriteString(input.String())
+		w.writeString(input.String())
 		return
 	}
 	if !input.IsArray() {
@@ -1404,20 +1484,20 @@ func appendResponsesSessionAnchorFromRaw(builder *strings.Builder, raw []byte) {
 
 	input.ForEach(func(_, item gjson.Result) bool {
 		if item.Type == gjson.String {
-			_, _ = builder.WriteString(item.String())
+			w.writeString(item.String())
 			return false
 		}
 
 		switch item.Get("role").String() {
 		case "system", "developer":
-			appendResponsesContentText(builder, item.Get("content"))
+			writeResponsesContentText(w, item.Get("content"))
 		case "user":
-			appendResponsesContentText(builder, item.Get("content"))
+			writeResponsesContentText(w, item.Get("content"))
 			return false
 		default:
 			if item.Get("type").String() == "input_text" {
 				if text := item.Get("text").String(); text != "" {
-					_, _ = builder.WriteString(text)
+					w.writeString(text)
 				}
 				return false
 			}
@@ -1426,12 +1506,12 @@ func appendResponsesSessionAnchorFromRaw(builder *strings.Builder, raw []byte) {
 	})
 }
 
-func appendResponsesContentText(builder *strings.Builder, content gjson.Result) {
-	if builder == nil || !content.Exists() {
+func writeResponsesContentText(w *xxhashCountingWriter, content gjson.Result) {
+	if w == nil || !content.Exists() {
 		return
 	}
 	if content.Type == gjson.String {
-		_, _ = builder.WriteString(content.String())
+		w.writeString(content.String())
 		return
 	}
 	if !content.IsArray() {
@@ -1441,7 +1521,7 @@ func appendResponsesContentText(builder *strings.Builder, content gjson.Result) 
 		switch part.Get("type").String() {
 		case "input_text", "text":
 			if text := part.Get("text").String(); text != "" {
-				_, _ = builder.WriteString(text)
+				w.writeString(text)
 			}
 		}
 		return true
@@ -1449,13 +1529,16 @@ func appendResponsesContentText(builder *strings.Builder, content gjson.Result) 
 }
 
 func extractCacheableTextFromSystemRaw(raw []byte) string {
+	if len(raw) == 0 || (!bytes.Contains(raw, []byte("cache_control")) && !bytes.Contains(raw, []byte(`\u`))) {
+		return ""
+	}
 	system := parseRawJSONView(raw)
 	if !system.IsArray() {
 		return ""
 	}
 	var builder strings.Builder
 	system.ForEach(func(_, part gjson.Result) bool {
-		if part.Get("cache_control.type").String() == "ephemeral" {
+		if jsonMayContainText(part.Raw, "cache_control") && part.Get("cache_control.type").String() == "ephemeral" {
 			if text := part.Get("text").String(); text != "" {
 				_, _ = builder.WriteString(text)
 			}
@@ -1466,19 +1549,25 @@ func extractCacheableTextFromSystemRaw(raw []byte) string {
 }
 
 func extractCacheableTextFromMessagesRaw(raw []byte) string {
+	if len(raw) == 0 || (!bytes.Contains(raw, []byte("cache_control")) && !bytes.Contains(raw, []byte(`\u`))) {
+		return ""
+	}
 	messages := parseRawJSONView(raw)
 	if !messages.IsArray() {
 		return ""
 	}
 	var text string
 	messages.ForEach(func(_, msg gjson.Result) bool {
+		if !jsonMayContainText(msg.Raw, "cache_control") {
+			return true
+		}
 		content := msg.Get("content")
 		if !content.IsArray() {
 			return true
 		}
 		found := false
 		content.ForEach(func(_, part gjson.Result) bool {
-			if part.Get("cache_control.type").String() == "ephemeral" {
+			if jsonMayContainText(part.Raw, "cache_control") && part.Get("cache_control.type").String() == "ephemeral" {
 				found = true
 				return false
 			}
@@ -1909,6 +1998,10 @@ func (s *GatewayService) initDebugGatewayBodyFile(path string) {
 	}
 	s.debugGatewayBodyFile.Store(f)
 	slog.Info("gateway debug logging enabled", "path", path)
+}
+
+func (s *GatewayService) debugGatewayBodyEnabled() bool {
+	return s != nil && s.debugGatewayBodyFile.Load() != nil
 }
 
 // debugLogGatewaySnapshot 将网关请求的完整快照（headers + body）写入独立的调试日志文件，

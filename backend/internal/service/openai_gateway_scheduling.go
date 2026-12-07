@@ -1129,7 +1129,7 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 	// 刷新会话 TTL 并返回账号
 	// Refresh session TTL and return account
 	_ = s.refreshStickySessionTTL(ctx, groupID, sessionHash, openaiStickySessionTTL)
-	return account
+	return s.isolateSelectedAccount(account)
 }
 
 // selectBestAccount 从候选账号中选择最佳账号（优先级 + LRU）。
@@ -1421,7 +1421,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			return a
 		}
 		if schedulerSnapshotOnlyFromContext(ctx) && s.schedulerSnapshot != nil {
-			a, err := s.schedulerSnapshot.getAccountForRequest(ctx, id)
+			a, err := s.schedulerSnapshot.getAccountForRequestReadOnly(ctx, id)
 			if err == nil {
 				parentCacheL2[id] = a
 				return a
@@ -1814,7 +1814,7 @@ func (s *OpenAIGatewayService) parentAccountLookup(ctx context.Context) func(int
 			return account
 		}
 		if schedulerSnapshotOnlyFromContext(ctx) && s.schedulerSnapshot != nil {
-			account, err := s.schedulerSnapshot.getAccountForRequest(ctx, id)
+			account, err := s.schedulerSnapshot.getAccountForRequestReadOnly(ctx, id)
 			if err == nil {
 				return account
 			}
@@ -1921,7 +1921,7 @@ func (s *OpenAIGatewayService) openAIAccountMatchesSchedulingGroup(account *Acco
 }
 
 func (s *OpenAIGatewayService) getSchedulableAccount(ctx context.Context, accountID int64) (*Account, error) {
-	if account, ok := schedulerHydratedAccount(ctx, accountID); ok {
+	if account, ok := schedulerHydratedAccountReadOnly(ctx, accountID); ok {
 		if s.isOpenAIAccountBlockedBySchedulingThreshold(ctx, account) {
 			return nil, nil
 		}
@@ -1937,7 +1937,7 @@ func (s *OpenAIGatewayService) getSchedulableAccount(ctx context.Context, accoun
 		err     error
 	)
 	if s.schedulerSnapshot != nil {
-		account, err = s.schedulerSnapshot.getAccountForRequest(ctx, accountID)
+		account, err = s.schedulerSnapshot.getAccountForRequestReadOnly(ctx, accountID)
 	} else {
 		account, err = s.accountRepo.GetByID(ctx, accountID)
 	}
@@ -1960,7 +1960,7 @@ func (s *OpenAIGatewayService) getSchedulableAccount(ctx context.Context, accoun
 			return nil, nil
 		}
 	}
-	rememberSchedulerHydratedAccount(ctx, account)
+	rememberSchedulerHydratedAccountReadOnly(ctx, account)
 	return account, nil
 }
 
@@ -1998,6 +1998,13 @@ func (s *OpenAIGatewayService) isOpenAIAccountBlockedBySchedulingThreshold(ctx c
 	return s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, account)
 }
 
+func (s *OpenAIGatewayService) isolateSelectedAccount(account *Account) *Account {
+	if account == nil || s == nil || s.schedulerSnapshot == nil {
+		return account
+	}
+	return isolateSelectedSnapshotAccount(account)
+}
+
 func (s *OpenAIGatewayService) hydrateSelectedAccount(ctx context.Context, account *Account) (*Account, error) {
 	if account == nil || s.schedulerSnapshot == nil {
 		return account, nil
@@ -2012,7 +2019,7 @@ func (s *OpenAIGatewayService) hydrateSelectedAccount(ctx context.Context, accou
 		}
 		return hydrated, nil
 	}
-	hydrated, err := s.schedulerSnapshot.getAccountForRequest(ctx, account.ID)
+	hydrated, err := s.schedulerSnapshot.getAccountForRequestReadOnly(ctx, account.ID)
 	if err == nil && hydrated != nil {
 		if state := schedulerFreshnessFromContext(ctx); state != nil && state.enabled() {
 			fresh, ok := state.apply(ctx, hydrated)
@@ -2030,7 +2037,7 @@ func (s *OpenAIGatewayService) hydrateSelectedAccount(ctx context.Context, accou
 		// request-scoped coordinator has positively marked this ID as a fallback
 		// candidate.  Re-check the durable fields before returning the account.
 		if codexQuotaOverdraftCandidateKnown(ctx, account.ID) {
-			if normalized, ok := normalizeCodexQuotaOverdraftHydratedAccount(ctx, hydrated, time.Now().UTC()); ok {
+			if normalized, ok := normalizeCodexQuotaOverdraftHydratedAccount(ctx, isolateSelectedSnapshotAccount(hydrated), time.Now().UTC()); ok {
 				return normalized, nil
 			}
 			// The snapshot may contain a stale copy from before the explicit
@@ -2038,8 +2045,8 @@ func (s *OpenAIGatewayService) hydrateSelectedAccount(ctx context.Context, accou
 			// before rejecting the candidate.
 		}
 		if !codexQuotaOverdraftCandidateKnown(ctx, account.ID) {
-			rememberSchedulerHydratedAccount(ctx, hydrated)
-			return hydrated, nil
+			rememberSchedulerHydratedAccountReadOnly(ctx, hydrated)
+			return isolateSelectedSnapshotAccount(hydrated), nil
 		}
 	}
 

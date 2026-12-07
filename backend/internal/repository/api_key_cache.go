@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -20,10 +22,14 @@ const (
 	apiKeyAuthCacheLegacyPrefix = "apikey:auth:"
 	apiKeyAuthTeamEpochPrefix   = "apikey:auth:team_gen:"
 	apiKeyAuthTeamEpochTTL      = 24 * time.Hour
+	apiKeyAuthUserEpochPrefix   = "apikey:auth:user_gen:"
 	authCacheInvalidateChannel  = "auth:cache:invalidate"
 )
 
-var _ service.TeamAuthEpochCache = (*apiKeyCache)(nil)
+var (
+	_ service.TeamAuthEpochCache = (*apiKeyCache)(nil)
+	_ service.UserAuthEpochCache = (*apiKeyCache)(nil)
+)
 
 var bumpTeamAuthEpochScript = redis.NewScript(`
 local next_epoch = redis.call('INCR', KEYS[1])
@@ -147,9 +153,48 @@ func (c *apiKeyCache) BumpTeamAuthEpoch(ctx context.Context, teamID int64) (int6
 	).Int64()
 }
 
+func apiKeyAuthUserEpochKey(userID int64) string {
+	return fmt.Sprintf("%s%d", apiKeyAuthUserEpochPrefix, userID)
+}
+
+func (c *apiKeyCache) GetUserAuthEpoch(ctx context.Context, userID int64) (int64, error) {
+	if userID <= 0 {
+		return 0, nil
+	}
+	epoch, err := c.rdb.Get(ctx, apiKeyAuthUserEpochKey(userID)).Int64()
+	if errors.Is(err, redis.Nil) {
+		return 0, nil
+	}
+	return epoch, err
+}
+
+func (c *apiKeyCache) BumpUserAuthEpoch(ctx context.Context, userID int64) (int64, error) {
+	if userID <= 0 {
+		return 0, nil
+	}
+	// Keep user epoch monotonic without a 24h TTL so live nodes retaining a local
+	// minimum epoch floor never diverge from an expired Redis 0 counter.
+	return c.rdb.Incr(ctx, apiKeyAuthUserEpochKey(userID)).Result()
+}
+
 // PublishAuthCacheInvalidation publishes a cache invalidation message to all instances
 func (c *apiKeyCache) PublishAuthCacheInvalidation(ctx context.Context, cacheKey string) error {
 	return c.rdb.Publish(ctx, authCacheInvalidateChannel, cacheKey).Err()
+}
+
+var (
+	authCacheInvalidationDeleteTimeout   = 2 * time.Second
+	authCacheInvalidationRetryBackoffs   = []time.Duration{200 * time.Millisecond, 500 * time.Millisecond}
+	authCacheInvalidationRetryMaxWorkers = 16
+)
+
+func (c *apiKeyCache) deleteAuthCacheWithTimeout(ctx context.Context, key string, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = authCacheInvalidationDeleteTimeout
+	}
+	delCtx, delCancel := context.WithTimeout(ctx, timeout)
+	defer delCancel()
+	return c.DeleteAuthCache(delCtx, key)
 }
 
 // SubscribeAuthCacheInvalidation subscribes to cache invalidation messages
@@ -163,7 +208,10 @@ func (c *apiKeyCache) SubscribeAuthCacheInvalidation(ctx context.Context, handle
 		return fmt.Errorf("subscribe to auth cache invalidation: %w", err)
 	}
 
+	var retryWG sync.WaitGroup
+	retrySem := make(chan struct{}, max(1, authCacheInvalidationRetryMaxWorkers))
 	defer func() {
+		retryWG.Wait()
 		if err := pubsub.Close(); err != nil {
 			log.Printf("Warning: failed to close auth cache invalidation pubsub: %v", err)
 		}
@@ -180,19 +228,73 @@ func (c *apiKeyCache) SubscribeAuthCacheInvalidation(ctx context.Context, handle
 				return errors.New("auth cache invalidation pubsub channel closed")
 			}
 			if msg != nil {
-				if strings.HasPrefix(msg.Payload, service.AuthCacheTeamInvalidationPrefix) {
+				if strings.HasPrefix(msg.Payload, service.AuthCacheTeamInvalidationPrefix) ||
+					strings.HasPrefix(msg.Payload, service.AuthCacheUserInvalidationPrefix) {
 					handler(msg.Payload)
 					continue
 				}
+				// Clear L1 immediately so a slow or transient Redis DEL never delays local eviction.
+				handler(msg.Payload)
 				// Keep the wire message as the shared key hash. An old binary
 				// publishes exactly this payload, so every current-version peer
 				// must evict its own L2 namespace even when it has no L1 cache.
-				deleteErr := c.DeleteAuthCache(ctx, msg.Payload)
-				handler(msg.Payload)
-				if deleteErr != nil {
-					return fmt.Errorf("evict versioned auth cache: %w", deleteErr)
+				deleteErr := c.deleteAuthCacheWithTimeout(ctx, msg.Payload, authCacheInvalidationDeleteTimeout)
+				if deleteErr == nil {
+					// Re-evict L1 after L2 deletion succeeds so a concurrent auth lookup
+					// that refilled L1 from stale L2 between the initial eviction and DEL
+					// cannot leave stale authorization state pinned in L1.
+					handler(msg.Payload)
+				} else {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					payload := msg.Payload
+					select {
+					case retrySem <- struct{}{}:
+						retryWG.Add(1)
+						go func() {
+							defer func() {
+								<-retrySem
+								retryWG.Done()
+							}()
+							c.retryDeleteAuthCache(ctx, payload, handler)
+						}()
+					default:
+						slog.Warn("failed to evict versioned auth cache on pubsub invalidation; async retry queue saturated",
+							"error", deleteErr,
+						)
+					}
 				}
 			}
 		}
+	}
+}
+
+func (c *apiKeyCache) retryDeleteAuthCache(ctx context.Context, payload string, handler func(cacheKey string)) {
+	var lastErr error
+	for _, delay := range authCacheInvalidationRetryBackoffs {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		err := c.deleteAuthCacheWithTimeout(ctx, payload, authCacheInvalidationDeleteTimeout)
+		if err == nil {
+			// Re-evict L1 after L2 deletion succeeds in case a concurrent reader
+			// re-hydrated L1 from stale L2 during the transient Redis failure.
+			handler(payload)
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		slog.Warn("failed to evict versioned auth cache on pubsub invalidation after retries",
+			"error", lastErr,
+		)
 	}
 }

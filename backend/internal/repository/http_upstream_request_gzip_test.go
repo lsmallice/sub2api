@@ -1,0 +1,1190 @@
+package repository
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/stretchr/testify/require"
+)
+
+func buildLargePromptJSON(repeat int) []byte {
+	var sb strings.Builder
+	sb.Grow(repeat * 80)
+	_, _ = sb.WriteString(`{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"`)
+	for i := 0; i < repeat; i++ {
+		_, _ = sb.WriteString("The quick brown fox jumps over the lazy dog while coding JSON prompts. ")
+	}
+	_, _ = sb.WriteString(`"}]}`)
+	return []byte(sb.String())
+}
+
+func TestUpstreamRequestGzipState_HostAllowlistMatching(t *testing.T) {
+	state := newUpstreamRequestGzipState([]string{
+		"198.51.100.10:18080",
+		"direct.example.com",
+		"https://relay.example.org:8443/v1",
+		"https://strict-https.example.org",
+		"http://strict-http.example.org",
+		"[2001:0DB8:0000::0001]:9443",
+		"fqdn.example.net.",
+		"*",
+		"*.wildcard.example.com",
+		"bad host/path",
+		"",
+	}, 4096)
+	require.NotNil(t, state)
+
+	mustURL := func(raw string) *url.URL {
+		u, err := url.Parse(raw)
+		require.NoError(t, err)
+		return u
+	}
+
+	hostKey, ok := state.matchURL(mustURL("http://198.51.100.10:18080/v1/messages"))
+	require.True(t, ok)
+	require.Equal(t, "198.51.100.10:18080", hostKey)
+
+	// Port mismatch for exact host:port entry must NOT match.
+	_, ok = state.matchURL(mustURL("http://198.51.100.10:8080/v1/messages"))
+	require.False(t, ok)
+
+	// Bare host matches both default and explicit ports, returning host:port cooldown key.
+	hostKey, ok = state.matchURL(mustURL("https://DIRECT.EXAMPLE.COM/v1/responses"))
+	require.True(t, ok)
+	require.Equal(t, "direct.example.com:443", hostKey)
+
+	hostKey, ok = state.matchURL(mustURL("https://direct.example.com:8443/v1/responses"))
+	require.True(t, ok)
+	require.Equal(t, "direct.example.com:8443", hostKey)
+
+	// URL-prefixed entry binds scheme + port strictly.
+	hostKey, ok = state.matchURL(mustURL("https://relay.example.org:8443/v1/chat/completions"))
+	require.True(t, ok)
+	require.Equal(t, "relay.example.org:8443", hostKey)
+	_, ok = state.matchURL(mustURL("http://relay.example.org:8443/v1/chat/completions"))
+	require.False(t, ok, "https:// allowlist entry must not match plaintext http")
+
+	// URL-prefixed entry without explicit port binds default scheme+port (https:443 / http:80),
+	// never degrading into bareHosts across arbitrary ports or schemes.
+	hostKey, ok = state.matchURL(mustURL("https://strict-https.example.org/v1/messages"))
+	require.True(t, ok)
+	require.Equal(t, "strict-https.example.org:443", hostKey)
+	hostKey, ok = state.matchURL(mustURL("https://strict-https.example.org.:443/v1/messages"))
+	require.True(t, ok)
+	require.Equal(t, "strict-https.example.org:443", hostKey)
+	_, ok = state.matchURL(mustURL("http://strict-https.example.org/v1/messages"))
+	require.False(t, ok)
+	_, ok = state.matchURL(mustURL("https://strict-https.example.org:8443/v1/messages"))
+	require.False(t, ok)
+
+	hostKey, ok = state.matchURL(mustURL("http://strict-http.example.org/v1/messages"))
+	require.True(t, ok)
+	require.Equal(t, "strict-http.example.org:80", hostKey)
+	_, ok = state.matchURL(mustURL("https://strict-http.example.org/v1/messages"))
+	require.False(t, ok)
+	_, ok = state.matchURL(mustURL("http://strict-http.example.org:8080/v1/messages"))
+	require.False(t, ok)
+
+	// Trailing dots and non-canonical IPv6 normalize on both sides.
+	hostKey, ok = state.matchURL(mustURL("https://fqdn.example.net/v1/messages"))
+	require.True(t, ok)
+	require.Equal(t, "fqdn.example.net:443", hostKey)
+	hostKey, ok = state.matchURL(mustURL("https://[2001:db8::1]:9443/v1/messages"))
+	require.True(t, ok)
+	require.Equal(t, "[2001:db8::1]:9443", hostKey)
+
+	// Wildcards and non-allowlisted hosts are never allowed.
+	_, ok = state.matchURL(mustURL("https://sub.wildcard.example.com/v1/messages"))
+	require.False(t, ok)
+	_, ok = state.matchURL(mustURL("https://api.openai.com/v1/responses"))
+	require.False(t, ok)
+}
+
+func TestHTTPUpstreamRequestGzip_CompressesAllowlistedLargeJSONAndRoundTrips(t *testing.T) {
+	rawPayload := buildLargePromptJSON(400) // ~28 KiB highly compressible JSON
+	require.Greater(t, len(rawPayload), 16*1024)
+
+	var (
+		gotEncoding  atomic.Value
+		gotWireBytes atomic.Int64
+		gotDecoded   atomic.Value
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotEncoding.Store(r.Header.Get("Content-Encoding"))
+		wire, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		gotWireBytes.Store(int64(len(wire)))
+
+		gz, err := gzip.NewReader(bytes.NewReader(wire))
+		require.NoError(t, err)
+		decoded, err := io.ReadAll(gz)
+		require.NoError(t, err)
+		require.NoError(t, gz.Close())
+		gotDecoded.Store(decoded)
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	parsedURL, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+
+	svc := NewHTTPUpstream(&config.Config{
+		Gateway: config.GatewayConfig{
+			ConnectionPoolIsolation:     config.ConnectionPoolIsolationAccount,
+			UpstreamRequestGzipHosts:    []string{parsedURL.Host},
+			UpstreamRequestGzipMinBytes: 4096,
+		},
+		Security: config.SecurityConfig{
+			URLAllowlist: config.URLAllowlistConfig{AllowPrivateHosts: true},
+		},
+	})
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(rawPayload))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+
+	resp, err := svc.Do(req, "", 1, 1)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	require.Equal(t, "gzip", gotEncoding.Load())
+	require.Less(t, gotWireBytes.Load(), int64(len(rawPayload)/5), "gzipped JSON prompt should shrink >5x on the wire")
+	require.Equal(t, rawPayload, gotDecoded.Load())
+	// Caller's original request headers must not be mutated.
+	require.Empty(t, req.Header.Get("Content-Encoding"))
+}
+
+func TestHTTPUpstreamRequestGzip_SkipsIneligibleRequests(t *testing.T) {
+	var lastEncoding atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastEncoding.Store(r.Header.Get("Content-Encoding"))
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	parsedURL, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+
+	svc := NewHTTPUpstream(&config.Config{
+		Gateway: config.GatewayConfig{
+			ConnectionPoolIsolation:     config.ConnectionPoolIsolationAccount,
+			UpstreamRequestGzipHosts:    []string{parsedURL.Host},
+			UpstreamRequestGzipMinBytes: 4096,
+		},
+		Security: config.SecurityConfig{
+			URLAllowlist: config.URLAllowlistConfig{AllowPrivateHosts: true},
+		},
+	})
+
+	largeJSON := buildLargePromptJSON(200)
+	incompressible := make([]byte, 8192)
+	_, err = rand.Read(incompressible)
+	require.NoError(t, err)
+
+	cases := []struct {
+		name  string
+		build func() *http.Request
+		want  string
+	}{
+		{
+			name: "below_min_bytes",
+			build: func() *http.Request {
+				r, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader([]byte(`{"hi":"small"}`)))
+				r.Header.Set("Content-Type", "application/json")
+				return r
+			},
+			want: "",
+		},
+		{
+			name: "non_json_content_type",
+			build: func() *http.Request {
+				r, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/files", bytes.NewReader(largeJSON))
+				r.Header.Set("Content-Type", "multipart/form-data; boundary=abc")
+				return r
+			},
+			want: "",
+		},
+		{
+			name: "already_encoded",
+			build: func() *http.Request {
+				r, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(largeJSON))
+				r.Header.Set("Content-Type", "application/json")
+				r.Header.Set("Content-Encoding", "br")
+				return r
+			},
+			want: "br",
+		},
+		{
+			name: "aws_sigv4_signed",
+			build: func() *http.Request {
+				r, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/model/invoke", bytes.NewReader(largeJSON))
+				r.Header.Set("Content-Type", "application/json")
+				r.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=test")
+				return r
+			},
+			want: "",
+		},
+		{
+			name: "redirects_allowed_context",
+			build: func() *http.Request {
+				ctx := service.WithHTTPUpstreamRedirectsAllowed(context.Background())
+				r, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(largeJSON))
+				r.Header.Set("Content-Type", "application/json")
+				return r
+			},
+			want: "",
+		},
+		{
+			name: "incompressible_payload",
+			build: func() *http.Request {
+				r, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(incompressible))
+				r.Header.Set("Content-Type", "application/json")
+				return r
+			},
+			want: "",
+		},
+		{
+			name: "streaming_unknown_length",
+			build: func() *http.Request {
+				r, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", io.NopCloser(bytes.NewReader(largeJSON)))
+				r.ContentLength = -1
+				r.Header.Set("Content-Type", "application/json")
+				return r
+			},
+			want: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := tc.build()
+			resp, err := svc.Do(req, "", 1, 1)
+			require.NoError(t, err)
+			_ = resp.Body.Close()
+			require.Equal(t, tc.want, lastEncoding.Load())
+		})
+	}
+}
+
+func TestHTTPUpstreamRequestGzip_FallsBackToPlaintextOn415AndCachesCooldown(t *testing.T) {
+	rawPayload := buildLargePromptJSON(300)
+	var (
+		gzipAttempts  atomic.Int32
+		plainAttempts atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Content-Encoding") == "gzip" {
+			gzipAttempts.Add(1)
+			w.WriteHeader(http.StatusUnsupportedMediaType)
+			return
+		}
+		plainAttempts.Add(1)
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		require.Equal(t, rawPayload, body)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"fallback":"ok"}`))
+	}))
+	defer srv.Close()
+
+	parsedURL, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+
+	svc, ok := NewHTTPUpstream(&config.Config{
+		Gateway: config.GatewayConfig{
+			ConnectionPoolIsolation:     config.ConnectionPoolIsolationAccount,
+			UpstreamRequestGzipHosts:    []string{parsedURL.Host},
+			UpstreamRequestGzipMinBytes: 4096,
+		},
+		Security: config.SecurityConfig{
+			URLAllowlist: config.URLAllowlistConfig{AllowPrivateHosts: true},
+		},
+	}).(*httpUpstreamService)
+	require.True(t, ok)
+
+	now := time.Date(2026, 12, 5, 16, 0, 0, 0, time.UTC)
+	state := svc.getRequestGzipState()
+	require.NotNil(t, state)
+	state.nowFn = func() time.Time { return now }
+
+	// First request tries gzip -> upstream returns 415 -> transparent plaintext replay succeeds.
+	req1, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(rawPayload))
+	require.NoError(t, err)
+	req1.Header.Set("Content-Type", "application/json")
+	resp1, err := svc.Do(req1, "", 1, 1)
+	require.NoError(t, err)
+	body1, _ := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	require.Equal(t, http.StatusOK, resp1.StatusCode)
+	require.Equal(t, `{"fallback":"ok"}`, string(body1))
+	require.Equal(t, int32(1), gzipAttempts.Load())
+	require.Equal(t, int32(1), plainAttempts.Load())
+
+	// Second request within cooldown skips gzip completely (no 415 round trip).
+	req2, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(rawPayload))
+	require.NoError(t, err)
+	req2.Header.Set("Content-Type", "application/json")
+	resp2, err := svc.Do(req2, "", 1, 1)
+	require.NoError(t, err)
+	_ = resp2.Body.Close()
+	require.Equal(t, http.StatusOK, resp2.StatusCode)
+	require.Equal(t, int32(1), gzipAttempts.Load(), "must not retry gzip while host is in cooldown")
+	require.Equal(t, int32(2), plainAttempts.Load())
+
+	// After cooldown expires, gzip is attempted again.
+	now = now.Add(upstreamRequestGzipUnsupportedTTL + time.Second)
+	req3, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(rawPayload))
+	require.NoError(t, err)
+	req3.Header.Set("Content-Type", "application/json")
+	resp3, err := svc.Do(req3, "", 1, 1)
+	require.NoError(t, err)
+	_ = resp3.Body.Close()
+	require.Equal(t, http.StatusOK, resp3.StatusCode)
+	require.Equal(t, int32(2), gzipAttempts.Load())
+	require.Equal(t, int32(3), plainAttempts.Load())
+}
+
+func TestHTTPUpstreamRequestGzip_CaseInsensitiveHeadersAndContextDisable(t *testing.T) {
+	rawPayload := buildLargePromptJSON(300)
+	var (
+		lastEncoding     atomic.Value
+		lastContentLens  atomic.Int32
+		lastDecodedBytes atomic.Value
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastEncoding.Store(r.Header.Get("Content-Encoding"))
+		lastContentLens.Store(int32(len(r.Header.Values("Content-Length"))))
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		if r.Header.Get("Content-Encoding") == "gzip" {
+			gz, gzErr := gzip.NewReader(bytes.NewReader(body))
+			require.NoError(t, gzErr)
+			decoded, decErr := io.ReadAll(gz)
+			require.NoError(t, decErr)
+			require.NoError(t, gz.Close())
+			lastDecodedBytes.Store(decoded)
+		} else {
+			lastDecodedBytes.Store(body)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	parsedURL, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	svc := NewHTTPUpstream(&config.Config{
+		Gateway: config.GatewayConfig{
+			ConnectionPoolIsolation:     config.ConnectionPoolIsolationAccount,
+			UpstreamRequestGzipHosts:    []string{parsedURL.Host},
+			UpstreamRequestGzipMinBytes: 4096,
+		},
+		Security: config.SecurityConfig{
+			URLAllowlist: config.URLAllowlistConfig{AllowPrivateHosts: true},
+		},
+	})
+
+	// Lowercase Anthropic-style headers (non-canonical map keys) MUST compress and strip duplicate content-length.
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(rawPayload))
+	require.NoError(t, err)
+	req.Header["content-type"] = []string{"application/json"}
+	req.Header["content-length"] = []string{"999999"}
+	resp, err := svc.Do(req, "", 1, 1)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Equal(t, "gzip", lastEncoding.Load())
+	require.Equal(t, rawPayload, lastDecodedBytes.Load())
+	require.LessOrEqual(t, lastContentLens.Load(), int32(1))
+
+	// Lowercase signed/digest headers and WithHTTPUpstreamRequestGzipDisabled must skip gzip.
+	skipCases := []struct {
+		name  string
+		build func() *http.Request
+	}{
+		{
+			name: "context_gzip_disabled",
+			build: func() *http.Request {
+				r, _ := http.NewRequestWithContext(service.WithHTTPUpstreamRequestGzipDisabled(context.Background()), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(rawPayload))
+				r.Header["content-type"] = []string{"application/json"}
+				return r
+			},
+		},
+		{
+			name: "lowercase_content_md5",
+			build: func() *http.Request {
+				r, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(rawPayload))
+				r.Header["content-type"] = []string{"application/json"}
+				r.Header["content-md5"] = []string{"1B2M2Y8AsgTpgAmY7PhCfg=="}
+				return r
+			},
+		},
+		{
+			name: "lowercase_digest",
+			build: func() *http.Request {
+				r, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(rawPayload))
+				r.Header["content-type"] = []string{"application/json"}
+				r.Header["digest"] = []string{"sha-256=abc"}
+				return r
+			},
+		},
+		{
+			name: "lowercase_content_digest",
+			build: func() *http.Request {
+				r, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(rawPayload))
+				r.Header["content-type"] = []string{"application/json"}
+				r.Header["content-digest"] = []string{"sha-256=:abc:"}
+				return r
+			},
+		},
+		{
+			name: "lowercase_x_amz_signature",
+			build: func() *http.Request {
+				r, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(rawPayload))
+				r.Header["content-type"] = []string{"application/json"}
+				r.Header["x-amz-signature"] = []string{"deadbeef"}
+				return r
+			},
+		},
+		{
+			name: "lowercase_content_encoding",
+			build: func() *http.Request {
+				r, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(rawPayload))
+				r.Header["content-type"] = []string{"application/json"}
+				r.Header["content-encoding"] = []string{"deflate"}
+				return r
+			},
+		},
+	}
+	for _, tc := range skipCases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := tc.build()
+			res, doErr := svc.Do(r, "", 1, 1)
+			require.NoError(t, doErr)
+			_ = res.Body.Close()
+			require.NotEqual(t, "gzip", lastEncoding.Load())
+		})
+	}
+}
+
+func TestHTTPUpstreamRequestGzip_FallbackOn501AndGzip400PreservesNormal400Losslessly(t *testing.T) {
+	rawPayload := buildLargePromptJSON(300)
+
+	t.Run("501_triggers_plaintext_fallback_and_cooldown", func(t *testing.T) {
+		var gzipHits, plainHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Content-Encoding") == "gzip" {
+				gzipHits.Add(1)
+				w.WriteHeader(http.StatusNotImplemented)
+				return
+			}
+			plainHits.Add(1)
+			body, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			require.Equal(t, rawPayload, body)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":"501-fallback"}`))
+		}))
+		defer srv.Close()
+
+		parsedURL, err := url.Parse(srv.URL)
+		require.NoError(t, err)
+		svc := NewHTTPUpstream(&config.Config{
+			Gateway: config.GatewayConfig{
+				ConnectionPoolIsolation:     config.ConnectionPoolIsolationAccount,
+				UpstreamRequestGzipHosts:    []string{parsedURL.Host},
+				UpstreamRequestGzipMinBytes: 4096,
+			},
+			Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{AllowPrivateHosts: true}},
+		})
+
+		req1, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(rawPayload))
+		req1.Header.Set("Content-Type", "application/json")
+		resp1, err := svc.Do(req1, "", 1, 1)
+		require.NoError(t, err)
+		b1, _ := io.ReadAll(resp1.Body)
+		_ = resp1.Body.Close()
+		require.Equal(t, http.StatusOK, resp1.StatusCode)
+		require.Equal(t, `{"ok":"501-fallback"}`, string(b1))
+		require.Equal(t, int32(1), gzipHits.Load())
+		require.Equal(t, int32(1), plainHits.Load())
+
+		// Cooldown must suppress gzip on subsequent request.
+		req2, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(rawPayload))
+		req2.Header.Set("Content-Type", "application/json")
+		resp2, err := svc.Do(req2, "", 1, 1)
+		require.NoError(t, err)
+		_ = resp2.Body.Close()
+		require.Equal(t, int32(1), gzipHits.Load())
+		require.Equal(t, int32(2), plainHits.Load())
+	})
+
+	t.Run("400_with_gzip_signature_falls_back_and_normal_400_body_is_lossless", func(t *testing.T) {
+		var mode atomic.Int32 // 0 = normal large 400 (>4KB), 1 = gzip-parse 400
+		var gzipHits, plainHits atomic.Int32
+		largeNormal400 := `{"type":"error","error":{"type":"invalid_request_error","message":"` + strings.Repeat("parameter_validation_detail_", 200) + `"}}`
+		require.Greater(t, len(largeNormal400), upstreamRequestGzipErrorPeekBytes)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Content-Encoding") == "gzip" {
+				gzipHits.Add(1)
+				w.WriteHeader(http.StatusBadRequest)
+				if mode.Load() == 0 {
+					_, _ = w.Write([]byte(largeNormal400))
+				} else {
+					_, _ = w.Write([]byte(`{"error":"invalid character '\\x1f' looking for beginning of value"}`))
+				}
+				return
+			}
+			plainHits.Add(1)
+			body, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			require.Equal(t, rawPayload, body)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":"400-fallback"}`))
+		}))
+		defer srv.Close()
+
+		parsedURL, err := url.Parse(srv.URL)
+		require.NoError(t, err)
+		svc := NewHTTPUpstream(&config.Config{
+			Gateway: config.GatewayConfig{
+				ConnectionPoolIsolation:     config.ConnectionPoolIsolationAccount,
+				UpstreamRequestGzipHosts:    []string{parsedURL.Host},
+				UpstreamRequestGzipMinBytes: 4096,
+			},
+			Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{AllowPrivateHosts: true}},
+		})
+
+		// Normal 400 (>4KB) must NOT fallback, must NOT enter cooldown, and must return full lossless body.
+		req1, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(rawPayload))
+		req1.Header.Set("Content-Type", "application/json")
+		resp1, err := svc.Do(req1, "", 1, 1)
+		require.NoError(t, err)
+		got400, err := io.ReadAll(resp1.Body)
+		require.NoError(t, err)
+		_ = resp1.Body.Close()
+		require.Equal(t, http.StatusBadRequest, resp1.StatusCode)
+		require.Equal(t, largeNormal400, string(got400))
+		require.Equal(t, int32(1), gzipHits.Load())
+		require.Equal(t, int32(0), plainHits.Load())
+
+		// Gzip-parse 400 triggers fallback + cooldown.
+		mode.Store(1)
+		req2, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(rawPayload))
+		req2.Header.Set("Content-Type", "application/json")
+		resp2, err := svc.Do(req2, "", 1, 1)
+		require.NoError(t, err)
+		gotOK, err := io.ReadAll(resp2.Body)
+		require.NoError(t, err)
+		_ = resp2.Body.Close()
+		require.Equal(t, http.StatusOK, resp2.StatusCode)
+		require.Equal(t, `{"ok":"400-fallback"}`, string(gotOK))
+		require.Equal(t, int32(2), gzipHits.Load())
+		require.Equal(t, int32(1), plainHits.Load())
+
+		// Next request is in cooldown (no gzip attempt).
+		req3, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(rawPayload))
+		req3.Header.Set("Content-Type", "application/json")
+		resp3, err := svc.Do(req3, "", 1, 1)
+		require.NoError(t, err)
+		_ = resp3.Body.Close()
+		require.Equal(t, int32(2), gzipHits.Load())
+		require.Equal(t, int32(2), plainHits.Load())
+	})
+
+	t.Run("400_over_4kb_or_unrelated_gzip_model_error_never_falls_back_and_restores_body_losslessly", func(t *testing.T) {
+		var mode atomic.Int32 // 0 = 8KB body with "Unknown model gzip-test" + "content-encoding", 1 = small body with "Unknown model gzip-test"
+		var gzipHits, plainHits atomic.Int32
+		large8KB400 := `{"type":"error","error":{"type":"invalid_request_error","message":"Unknown model gzip-test; content-encoding hint: ` + strings.Repeat("x", 8192) + `"}}`
+		smallModel400 := `{"type":"error","error":{"type":"invalid_request_error","message":"Unknown model gzip-test"}}`
+		require.Greater(t, len(large8KB400), 8192)
+		require.Less(t, len(smallModel400), upstreamRequestGzipErrorPeekBytes)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Content-Encoding") == "gzip" {
+				gzipHits.Add(1)
+				w.WriteHeader(http.StatusBadRequest)
+				if mode.Load() == 0 {
+					_, _ = w.Write([]byte(large8KB400))
+				} else {
+					_, _ = w.Write([]byte(smallModel400))
+				}
+				return
+			}
+			plainHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		parsedURL, err := url.Parse(srv.URL)
+		require.NoError(t, err)
+		svc := NewHTTPUpstream(&config.Config{
+			Gateway: config.GatewayConfig{
+				ConnectionPoolIsolation:     config.ConnectionPoolIsolationAccount,
+				UpstreamRequestGzipHosts:    []string{parsedURL.Host},
+				UpstreamRequestGzipMinBytes: 4096,
+			},
+			Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{AllowPrivateHosts: true}},
+		})
+
+		// 1. 8KB 400 containing "Unknown model gzip-test" and even "content-encoding" in first 4KB MUST NOT fallback.
+		req1, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(rawPayload))
+		req1.Header.Set("Content-Type", "application/json")
+		resp1, err := svc.Do(req1, "", 1, 1)
+		require.NoError(t, err)
+		got1, err := io.ReadAll(resp1.Body)
+		require.NoError(t, err)
+		_ = resp1.Body.Close()
+		require.Equal(t, http.StatusBadRequest, resp1.StatusCode)
+		require.Equal(t, large8KB400, string(got1))
+		require.Equal(t, int32(1), gzipHits.Load())
+		require.Equal(t, int32(0), plainHits.Load())
+
+		// 2. Small (<=4KB) 400 with unrelated "Unknown model gzip-test" MUST NOT fallback or trigger cooldown.
+		mode.Store(1)
+		req2, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(rawPayload))
+		req2.Header.Set("Content-Type", "application/json")
+		resp2, err := svc.Do(req2, "", 1, 1)
+		require.NoError(t, err)
+		got2, err := io.ReadAll(resp2.Body)
+		require.NoError(t, err)
+		_ = resp2.Body.Close()
+		require.Equal(t, http.StatusBadRequest, resp2.StatusCode)
+		require.Equal(t, smallModel400, string(got2))
+		require.Equal(t, int32(2), gzipHits.Load())
+		require.Equal(t, int32(0), plainHits.Load())
+
+		// Verify signature classifier directly for positive compression errors vs false positives.
+		require.False(t, looksLikeUnsupportedGzipBadRequest([]byte(smallModel400)))
+		require.True(t, looksLikeUnsupportedGzipBadRequest([]byte(`{"error":"Unsupported Content-Encoding: gzip"}`)))
+		require.True(t, looksLikeUnsupportedGzipBadRequest([]byte(`{"error":"invalid gzip header"}`)))
+		require.True(t, looksLikeUnsupportedGzipBadRequest([]byte(`{"error":"failed to decompress request body"}`)))
+		require.True(t, looksLikeUnsupportedGzipBadRequest([]byte(`{"error":"gunzip failed"}`)))
+	})
+
+	t.Run("gzip_compressed_400_response_body_avoids_false_positive_and_detects_real_gzip_error", func(t *testing.T) {
+		var mode atomic.Int32 // 0 = gzipped normal 400, 1 = gzipped x1f 400
+		var gzipHits, plainHits atomic.Int32
+		normal400 := `{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens exceeded"}}`
+		x1f400 := `{"error":{"code":400,"message":"请求体 JSON 格式错误: invalid character '\\x1f' looking for beginning of value"}}`
+
+		gzipBytes := func(src string) []byte {
+			var buf bytes.Buffer
+			gw := gzip.NewWriter(&buf)
+			_, _ = gw.Write([]byte(src))
+			_ = gw.Close()
+			return buf.Bytes()
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Content-Encoding") == "gzip" {
+				gzipHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Encoding", "gzip")
+				w.WriteHeader(http.StatusBadRequest)
+				if mode.Load() == 0 {
+					_, _ = w.Write(gzipBytes(normal400))
+				} else {
+					_, _ = w.Write(gzipBytes(x1f400))
+				}
+				return
+			}
+			plainHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":"gzip-resp-fallback"}`))
+		}))
+		defer srv.Close()
+
+		parsedURL, err := url.Parse(srv.URL)
+		require.NoError(t, err)
+		svc := NewHTTPUpstream(&config.Config{
+			Gateway: config.GatewayConfig{
+				ConnectionPoolIsolation:     config.ConnectionPoolIsolationAccount,
+				UpstreamRequestGzipHosts:    []string{parsedURL.Host},
+				UpstreamRequestGzipMinBytes: 4096,
+			},
+			Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{AllowPrivateHosts: true}},
+		})
+
+		// 1. Gzip-compressed normal 400 response must NOT trigger fallback or host cooldown,
+		// and its decompressed response body must remain intact.
+		req1, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(rawPayload))
+		req1.Header.Set("Content-Type", "application/json")
+		req1.Header.Set("Accept-Encoding", "gzip")
+		resp1, err := svc.Do(req1, "", 1, 1)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusBadRequest, resp1.StatusCode)
+		gotNormal, err := io.ReadAll(resp1.Body)
+		require.NoError(t, err)
+		_ = resp1.Body.Close()
+		require.Equal(t, normal400, string(gotNormal))
+		require.Equal(t, int32(1), gzipHits.Load())
+		require.Equal(t, int32(0), plainHits.Load())
+
+		// 1b. Direct shouldFallbackGzipResponse on an unstripped Content-Encoding: gzip 400
+		// must decompress before inspecting (no false-positive on raw 0x1f gzip header).
+		rawNormalGz := gzipBytes(normal400)
+		directNormal := &http.Response{
+			StatusCode: http.StatusBadRequest,
+			Header:     http.Header{"Content-Encoding": {"gzip"}},
+			Body:       io.NopCloser(bytes.NewReader(rawNormalGz)),
+		}
+		require.False(t, shouldFallbackGzipResponse(directNormal))
+		restoredGz, err := io.ReadAll(directNormal.Body)
+		require.NoError(t, err)
+		require.Equal(t, rawNormalGz, restoredGz)
+
+		directX1F := &http.Response{
+			StatusCode: http.StatusBadRequest,
+			Header:     http.Header{"Content-Encoding": {"gzip"}},
+			Body:       io.NopCloser(bytes.NewReader(gzipBytes(x1f400))),
+		}
+		require.True(t, shouldFallbackGzipResponse(directX1F))
+
+		// 2. Gzip-compressed 400 response whose decompressed JSON reports invalid character '\x1f'
+		// MUST still trigger plaintext fallback and host cooldown.
+		mode.Store(1)
+		req2, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(rawPayload))
+		req2.Header.Set("Content-Type", "application/json")
+		req2.Header.Set("Accept-Encoding", "gzip")
+		resp2, err := svc.Do(req2, "", 1, 1)
+		require.NoError(t, err)
+		gotOK, err := io.ReadAll(resp2.Body)
+		require.NoError(t, err)
+		_ = resp2.Body.Close()
+		require.Equal(t, http.StatusOK, resp2.StatusCode)
+		require.Equal(t, `{"ok":"gzip-resp-fallback"}`, string(gotOK))
+		require.Equal(t, int32(2), gzipHits.Load())
+		require.Equal(t, int32(1), plainHits.Load())
+	})
+}
+
+func TestHTTPUpstreamRequestGzip_ConcurrentRaceSafety(t *testing.T) {
+	rawPayload := buildLargePromptJSON(250)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "gzip", r.Header.Get("Content-Encoding"))
+		gz, err := gzip.NewReader(r.Body)
+		require.NoError(t, err)
+		var decoded map[string]any
+		require.NoError(t, json.NewDecoder(gz).Decode(&decoded))
+		require.NoError(t, gz.Close())
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	parsedURL, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+
+	svc := NewHTTPUpstream(&config.Config{
+		Gateway: config.GatewayConfig{
+			ConnectionPoolIsolation:     config.ConnectionPoolIsolationAccount,
+			UpstreamRequestGzipHosts:    []string{parsedURL.Host},
+			UpstreamRequestGzipMinBytes: 4096,
+		},
+		Security: config.SecurityConfig{
+			URLAllowlist: config.URLAllowlistConfig{AllowPrivateHosts: true},
+		},
+	})
+
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(rawPayload))
+				require.NoError(t, err)
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := svc.Do(req, "", int64(id+1), 4)
+				require.NoError(t, err)
+				_ = resp.Body.Close()
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func BenchmarkCompressUpstreamRequestBody_200KB(b *testing.B) {
+	rawPayload := buildLargePromptJSON(2800) // ~200 KiB JSON prompt
+	b.SetBytes(int64(len(rawPayload)))
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		req, err := http.NewRequest(http.MethodPost, "https://relay.example.org/v1/messages", bytes.NewReader(rawPayload))
+		if err != nil {
+			b.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		out, _, ok := compressUpstreamRequestBody(req, 4096)
+		if !ok || len(out) == 0 {
+			b.Fatal("expected compressed output")
+		}
+	}
+}
+
+func BenchmarkCompressUpstreamRequestBodyPooled_200KB(b *testing.B) {
+	rawPayload := buildLargePromptJSON(2800) // ~200 KiB JSON prompt
+	b.SetBytes(int64(len(rawPayload)))
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		req, err := http.NewRequest(http.MethodPost, "https://relay.example.org/v1/messages", bytes.NewReader(rawPayload))
+		if err != nil {
+			b.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		pooled, _, ok := compressUpstreamRequestBodyPooled(req, 4096)
+		if !ok || pooled == nil || len(pooled.bytes()) == 0 {
+			b.Fatal("expected pooled compressed output")
+		}
+		pooled.release()
+	}
+}
+
+func buildHighEntropyBase64JSON(rawRandomBytes int) []byte {
+	raw := make([]byte, rawRandomBytes)
+	// Deterministic high-entropy pseudo-random bytes (base64 compresses ~22-25%).
+	var state uint64 = 0x9e3779b97f4a7c15
+	for i := range raw {
+		state ^= state << 13
+		state ^= state >> 7
+		state ^= state << 17
+		raw[i] = byte(state)
+	}
+	encoded := base64.StdEncoding.EncodeToString(raw)
+	return []byte(`{"model":"claude-opus-4-5","messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","data":"` + encoded + `"}}]}]}`)
+}
+
+func TestHTTPUpstreamRequestGzip_ReleasesBufferToPoolBeforeResponseHeaders(t *testing.T) {
+	rawPayload := buildLargePromptJSON(400)
+	bodyReceived := make(chan []byte, 1)
+	allowHeaders := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wire, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		bodyReceived <- wire
+		<-allowHeaders
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	parsedURL, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	svc, ok := NewHTTPUpstream(&config.Config{
+		Gateway: config.GatewayConfig{
+			ConnectionPoolIsolation:     config.ConnectionPoolIsolationAccount,
+			UpstreamRequestGzipHosts:    []string{parsedURL.Host},
+			UpstreamRequestGzipMinBytes: 4096,
+		},
+		Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{AllowPrivateHosts: true}},
+	}).(*httpUpstreamService)
+	require.True(t, ok)
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL+"/v1/messages", bytes.NewReader(rawPayload))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+
+	gzipReq, _, _, _, _, compressed := svc.prepareGzipUpstreamRequest(req)
+	require.True(t, compressed)
+
+	rc, ok := gzipReq.Body.(*pooledGzipReadCloser)
+	require.True(t, ok)
+	owner := rc.owner
+	require.Equal(t, int32(1), owner.refCount(), "gzipReq.Body must be the sole owner (refs=1)")
+	require.False(t, owner.returned.Load())
+
+	type doResult struct {
+		resp *http.Response
+		err  error
+	}
+	done := make(chan doResult, 1)
+	go func() {
+		resp, doErr := srv.Client().Do(gzipReq)
+		done <- doResult{resp: resp, err: doErr}
+	}()
+
+	wire := <-bodyReceived
+	// While server is still blocking before sending response headers (simulating 30-180s TTFT),
+	// Transport must have closed gzipReq.Body and returned the pooled buffer immediately.
+	require.Eventually(t, func() bool {
+		return rc.closed.Load() && owner.refCount() == 0 && owner.returned.Load()
+	}, 2*time.Second, 2*time.Millisecond, "pooled gzip buffer must return to pool as soon as Transport finishes writing body")
+
+	// Request is still waiting for response headers.
+	select {
+	case res := <-done:
+		t.Fatalf("unexpected early response before headers released: %+v", res)
+	default:
+	}
+
+	close(allowHeaders)
+	res := <-done
+	require.NoError(t, res.err)
+	_ = res.resp.Body.Close()
+	require.Equal(t, http.StatusOK, res.resp.StatusCode)
+
+	gz, err := gzip.NewReader(bytes.NewReader(wire))
+	require.NoError(t, err)
+	decoded, err := io.ReadAll(gz)
+	require.NoError(t, err)
+	require.NoError(t, gz.Close())
+	require.Equal(t, rawPayload, decoded)
+}
+
+type gzipRetryRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f gzipRetryRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestHTTPUpstreamRequestGzip_GetBodyRecompressesOnIdleConnRetryAndHandlesNilOrigGetBody(t *testing.T) {
+	rawPayload := buildLargePromptJSON(400)
+
+	// 1. Nil origReq / nil origReq.GetBody boundary must never panic.
+	nilGetBody := makeGzipRequestGetBody(nil, 100, 4096)
+	rc, err := nilGetBody()
+	require.Nil(t, rc)
+	require.ErrorIs(t, err, errUpstreamGzipBodyUnavailable)
+
+	emptyReqGetBody := makeGzipRequestGetBody(&http.Request{}, 100, 4096)
+	rc, err = emptyReqGetBody()
+	require.Nil(t, rc)
+	require.ErrorIs(t, err, errUpstreamGzipBodyUnavailable)
+
+	// 2. Idle-connection retry after attempt 1 closes Body (returning buffer #1 to pool)
+	// must re-compress from origReq.GetBody into a fresh pooled buffer and succeed.
+	svc, ok := NewHTTPUpstream(&config.Config{
+		Gateway: config.GatewayConfig{
+			ConnectionPoolIsolation:     config.ConnectionPoolIsolationAccount,
+			UpstreamRequestGzipHosts:    []string{"retry.example.com"},
+			UpstreamRequestGzipMinBytes: 4096,
+		},
+	}).(*httpUpstreamService)
+	require.True(t, ok)
+
+	var attempts atomic.Int32
+	client := &http.Client{
+		Transport: gzipRetryRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			attempt := attempts.Add(1)
+			require.Equal(t, "gzip", r.Header.Get("Content-Encoding"))
+			wire, readErr := io.ReadAll(r.Body)
+			_ = r.Body.Close()
+			require.NoError(t, readErr)
+			require.Equal(t, r.ContentLength, int64(len(wire)))
+
+			gz, gzErr := gzip.NewReader(bytes.NewReader(wire))
+			require.NoError(t, gzErr)
+			decoded, decErr := io.ReadAll(gz)
+			require.NoError(t, decErr)
+			require.NoError(t, gz.Close())
+			require.Equal(t, rawPayload, decoded)
+
+			if attempt == 1 {
+				return nil, errors.New("http: server closed idle connection")
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"retried":true}`)),
+				Request:    r,
+			}, nil
+		}),
+	}
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://retry.example.com/v1/messages", bytes.NewReader(rawPayload))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+
+	_, resp, release, err := svc.executeRequestWithOptionalGzip(client, req)
+	require.NoError(t, err)
+	defer release()
+	defer func() { _ = resp.Body.Close() }()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, int32(2), attempts.Load())
+}
+
+type countingReadCloser struct {
+	r    io.Reader
+	read atomic.Int64
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.read.Add(int64(n))
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error { return nil }
+
+func TestHTTPUpstreamRequestGzip_EarlyAbortsIncompressibleLargePayload(t *testing.T) {
+	incompressible := make([]byte, 1024*1024) // 1 MiB random bytes
+	_, err := rand.Read(incompressible)
+	require.NoError(t, err)
+
+	// Case A: non-WriterTo streaming reader verifies we stop reading well before 1 MiB.
+	var readerCounter *countingReadCloser
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://relay.example.org/v1/messages", bytes.NewReader(incompressible))
+	require.NoError(t, err)
+	req.GetBody = func() (io.ReadCloser, error) {
+		readerCounter = &countingReadCloser{r: bytes.NewReader(incompressible)}
+		return readerCounter, nil
+	}
+	pooled, _, ok := compressUpstreamRequestBodyPooled(req, 4096)
+	require.False(t, ok, "incompressible 1 MiB payload must fall back to plaintext")
+	require.Nil(t, pooled)
+	require.Less(t, readerCounter.read.Load(), int64(len(incompressible)/2),
+		"expected early abort on incompressible payload, read=%d of %d", readerCounter.read.Load(), len(incompressible))
+
+	// Case B: WriterTo (*bytes.Reader) also aborts early via chunked cappedGzipWriter.
+	reqWT, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://relay.example.org/v1/messages", bytes.NewReader(incompressible))
+	require.NoError(t, err)
+	pooledWT, rawBytes, errWT := compressUpstreamRequestBodyFromGetBody(reqWT.GetBody, reqWT.ContentLength, 4096)
+	require.Nil(t, pooledWT)
+	require.Zero(t, rawBytes)
+	require.ErrorIs(t, errWT, errUpstreamGzipIncompressible)
+}
+
+func TestHTTPUpstreamRequestGzip_TieredPoolRouting(t *testing.T) {
+	small := getUpstreamRequestGzipBuffer(16 * 1024)
+	require.Equal(t, upstreamRequestGzipSmallPoolCap, small.Cap())
+	putUpstreamRequestGzipBuffer(small)
+
+	med := getUpstreamRequestGzipBuffer(200 * 1024)
+	require.Equal(t, upstreamRequestGzipMediumPoolCap, med.Cap())
+	putUpstreamRequestGzipBuffer(med)
+
+	large := getUpstreamRequestGzipBuffer(2 * 1024 * 1024)
+	require.Equal(t, upstreamRequestGzipLargePoolCap, large.Cap())
+	putUpstreamRequestGzipBuffer(large)
+
+	// Intermediate grown capacities must never poison the next tier up with an
+	// undersized buffer (e.g., 128 KiB stays in small tier; 256 KiB and 2 MiB
+	// are dropped; 1 MiB stays in medium tier; >4 MiB is dropped).
+	for _, tc := range []struct {
+		name     string
+		capBytes int
+		reqEst   int
+		minCap   int
+	}{
+		{name: "128KB_stays_small_does_not_poison_medium", capBytes: 128 * 1024, reqEst: 400 * 1024, minCap: upstreamRequestGzipMediumPoolCap},
+		{name: "256KB_dropped_does_not_poison_medium", capBytes: 256 * 1024, reqEst: 400 * 1024, minCap: upstreamRequestGzipMediumPoolCap},
+		{name: "1MB_stays_medium_does_not_poison_large", capBytes: 1024 * 1024, reqEst: 3 * 1024 * 1024, minCap: upstreamRequestGzipLargePoolCap},
+		{name: "2MB_dropped_does_not_poison_large", capBytes: 2 * 1024 * 1024, reqEst: 3 * 1024 * 1024, minCap: upstreamRequestGzipLargePoolCap},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := bytes.NewBuffer(make([]byte, 0, tc.capBytes))
+			putUpstreamRequestGzipBuffer(b)
+			got := getUpstreamRequestGzipBuffer(tc.reqEst)
+			require.GreaterOrEqual(t, got.Cap(), tc.minCap)
+			putUpstreamRequestGzipBuffer(got)
+		})
+	}
+
+	oversized := getUpstreamRequestGzipBuffer(5 * 1024 * 1024)
+	require.GreaterOrEqual(t, oversized.Cap(), 5*1024*1024)
+	// Oversized buffer (>4MB) must be dropped safely without panic.
+	putUpstreamRequestGzipBuffer(oversized)
+}
+
+func TestHTTPUpstreamRequestGzip_ConcurrentReadCloseAndPoolReuseRaceSafety(t *testing.T) {
+	// Verify pooledGzipReadCloser does not promote unlocked io.WriterTo from bytes.Reader.
+	sampleBuf := getUpstreamRequestGzipBuffer(16 * 1024)
+	_, _ = sampleBuf.WriteString("hello-gzip-sample")
+	sampleRC := newPooledGzipBuffer(sampleBuf).intoReadCloser()
+	_, hasWriterTo := sampleRC.(io.WriterTo)
+	require.False(t, hasWriterTo, "pooledGzipReadCloser must not expose unlocked WriterTo")
+	require.NoError(t, sampleRC.Close())
+
+	// Stress concurrent Read, Close, and immediate pool reuse/overwrite under -race.
+	payload := bytes.Repeat([]byte("A"), 32*1024)
+	var wg sync.WaitGroup
+	for iter := 0; iter < 64; iter++ {
+		buf := getUpstreamRequestGzipBuffer(len(payload))
+		_, _ = buf.Write(payload)
+		rc := newPooledGzipBuffer(buf).intoReadCloser()
+
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			scratch := make([]byte, 512)
+			for {
+				_, err := rc.Read(scratch)
+				if err != nil {
+					return
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			_ = rc.Close()
+		}()
+		go func() {
+			defer wg.Done()
+			reused := getUpstreamRequestGzipBuffer(len(payload))
+			_, _ = reused.Write(bytes.Repeat([]byte("B"), 4096))
+			putUpstreamRequestGzipBuffer(reused)
+		}()
+	}
+	wg.Wait()
+}
+
+func BenchmarkCompressUpstreamRequestBodyPooled_2MBBase64(b *testing.B) {
+	rawPayload := buildHighEntropyBase64JSON(1536 * 1024) // ~2 MiB base64 JSON (~1.5 MiB compressed)
+	b.SetBytes(int64(len(rawPayload)))
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		req, err := http.NewRequest(http.MethodPost, "https://relay.example.org/v1/messages", bytes.NewReader(rawPayload))
+		if err != nil {
+			b.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		pooled, _, ok := compressUpstreamRequestBodyPooled(req, 4096)
+		if !ok || pooled == nil || len(pooled.bytes()) == 0 {
+			b.Fatal("expected pooled compressed output")
+		}
+		pooled.release()
+	}
+}
+
+func BenchmarkCompressUpstreamRequestBodyPooled_1MBIncompressible(b *testing.B) {
+	rawPayload := make([]byte, 1024*1024)
+	var state uint64 = 0x517cc1b727220a95
+	for i := range rawPayload {
+		state ^= state << 13
+		state ^= state >> 7
+		state ^= state << 17
+		rawPayload[i] = byte(state)
+	}
+	b.SetBytes(int64(len(rawPayload)))
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		req, err := http.NewRequest(http.MethodPost, "https://relay.example.org/v1/messages", bytes.NewReader(rawPayload))
+		if err != nil {
+			b.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if _, _, ok := compressUpstreamRequestBodyPooled(req, 4096); ok {
+			b.Fatal("expected incompressible fallback")
+		}
+	}
+}

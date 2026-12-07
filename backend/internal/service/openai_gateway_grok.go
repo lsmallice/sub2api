@@ -343,8 +343,16 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			}
 			if clientErr := clientCtx.Err(); clientErr != nil {
 				// Headers arrived and the body read was cut by the client leaving.
-				return newClientGoneOpenAIForwardResult(
-					c, account, patchedBody, originalModel, "", upstreamModel, reasoningEffortAtDispatch, reqStream, startTime,
+				var partialUsage *OpenAIUsage
+				partialOutputTokens := 0
+				partialHasFinalOutput := false
+				if nonStreamResult != nil {
+					partialUsage = nonStreamResult.usage
+					partialOutputTokens = nonStreamResult.incompleteOutputTokens
+					partialHasFinalOutput = nonStreamResult.hasFinalOutput
+				}
+				return newClientGoneOpenAIForwardResultWithPartial(
+					c, account, patchedBody, originalModel, "", upstreamModel, reasoningEffortAtDispatch, reqStream, startTime, partialUsage, partialOutputTokens, partialHasFinalOutput,
 				), clientErr
 			}
 			return nil, err

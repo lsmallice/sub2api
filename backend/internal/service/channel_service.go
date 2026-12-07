@@ -618,6 +618,81 @@ func (s *ChannelService) GetChannelForGroup(ctx context.Context, groupID int64) 
 	return ch.Clone(), nil
 }
 
+const (
+	maxBillingInfoModelTimePricingEntries = 100
+	maxBillingInfoModelTimePricingBytes   = 48 * 1024
+)
+
+// GetGroupModelTimePricing 返回指定分组在活跃渠道下生效的模型级分时倍率映射。
+// 仅返回校验通过且包含非空时段的规则；按模型名小写去重并限制返回条目与序列化字节上限，
+// 供 /v1/sub2api/billing?include_time_pricing=1 向已鉴权下游站点同步上游峰谷定价使用。
+func (s *ChannelService) GetGroupModelTimePricing(ctx context.Context, groupID int64, platform string) map[string]*ChannelTimePricing {
+	matched, _ := s.GetGroupModelTimePricingWithExemptions(ctx, groupID, platform)
+	return matched
+}
+
+// GetGroupModelTimePricingWithExemptions 同时返回有分时倍率的模型映射，以及渠道中
+// 显式配置了精确规则但未配置分时倍率的模型列表（用于避免下游通配符规则误覆盖精确豁免模型）。
+func (s *ChannelService) GetGroupModelTimePricingWithExemptions(ctx context.Context, groupID int64, platform string) (map[string]*ChannelTimePricing, []string) {
+	if s == nil || groupID <= 0 {
+		return nil, nil
+	}
+	ch, err := s.GetChannelForGroup(ctx, groupID)
+	if err != nil || ch == nil || !ch.IsActive() {
+		return nil, nil
+	}
+	platformNorm := strings.ToLower(strings.TrimSpace(platform))
+	out := make(map[string]*ChannelTimePricing)
+	unscheduledSeen := make(map[string]struct{})
+	var unscheduled []string
+	estimatedBytes := 2
+	for i := range ch.ModelPricing {
+		entry := &ch.ModelPricing[i]
+		entryPlatform := strings.ToLower(strings.TrimSpace(entry.Platform))
+		if platformNorm != "" && platformNorm != PlatformComposite && entryPlatform != "" && entryPlatform != platformNorm {
+			continue
+		}
+		for _, rawModel := range entry.Models {
+			model := strings.TrimSpace(rawModel)
+			if model == "" {
+				continue
+			}
+			var tp *ChannelTimePricing
+			if entry.TimePricing != nil && len(entry.TimePricing.Periods) > 0 {
+				tp = entry.TimePricing
+			} else if ch.DomesticOfficialPeakEnabled && (entry.BillingMode == "" || entry.BillingMode == BillingModeToken) {
+				tp = LookupDomesticOfficialTimePricing(model, entry.Platform)
+			}
+			if tp == nil || len(tp.Periods) == 0 || validateChannelTimePricing(tp) != nil {
+				if !strings.HasSuffix(model, "*") && len(unscheduled) < maxBillingInfoModelTimePricingEntries {
+					norm := normalizeChannelPricingModelName(model)
+					if _, exists := unscheduledSeen[norm]; !exists {
+						unscheduledSeen[norm] = struct{}{}
+						unscheduled = append(unscheduled, model)
+					}
+				}
+				continue
+			}
+			if len(out) >= maxBillingInfoModelTimePricingEntries {
+				continue
+			}
+			if _, exists := out[model]; exists {
+				continue
+			}
+			entryBytes := len(model) + len(tp.Timezone) + len(tp.Periods)*64 + 48
+			if estimatedBytes+entryBytes > maxBillingInfoModelTimePricingBytes {
+				continue
+			}
+			estimatedBytes += entryBytes
+			out[model] = cloneChannelTimePricing(tp)
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, unscheduled
+}
+
 // ResponseModelExposedChannels 返回给定渠道 ID 中开启了"向用户显示实际响应模型"的集合。
 // 只读取内存缓存（与网关热路径共用），不会产生额外的数据库查询。
 func (s *ChannelService) ResponseModelExposedChannels(ctx context.Context, ids []int64) map[int64]bool {
@@ -676,6 +751,7 @@ func (s *ChannelService) lookupGroupChannel(ctx context.Context, groupID int64) 
 
 // GetChannelModelPricing 获取指定分组+模型的渠道定价（热路径 O(1)）。
 // 各平台严格独立，只在本平台内查找定价。
+// 若渠道启用了国产模型默认定价/官方峰谷规则，则在无显式规则覆盖时自动回落官方人民币目录并换算为余额单位。
 func (s *ChannelService) GetChannelModelPricing(ctx context.Context, groupID int64, model string) *ChannelModelPricing {
 	lk, err := s.lookupGroupChannel(ctx, groupID)
 	if err != nil {
@@ -688,12 +764,24 @@ func (s *ChannelService) GetChannelModelPricing(ctx context.Context, groupID int
 
 	modelLower := strings.ToLower(model)
 	pricing := lookupPricingAcrossPlatforms(lk.cache, groupID, lk.platform, modelLower)
-	if pricing == nil {
-		return nil
+	if pricing != nil {
+		cp := pricing.Clone()
+		if lk.channel.DomesticOfficialPeakEnabled && cp.TimePricing == nil &&
+			(cp.BillingMode == "" || cp.BillingMode == BillingModeToken) {
+			if officialTP := LookupDomesticOfficialTimePricing(model, lk.platform); officialTP != nil {
+				cp.TimePricing = officialTP
+			}
+		}
+		return ConvertChannelPricingToBalanceUnits(&cp, lk.channel.DomesticCNYExchangeRate)
 	}
 
-	cp := pricing.Clone()
-	return &cp
+	if lk.channel.DomesticDefaultPricingEnabled {
+		if fallback := BuildChannelModelPricingFromDomesticDefault(lk.channel, lk.platform, model); fallback != nil {
+			return fallback
+		}
+	}
+
+	return nil
 }
 
 // ResolveChannelMapping 解析渠道级模型映射（热路径 O(1)）
@@ -810,7 +898,7 @@ func validateChannelConfig(pricing []ChannelModelPricing, mapping map[string]map
 	return validateNoConflictingMappings(mapping)
 }
 
-// validatePricingEntries 校验定价条目（冲突检测 + 区间校验 + 计费模式校验），
+// validatePricingEntries 校验定价条目（冲突检测 + 区间校验 + 计费模式校验 + 币种/视频定价校验），
 // 同时用于主渠道定价和 account_stats_pricing_rules 的内部定价。
 func validatePricingEntries(pricing []ChannelModelPricing) error {
 	if err := validateNoConflictingModels(pricing); err != nil {
@@ -819,10 +907,39 @@ func validatePricingEntries(pricing []ChannelModelPricing) error {
 	if err := validatePricingIntervals(pricing); err != nil {
 		return err
 	}
+	if err := validatePricingCurrencyAndVideo(pricing); err != nil {
+		return err
+	}
 	if err := validatePricingBillingMode(pricing); err != nil {
 		return err
 	}
 	return validatePricingTimePricing(pricing)
+}
+
+func validatePricingCurrencyAndVideo(pricing []ChannelModelPricing) error {
+	for i := range pricing {
+		curr, err := NormalizePricingCurrency(pricing[i].PricingCurrency)
+		if err != nil {
+			return err
+		}
+		pricing[i].PricingCurrency = curr
+		if err := ValidateCNYExchangeRate("cny_exchange_rate", pricing[i].CNYExchangeRate); err != nil {
+			return err
+		}
+		if pricing[i].VideoPricing != nil {
+			if pricing[i].VideoPricing.IsEmpty() {
+				pricing[i].VideoPricing = nil
+				continue
+			}
+			if pricing[i].BillingMode != BillingModeVideo {
+				return infraerrors.BadRequest("VIDEO_PRICING_UNSUPPORTED_MODE", "video_pricing is only supported when billing_mode is video")
+			}
+			if err := ValidateChannelVideoPricing(pricing[i].VideoPricing); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func validatePricingTimePricing(pricing []ChannelModelPricing) error {
@@ -854,6 +971,14 @@ func validateAccountStatsPricingRules(rules []AccountStatsPricingRule) error {
 				return fmt.Errorf("account stats pricing rule #%d: %w", i+1,
 					infraerrors.BadRequest("ACCOUNT_STATS_TIME_PRICING_UNSUPPORTED", "account stats pricing does not support time pricing"))
 			}
+			if strings.EqualFold(strings.TrimSpace(pricing.PricingCurrency), PricingCurrencyCNY) || pricing.CNYExchangeRate != nil {
+				return fmt.Errorf("account stats pricing rule #%d: %w", i+1,
+					infraerrors.BadRequest("ACCOUNT_STATS_CURRENCY_UNSUPPORTED", "account stats pricing does not support non-USD currency"))
+			}
+			if pricing.BillingMode == BillingModeVideo || (pricing.VideoPricing != nil && !pricing.VideoPricing.IsEmpty()) {
+				return fmt.Errorf("account stats pricing rule #%d: %w", i+1,
+					infraerrors.BadRequest("ACCOUNT_STATS_VIDEO_PRICING_UNSUPPORTED", "account stats pricing does not support video pricing"))
+			}
 		}
 		if err := validatePricingEntries(rules[i].Pricing); err != nil {
 			return fmt.Errorf("account stats pricing rule #%d: %w", i+1, err)
@@ -880,10 +1005,19 @@ func validatePricingBillingMode(pricing []ChannelModelPricing) error {
 
 func checkBillingModeRequirements(p ChannelModelPricing) error {
 	if p.BillingMode == BillingModePerRequest || p.BillingMode == BillingModeImage || p.BillingMode == BillingModeVideo {
-		if p.PerRequestPrice == nil && len(p.Intervals) == 0 {
+		hasCatchAllVideoTier := false
+		if p.BillingMode == BillingModeVideo && p.VideoPricing != nil {
+			for _, tier := range p.VideoPricing.DurationTiers {
+				if strings.TrimSpace(tier.Resolution) == "" && tier.DurationSeconds == 0 && tier.WithAudio == nil {
+					hasCatchAllVideoTier = true
+					break
+				}
+			}
+		}
+		if p.PerRequestPrice == nil && len(p.Intervals) == 0 && !hasCatchAllVideoTier {
 			return infraerrors.BadRequest(
 				"BILLING_MODE_MISSING_PRICE",
-				"per-request price or intervals required for per_request/image billing mode",
+				"per-request price or intervals required for per_request/image/video billing mode",
 			)
 		}
 	}
@@ -1104,22 +1238,28 @@ func (s *ChannelService) Create(ctx context.Context, input *CreateChannelInput) 
 	}
 
 	channel := &Channel{
-		SubsiteID:                  nil,
-		Name:                       input.Name,
-		Description:                input.Description,
-		Status:                     StatusActive,
-		BillingModelSource:         input.BillingModelSource,
-		RestrictModels:             input.RestrictModels,
-		GroupIDs:                   input.GroupIDs,
-		ModelPricing:               input.ModelPricing,
-		ModelMapping:               input.ModelMapping,
-		Features:                   input.Features,
-		FeaturesConfig:             input.FeaturesConfig,
-		ApplyPricingToAccountStats: input.ApplyPricingToAccountStats,
-		AccountStatsPricingRules:   input.AccountStatsPricingRules,
+		SubsiteID:                     nil,
+		Name:                          input.Name,
+		Description:                   input.Description,
+		Status:                        StatusActive,
+		BillingModelSource:            input.BillingModelSource,
+		RestrictModels:                input.RestrictModels,
+		GroupIDs:                      input.GroupIDs,
+		ModelPricing:                  input.ModelPricing,
+		ModelMapping:                  input.ModelMapping,
+		Features:                      input.Features,
+		FeaturesConfig:                input.FeaturesConfig,
+		ApplyPricingToAccountStats:    input.ApplyPricingToAccountStats,
+		AccountStatsPricingRules:      input.AccountStatsPricingRules,
+		DomesticDefaultPricingEnabled: input.DomesticDefaultPricingEnabled,
+		DomesticCNYExchangeRate:       clonePricingFloat64(input.DomesticCNYExchangeRate),
+		DomesticOfficialPeakEnabled:   input.DomesticOfficialPeakEnabled,
 	}
 	channel.normalizeBillingModelSource()
 
+	if err := ValidateCNYExchangeRate("domestic_cny_exchange_rate", channel.DomesticCNYExchangeRate); err != nil {
+		return nil, err
+	}
 	if err := validateChannelConfig(channel.ModelPricing, channel.ModelMapping); err != nil {
 		return nil, err
 	}
@@ -1243,13 +1383,34 @@ func (s *ChannelService) applyUpdateInputForScope(ctx context.Context, channel *
 		channel.BillingModelSource = input.BillingModelSource
 	}
 	if input.FeaturesConfig != nil && subsiteID == nil {
-		channel.FeaturesConfig = input.FeaturesConfig
+		channel.FeaturesConfig = mergeWebSearchEmulationDimensions(channel.FeaturesConfig, input.FeaturesConfig)
 	}
 	if input.ApplyPricingToAccountStats != nil {
 		channel.ApplyPricingToAccountStats = *input.ApplyPricingToAccountStats
 	}
 	if input.AccountStatsPricingRules != nil {
 		channel.AccountStatsPricingRules = *input.AccountStatsPricingRules
+	}
+	if input.DomesticDefaultPricingEnabled != nil {
+		channel.DomesticDefaultPricingEnabled = *input.DomesticDefaultPricingEnabled
+	}
+	if input.DomesticOfficialPeakEnabled != nil {
+		channel.DomesticOfficialPeakEnabled = *input.DomesticOfficialPeakEnabled
+	}
+	if input.DomesticCNYExchangeRateSet {
+		if input.DomesticCNYExchangeRate == nil {
+			channel.DomesticCNYExchangeRate = nil
+		} else {
+			if err := ValidateCNYExchangeRate("domestic_cny_exchange_rate", input.DomesticCNYExchangeRate); err != nil {
+				return err
+			}
+			channel.DomesticCNYExchangeRate = clonePricingFloat64(input.DomesticCNYExchangeRate)
+		}
+	} else if input.DomesticCNYExchangeRate != nil {
+		if err := ValidateCNYExchangeRate("domestic_cny_exchange_rate", input.DomesticCNYExchangeRate); err != nil {
+			return err
+		}
+		channel.DomesticCNYExchangeRate = clonePricingFloat64(input.DomesticCNYExchangeRate)
 	}
 	// Validate tenant ownership BEFORE checking group conflicts in other channels so
 	// cross-tenant group IDs always fail with ErrSubsiteSelfOperatedIsolation (403)
@@ -1263,6 +1424,51 @@ func (s *ChannelService) applyUpdateInputForScope(ctx context.Context, channel *
 		}
 	}
 	return nil
+}
+
+// mergeWebSearchEmulationDimensions preserves per-platform dimensions under
+// features_config.web_search_emulation across channel updates.
+//
+// Rules:
+//   - key present with non-empty map: request dimensions win, missing dimensions inherit from existing;
+//   - key absent from request: inherit existing map copy so clients unaware of other platforms do not wipe them;
+//   - explicit empty object {} or nil: treated as clear and replaces the value.
+func mergeWebSearchEmulationDimensions(existing, incoming map[string]any) map[string]any {
+	if incoming == nil {
+		return nil
+	}
+	current, _ := existing[featureKeyWebSearchEmulation].(map[string]any)
+	rawIncoming, present := incoming[featureKeyWebSearchEmulation]
+	incomingDims, incomingIsMap := rawIncoming.(map[string]any)
+
+	if !present && len(current) > 0 {
+		return withWebSearchEmulationKey(incoming, current)
+	}
+	if !incomingIsMap || len(current) == 0 || len(incomingDims) == 0 {
+		return incoming
+	}
+
+	merged := make(map[string]any, len(incomingDims)+len(current))
+	for platform, value := range current {
+		merged[platform] = value
+	}
+	for platform, value := range incomingDims {
+		merged[platform] = value
+	}
+	return withWebSearchEmulationKey(incoming, merged)
+}
+
+func withWebSearchEmulationKey(incoming, value map[string]any) map[string]any {
+	out := make(map[string]any, len(incoming)+1)
+	for key, item := range incoming {
+		out[key] = item
+	}
+	copied := make(map[string]any, len(value))
+	for platform, item := range value {
+		copied[platform] = item
+	}
+	out[featureKeyWebSearchEmulation] = copied
+	return out
 }
 
 // checkGroupConflicts 检查待关联的分组是否已属于其他渠道。
@@ -1431,22 +1637,28 @@ func (s *ChannelService) CreateForSubsite(ctx context.Context, subsiteID int64, 
 	}
 
 	channel := &Channel{
-		SubsiteID:                  &subID,
-		Name:                       input.Name,
-		Description:                input.Description,
-		Status:                     StatusActive,
-		BillingModelSource:         input.BillingModelSource,
-		RestrictModels:             input.RestrictModels,
-		GroupIDs:                   input.GroupIDs,
-		ModelPricing:               input.ModelPricing,
-		ModelMapping:               input.ModelMapping,
-		Features:                   input.Features,
-		FeaturesConfig:             nil,
-		ApplyPricingToAccountStats: input.ApplyPricingToAccountStats,
-		AccountStatsPricingRules:   input.AccountStatsPricingRules,
+		SubsiteID:                     &subID,
+		Name:                          input.Name,
+		Description:                   input.Description,
+		Status:                        StatusActive,
+		BillingModelSource:            input.BillingModelSource,
+		RestrictModels:                input.RestrictModels,
+		GroupIDs:                      input.GroupIDs,
+		ModelPricing:                  input.ModelPricing,
+		ModelMapping:                  input.ModelMapping,
+		Features:                      input.Features,
+		FeaturesConfig:                nil,
+		ApplyPricingToAccountStats:    input.ApplyPricingToAccountStats,
+		AccountStatsPricingRules:      input.AccountStatsPricingRules,
+		DomesticDefaultPricingEnabled: input.DomesticDefaultPricingEnabled,
+		DomesticCNYExchangeRate:       clonePricingFloat64(input.DomesticCNYExchangeRate),
+		DomesticOfficialPeakEnabled:   input.DomesticOfficialPeakEnabled,
 	}
 	channel.normalizeBillingModelSource()
 
+	if err := ValidateCNYExchangeRate("domestic_cny_exchange_rate", channel.DomesticCNYExchangeRate); err != nil {
+		return nil, err
+	}
 	if err := validateChannelConfig(channel.ModelPricing, channel.ModelMapping); err != nil {
 		return nil, err
 	}
@@ -1844,32 +2056,39 @@ func detectConflicts(entries []modelEntry, platform, errCode, label string) erro
 
 // CreateChannelInput 创建渠道输入
 type CreateChannelInput struct {
-	SubsiteID                  *int64
-	Name                       string
-	Description                string
-	GroupIDs                   []int64
-	ModelPricing               []ChannelModelPricing
-	ModelMapping               map[string]map[string]string // platform → {src→dst}
-	BillingModelSource         string
-	RestrictModels             bool
-	Features                   string
-	FeaturesConfig             map[string]any
-	ApplyPricingToAccountStats bool
-	AccountStatsPricingRules   []AccountStatsPricingRule
+	SubsiteID                     *int64
+	Name                          string
+	Description                   string
+	GroupIDs                      []int64
+	ModelPricing                  []ChannelModelPricing
+	ModelMapping                  map[string]map[string]string // platform → {src→dst}
+	BillingModelSource            string
+	RestrictModels                bool
+	Features                      string
+	FeaturesConfig                map[string]any
+	ApplyPricingToAccountStats    bool
+	AccountStatsPricingRules      []AccountStatsPricingRule
+	DomesticDefaultPricingEnabled bool
+	DomesticCNYExchangeRate       *float64
+	DomesticOfficialPeakEnabled   bool
 }
 
 // UpdateChannelInput 更新渠道输入
 type UpdateChannelInput struct {
-	Name                       string
-	Description                *string
-	Status                     string
-	GroupIDs                   *[]int64
-	ModelPricing               *[]ChannelModelPricing
-	ModelMapping               map[string]map[string]string // platform → {src→dst}
-	BillingModelSource         string
-	RestrictModels             *bool
-	Features                   *string
-	FeaturesConfig             map[string]any
-	ApplyPricingToAccountStats *bool
-	AccountStatsPricingRules   *[]AccountStatsPricingRule
+	Name                          string
+	Description                   *string
+	Status                        string
+	GroupIDs                      *[]int64
+	ModelPricing                  *[]ChannelModelPricing
+	ModelMapping                  map[string]map[string]string // platform → {src→dst}
+	BillingModelSource            string
+	RestrictModels                *bool
+	Features                      *string
+	FeaturesConfig                map[string]any
+	ApplyPricingToAccountStats    *bool
+	AccountStatsPricingRules      *[]AccountStatsPricingRule
+	DomesticDefaultPricingEnabled *bool
+	DomesticCNYExchangeRate       *float64
+	DomesticCNYExchangeRateSet    bool
+	DomesticOfficialPeakEnabled   *bool
 }

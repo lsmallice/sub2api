@@ -318,6 +318,22 @@ function createAdminFixtures(now: Date, groups: Group[], sourceKeys: ApiKey[], s
         preview: true,
         plan_type: index % 2 === 0 ? 'team' : 'pro',
         ...(upstreamBillingProbe ? { upstream_billing_probe: upstreamBillingProbe as never, upstream_billing_probe_enabled: true } : {}),
+        ...(index === 1 ? {
+          upstream_balance_alert: {
+            enabled: true,
+            threshold: 50,
+            cooldown_minutes: 60,
+            notify_email: true,
+            notify_bark: true,
+            custom_emails: ['ops@example.com'],
+          },
+          upstream_balance_alert_state: {
+            alerting: true,
+            last_notified_at: at(-18 * 60_000),
+            last_balance: 12.5,
+            unit: 'USD',
+          },
+        } : {}),
       },
       scheduler_score: { base_score: 0.91 - (index % 7) * 0.07, sticky_weighted_enabled: true },
     }
@@ -598,12 +614,34 @@ function createPageFixtures(now: Date, user: User, groups: Group[]) {
     }
   }
   const plazaCatalog: Record<string, Array<{ name: string; input: number; output: number }>> = {
-    anthropic: [{ name: 'claude-sonnet-4-5', input: 3, output: 15 }],
-    openai: [{ name: 'gpt-5', input: 1.25, output: 10 }, { name: 'gpt-5-mini', input: 0.25, output: 2 }],
-    gemini: [{ name: 'gemini-2.5-pro', input: 1.25, output: 10 }],
-    grok: [{ name: 'grok-4', input: 3, output: 15 }],
-    deepseek: [{ name: 'deepseek-chat', input: 0.27, output: 1.1 }],
-    kimi: [{ name: 'kimi-k2', input: 0.6, output: 2.5 }],
+    anthropic: [
+      { name: 'claude-sonnet-5-5', input: 3, output: 15 },
+      { name: 'claude-opus-5-5', input: 15, output: 75 },
+      { name: 'claude-sonnet-4-6', input: 3, output: 15 },
+    ],
+    openai: [
+      { name: 'gpt-6.2-sol', input: 1.5, output: 12 },
+      { name: 'gpt-6.1-sol', input: 1.25, output: 10 },
+      { name: 'gpt-5.6-sol', input: 1, output: 8 },
+    ],
+    gemini: [
+      { name: 'gemini-4-neon', input: 1.25, output: 10 },
+      { name: 'gemini-4-neon-high', input: 1.25, output: 10 },
+      { name: 'gemini-4-hydrogen', input: 1.25, output: 10 },
+      { name: 'gemini-4-carbon', input: 1, output: 8 },
+      { name: 'gemini-3.8-flash', input: 0.3, output: 2.5 },
+    ],
+    grok: [
+      { name: 'grok-4.7', input: 3, output: 15 },
+      { name: 'grok-4.6', input: 3, output: 15 },
+    ],
+    deepseek: [
+      { name: 'deepseek-v4.1-flash', input: 0.27, output: 1.1 },
+      { name: 'deepseek-v4-pro', input: 0.55, output: 2.2 },
+    ],
+    kimi: [
+      { name: 'kimi-k3.1-pro', input: 0.6, output: 2.5 },
+    ],
   }
   const plazaRates = [1, 0.07, 1, 1, 0.5, 1]
   const modelPlaza = {
@@ -848,6 +886,7 @@ export const settings: PublicSettings = {
   available_channels_enabled: true,
   model_plaza_enabled: true, model_plaza_require_auth: false, plugin_management_enabled: false,
   service_quota_enabled: false, affiliate_enabled: true, allow_user_view_error_requests: true,
+  subsite_enabled: true,
   subsite_self_apply_enabled: true,
   teams_enabled: true,
 }

@@ -10,9 +10,83 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 )
+
+// SettingCacheVersionProvider is an optional extension implemented by SettingRepository
+// to expose a monotonically increasing mutation version for downstream snapshot caches.
+type SettingCacheVersionProvider interface {
+	CacheVersion() uint64
+}
+
+type cachedLoginAgreement struct {
+	rawDocs   string
+	updatedAt string
+	docs      []LoginAgreementDocument
+	revision  string
+}
+
+var lastLoginAgreementCache atomic.Pointer[cachedLoginAgreement]
+
+func parseLoginAgreementDocumentsAndRevision(rawDocs, updatedAt string) ([]LoginAgreementDocument, string) {
+	trimmedUpdatedAt := strings.TrimSpace(updatedAt)
+	if cached := lastLoginAgreementCache.Load(); cached != nil &&
+		cached.rawDocs == rawDocs &&
+		cached.updatedAt == trimmedUpdatedAt {
+		return append([]LoginAgreementDocument(nil), cached.docs...), cached.revision
+	}
+	docs := parseLoginAgreementDocuments(rawDocs)
+	revision := buildLoginAgreementRevisionNormalized(trimmedUpdatedAt, docs)
+	lastLoginAgreementCache.Store(&cachedLoginAgreement{
+		rawDocs:   rawDocs,
+		updatedAt: trimmedUpdatedAt,
+		docs:      docs,
+		revision:  revision,
+	})
+	return append([]LoginAgreementDocument(nil), docs...), revision
+}
+
+// PublicSettingsCacheToken returns a composite cache token for the current request
+// context: (repoVersion, subsiteSecToken, cacheable).
+//   - cacheable is true only when settingRepo implements SettingCacheVersionProvider,
+//     ensuring unit-test stubs mutated in place are never shadowed by stale snapshots.
+//   - On active subsite tenants, subsiteSecToken incorporates SubsiteSecurityService's
+//     local generation (and distributed versionStore version when configured) so subsite
+//     OAuth/Captcha/SMTP changes invalidate immediately.
+func (s *SettingService) PublicSettingsCacheToken(ctx context.Context) (repoVersion uint64, subsiteSecToken string, cacheable bool) {
+	if s == nil || s.settingRepo == nil {
+		return 0, "", false
+	}
+	vp, ok := s.settingRepo.(SettingCacheVersionProvider)
+	if !ok || vp == nil {
+		return 0, "", false
+	}
+	repoVersion = vp.CacheVersion()
+
+	if tenant, hasTenant := SubsiteTenantFromContext(ctx); hasTenant && tenant != nil && tenant.IsActive() {
+		if secSvc, ok := s.subsiteSecurityReader.(*SubsiteSecurityService); ok && secSvc != nil {
+			localGen := strconv.FormatUint(secSvc.currentLocalGen(), 10)
+			if secSvc.versionStore != nil {
+				distVer, hasDist := secSvc.versionStore.GetVersion(ctx, tenant.ID)
+				if !hasDist || distVer == "" {
+					// Fail closed when Redis versionStore is unavailable so cross-instance
+					// subsite security mutations cannot be masked by stale local snapshots.
+					return repoVersion, "", false
+				}
+				subsiteSecToken = localGen + ":" + distVer
+			} else {
+				subsiteSecToken = localGen
+			}
+		} else if s.subsiteSecurityReader != nil {
+			// Unversioned custom SubsiteSecurityReader (e.g., unit test stub):
+			// avoid caching across unknown external security mutations.
+			return repoVersion, "", false
+		}
+	}
+	return repoVersion, subsiteSecToken, true
+}
 
 // buildSubsiteAPIBaseURL constructs a subsite's public API base URL using the
 // subsite's own domain while preserving the main site's configured path suffix
@@ -169,17 +243,16 @@ func marshalLoginAgreementDocuments(docs []LoginAgreementDocument) (string, erro
 	return string(b), nil
 }
 
-func buildLoginAgreementRevision(updatedAt string, docs []LoginAgreementDocument) string {
-	normalized := normalizeLoginAgreementDocuments(docs)
+func buildLoginAgreementRevisionNormalized(trimmedUpdatedAt string, normalized []LoginAgreementDocument) string {
 	payload, err := json.Marshal(struct {
 		UpdatedAt string                   `json:"updated_at"`
 		Documents []LoginAgreementDocument `json:"documents"`
 	}{
-		UpdatedAt: strings.TrimSpace(updatedAt),
+		UpdatedAt: trimmedUpdatedAt,
 		Documents: normalized,
 	})
 	if err != nil {
-		payload = []byte(strings.TrimSpace(updatedAt))
+		payload = []byte(trimmedUpdatedAt)
 	}
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])[:16]
@@ -194,12 +267,15 @@ func cryptoConfigEnabled(raw string) bool {
 		return false
 	}
 	var cfg struct {
-		Enabled bool `json:"enabled"`
+		Enabled       bool `json:"enabled"`
+		SharedAddress *struct {
+			Enabled bool `json:"enabled"`
+		} `json:"shared_address"`
 	}
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 		return false
 	}
-	return cfg.Enabled
+	return cfg.Enabled || (cfg.SharedAddress != nil && cfg.SharedAddress.Enabled)
 }
 
 // GetFrontendURL 获取前端基础URL（数据库优先，fallback 到配置文件）
@@ -221,6 +297,15 @@ func (s *SettingService) GetFrontendURL(ctx context.Context) string {
 
 // GetPublicSettings 获取公开设置（无需登录）
 func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings, error) {
+	pub, _, err := s.GetPublicSettingsWithMeta(ctx)
+	return pub, err
+}
+
+// GetPublicSettingsWithMeta 获取公开设置并返回是否因辅助依赖故障触发降级。
+// degraded 为 true 时（例如分站安全配置瞬时查库失败触发 fail-closed），调用方不得
+// 写入本地快照缓存，也不应下发 public max-age 缓存头。
+func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*PublicSettings, bool, error) {
+	degraded := false
 	keys := []string{
 		SettingKeyRegistrationEnabled,
 		SettingKeyEmailVerifyEnabled,
@@ -308,7 +393,9 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		SettingKeyAffiliateEnabled,
 		SettingKeyRiskControlEnabled,
 		SettingKeyAllowUserViewErrorRequests,
+		SettingKeyUsageUserRankingEnabled,
 		SettingKeyTeamsEnabled,
+		SettingKeySubsiteEnabled,
 		SettingKeyCryptoConfig,
 		SettingKeySubsiteSelfApplyEnabled,
 	}
@@ -316,7 +403,7 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 
 	settings, err := s.settingRepo.GetMultiple(ctx, keys)
 	if err != nil {
-		return nil, fmt.Errorf("get public settings: %w", err)
+		return nil, false, fmt.Errorf("get public settings: %w", err)
 	}
 
 	linuxDoEnabled := false
@@ -358,10 +445,23 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		settings[SettingKeyTableDefaultPageSize],
 		settings[SettingKeyTablePageSizeOptions],
 	)
-	loginAgreementDocuments := parseLoginAgreementDocuments(settings[SettingKeyLoginAgreementDocuments])
-	loginAgreementUpdatedAt := strings.TrimSpace(settings[SettingKeyLoginAgreementUpdatedAt])
-	if loginAgreementUpdatedAt == "" {
-		loginAgreementUpdatedAt = defaultLoginAgreementDate
+	tenant, hasTenant := SubsiteTenantFromContext(ctx)
+	activeSubsite := hasTenant && tenant != nil && tenant.IsActive()
+
+	var (
+		loginAgreementDocuments []LoginAgreementDocument
+		loginAgreementUpdatedAt string
+		loginAgreementRevision  string
+	)
+	if !activeSubsite {
+		loginAgreementUpdatedAt = strings.TrimSpace(settings[SettingKeyLoginAgreementUpdatedAt])
+		if loginAgreementUpdatedAt == "" {
+			loginAgreementUpdatedAt = defaultLoginAgreementDate
+		}
+		loginAgreementDocuments, loginAgreementRevision = parseLoginAgreementDocumentsAndRevision(
+			settings[SettingKeyLoginAgreementDocuments],
+			loginAgreementUpdatedAt,
+		)
 	}
 
 	var balanceLowNotifyThreshold float64
@@ -384,7 +484,7 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		LoginAgreementEnabled:               settings[SettingKeyLoginAgreementEnabled] == "true" && len(loginAgreementDocuments) > 0,
 		LoginAgreementMode:                  normalizeLoginAgreementMode(settings[SettingKeyLoginAgreementMode]),
 		LoginAgreementUpdatedAt:             loginAgreementUpdatedAt,
-		LoginAgreementRevision:              buildLoginAgreementRevision(loginAgreementUpdatedAt, loginAgreementDocuments),
+		LoginAgreementRevision:              loginAgreementRevision,
 		LoginAgreementDocuments:             loginAgreementDocuments,
 		TurnstileEnabled:                    settings[SettingKeyTurnstileEnabled] == "true",
 		TurnstileSiteKey:                    settings[SettingKeyTurnstileSiteKey],
@@ -454,15 +554,17 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		RiskControlEnabled: settings[SettingKeyRiskControlEnabled] == "true",
 
 		AllowUserViewErrorRequests: settings[SettingKeyAllowUserViewErrorRequests] == "true",
+		UsageUserRankingEnabled:    settings[SettingKeyUsageUserRankingEnabled] == "true",
 
 		TeamsEnabled: !isFalseSettingValue(settings[SettingKeyTeamsEnabled]),
 
+		SubsiteEnabled:          !isFalseSettingValue(settings[SettingKeySubsiteEnabled]),
 		SubsiteSelfApplyEnabled: !isFalseSettingValue(settings[SettingKeySubsiteSelfApplyEnabled]),
 
 		SiteTheme: parseSiteThemeSettings(settings),
 	}
 
-	if tenant, ok := SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.IsActive() {
+	if activeSubsite {
 		// Project neutral white-label tenant fields and keep all subsite_* /
 		// oauth_custom_providers / version fields stripped from subsite payloads.
 		pub.TenantIsolated = true
@@ -480,10 +582,13 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		pub.LoginAgreementEnabled = false
 		pub.LoginAgreementDocuments = []LoginAgreementDocument{}
 		pub.LoginAgreementUpdatedAt = ""
+		// Project subsite's own masked usage ranking toggle instead of main-site's.
+		pub.UsageUserRankingEnabled = tenant.ShouldEnableUsageRankingPublic()
 		pub.LoginAgreementRevision = ""
 		// B-6: Clear main-site branding/link fallbacks on subsite domains; subsite invite rebate
 		// requires both the platform affiliate switch and the subsite's invite_rebate_enabled toggle.
 		pub.AffiliateEnabled = pub.AffiliateEnabled && tenant.InviteRebateEnabled
+		pub.SubsiteEnabled = false
 		pub.SubsiteSelfApplyEnabled = false
 		pub.InvoiceEnabled = false
 		pub.DocURL = ""
@@ -504,6 +609,16 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		pub.SiteLogo = strings.TrimSpace(tenant.LogoURL)
 		pub.ContactInfo = strings.TrimSpace(tenant.ContactURL)
 		pub.APIBaseURL = buildSubsiteAPIBaseURL(tenant.Domain, settings[SettingKeyAPIBaseURL])
+
+		// Subsite registration email verification isolation: always default to false
+		// (never inherit main-site email_verify_enabled). Subsites may opt in via
+		// subsite_security_configs; password reset remains available on subsites when
+		// platform password_reset_enabled is on, either the platform or the subsite
+		// has email verification enabled, and subsite email delivery is not disabled.
+		platformEmailVerifyEnabled := emailVerifyEnabled
+		platformPasswordResetSetting := settings[SettingKeyPasswordResetEnabled] == "true"
+		pub.EmailVerifyEnabled = false
+		pub.PasswordResetEnabled = platformEmailVerifyEnabled && platformPasswordResetSetting
 
 		// Subsite captcha isolation: always zero platform captcha keys first so
 		// subsites default to captcha-off and never inherit main-site Turnstile keys.
@@ -536,13 +651,21 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		if s.subsiteSecurityReader != nil {
 			sec, secErr := s.subsiteSecurityReader.GetPublicSecurity(ctx, tenant.ID)
 			if secErr != nil || sec == nil {
+				degraded = true
 				if secErr != nil {
 					slog.Warn("failed to load subsite public security settings", "subsite_id", tenant.ID, "error", secErr)
+					pub.PasswordResetEnabled = false
 				}
 				// Fail-closed on OAuth when subsite security config is missing or cannot be loaded
 				// (covers both secErr != nil and the sec == nil edge case).
 				clearSubsiteOAuth()
 			} else {
+				pub.EmailVerifyEnabled = sec.EmailVerifyEnabled && !sec.SMTPDisabled
+				if sec.SMTPDisabled {
+					pub.PasswordResetEnabled = false
+				} else {
+					pub.PasswordResetEnabled = platformPasswordResetSetting && (pub.EmailVerifyEnabled || platformEmailVerifyEnabled)
+				}
 				if !sec.AdminDisabledCaptcha {
 					switch sec.CaptchaProvider {
 					case SubsiteCaptchaProviderTurnstile:
@@ -668,7 +791,7 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		}
 	}
 
-	return pub, nil
+	return pub, degraded, nil
 }
 
 // channelMonitorIntervalMin / channelMonitorIntervalMax bound the default interval
@@ -837,6 +960,20 @@ func (s *SettingService) IsUserErrorViewAllowed(ctx context.Context) bool {
 	return vals[SettingKeyAllowUserViewErrorRequests] == "true"
 }
 
+// IsUsageUserRankingEnabled reads the main-site customer masked usage ranking switch
+// directly from the settings store. Fail-closed: on error returns false.
+func (s *SettingService) IsUsageUserRankingEnabled(ctx context.Context) bool {
+	if s == nil || s.settingRepo == nil {
+		return false
+	}
+	vals, err := s.settingRepo.GetMultiple(ctx, []string{SettingKeyUsageUserRankingEnabled})
+	if err != nil {
+		slog.Warn("failed to get usage_user_ranking_enabled setting, defaulting to false", "error", err)
+		return false
+	}
+	return vals[SettingKeyUsageUserRankingEnabled] == "true"
+}
+
 // PublicSettingsInjectionPayload is the JSON shape embedded into HTML as
 // `window.__APP_CONFIG__` so the frontend can hydrate feature flags & site
 // config before the first XHR finishes.
@@ -936,6 +1073,7 @@ type PublicSettingsInjectionPayload struct {
 	AffiliateEnabled              bool `json:"affiliate_enabled"`
 	RiskControlEnabled            bool `json:"risk_control_enabled"`
 	AllowUserViewErrorRequests    bool `json:"allow_user_view_error_requests"`
+	UsageUserRankingEnabled       bool `json:"usage_user_ranking_enabled"`
 	TeamsEnabled                  bool `json:"teams_enabled"`
 
 	// Site theme: allowlisted names only; the frontend maps them to built-in palettes.
@@ -956,6 +1094,7 @@ type PublicSettingsInjectionPayload struct {
 	OAuthCustomProviders    []string `json:"oauth_custom_providers,omitempty"`
 	SubsiteFooterText       string   `json:"subsite_footer_text,omitempty"`
 	SubsiteContactURL       string   `json:"subsite_contact_url,omitempty"`
+	SubsiteEnabled          *bool    `json:"subsite_enabled,omitempty"`
 	SubsiteSelfApplyEnabled *bool    `json:"subsite_self_apply_enabled,omitempty"`
 }
 
@@ -968,10 +1107,13 @@ func (s *SettingService) GetPublicSettingsForInjection(ctx context.Context) (any
 	}
 
 	version := s.version
+	var subsiteEnabled *bool
 	var subsiteSelfApply *bool
 	if settings.TenantIsolated {
 		version = ""
 	} else {
+		e := settings.SubsiteEnabled
+		subsiteEnabled = &e
 		v := settings.SubsiteSelfApplyEnabled
 		subsiteSelfApply = &v
 	}
@@ -1052,6 +1194,7 @@ func (s *SettingService) GetPublicSettingsForInjection(ctx context.Context) (any
 		AffiliateEnabled:                     settings.AffiliateEnabled,
 		RiskControlEnabled:                   settings.RiskControlEnabled,
 		AllowUserViewErrorRequests:           settings.AllowUserViewErrorRequests,
+		UsageUserRankingEnabled:              settings.UsageUserRankingEnabled,
 		TeamsEnabled:                         settings.TeamsEnabled,
 
 		ThemePrimary:     settings.SiteTheme.Primary,
@@ -1065,6 +1208,7 @@ func (s *SettingService) GetPublicSettingsForInjection(ctx context.Context) (any
 		SiteContactURL:          settings.SiteContactURL,
 		OAuthProviders:          append([]string(nil), settings.OAuthProviders...),
 		OAuthBrokerOrigin:       settings.OAuthBrokerOrigin,
+		SubsiteEnabled:          subsiteEnabled,
 		SubsiteSelfApplyEnabled: subsiteSelfApply,
 	}
 	if !settings.TenantIsolated {

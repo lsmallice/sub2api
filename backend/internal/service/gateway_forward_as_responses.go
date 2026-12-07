@@ -70,30 +70,7 @@ func (s *GatewayService) ForwardAsResponses(
 	originalModel := responsesReq.Model
 	clientStream := responsesReq.Stream
 
-	// 3. Convert Responses → Anthropic，并收集要原样并入请求体的顶层字段。
-	//
-	// 透明账号（accounts.extra.anthropic_passthrough：只替换认证、不改写请求，上游是
-	// 宽容的中转）按「透传优先」：转换器不认识的顶层字段（previous_response_id、store、
-	// include、prompt_cache_key……）全部原样并入，reasoning 也原样带给上游（不合成
-	// thinking/output_config），上游拒绝就原样报错。
-	//
-	// 其余账号（OAuth / Vertex / 官方或未知上游的 API Key）保持 2.3.153 的转换口径：
-	// reasoning.effort 映射成 thinking/output_config，未映射字段丢弃，只放行 Anthropic
-	// 白名单键。原因：Anthropic 官方对未知顶层字段返回 400，且 400 不换号、不重试。
-	transparent := account.IsAnthropicAPIKeyPassthroughEnabled()
-	anthropicReq, passthroughFields, err := apicompat.ResponsesToAnthropicRequestWithPassthrough(&responsesReq, adaptedBody, &apicompat.ResponsesToAnthropicOptions{
-		PassthroughReasoning:      transparent,
-		PassthroughUnmappedFields: transparent,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("convert responses to anthropic: %w", err)
-	}
-
-	// 3. Force upstream streaming (Anthropic works best with streaming)
-	anthropicReq.Stream = true
-	reqStream := true
-
-	// 4. Model mapping
+	// 3. Model mapping（提前解析，使 Responses→Anthropic 默认 max_tokens 对映射后的 Kimi/MiniMax 模型也生效）
 	mappedModel := originalModel
 	if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
 		mappedModel = account.GetMappedModel(originalModel)
@@ -109,6 +86,35 @@ func (s *GatewayService) ForwardAsResponses(
 			mappedModel = normalized
 		}
 	}
+
+	// 4. Convert Responses → Anthropic，并收集要原样并入请求体的顶层字段。
+	//
+	// 透明账号（accounts.extra.anthropic_passthrough：只替换认证、不改写请求，上游是
+	// 宽容的中转）按「透传优先」：转换器不认识的顶层字段（previous_response_id、store、
+	// include、prompt_cache_key……）全部原样并入，reasoning 也原样带给上游（不合成
+	// thinking/output_config），上游拒绝就原样报错。
+	//
+	// 其余账号（OAuth / Vertex / 官方或未知上游的 API Key）保持 2.3.153 的转换口径：
+	// reasoning.effort 映射成 thinking/output_config，未映射字段丢弃，只放行 Anthropic
+	// 白名单键。原因：Anthropic 官方对未知顶层字段返回 400，且 400 不换号、不重试。
+	transparent := account.IsAnthropicAPIKeyPassthroughEnabled()
+	if err := prevalidateKimiResponsesMediaBeforeConversion(account, mappedModel, adaptedBody); err != nil {
+		writeKimiMediaValidationError(c, kimiMediaEndpointResponses, err)
+		return nil, err
+	}
+	anthropicReq, passthroughFields, err := apicompat.ResponsesToAnthropicRequestWithPassthrough(&responsesReq, adaptedBody, &apicompat.ResponsesToAnthropicOptions{
+		PassthroughReasoning:      transparent,
+		PassthroughUnmappedFields: transparent,
+		TargetModel:               mappedModel,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("convert responses to anthropic: %w", err)
+	}
+
+	// Force upstream streaming (Anthropic works best with streaming)
+	anthropicReq.Stream = true
+	reqStream := true
+
 	reasoningEffort := ExtractResponsesReasoningEffortFromBody(body, mappedModel, originalModel)
 	// 国产模型默认 effort 补充：需要 mappedModel 判定，推迟到 mapping 完成之后。
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, mappedModel)
@@ -157,6 +163,12 @@ func (s *GatewayService) ForwardAsResponses(
 	// 出站模型名统一修正（enabled/disabled/between_tools 三种取值）。
 	// 开关默认关闭：关闭时不碰 thinking，原样透传。
 	anthropicBody = s.settingService.RewriteAnthropicThinkingForModel(ctx, anthropicBody, mappedModel)
+	if inlinedBody, inlined, inlineErr := inlineKimiMediaURLsForRequest(ctx, c, account, mappedModel, anthropicBody, kimiMediaEndpointMessages, s.cfg); inlineErr != nil {
+		writeKimiMediaValidationError(c, kimiMediaEndpointResponses, inlineErr)
+		return nil, inlineErr
+	} else if inlined {
+		anthropicBody = inlinedBody
+	}
 
 	// 8. Get access token
 	token, tokenType, err := s.GetAccessToken(ctx, account)
@@ -167,42 +179,58 @@ func (s *GatewayService) ForwardAsResponses(
 	// 9. Get proxy URL
 	proxyURL := boundAccountProxyURL(account)
 
-	// 10. Build upstream request. The call ends with the client: a departed client
-	// closes the upstream at once, also while the response headers are awaited.
+	// 10. Build and send request, recovering a concurrent token rotation once.
+	// The call ends with the client: a departed client closes the upstream at once.
 	upstream := newAnthropicUpstreamCall(ctx, c, reqStream)
 	defer upstream.close()
-	upstreamReq, wireBody, err := s.buildUpstreamRequest(upstream.attempt(), c, account, anthropicBody, token, tokenType, mappedModel, reqStream, shouldMimicClaudeCode)
-	if err != nil {
-		return nil, fmt.Errorf("build upstream request: %w", err)
-	}
-	// 入站 query 只放行白名单内的键（目前仅 beta），且不覆盖 buildUpstreamRequest
-	// 已写入的 ?beta=true；其余键（access_token、alt、key 等会改变上游鉴权或
-	// 响应形态的参数）一律丢弃，不原样带给上游。
-	mergeInboundQueryParams(upstreamReq, c)
+	var (
+		upstreamReq *http.Request
+		wireBody    []byte
+		resp        *http.Response
+	)
+	for retriedRotatedToken := false; ; {
+		upstreamReq, wireBody, err = s.buildUpstreamRequest(upstream.attempt(), c, account, anthropicBody, token, tokenType, mappedModel, reqStream, shouldMimicClaudeCode)
+		if err != nil {
+			return nil, fmt.Errorf("build upstream request: %w", err)
+		}
+		// 入站 query 只放行白名单内的键（目前仅 beta），且不覆盖 buildUpstreamRequest
+		// 已写入的 ?beta=true；其余键（access_token、alt、key 等会改变上游鉴权或
+		// 响应形态的参数）一律丢弃，不原样带给上游。
+		mergeInboundQueryParams(upstreamReq, c)
 
-	// 11. Send request
-	upstreamReq = applySelfOperatedAccountOutboundGuard(upstreamReq, account)
-	resp, err := s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
-	releaseUpstreamRequestPayload(upstreamReq, resp)
-	if err != nil {
-		if resp != nil && resp.Body != nil {
-			_ = resp.Body.Close()
-		}
-		// The client left: no failover, no account fault. A request that was fully
-		// written to the upstream is billed for its input, estimated.
-		if upstream.departedClient(err) {
-			var gone *ForwardResult
-			if upstream.dispatched() {
-				gone = anthropicClientGoneResult(account, wireBody, originalModel, mappedModel, clientStream, startTime, nil)
-				if gone != nil {
-					gone.ReasoningEffort = reasoningEffort
-				}
+		upstreamReq = applySelfOperatedAccountOutboundGuard(upstreamReq, account)
+		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+		releaseUpstreamRequestPayload(upstreamReq, resp)
+		if err != nil {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
 			}
-			return gone, newAnthropicClientGoneError(anthropicGoneRequest, err)
+			// The client left: no failover, no account fault. A request that was fully
+			// written to the upstream is billed for its input, estimated.
+			if upstream.departedClient(err) {
+				var gone *ForwardResult
+				if upstream.dispatched() {
+					gone = anthropicClientGoneResult(account, wireBody, originalModel, mappedModel, clientStream, startTime, nil)
+					if gone != nil {
+						gone.ReasoningEffort = reasoningEffort
+					}
+				}
+				return gone, newAnthropicClientGoneError(anthropicGoneRequest, err)
+			}
+			transportEvent := OpsUpstreamErrorEvent{
+				UpstreamURL: safeUpstreamURL(upstreamReq.URL.String()),
+			}
+			return nil, s.handleUpstreamTransportError(ctx, c, account, err, transportEvent)
 		}
-		return nil, s.handleUpstreamTransportError(ctx, c, account, err, OpsUpstreamErrorEvent{
-			UpstreamURL: safeUpstreamURL(upstreamReq.URL.String()),
-		})
+		if resp.StatusCode == http.StatusUnauthorized && !retriedRotatedToken {
+			if rotatedToken := s.rotatedClaudeAccessToken(ctx, account, token); rotatedToken != "" {
+				_ = resp.Body.Close()
+				token = rotatedToken
+				retriedRotatedToken = true
+				continue
+			}
+		}
+		break
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -543,11 +571,17 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		if event.Type == "message_delta" {
 			if event.Usage != nil {
 				mergeAnthropicUsage(&usage, *event.Usage)
+				if finalResp != nil && event.Usage.OutputTokensDetails != nil {
+					finalResp.Usage.OutputTokensDetails = event.Usage.OutputTokensDetails
+				}
 			}
 			if event.Delta != nil {
 				usage.noteStopReason(event.Delta.StopReason)
 				if event.Delta.StopReason != "" && finalResp != nil {
 					finalResp.StopReason = apicompat.AnthropicStopReasonPtr(event.Delta.StopReason)
+				}
+				if event.Delta.StopDetails != nil && finalResp != nil {
+					finalResp.StopDetails = event.Delta.StopDetails
 				}
 			}
 		}
@@ -645,7 +679,11 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	}
 
 	// Update usage from accumulated delta
+	savedOutputDetails := finalResp.Usage.OutputTokensDetails
 	finalResp.Usage = claudeUsageToAnthropicUsage(usage)
+	if savedOutputDetails != nil {
+		finalResp.Usage.OutputTokensDetails = savedOutputDetails
+	}
 
 	// Convert to Responses format
 	responsesResp := apicompat.AnthropicToResponsesResponse(finalResp)
@@ -779,7 +817,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 
 	// processEvent handles a single parsed Anthropic SSE event.
 	processEvent := func(event *apicompat.AnthropicStreamEvent) bool {
-		if !clientDisconnected && clientWatch.isGone() {
+		if !clientDisconnected && clientWatch.isGoneFast() {
 			markClientGone("request context ended")
 		}
 		if firstChunk {

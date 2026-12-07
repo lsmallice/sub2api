@@ -14,7 +14,6 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
-	openaiwsv2 "github.com/Wei-Shaw/sub2api/internal/service/openai_ws_v2"
 	"github.com/Wei-Shaw/sub2api/internal/util/clientprivacy"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -683,7 +682,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	replayCollector := &openAIWSToolCallReplayCollector{}
 	// What the upstream produced for this turn, kept in case the client leaves before
 	// the terminal event and the turn has to be billed from an estimate.
-	turnOutput := apicompat.NewBufferedResponseAccumulator()
+	var turnOutput apicompat.ResponsesOutputMeter
 	guardCtx, streamBalanceGuard := balancePreauthorizationGuardForRequest(ctx, c)
 	firstEventType := ""
 	lastEventType := ""
@@ -832,7 +831,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		}
 		eventType, eventResponseID, _ := parseOpenAIWSEventEnvelope(upstreamMessage)
 		responseModelObserver.ObserveOpenAI(upstreamMessage, eventType)
-		openaiwsv2.ObserveOutputEvent(turnOutput, eventType, upstreamMessage)
+		turnOutput.ObserveEvent(eventType, upstreamMessage)
 		if responseID == "" && eventResponseID != "" {
 			responseID = eventResponseID
 		}
@@ -1043,18 +1042,20 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if !clientDisconnected && !suppressClientMessage {
 			markOpenAIWSClientVisibleFailure(c, eventType, upstreamMessage)
 		}
-		if n := responsesSSEDataOutputBytes(eventType, upstreamMessage); n > 0 {
-			if topUpErr := streamBalanceGuard.ObserveStreamingOutput(guardCtx, n); topUpErr != nil {
-				s.reportOpenAIStreamOutputHoldTopUpFailure(c, account, "OpenAI WS HTTP bridge", topUpErr)
-				_ = resp.Body.Close()
-				nonBillableUpstreamError = false
-				result := resultWithUsage()
-				applyIncompleteOpenAIWSTurnUsage(account, &result.Usage, turnOutput, body, incompleteOpenAIWSTurn{
-					mode:       "http_bridge",
-					model:      mappedModel,
-					responseID: responseID,
-				})
-				return result, wrapStreamOutputHoldTopUpFailure(topUpErr)
+		if streamBalanceGuard != nil {
+			if n := responsesSSEDataOutputBytes(eventType, upstreamMessage); n > 0 {
+				if topUpErr := streamBalanceGuard.ObserveStreamingOutput(guardCtx, n); topUpErr != nil {
+					s.reportOpenAIStreamOutputHoldTopUpFailure(c, account, "OpenAI WS HTTP bridge", topUpErr)
+					_ = resp.Body.Close()
+					nonBillableUpstreamError = false
+					result := resultWithUsage()
+					applyIncompleteOpenAIWSTurnUsage(account, &result.Usage, turnOutput.Tokens(), body, incompleteOpenAIWSTurn{
+						mode:       "http_bridge",
+						model:      mappedModel,
+						responseID: responseID,
+					})
+					return result, wrapStreamOutputHoldTopUpFailure(topUpErr)
+				}
 			}
 		}
 
@@ -1067,10 +1068,10 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			// upstream had produced from an estimate.
 			_ = resp.Body.Close()
 			result := resultWithUsage()
-			if !bareErrorPending || turnOutput.HasContent() {
+			if !bareErrorPending || turnOutput.HasOutput() {
 				result.NonBillableUpstreamError = false
 			}
-			applyIncompleteOpenAIWSTurnUsage(account, &result.Usage, turnOutput, body, incompleteOpenAIWSTurn{
+			applyIncompleteOpenAIWSTurnUsage(account, &result.Usage, turnOutput.Tokens(), body, incompleteOpenAIWSTurn{
 				mode:       "http_bridge",
 				model:      mappedModel,
 				responseID: responseID,
@@ -1126,7 +1127,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	if clientDisconnected || openAIClientErr(bridgeClientCtx) != nil {
 		clientDisconnected = true
 		result := resultWithUsage()
-		applyIncompleteOpenAIWSTurnUsage(account, &result.Usage, turnOutput, body, incompleteOpenAIWSTurn{
+		applyIncompleteOpenAIWSTurnUsage(account, &result.Usage, turnOutput.Tokens(), body, incompleteOpenAIWSTurn{
 			mode:       "http_bridge",
 			model:      mappedModel,
 			responseID: responseID,

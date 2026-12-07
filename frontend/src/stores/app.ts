@@ -105,6 +105,7 @@ export const useAppStore = defineStore('app', () => {
       ''
   )
   const teamsEnabled = computed(() => cachedPublicSettings.value?.teams_enabled !== false)
+  const subsiteEnabled = computed(() => cachedPublicSettings.value?.subsite_enabled !== false)
 
   const loadingCount = ref<number>(0)
 
@@ -496,7 +497,9 @@ export const useAppStore = defineStore('app', () => {
         service_quota_enabled: false,
         affiliate_enabled: false,
         teams_enabled: true,
+        subsite_enabled: true,
         allow_user_view_error_requests: false,
+        usage_user_ranking_enabled: false,
         theme_primary: 'blue',
         theme_neutral: 'neutral',
         theme_radius: 0.375,
@@ -706,6 +709,7 @@ export const useAppStore = defineStore('app', () => {
     subsiteFooterText,
     subsiteContactUrl,
     teamsEnabled,
+    subsiteEnabled,
 
     // Actions
     toggleSidebar,

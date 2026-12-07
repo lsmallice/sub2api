@@ -108,7 +108,7 @@
   </div>
 </template>
 <script setup lang="ts">
-import { ref, shallowRef, computed, watch, onMounted } from 'vue'
+import { ref, shallowRef, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useMediaQuery } from '@vueuse/core'
 import { CalendarDate, getLocalTimeZone, today as calendarToday } from '@internationalized/date'
@@ -140,37 +140,15 @@ const emit = defineEmits<Emits>()
 const { t, locale } = useI18n()
 
 const isOpen = ref(false)
+// Bumped whenever the popover opens or a relative preset refreshes so midnight
+// boundaries never stay frozen in cached computeds on long-lived tabs.
+const nowTick = ref(Date.now())
+
 const normalizeInput = (value: string, end = false): string => {
   if (!props.includeTime || !value) return value
   if (!value.includes('T')) return value + (end ? 'T23:59:59' : 'T00:00:00')
   return value.length === 16 ? value + ':00' : value.slice(0, 19)
 }
-const localStartDate = ref(normalizeInput(props.startDate))
-const localEndDate = ref(normalizeInput(props.endDate, true))
-const activePreset = ref<string | null>('last24Hours')
-const maximumDate = computed(() => normalizeInput(tomorrow.value, true))
-const validRange = computed(() => {
-  const start = new Date(localStartDate.value).getTime()
-  const end = new Date(localEndDate.value).getTime()
-  return Number.isFinite(start) && Number.isFinite(end) && start <= end
-})
-
-const today = computed(() => {
-  // Use local timezone to avoid UTC timezone issues
-  const now = new Date()
-  const year = now.getFullYear()
-  const month = String(now.getMonth() + 1).padStart(2, '0')
-  const day = String(now.getDate()).padStart(2, '0')
-  return `${year}-${month}-${day}`
-})
-
-// Tomorrow's date - used for max date to handle timezone differences
-// When user is in a timezone behind the server, "today" on server might be "tomorrow" locally
-const tomorrow = computed(() => {
-  const d = new Date()
-  d.setDate(d.getDate() + 1)
-  return formatDateToString(d)
-})
 
 // Helper function to format date to YYYY-MM-DD using local timezone
 const formatDateToString = (date: Date): string => {
@@ -185,14 +163,28 @@ const formatTimestamp = (date: Date): string => {
     .map(value => String(value).padStart(2, '0')).join(':')
   return `${formatDateToString(date)}T${time}`
 }
+
+const getTodayString = (): string => formatDateToString(new Date())
+
 const daysAgo = (days: number) => {
   const d = new Date()
   d.setDate(d.getDate() - days)
   return formatDateToString(d)
 }
 
+// Tomorrow's date - used for max date to handle timezone differences
+// When user is in a timezone behind the server, "today" on server might be "tomorrow" locally
+const tomorrow = computed(() => {
+  void nowTick.value
+  const d = new Date()
+  d.setDate(d.getDate() + 1)
+  return formatDateToString(d)
+})
+
+const maximumDate = computed(() => normalizeInput(tomorrow.value, true))
+
 const presets: DatePreset[] = [
-  { labelKey: 'dates.today', value: 'today', getRange: () => ({ start: today.value, end: today.value }) },
+  { labelKey: 'dates.today', value: 'today', getRange: () => { const todayStr = getTodayString(); return { start: todayStr, end: todayStr } } },
   {
     labelKey: 'dates.yesterday',
     value: 'yesterday',
@@ -213,15 +205,15 @@ const presets: DatePreset[] = [
       }
     }
   },
-  { labelKey: 'dates.last7Days', value: '7days', getRange: () => ({ start: daysAgo(6), end: today.value }) },
-  { labelKey: 'dates.last14Days', value: '14days', getRange: () => ({ start: daysAgo(13), end: today.value }) },
-  { labelKey: 'dates.last30Days', value: '30days', getRange: () => ({ start: daysAgo(29), end: today.value }) },
+  { labelKey: 'dates.last7Days', value: '7days', getRange: () => ({ start: daysAgo(6), end: getTodayString() }) },
+  { labelKey: 'dates.last14Days', value: '14days', getRange: () => ({ start: daysAgo(13), end: getTodayString() }) },
+  { labelKey: 'dates.last30Days', value: '30days', getRange: () => ({ start: daysAgo(29), end: getTodayString() }) },
   {
     labelKey: 'dates.thisMonth',
     value: 'thisMonth',
     getRange: () => {
       const now = new Date()
-      return { start: formatDateToString(new Date(now.getFullYear(), now.getMonth(), 1)), end: today.value }
+      return { start: formatDateToString(new Date(now.getFullYear(), now.getMonth(), 1)), end: getTodayString() }
     }
   },
   {
@@ -236,17 +228,44 @@ const presets: DatePreset[] = [
   }
 ]
 
+const detectPreset = (start: string, end: string): string | null => {
+  for (const preset of presets) {
+    const range = preset.getRange()
+    if (normalizeInput(range.start) === start && normalizeInput(range.end, true) === end) {
+      return preset.value
+    }
+  }
+  return null
+}
+
+// Committed state drives the trigger label; draft state lives strictly inside
+// the open panel so dismissing without clicking Apply never leaves a lie on
+// the trigger button.
+const committedStartDate = ref(normalizeInput(props.startDate))
+const committedEndDate = ref(normalizeInput(props.endDate, true))
+const committedPreset = ref<string | null>(detectPreset(committedStartDate.value, committedEndDate.value))
+
+const localStartDate = ref(committedStartDate.value)
+const localEndDate = ref(committedEndDate.value)
+const activePreset = ref<string | null>(committedPreset.value)
+
+const validRange = computed(() => {
+  const start = new Date(localStartDate.value).getTime()
+  const end = new Date(localEndDate.value).getTime()
+  return Number.isFinite(start) && Number.isFinite(end) && start <= end
+})
+
 const displayValue = computed(() => {
-  if (activePreset.value) {
-    const preset = presets.find((p) => p.value === activePreset.value)
+  if (committedPreset.value) {
+    const preset = presets.find((p) => p.value === committedPreset.value)
     if (preset) return t(preset.labelKey)
   }
 
-  if (localStartDate.value && localEndDate.value) {
-    if (localStartDate.value === localEndDate.value) {
-      return formatDate(localStartDate.value)
+  if (committedStartDate.value && committedEndDate.value) {
+    if (committedStartDate.value === committedEndDate.value) {
+      return formatDate(committedStartDate.value)
     }
-    return `${formatDate(localStartDate.value)} - ${formatDate(localEndDate.value)}`
+    return `${formatDate(committedStartDate.value)} - ${formatDate(committedEndDate.value)}`
   }
 
   return t('dates.selectDateRange')
@@ -343,8 +362,20 @@ const syncPlaceholder = () => {
   calendarPlaceholder.value = start.compare(first) < 0 ? start.set({ day: 1 }) : first
 }
 
+const resetDraftToCommitted = () => {
+  localStartDate.value = committedStartDate.value
+  localEndDate.value = committedEndDate.value
+  activePreset.value = committedPreset.value
+}
+
 watch(isOpen, (open) => {
-  if (open) syncPlaceholder()
+  if (open) {
+    nowTick.value = Date.now()
+    resetDraftToCommitted()
+    syncPlaceholder()
+  } else {
+    resetDraftToCommitted()
+  }
 })
 
 const setStart = (value: string | null | undefined) => {
@@ -361,75 +392,97 @@ const isPresetActive = (preset: DatePreset): boolean => {
   return activePreset.value === preset.value
 }
 
-const selectPreset = (preset: DatePreset) => {
-  const range = preset.getRange()
-  localStartDate.value = normalizeInput(range.start)
-  localEndDate.value = normalizeInput(range.end, true)
-  activePreset.value = preset.value
-  syncPlaceholder()
-}
-
-const onDateChange = () => {
-  // Check if current dates match any preset
-  activePreset.value = null
-  for (const preset of presets) {
-    const range = preset.getRange()
-    if (normalizeInput(range.start) === localStartDate.value && normalizeInput(range.end, true) === localEndDate.value) {
-      activePreset.value = preset.value
-      break
-    }
-  }
-}
-
-const apply = () => {
-  if (!validRange.value) return
-  localStartDate.value = normalizeInput(localStartDate.value)
-  localEndDate.value = normalizeInput(localEndDate.value, true)
-  emit('update:startDate', localStartDate.value)
-  emit('update:endDate', localEndDate.value)
+const commitRange = (start: string, end: string, preset: string | null) => {
+  committedStartDate.value = start
+  committedEndDate.value = end
+  committedPreset.value = preset
+  localStartDate.value = start
+  localEndDate.value = end
+  activePreset.value = preset
+  emit('update:startDate', start)
+  emit('update:endDate', end)
   emit('change', {
-    startDate: localStartDate.value,
-    endDate: localEndDate.value,
-    preset: activePreset.value
+    startDate: start,
+    endDate: end,
+    preset
   })
   isOpen.value = false
 }
 
+const selectPreset = (preset: DatePreset) => {
+  nowTick.value = Date.now()
+  const range = preset.getRange()
+  const nextStart = normalizeInput(range.start)
+  const nextEnd = normalizeInput(range.end, true)
+  commitRange(nextStart, nextEnd, preset.value)
+}
+
+const onDateChange = () => {
+  activePreset.value = detectPreset(localStartDate.value, localEndDate.value)
+}
+
+const apply = () => {
+  if (!validRange.value) return
+  const nextStart = normalizeInput(localStartDate.value)
+  const nextEnd = normalizeInput(localEndDate.value, true)
+  const matchedPreset = activePreset.value ?? detectPreset(nextStart, nextEnd)
+  commitRange(nextStart, nextEnd, matchedPreset)
+}
+
 // refreshActivePreset re-applies the currently active quick preset so an
-// external refresh button can slide a relative window (e.g. 近24小时) to
+// external refresh button can slide a relative window (e.g. 近24小时 / 今天) to
 // "now". Returns the recomputed range, or null when the user set a custom
 // range — a custom range must stay exactly where the user put it.
 const refreshActivePreset = (): { startDate: string; endDate: string } | null => {
-  if (!activePreset.value) return null
-  const preset = presets.find((p) => p.value === activePreset.value)
+  if (!committedPreset.value) return null
+  nowTick.value = Date.now()
+  const preset = presets.find((p) => p.value === committedPreset.value)
   if (!preset) return null
   const range = preset.getRange()
-  localStartDate.value = normalizeInput(range.start)
-  localEndDate.value = normalizeInput(range.end, true)
-  return { startDate: localStartDate.value, endDate: localEndDate.value }
+  const nextStart = normalizeInput(range.start)
+  const nextEnd = normalizeInput(range.end, true)
+  committedStartDate.value = nextStart
+  committedEndDate.value = nextEnd
+  localStartDate.value = nextStart
+  localEndDate.value = nextEnd
+  activePreset.value = committedPreset.value
+  return { startDate: nextStart, endDate: nextEnd }
 }
 
-defineExpose({ refreshActivePreset })
+const resetToPreset = (presetValue: string): { startDate: string; endDate: string } | null => {
+  nowTick.value = Date.now()
+  const preset = presets.find((p) => p.value === presetValue)
+  if (!preset) return null
+  const range = preset.getRange()
+  const nextStart = normalizeInput(range.start)
+  const nextEnd = normalizeInput(range.end, true)
+  committedStartDate.value = nextStart
+  committedEndDate.value = nextEnd
+  committedPreset.value = preset.value
+  localStartDate.value = nextStart
+  localEndDate.value = nextEnd
+  activePreset.value = preset.value
+  return { startDate: nextStart, endDate: nextEnd }
+}
 
-// Sync local state with props
+defineExpose({ refreshActivePreset, resetToPreset })
+
+// Sync committed state when parent props change externally (without discarding
+// an explicit preset like thisMonth that shares dates with 7days on the 7th).
 watch(
-  () => props.startDate,
-  (val) => {
-    localStartDate.value = normalizeInput(val)
-    onDateChange()
+  [() => props.startDate, () => props.endDate],
+  ([nextStartRaw, nextEndRaw]) => {
+    const nextStart = normalizeInput(nextStartRaw)
+    const nextEnd = normalizeInput(nextEndRaw, true)
+    if (nextStart === committedStartDate.value && nextEnd === committedEndDate.value) {
+      return
+    }
+    committedStartDate.value = nextStart
+    committedEndDate.value = nextEnd
+    committedPreset.value = detectPreset(nextStart, nextEnd)
+    if (!isOpen.value) {
+      resetDraftToCommitted()
+    }
   }
 )
-
-watch(
-  () => props.endDate,
-  (val) => {
-    localEndDate.value = normalizeInput(val, true)
-    onDateChange()
-  }
-)
-
-onMounted(() => {
-  // Initialize active preset detection
-  onDateChange()
-})
 </script>

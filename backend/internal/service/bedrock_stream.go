@@ -192,7 +192,7 @@ func (s *GatewayService) handleBedrockStreamingResponse(
 	}
 
 	for {
-		if !clientDisconnected && clientWatch.isGone() {
+		if !clientDisconnected && clientWatch.isGoneFast() {
 			markClientGone("request context ended")
 		}
 		select {
@@ -277,7 +277,9 @@ func (s *GatewayService) handleBedrockStreamingResponse(
 					markClientGone("request context ended")
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, nil
 				}
-				if errors.Is(ev.err, context.Canceled) || errors.Is(ev.err, context.DeadlineExceeded) {
+				// 客户端未断开却收到 context.DeadlineExceeded：属于上游/传输超时而非客户端断开，
+				// 交由下方 bedrock stream read error 处理（clientDisconnect=false）。
+				if errors.Is(ev.err, context.Canceled) {
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, nil
 				}
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, fmt.Errorf("bedrock stream read error: %w", ev.err)
@@ -479,6 +481,13 @@ type bedrockEventStreamDecoder struct {
 	reader *bufio.Reader
 }
 
+// AWS EventStream 协议上限（与 AWS SDK 的 eventstream 解码器一致）。帧长度来自
+// 上游，必须在分配前校验，否则单个伪造的 prelude 即可申请约 4 GiB 或触发切片越界 panic。
+const (
+	bedrockEventStreamMaxHeadersLength = 128 << 10
+	bedrockEventStreamMaxPayloadLength = 16 << 20
+)
+
 func newBedrockEventStreamDecoder(r io.Reader) *bedrockEventStreamDecoder {
 	return &bedrockEventStreamDecoder{
 		reader: bufio.NewReaderSize(r, 64*1024),
@@ -487,10 +496,10 @@ func newBedrockEventStreamDecoder(r io.Reader) *bedrockEventStreamDecoder {
 
 // Decode 读取下一个 EventStream 帧并返回 chunk 类型事件的 payload
 func (d *bedrockEventStreamDecoder) Decode() ([]byte, error) {
+	var prelude [12]byte
 	for {
 		// 读取 prelude: total_length(4) + headers_length(4) + prelude_crc(4) = 12 bytes
-		prelude := make([]byte, 12)
-		if _, err := io.ReadFull(d.reader, prelude); err != nil {
+		if _, err := io.ReadFull(d.reader, prelude[:]); err != nil {
 			return nil, err
 		}
 
@@ -506,12 +515,15 @@ func (d *bedrockEventStreamDecoder) Decode() ([]byte, error) {
 		if totalLength < 16 { // minimum: 12 prelude + 4 message_crc
 			return nil, fmt.Errorf("invalid eventstream frame: total_length=%d", totalLength)
 		}
+		if headersLength > bedrockEventStreamMaxHeadersLength || headersLength > totalLength-16 {
+			return nil, fmt.Errorf("invalid eventstream frame: headers_length=%d total_length=%d", headersLength, totalLength)
+		}
+		if totalLength-16-headersLength > bedrockEventStreamMaxPayloadLength {
+			return nil, fmt.Errorf("invalid eventstream frame: payload too large, total_length=%d", totalLength)
+		}
 
 		// 读取 headers + payload + message_crc
 		remaining := int(totalLength) - 12
-		if remaining <= 0 {
-			continue
-		}
 		data := make([]byte, remaining)
 		if _, err := io.ReadFull(d.reader, data); err != nil {
 			return nil, err
@@ -520,7 +532,7 @@ func (d *bedrockEventStreamDecoder) Decode() ([]byte, error) {
 		// 验证 message CRC（覆盖 prelude + headers + payload）
 		messageCRC := bedrockReadUint32(data[len(data)-4:])
 		h := crc32.New(crc32IEEETable)
-		_, _ = h.Write(prelude)
+		_, _ = h.Write(prelude[:])
 		_, _ = h.Write(data[:len(data)-4])
 		if h.Sum32() != messageCRC {
 			return nil, fmt.Errorf("eventstream message CRC mismatch")

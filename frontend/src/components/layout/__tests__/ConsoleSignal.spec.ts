@@ -111,11 +111,6 @@ describe('console frame (Nuxt UI dashboard)', () => {
 
   it.each(['user', 'admin'] as const)('updates canvas navigation visibility for %s', async (role) => {
     const { app } = await renderShell('/keys', role)
-    if (role === 'user') {
-      const tools = wrapper!.findAll('.console-sidebar button').find(item => item.text().includes('connectHub.sidebar.entryTools'))
-      expect(tools).toBeDefined()
-      await tools!.trigger('click')
-    }
     const canvasLink = () => wrapper!.find('.console-sidebar a[href="/infinite-canvas"]')
     expect(canvasLink().exists()).toBe(false)
     app.cachedPublicSettings!.infinite_canvas_menu_enabled = true
@@ -124,7 +119,6 @@ describe('console frame (Nuxt UI dashboard)', () => {
     app.cachedPublicSettings!.infinite_canvas_menu_enabled = false
     await flushPromises()
     expect(canvasLink().exists()).toBe(false)
-    if (role === 'user') await wrapper!.get('[data-testid="sidebar-subpanel-back"]').trigger('click')
     expect(wrapper!.find('.console-sidebar a[href="/keys"]').exists()).toBe(true)
   })
 
@@ -237,8 +231,9 @@ describe('console frame (Nuxt UI dashboard)', () => {
     const { app } = await renderShell('/admin/channels/pricing', 'admin')
     expect(wrapper!.find('.sidebar-footer [data-test="user-menu"]').exists()).toBe(true)
     expect(wrapper!.find('.sidebar-footer button:last-child').attributes('data-test')).toBe('user-menu')
-    // Expanded: deep-linking into an operations page opens the focused Operations Center L2 rail.
-    expect(wrapper!.find('[data-testid="sidebar-subpanel-back"]').exists()).toBe(true)
+    // Expanded: deep-linking into an operations page auto-expands Operations Center in place without wiping core links.
+    expect(wrapper!.find('[data-testid="sidebar-subpanel-back"]').exists()).toBe(false)
+    expect(wrapper!.find('.sidebar-nav a[href="/admin/dashboard"]').exists()).toBe(true)
     expect(wrapper!.find('.sidebar-nav a[href="/admin/channel-operations"]').exists()).toBe(true)
     app.sidebarCollapsed = true
     await flushPromises()
@@ -252,11 +247,12 @@ describe('console frame (Nuxt UI dashboard)', () => {
     await vi.waitFor(() => expect(document.body.querySelector('.console-flyout-list a[href="/admin/channel-operations"]')).not.toBeNull())
   })
 
-  it('shows five shared workspaces in the focused operations L2 rail and highlights a nested page', async () => {
+  it('expands five shared workspaces in place inside Operations Center and highlights a nested page', async () => {
     await renderShell('/admin/account-ops/channels', 'admin')
-    expect(wrapper!.find('[data-testid="sidebar-subpanel-back"]').exists()).toBe(true)
+    expect(wrapper!.find('[data-testid="sidebar-subpanel-back"]').exists()).toBe(false)
+    expect(wrapper!.find('.sidebar-nav a[href="/admin/dashboard"]').exists()).toBe(true)
     expect(wrapper!.find('.sidebar-nav a[href="/admin/ops-center"]').exists()).toBe(true)
-    const sectionLabels = wrapper!.findAll('.sidebar-nav .sidebar-section-label').map(node => node.text())
+    const sectionLabels = wrapper!.findAll('.sidebar-nav .sidebar-child-section').map(node => node.text())
     expect(sectionLabels).toEqual(expect.arrayContaining([
       'opsCenter.areas.accounts',
       'opsCenter.areas.channels',
@@ -266,13 +262,16 @@ describe('console frame (Nuxt UI dashboard)', () => {
     expect(wrapper!.find('.sidebar-nav a[href="/admin/account-ops"][aria-current="page"]').exists()).toBe(true)
   })
 
-  it('anchors the onboarding tour on the admin core links and personal keys L2 link', async () => {
+  it('anchors the onboarding tour on the admin core links and personal keys inside My Account', async () => {
     await renderShell('/admin/dashboard', 'admin')
     expect(wrapper!.find('.sidebar-nav a[href="/admin/groups"][data-tour="sidebar-group-manage"]').exists()).toBe(true)
     expect(wrapper!.find('.sidebar-nav a[href="/admin/accounts"][data-tour="sidebar-channel-manage"]').exists()).toBe(true)
-    await wrapper!.get('[data-subpanel="admin-personal"]').trigger('click')
+    const personalTrigger = wrapper!.findAll('.sidebar-nav button[data-slot="link"]').find(btn => btn.text().includes('nav.myAccount'))
+    expect(personalTrigger).toBeTruthy()
+    await personalTrigger!.trigger('click')
     await flushPromises()
     expect(wrapper!.find('.sidebar-nav a[href="/keys"][data-tour="sidebar-my-keys"]').exists()).toBe(true)
+    expect(wrapper!.find('.sidebar-nav a[href="/admin/groups"][data-tour="sidebar-group-manage"]').exists()).toBe(true)
   })
 
   it('layers the navbar and toolbar above sticky content in the panel body', async () => {
@@ -281,17 +280,20 @@ describe('console frame (Nuxt UI dashboard)', () => {
     expect(wrapper!.get('.console-toolbar').classes()).toEqual(expect.arrayContaining(['relative', 'z-30']))
   })
 
-  it('R3: clicking sidebar quick-recharge on /dashboard switches into L2 billing sub-sidebar without popover or /orders duplicate', async () => {
+  it('routes sidebar quick-recharge on /dashboard directly to /purchase in one click without popover or L2 wipeout', async () => {
     const { router } = await renderShell('/dashboard')
     expect(wrapper!.find('[data-testid="sidebar-subpanel-back"]').exists()).toBe(false)
-    const rechargeBtn = wrapper!.get('[data-testid="sidebar-quick-recharge"]')
-    expect(rechargeBtn.attributes('aria-haspopup')).toBeUndefined()
+    const rechargeLink = wrapper!.get('[data-testid="sidebar-quick-recharge"]')
+    expect(rechargeLink.element.tagName.toLowerCase()).toBe('a')
+    expect(rechargeLink.attributes('href')).toBe('/purchase')
+    expect(rechargeLink.attributes('aria-haspopup')).toBeUndefined()
 
-    await rechargeBtn.trigger('click')
-    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/billing'))
+    await rechargeLink.trigger('click')
+    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/purchase'))
     await flushPromises()
 
-    expect(wrapper!.find('[data-testid="sidebar-subpanel-back"]').exists()).toBe(true)
+    expect(wrapper!.find('[data-testid="sidebar-subpanel-back"]').exists()).toBe(false)
+    expect(wrapper!.find('[data-testid="sidebar-quick-recharge"]').exists()).toBe(true)
     expect(wrapper!.find('.sidebar-nav a[href="/billing"]').exists()).toBe(true)
     expect(wrapper!.find('.sidebar-nav a[href="/orders"]').exists()).toBe(false)
   })

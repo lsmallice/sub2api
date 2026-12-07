@@ -264,7 +264,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if err := validateAPIKeyRouteSubscriptionIdentity(apiKey, user, subscription); err != nil {
 		return err
 	}
-	billingAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)
+	billingAccount, err := resolveCredentialAccountReadOnly(ctx, s.accountRepo, account)
 	if err != nil {
 		return err
 	}
@@ -618,7 +618,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	isVideoUsage := isGrokVideoUsageResult(result, billingModels)
 	if isVideoUsage {
 		usageLog.VideoCount = result.VideoCount
-		usageLog.VideoResolution = optionalTrimmedStringPtr(NormalizeVideoBillingResolutionOrDefault(result.VideoResolution))
+		usageLog.VideoResolution = optionalTrimmedStringPtr(NormalizeVideoBillingResolutionForModel(firstNonEmptyString(result.BillingModel, result.Model), result.VideoResolution))
 		videoDurationSeconds := NormalizeVideoBillingDurationSecondsForProvider(result.VideoProvider, result.VideoDurationSeconds)
 		usageLog.VideoDurationSeconds = &videoDurationSeconds
 	}
@@ -763,42 +763,34 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		quotaPlatform = PlatformFromAPIKey(apiKey)
 	}
 
-	billingErr := func() error {
-		_, err := applyUsageBilling(ctx, requestID, usageLog, &postUsageBillingParams{
-			Cost:                     cost,
-			User:                     user,
-			APIKey:                   apiKey,
-			Account:                  account,
-			Subscription:             subscription,
-			RequestPayloadHash:       resolveUsageBillingPayloadFingerprint(ctx, input.RequestPayloadHash),
-			IsSubscriptionBill:       isSubscriptionBilling,
-			NonBillableUpstreamError: nonBillableUpstreamError,
-			AccountRateMultiplier:    accountRateMultiplier,
-			APIKeyService:            input.APIKeyService,
-			Platform:                 quotaPlatform,
-			SubsiteHasFrozenRates:    subsiteFrozen,
-			SubsiteEffectiveRate:     subsiteEff,
-			SubsiteFloorRate:         subsiteFloor,
-			SubsiteSpreadEligible:    subsiteEligible,
-			SubsiteSnapshot:          subsiteSnap,
-		}, s.billingDeps(), s.usageBillingRepo)
-		return err
-	}()
-
-	if billingErr != nil {
-		if !nonBillableUpstreamError {
-			// Preserve actual cost as the reconciliation source when durable billing
-			// is temporarily unavailable. Zeroing it would silently turn a retryable
-			// accounting failure into an apparently free request.
-			writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
-		}
-		return billingErr
+	billingParams := &postUsageBillingParams{
+		Cost:                     cost,
+		User:                     user,
+		APIKey:                   apiKey,
+		Account:                  account,
+		Subscription:             subscription,
+		RequestPayloadHash:       resolveUsageBillingPayloadFingerprint(ctx, input.RequestPayloadHash),
+		IsSubscriptionBill:       isSubscriptionBilling,
+		NonBillableUpstreamError: nonBillableUpstreamError,
+		AccountRateMultiplier:    accountRateMultiplier,
+		APIKeyService:            input.APIKeyService,
+		Platform:                 quotaPlatform,
+		SubsiteHasFrozenRates:    subsiteFrozen,
+		SubsiteEffectiveRate:     subsiteEff,
+		SubsiteFloorRate:         subsiteFloor,
+		SubsiteSpreadEligible:    subsiteEligible,
+		SubsiteSnapshot:          subsiteSnap,
 	}
-	if !nonBillableUpstreamError {
-		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
-	}
-
-	return nil
+	return applyAndLogUsageBilling(
+		ctx,
+		requestID,
+		usageLog,
+		billingParams,
+		s.billingDeps(),
+		s.usageBillingRepo,
+		s.usageLogRepo,
+		"service.openai_gateway",
+	)
 }
 
 // hasIdentifiedOpenAIResponsePricing 判断上游自报的响应模型是否可以作为计费基准，
@@ -1171,14 +1163,15 @@ func (s *OpenAIGatewayService) calculateOpenAIVideoCost(
 	if videoCount <= 0 {
 		videoCount = 1
 	}
-	resolution := NormalizeVideoBillingResolutionOrDefault(result.VideoResolution)
+	resolution := NormalizeVideoBillingResolutionForModel(billingModel, result.VideoResolution)
 	durationSeconds := NormalizeVideoBillingDurationSecondsForProvider(result.VideoProvider, result.VideoDurationSeconds)
 	resolved := s.resolveOpenAIChannelPricing(ctx, billingModel, apiKey)
 	if resolved != nil && resolved.Source == PricingSourceGroup && resolved.Mode == BillingModeVideo {
 		gid := apiKey.Group.ID
 		cost, err := s.billingService.CalculateCostUnified(CostInput{
 			Ctx: ctx, Model: billingModel, GroupID: &gid, Group: apiKey.Group,
-			UsageUnits: float64(videoCount * durationSeconds), SizeTier: resolution,
+			RequestCount: videoCount, UsageUnits: float64(videoCount * durationSeconds),
+			SizeTier: resolution, VideoDurationSeconds: durationSeconds, VideoWithAudio: result.VideoWithAudio,
 			RateMultiplier: multiplier, Resolver: s.resolver, Resolved: resolved,
 		})
 		if err == nil {
@@ -1204,13 +1197,13 @@ func (s *OpenAIGatewayService) calculateOpenAIVideoCost(
 	}
 	groupConfig := videoPriceConfigFromAPIKey(apiKey)
 	if apiKeyHasConfiguredVideoPrice(apiKey, billingModel, resolution) {
-		return s.billingService.CalculateVideoCost(billingModel, resolution, videoCount, durationSeconds, groupConfig, multiplier)
+		return s.billingService.CalculateVideoCostForProvider(result.VideoProvider, billingModel, resolution, videoCount, durationSeconds, groupConfig, multiplier)
 	}
 	if refreshed := s.apiKeyWithFreshGroupMediaPricing(ctx, apiKey); refreshed != apiKey {
 		apiKey = refreshed
 		groupConfig = videoPriceConfigFromAPIKey(apiKey)
 		if apiKeyHasConfiguredVideoPrice(apiKey, billingModel, resolution) {
-			return s.billingService.CalculateVideoCost(billingModel, resolution, videoCount, durationSeconds, groupConfig, multiplier)
+			return s.billingService.CalculateVideoCostForProvider(result.VideoProvider, billingModel, resolution, videoCount, durationSeconds, groupConfig, multiplier)
 		}
 	}
 	if resolved != nil && resolved.Source == PricingSourceChannel &&
@@ -1222,16 +1215,18 @@ func (s *OpenAIGatewayService) calculateOpenAIVideoCost(
 			units = float64(videoCount * durationSeconds)
 		}
 		cost, err := s.billingService.CalculateCostUnified(CostInput{
-			Ctx:            ctx,
-			Model:          billingModel,
-			GroupID:        &gid,
-			Group:          apiKey.Group,
-			RequestCount:   videoCount,
-			UsageUnits:     units,
-			SizeTier:       resolution,
-			RateMultiplier: multiplier,
-			Resolver:       s.resolver,
-			Resolved:       resolved,
+			Ctx:                  ctx,
+			Model:                billingModel,
+			GroupID:              &gid,
+			Group:                apiKey.Group,
+			RequestCount:         videoCount,
+			UsageUnits:           units,
+			SizeTier:             resolution,
+			VideoDurationSeconds: durationSeconds,
+			VideoWithAudio:       result.VideoWithAudio,
+			RateMultiplier:       multiplier,
+			Resolver:             s.resolver,
+			Resolved:             resolved,
 		})
 		if err == nil {
 			cost.BillingMode = string(BillingModeVideo)
@@ -1240,7 +1235,7 @@ func (s *OpenAIGatewayService) calculateOpenAIVideoCost(
 		logger.LegacyPrintf("service.openai_gateway", "Calculate video channel cost failed: %v", err)
 	}
 
-	return s.billingService.CalculateVideoCost(billingModel, resolution, videoCount, durationSeconds, groupConfig, multiplier)
+	return s.billingService.CalculateVideoCostForProvider(result.VideoProvider, billingModel, resolution, videoCount, durationSeconds, groupConfig, multiplier)
 }
 
 func (s *OpenAIGatewayService) apiKeyWithFreshGroupMediaPricing(ctx context.Context, apiKey *APIKey) *APIKey {

@@ -33,13 +33,15 @@
       </UserPageHeader>
 
       <!-- Initial Loading Skeleton -->
-      <div v-if="initialLoading" class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4" data-testid="subsite-loading">
+      <div v-if="showInitialSkeleton" class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4" data-testid="subsite-loading">
         <div v-for="n in 4" :key="n" class="surface-card space-y-3 p-5">
           <Skeleton variant="text" width="48%" height="14px" />
           <Skeleton variant="text" width="64%" height="28px" />
           <Skeleton variant="text" width="76%" height="12px" />
         </div>
       </div>
+
+      <div v-else-if="initialLoading && !overview" class="min-h-36" aria-busy="true" />
 
       <!-- Not a Subsite Owner / Access Denied State -->
       <div
@@ -2162,6 +2164,14 @@
               </div>
             </div>
 
+            <SubsiteAutoSyncRuleBar
+              :rule="autoSyncRule"
+              :unconfigured-count="unconfiguredGroupsCount"
+              :disabled="isSubsiteReadOnly || !autoSyncRuleLoaded || autoSyncRuleLoading || autoSyncRuleLoadFailed"
+              :saving="savingAutoSyncRule"
+              @save="handleSaveAutoSyncRule"
+            />
+
             <div
               v-if="groups.length > 0"
               class="flex flex-col gap-3 border-b border-default bg-elevated/40 px-4 py-3.5"
@@ -2523,20 +2533,31 @@
                 :placeholder="t('subsiteAdmin.users.searchPlaceholder')"
                 @search="handleUsersSearch"
               />
-              <div class="flex items-center gap-2 sm:contents">
-                <div class="min-w-0 flex-1 sm:w-44 sm:flex-initial">
+              <div class="grid grid-cols-2 gap-2 sm:contents">
+                <div class="min-w-0 sm:w-36">
                   <Select
                     v-model="usersQuery.status"
                     size="sm"
                     :options="userStatusFilterOptions"
                     :searchable="false"
+                    data-testid="users-status-filter"
+                    @update:model-value="handleUsersSearch"
+                  />
+                </div>
+                <div class="min-w-0 sm:w-40">
+                  <Select
+                    v-model="usersQuery.balance_disabled"
+                    size="sm"
+                    :options="userBalanceFilterOptions"
+                    :searchable="false"
+                    data-testid="users-balance-filter"
                     @update:model-value="handleUsersSearch"
                   />
                 </div>
                 <UButton
                   color="neutral"
                   variant="outline"
-                  class="shrink-0 justify-center"
+                  class="col-span-2 min-h-9 shrink-0 justify-center sm:col-span-1"
                   :label="t('common.search')"
                   @click="handleUsersSearch"
                 />
@@ -2564,9 +2585,29 @@
                   variant="subtle"
                   icon="i-lucide-pause-circle"
                   :loading="batchRunningUsers"
-                  :label="t('subsiteAdmin.batch.disable')"
+                  :label="t('subsiteAdmin.batch.disableUsers')"
                   data-testid="users-batch-disable"
                   @click="openUsersBatchDisableDialog"
+                />
+                <UButton
+                  size="xs"
+                  color="warning"
+                  variant="subtle"
+                  icon="i-lucide-snowflake"
+                  :loading="batchRunningUsers"
+                  :label="t('subsiteAdmin.batch.disableBalance')"
+                  data-testid="users-batch-disable-balance"
+                  @click="openUsersBatchBalanceDialog(true)"
+                />
+                <UButton
+                  size="xs"
+                  color="info"
+                  variant="subtle"
+                  icon="i-lucide-unlock"
+                  :loading="batchRunningUsers"
+                  :label="t('subsiteAdmin.batch.enableBalance')"
+                  data-testid="users-batch-enable-balance"
+                  @click="openUsersBatchBalanceDialog(false)"
                 />
                 <UButton
                   size="xs"
@@ -2581,7 +2622,135 @@
               </SubsiteBatchBar>
             </div>
 
-            <div class="max-md:bg-elevated/35 max-md:p-3">
+            <!-- Mobile-First User Cards (390px touch-friendly labeled controls) -->
+            <div class="space-y-3 bg-elevated/35 p-3 md:hidden" data-testid="mobile-user-cards">
+              <div v-if="usersLoading" class="space-y-3">
+                <Skeleton v-for="n in 3" :key="n" class="h-40 w-full rounded-2xl" />
+              </div>
+              <EmptyState v-else-if="users.length === 0" icon="i-lucide-users" :title="t('subsiteAdmin.users.empty')" />
+              <div
+                v-for="row in users"
+                v-else
+                :key="row.id"
+                class="space-y-3 rounded-2xl border border-default bg-default p-3.5 shadow-xs"
+                :data-testid="`mobile-user-card-${row.id}`"
+              >
+                <div class="flex items-start justify-between gap-2">
+                  <div class="flex min-w-0 flex-1 items-start gap-2.5">
+                    <UCheckbox
+                      v-if="!isSubsiteReadOnly"
+                      :model-value="userSelection.selectedIds.value.includes(row.id)"
+                      class="mt-0.5 shrink-0"
+                      :aria-label="row.email"
+                      @update:model-value="(checked: boolean | 'indeterminate') => toggleMobileUserSelected(row.id, checked === true)"
+                    />
+                    <div class="min-w-0 flex-1">
+                      <div class="flex items-center gap-1 text-sm font-semibold text-highlighted">
+                        <span class="truncate">{{ row.email }}</span>
+                        <button
+                          type="button"
+                          class="inline-flex shrink-0 items-center rounded p-1 text-muted hover:text-primary"
+                          :title="t('subsiteAdmin.copy.email')"
+                          @click.stop="copyValue(row.email)"
+                        >
+                          <Icon name="copy" size="xs" />
+                        </button>
+                      </div>
+                      <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted">
+                        <span class="truncate">{{ row.username || '—' }}</span>
+                        <button
+                          type="button"
+                          class="rounded bg-elevated px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-muted hover:text-primary"
+                          @click.stop="copyValue(String(row.id))"
+                        >
+                          #{{ row.id }}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="flex shrink-0 flex-col items-end gap-1">
+                    <UBadge :color="row.status === 'active' ? 'success' : 'error'" variant="subtle" size="xs">
+                      {{ row.status === 'active' ? t('subsiteAdmin.users.statusActive') : t('subsiteAdmin.users.statusDisabled') }}
+                    </UBadge>
+                    <UBadge v-if="row.balance_disabled" color="warning" variant="subtle" size="xs">
+                      {{ t('subsiteAdmin.users.balanceDisabledBadge') }}
+                    </UBadge>
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-3 gap-2 rounded-xl bg-elevated/55 p-2.5 text-xs">
+                  <div class="min-w-0">
+                    <p class="truncate text-[11px] text-muted">{{ t('subsiteAdmin.users.columns.balance') }}</p>
+                    <p :class="['mt-0.5 truncate font-mono text-sm font-semibold tabular-nums', row.balance > 0 ? 'text-success' : 'text-highlighted']">
+                      {{ formatSubsiteUsd(row.balance, 2) }}
+                    </p>
+                  </div>
+                  <div class="min-w-0">
+                    <p class="truncate text-[11px] text-muted">{{ t('subsiteAdmin.users.mobileCardRefundable') }}</p>
+                    <p class="mt-0.5 truncate font-mono text-sm font-semibold tabular-nums text-primary">
+                      {{ formatSubsiteUsd(row.max_refundable_clawback ?? row.owner_net_funded ?? 0, 2) }}
+                    </p>
+                  </div>
+                  <div class="min-w-0">
+                    <p class="truncate text-[11px] text-muted">
+                      {{ (row.bonus_balance ?? 0) > 0 ? t('subsiteAdmin.users.mobileCardBonus') : t('subsiteAdmin.users.mobileCardSpent') }}
+                    </p>
+                    <p class="mt-0.5 truncate font-mono text-sm font-semibold tabular-nums text-highlighted">
+                      {{ (row.bonus_balance ?? 0) > 0 ? formatSubsiteUsd(row.bonus_balance ?? 0, 2) : formatSubsiteUsd(row.total_spent, 2) }}
+                    </p>
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-2 gap-2 pt-0.5">
+                  <UButton
+                    size="sm"
+                    color="error"
+                    variant="soft"
+                    icon="i-lucide-rotate-ccw"
+                    class="min-h-10 justify-center"
+                    :disabled="isSubsiteReadOnly"
+                    :label="t('subsiteAdmin.users.clawbackButton')"
+                    :data-testid="`mobile-clawback-user-${row.id}`"
+                    @click="openClawbackModal(row)"
+                  />
+                  <UButton
+                    size="sm"
+                    :color="row.balance_disabled ? 'success' : 'warning'"
+                    variant="soft"
+                    :icon="row.balance_disabled ? 'i-lucide-unlock' : 'i-lucide-snowflake'"
+                    class="min-h-10 justify-center"
+                    :disabled="isSubsiteReadOnly"
+                    :label="row.balance_disabled ? t('subsiteAdmin.users.enableBalanceButton') : t('subsiteAdmin.users.disableBalanceButton')"
+                    :data-testid="`mobile-toggle-balance-user-${row.id}`"
+                    @click="openSingleBalanceFreezeDialog(row, !row.balance_disabled)"
+                  />
+                  <UButton
+                    size="sm"
+                    :color="row.status === 'active' ? 'error' : 'success'"
+                    variant="outline"
+                    :icon="row.status === 'active' ? 'i-lucide-ban' : 'i-lucide-check-circle-2'"
+                    class="min-h-10 justify-center"
+                    :disabled="isSubsiteReadOnly"
+                    :label="row.status === 'active' ? t('subsiteAdmin.users.mobileDisableAction') : t('subsiteAdmin.users.mobileEnableAction')"
+                    :data-testid="`mobile-status-user-${row.id}`"
+                    @click="row.status === 'active' ? openSingleDisableDialog(row) : quickEnableUser(row)"
+                  />
+                  <UButton
+                    size="sm"
+                    color="neutral"
+                    variant="outline"
+                    icon="i-lucide-settings-2"
+                    class="min-h-10 justify-center"
+                    :label="t('subsiteAdmin.users.mobileManageAction')"
+                    :data-testid="`mobile-manage-user-${row.id}`"
+                    @click="openManageUserModal(row)"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <!-- Desktop Table -->
+            <div class="hidden md:block">
               <DataTable
                 :columns="userColumns"
                 :data="users"
@@ -2621,15 +2790,36 @@
                 </template>
 
                 <template #cell-status="{ row }">
-                  <UBadge :color="row.status === 'active' ? 'success' : 'error'" variant="subtle" size="sm">
-                    {{ row.status === 'active' ? t('subsiteAdmin.users.statusActive') : t('subsiteAdmin.users.statusDisabled') }}
-                  </UBadge>
+                  <div class="flex flex-wrap items-center gap-1">
+                    <UBadge :color="row.status === 'active' ? 'success' : 'error'" variant="subtle" size="sm">
+                      {{ row.status === 'active' ? t('subsiteAdmin.users.statusActive') : t('subsiteAdmin.users.statusDisabled') }}
+                    </UBadge>
+                    <UBadge
+                      v-if="row.balance_disabled"
+                      color="warning"
+                      variant="subtle"
+                      size="xs"
+                      :data-testid="`user-balance-disabled-badge-${row.id}`"
+                    >
+                      {{ t('subsiteAdmin.users.balanceDisabledBadge') }}
+                    </UBadge>
+                  </div>
                 </template>
 
                 <template #cell-balance="{ row }">
-                  <span :class="['amount', row.balance > 0 ? 'amount-positive' : 'text-highlighted']">
-                    {{ formatSubsiteUsd(row.balance) }}
-                  </span>
+                  <div class="space-y-0.5">
+                    <span :class="['amount block', row.balance > 0 ? 'amount-positive' : 'text-highlighted']">
+                      {{ formatSubsiteUsd(row.balance) }}
+                    </span>
+                    <div v-if="(row.max_refundable_clawback ?? row.owner_net_funded ?? 0) > 0 || (row.bonus_balance ?? 0) > 0" class="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums text-muted">
+                      <span v-if="(row.max_refundable_clawback ?? row.owner_net_funded ?? 0) > 0" class="text-primary">
+                        {{ t('subsiteAdmin.users.mobileCardRefundable') }} {{ formatSubsiteUsd(row.max_refundable_clawback ?? row.owner_net_funded ?? 0, 2) }}
+                      </span>
+                      <span v-if="(row.bonus_balance ?? 0) > 0" class="text-warning">
+                        {{ t('subsiteAdmin.users.mobileCardBonus') }} {{ formatSubsiteUsd(row.bonus_balance ?? 0, 2) }}
+                      </span>
+                    </div>
+                  </div>
                 </template>
 
                 <template #cell-total_spent="{ row }">
@@ -2675,6 +2865,28 @@
                     >
                       <template #icon>
                         <UIcon name="i-lucide-rotate-ccw" class="size-4" aria-hidden="true" />
+                      </template>
+                    </AdminRowAction>
+                    <AdminRowAction
+                      :label="row.balance_disabled ? t('subsiteAdmin.users.enableBalanceButton') : t('subsiteAdmin.users.disableBalanceButton')"
+                      :tone="row.balance_disabled ? 'success' : 'warning'"
+                      :disabled="isSubsiteReadOnly"
+                      :data-testid="`toggle-balance-user-${row.id}`"
+                      @click="openSingleBalanceFreezeDialog(row, !row.balance_disabled)"
+                    >
+                      <template #icon>
+                        <UIcon :name="row.balance_disabled ? 'i-lucide-unlock' : 'i-lucide-snowflake'" class="size-4" aria-hidden="true" />
+                      </template>
+                    </AdminRowAction>
+                    <AdminRowAction
+                      :label="row.status === 'active' ? t('subsiteAdmin.users.mobileDisableAction') : t('subsiteAdmin.users.enableUser')"
+                      :tone="row.status === 'active' ? 'danger' : 'success'"
+                      :disabled="isSubsiteReadOnly"
+                      :data-testid="`quick-status-user-${row.id}`"
+                      @click="row.status === 'active' ? openSingleDisableDialog(row) : quickEnableUser(row)"
+                    >
+                      <template #icon>
+                        <UIcon :name="row.status === 'active' ? 'i-lucide-ban' : 'i-lucide-check-circle-2'" class="size-4" aria-hidden="true" />
                       </template>
                     </AdminRowAction>
                     <AdminRowAction
@@ -3293,7 +3505,36 @@
             </div>
           </div>
 
-          <!-- Offline Refund Clawback (Channel A Bonus / Channel B Owner-Funded Balance) -->
+          <!-- Independent Balance Freeze (2FA, Keeps Login/Billing/Tickets Open) -->
+          <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-default bg-default p-3.5">
+            <div class="min-w-0 flex-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <h4 class="text-xs font-semibold uppercase tracking-wide text-muted">{{ t('subsiteAdmin.users.manageBalanceFreezeTitle') }}</h4>
+                <UBadge
+                  v-if="managingUser.balance_disabled"
+                  color="warning"
+                  variant="subtle"
+                  size="xs"
+                >
+                  {{ t('subsiteAdmin.users.balanceDisabledBadge') }}
+                </UBadge>
+              </div>
+              <p class="mt-0.5 text-xs text-muted">{{ t('subsiteAdmin.users.manageBalanceFreezeHint') }}</p>
+            </div>
+            <UButton
+              :color="managingUser.balance_disabled ? 'success' : 'warning'"
+              variant="soft"
+              size="sm"
+              :icon="managingUser.balance_disabled ? 'i-lucide-unlock' : 'i-lucide-snowflake'"
+              class="shrink-0"
+              :disabled="isSubsiteReadOnly"
+              :label="managingUser.balance_disabled ? t('subsiteAdmin.users.enableBalanceButton') : t('subsiteAdmin.users.disableBalanceButton')"
+              data-testid="manage-user-balance-disabled-btn"
+              @click="openSingleBalanceFreezeDialog(managingUser, !managingUser.balance_disabled)"
+            />
+          </div>
+
+          <!-- Offline Refund Clawback (Channel A Bonus / Channel B Two-Tier Main Balance) -->
           <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-default bg-default p-3.5">
             <div class="min-w-0 flex-1">
               <h4 class="text-xs font-semibold uppercase tracking-wide text-muted">{{ t('subsiteAdmin.users.clawbackTitle') }}</h4>
@@ -3581,6 +3822,25 @@
       @close="closeClawbackModal"
       @completed="handleClawbackCompleted"
     />
+
+    <SubsiteDisableUserDialog
+      :show="disableUserDialogOpen"
+      :user="disableDialogTargetUser"
+      :selected-ids="disableDialogBatchIds"
+      :read-only="isSubsiteReadOnly"
+      @close="closeDisableUserDialog"
+      @completed="handleDisableUserCompleted"
+    />
+
+    <SubsiteBalanceFreezeDialog
+      :show="balanceFreezeDialogOpen"
+      :user="balanceFreezeTargetUser"
+      :selected-ids="balanceFreezeBatchIds"
+      :target-disabled="balanceFreezeTargetDisabled"
+      :read-only="isSubsiteReadOnly"
+      @close="closeBalanceFreezeDialog"
+      @completed="handleBalanceFreezeCompleted"
+    />
   </AppLayout>
 </template>
 
@@ -3595,9 +3855,12 @@ import UserPageHeader from '@/components/user/UserPageHeader.vue'
 import AdminRowAction from '@/components/admin/page/AdminRowAction.vue'
 import SubsiteAffiliatePanel from '@/components/user/subsite/SubsiteAffiliatePanel.vue'
 import SubsiteAnnouncementsPanel from '@/components/user/subsite/SubsiteAnnouncementsPanel.vue'
+import SubsiteAutoSyncRuleBar from '@/components/user/subsite/SubsiteAutoSyncRuleBar.vue'
 import SubsiteBatchBar from '@/components/user/subsite/SubsiteBatchBar.vue'
 import SubsiteBonusCodesPanel from '@/components/user/subsite/SubsiteBonusCodesPanel.vue'
 import SubsiteClawbackDialog, { type SubsiteClawbackCompletedEvent } from '@/components/user/subsite/SubsiteClawbackDialog.vue'
+import SubsiteDisableUserDialog from '@/components/user/subsite/SubsiteDisableUserDialog.vue'
+import SubsiteBalanceFreezeDialog from '@/components/user/subsite/SubsiteBalanceFreezeDialog.vue'
 import SubsiteDomainGuidePanel from '@/components/user/subsite/SubsiteDomainGuidePanel.vue'
 import SubsiteDomainTroubleshootCard from '@/components/user/subsite/SubsiteDomainTroubleshootCard.vue'
 import SubsiteOrdersPanel from '@/components/user/subsite/SubsiteOrdersPanel.vue'
@@ -3619,7 +3882,15 @@ import Icon from '@/components/icons/Icon.vue'
 import type { Column } from '@/components/common/types'
 import { useAppStore, useAuthStore } from '@/stores'
 import { useClipboard } from '@/composables/useClipboard'
+import { useDelayedLoading } from '@/composables/useDelayedLoading'
 import { useTableSelection } from '@/composables/useTableSelection'
+import {
+  getViewCache,
+  getViewCacheGeneration,
+  invalidateViewCache,
+  isViewCacheGenerationCurrent,
+  setViewCache,
+} from '@/utils/viewCache'
 import { extractApiErrorCode } from '@/utils/apiError'
 import { isStepUpCancelled } from '@/utils/stepUpErrors'
 import { notifySubsiteBatchResult } from '@/utils/subsiteBatchFeedback'
@@ -3637,9 +3908,11 @@ import {
   type SubsiteDomainCNAMECheckResult,
   type SubsiteDownstreamUser,
   type SubsiteDownstreamUserApiKey,
+  type SubsiteGroupAutoSyncRule,
   type SubsiteGroupConfig,
   type SubsiteOverview,
   type SubsiteRedeemCode,
+  type UpdateSubsiteGroupAutoSyncRuleRequest,
 } from '@/api/subsiteAdmin'
 import {
   cleanSubsiteDomainCandidate,
@@ -3733,11 +4006,18 @@ const isDesktopViewport = useMediaQuery('(min-width: 768px)')
 const isWideNavbar = useMediaQuery(NAVBAR_ACTIONS_QUERY)
 const tabsScrollRef = ref<HTMLElement | null>(null)
 const mobileNavOpen = ref(false)
-const initialLoading = ref(true)
+const SUBSITE_ADMIN_OVERVIEW_CACHE_KEY = 'user:subsite-admin:overview'
+const cachedOverview = getViewCache<SubsiteOverview>(SUBSITE_ADMIN_OVERVIEW_CACHE_KEY)
+
+const initialLoading = ref(!cachedOverview)
 const refreshingCurrentTab = ref(false)
 const notOwnerError = ref(false)
 const loadError = ref('')
-const overview = ref<SubsiteOverview | null>(null)
+const overview = ref<SubsiteOverview | null>(cachedOverview ?? null)
+const showInitialSkeleton = useDelayedLoading(initialLoading, {
+  delayMs: 180,
+  hasData: () => overview.value !== null,
+})
 const isSubsiteReadOnly = computed(() => {
   const st = overview.value?.subsite?.status
   return st === 'suspended' || st === 'closed'
@@ -5072,17 +5352,141 @@ async function loadAssignableGroups(force = false) {
   }
 }
 
+const autoSyncRule = ref<SubsiteGroupAutoSyncRule>({
+  enabled: false,
+  visibility: 'show',
+  pricing_mode: 'percent',
+  pricing_value: 0,
+})
+const autoSyncRuleLoaded = ref(false)
+const autoSyncRuleLoading = ref(false)
+const autoSyncRuleLoadFailed = ref(false)
+const savingAutoSyncRule = ref(false)
+let groupsReadSeq = 0
+let autoSyncRuleGen = 0
+let autoSyncRuleReadSeq = 0
+const unconfiguredGroupsCount = computed(() =>
+  groups.value.filter((g) => g.configured === false).length,
+)
+
+async function reconcileAutoSyncRuleFromServer() {
+  const readGen = autoSyncRuleGen
+  const readSeq = ++autoSyncRuleReadSeq
+  autoSyncRuleLoading.value = true
+  try {
+    const latest = await subsiteAdminAPI.getGroupAutoSyncRule()
+    if (readGen !== autoSyncRuleGen || readSeq !== autoSyncRuleReadSeq) return
+    if (latest) {
+      autoSyncRule.value = latest
+      autoSyncRuleLoaded.value = true
+      autoSyncRuleLoadFailed.value = false
+    } else {
+      autoSyncRuleLoadFailed.value = true
+    }
+  } catch {
+    if (readGen === autoSyncRuleGen && readSeq === autoSyncRuleReadSeq) {
+      autoSyncRuleLoadFailed.value = true
+    }
+  } finally {
+    if (readSeq === autoSyncRuleReadSeq) {
+      autoSyncRuleLoading.value = false
+    }
+  }
+}
+
 async function loadGroups() {
+  const groupsSeq = ++groupsReadSeq
+  const readGen = autoSyncRuleGen
+  const readSeq = ++autoSyncRuleReadSeq
   groupsLoading.value = true
+  autoSyncRuleLoading.value = true
   try {
     const res = await subsiteAdminAPI.listGroups()
-    groups.value = res.items
-    groupsLoaded.value = true
-    syncOverviewActiveGroupsCount()
+    if (groupsSeq === groupsReadSeq) {
+      groups.value = res.items
+      groupsLoaded.value = true
+      syncOverviewActiveGroupsCount()
+    }
+    if (readGen === autoSyncRuleGen && readSeq === autoSyncRuleReadSeq) {
+      if (res.auto_sync_rule) {
+        autoSyncRule.value = res.auto_sync_rule
+        autoSyncRuleLoaded.value = true
+        autoSyncRuleLoadFailed.value = false
+      } else if (typeof subsiteAdminAPI.getGroupAutoSyncRule === 'function') {
+        try {
+          const fallbackRule = await subsiteAdminAPI.getGroupAutoSyncRule()
+          if (readGen === autoSyncRuleGen && readSeq === autoSyncRuleReadSeq) {
+            if (fallbackRule) {
+              autoSyncRule.value = fallbackRule
+              autoSyncRuleLoaded.value = true
+              autoSyncRuleLoadFailed.value = false
+            }
+          }
+        } catch {
+          if (readGen === autoSyncRuleGen && readSeq === autoSyncRuleReadSeq) {
+            autoSyncRuleLoadFailed.value = true
+          }
+        }
+      }
+    }
   } catch (error) {
-    appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError'), t))
+    if (readGen === autoSyncRuleGen && readSeq === autoSyncRuleReadSeq) {
+      autoSyncRuleLoadFailed.value = true
+    }
+    if (groupsSeq === groupsReadSeq) {
+      appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError'), t))
+    }
   } finally {
-    groupsLoading.value = false
+    if (groupsSeq === groupsReadSeq) {
+      groupsLoading.value = false
+    }
+    if (readSeq === autoSyncRuleReadSeq) {
+      autoSyncRuleLoading.value = false
+    }
+  }
+}
+
+async function handleSaveAutoSyncRule(payload: UpdateSubsiteGroupAutoSyncRuleRequest) {
+  if (
+    savingAutoSyncRule.value ||
+    isSubsiteReadOnly.value ||
+    !autoSyncRuleLoaded.value ||
+    autoSyncRuleLoading.value ||
+    autoSyncRuleLoadFailed.value
+  ) {
+    return
+  }
+  const saveGen = ++autoSyncRuleGen
+  savingAutoSyncRule.value = true
+  try {
+    const res = await subsiteAdminAPI.updateGroupAutoSyncRule(payload)
+    if (saveGen === autoSyncRuleGen && res?.rule) {
+      // Advance generation again on commit so any listGroups/getGroupAutoSyncRule
+      // started while the save was in flight cannot overwrite the committed rule.
+      autoSyncRuleGen += 1
+      autoSyncRule.value = res.rule
+      autoSyncRuleLoaded.value = true
+      autoSyncRuleLoadFailed.value = false
+    }
+    if (res?.synced_count && res.synced_count > 0) {
+      await loadGroups()
+      appStore.showSuccess(
+        t('subsiteAdmin.pricing.autoSync.savedWithSynced', { count: res.synced_count }),
+      )
+    } else {
+      appStore.showSuccess(
+        autoSyncRule.value.enabled
+          ? t('subsiteAdmin.pricing.autoSync.savedEnabled')
+          : t('subsiteAdmin.pricing.autoSync.savedDisabled'),
+      )
+    }
+  } catch (error) {
+    if (isStepUpCancelled(error)) return
+    appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError'), t))
+    // Rule persistence commits before optional apply_existing; reconcile live server state.
+    await reconcileAutoSyncRuleFromServer()
+  } finally {
+    savingAutoSyncRule.value = false
   }
 }
 
@@ -5333,12 +5737,18 @@ const users = ref<SubsiteDownstreamUser[]>([])
 const usersTotal = ref(0)
 const usersLoading = ref(false)
 const usersLoaded = ref(false)
-const usersQuery = reactive({ page: 1, page_size: 20, search: '', status: '' })
+const usersQuery = reactive({ page: 1, page_size: 20, search: '', status: '', balance_disabled: '' })
 
 const userStatusFilterOptions = computed(() => [
   { value: '', label: t('subsiteAdmin.users.statusFilterAll') },
   { value: 'active', label: t('subsiteAdmin.users.statusActive') },
   { value: 'disabled', label: t('subsiteAdmin.users.statusDisabled') },
+])
+
+const userBalanceFilterOptions = computed(() => [
+  { value: '', label: t('subsiteAdmin.users.balanceFilterAll') },
+  { value: 'false', label: t('subsiteAdmin.users.balanceFilterActive') },
+  { value: 'true', label: t('subsiteAdmin.users.balanceFilterDisabled') },
 ])
 
 const managingUser = ref<SubsiteDownstreamUser | null>(null)
@@ -5347,6 +5757,8 @@ const managingAllowedGroups = ref<number[]>([])
 const managingUserKeys = ref<SubsiteDownstreamUserApiKey[]>([])
 const managingUserKeysLoading = ref(false)
 let manageUserRequestSeq = 0
+let manageUserBalanceMutationSeq = 0
+const managingUserBalanceOverride = { userId: 0, seq: 0, value: false }
 const updatingUserStatus = ref(false)
 const confirmDisableUserOpen = ref(false)
 const savingAllowedGroups = ref(false)
@@ -5414,6 +5826,7 @@ async function loadUsers() {
       page_size: usersQuery.page_size,
       ...(search ? { search } : {}),
       ...(usersQuery.status ? { status: usersQuery.status } : {}),
+      ...(usersQuery.balance_disabled ? { balance_disabled: usersQuery.balance_disabled } : {}),
     })
     users.value = res.items || []
     usersTotal.value = res.total ?? users.value.length
@@ -5477,6 +5890,7 @@ function handleUsersPageSizeChange(pageSize: number) {
 
 async function openManageUserModal(user: SubsiteDownstreamUser) {
   const reqSeq = ++manageUserRequestSeq
+  const balanceOverrideAtStart = manageUserBalanceMutationSeq
   managingUser.value = { ...user, group_rates: { ...(user.group_rates || {}) } }
   managingRestrictGroups.value = Array.isArray(user.allowed_groups)
   managingAllowedGroups.value = Array.isArray(user.allowed_groups) ? [...user.allowed_groups] : []
@@ -5514,7 +5928,13 @@ async function openManageUserModal(user: SubsiteDownstreamUser) {
       loadAssignableGroups(true),
     ])
     if (reqSeq !== manageUserRequestSeq || managingUser.value?.id !== user.id) return
-    managingUser.value = { ...detail, group_rates: { ...(detail.group_rates || {}) } }
+    const preserveBalanceDisabled =
+      managingUserBalanceOverride.userId === user.id && managingUserBalanceOverride.seq > balanceOverrideAtStart
+    managingUser.value = {
+      ...detail,
+      ...(preserveBalanceDisabled ? { balance_disabled: managingUserBalanceOverride.value } : {}),
+      group_rates: { ...(detail.group_rates || {}) },
+    }
     managingRestrictGroups.value = Array.isArray(detail.allowed_groups)
     managingAllowedGroups.value = Array.isArray(detail.allowed_groups) ? [...detail.allowed_groups] : []
     managingUserKeys.value = keys
@@ -5627,10 +6047,131 @@ function closeManageUserModal() {
   resetPasswordReceipt.value = null
 }
 
+function toggleMobileUserSelected(userId: number, selected: boolean) {
+  const current = new Set(userSelection.selectedIds.value)
+  if (selected) current.add(userId)
+  else current.delete(userId)
+  userSelection.setSelectedIds([...current])
+}
+
+const disableUserDialogOpen = ref(false)
+const disableDialogTargetUser = ref<SubsiteDownstreamUser | null>(null)
+const disableDialogBatchIds = ref<number[]>([])
+
+function openSingleDisableDialog(user: SubsiteDownstreamUser) {
+  disableDialogTargetUser.value = user
+  disableDialogBatchIds.value = []
+  disableUserDialogOpen.value = true
+}
+
+function closeDisableUserDialog() {
+  disableUserDialogOpen.value = false
+  disableDialogTargetUser.value = null
+  disableDialogBatchIds.value = []
+}
+
+async function handleDisableUserCompleted(payload: { userId?: number; successIds?: number[] }) {
+  if (payload.successIds && payload.successIds.length > 0) {
+    userSelection.removeMany(payload.successIds)
+  }
+  const tasks: Promise<unknown>[] = [loadOverview(), loadUsers()]
+  if (managingUser.value && (payload.userId === managingUser.value.id || payload.successIds?.includes(managingUser.value.id))) {
+    const uid = managingUser.value.id
+    tasks.push(
+      subsiteAdminAPI
+        .getUser(uid)
+        .then((fresh) => {
+          if (managingUser.value && managingUser.value.id === uid) {
+            managingUser.value = { ...fresh, group_rates: { ...(fresh.group_rates || {}) } }
+          }
+        })
+        .catch(() => undefined),
+    )
+  }
+  await Promise.all(tasks)
+  void authStore.refreshUser?.({ force: true })
+}
+
+async function quickEnableUser(user: SubsiteDownstreamUser) {
+  updatingUserStatus.value = true
+  try {
+    const updated = await subsiteAdminAPI.updateUserStatus(user.id, 'active')
+    if (managingUser.value?.id === user.id) {
+      managingUser.value.status = updated.status
+    }
+    appStore.showSuccess(t('subsiteAdmin.users.statusUpdated'))
+    await loadUsers()
+  } catch (error) {
+    if (isStepUpCancelled(error)) return
+    appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError'), t))
+  } finally {
+    updatingUserStatus.value = false
+  }
+}
+
+const balanceFreezeDialogOpen = ref(false)
+const balanceFreezeTargetUser = ref<SubsiteDownstreamUser | null>(null)
+const balanceFreezeBatchIds = ref<number[]>([])
+const balanceFreezeTargetDisabled = ref(true)
+
+function openSingleBalanceFreezeDialog(user: SubsiteDownstreamUser, nextDisabled: boolean) {
+  balanceFreezeTargetUser.value = user
+  balanceFreezeBatchIds.value = []
+  balanceFreezeTargetDisabled.value = nextDisabled
+  balanceFreezeDialogOpen.value = true
+}
+
+function openUsersBatchBalanceDialog(nextDisabled: boolean) {
+  if (isSubsiteReadOnly.value || userSelection.selectedCount.value === 0) return
+  balanceFreezeTargetUser.value = null
+  balanceFreezeBatchIds.value = [...userSelection.selectedIds.value]
+  balanceFreezeTargetDisabled.value = nextDisabled
+  balanceFreezeDialogOpen.value = true
+}
+
+function closeBalanceFreezeDialog() {
+  balanceFreezeDialogOpen.value = false
+  balanceFreezeTargetUser.value = null
+  balanceFreezeBatchIds.value = []
+}
+
+async function handleBalanceFreezeCompleted(payload: { user?: SubsiteDownstreamUser; successIds?: number[] }) {
+  if (payload.successIds && payload.successIds.length > 0) {
+    userSelection.removeMany(payload.successIds)
+  }
+  const tasks: Promise<unknown>[] = [loadUsers()]
+  if (managingUser.value) {
+    const uid = managingUser.value.id
+    if (payload.user && payload.user.id === uid) {
+      const nextVal = Boolean(payload.user.balance_disabled)
+      managingUserBalanceOverride.userId = uid
+      managingUserBalanceOverride.seq = ++manageUserBalanceMutationSeq
+      managingUserBalanceOverride.value = nextVal
+      managingUser.value.balance_disabled = nextVal
+    } else if (payload.successIds?.includes(uid)) {
+      const mutationSeq = ++manageUserBalanceMutationSeq
+      tasks.push(
+        subsiteAdminAPI
+          .getUser(uid)
+          .then((fresh) => {
+            if (managingUser.value?.id === uid && mutationSeq >= managingUserBalanceOverride.seq) {
+              managingUserBalanceOverride.userId = uid
+              managingUserBalanceOverride.seq = mutationSeq
+              managingUserBalanceOverride.value = Boolean(fresh.balance_disabled)
+              managingUser.value.balance_disabled = Boolean(fresh.balance_disabled)
+            }
+          })
+          .catch(() => undefined),
+      )
+    }
+  }
+  await Promise.all(tasks)
+}
+
 function requestToggleUserStatus() {
   if (!managingUser.value) return
   if (managingUser.value.status === 'active') {
-    confirmDisableUserOpen.value = true
+    openSingleDisableDialog(managingUser.value)
   } else {
     void confirmToggleUserStatus('active')
   }
@@ -5923,8 +6464,9 @@ async function confirmUsersBatchEnable() {
 
 function openUsersBatchDisableDialog() {
   if (isSubsiteReadOnly.value || userSelection.selectedCount.value === 0) return
-  usersBatchDisableReason.value = ''
-  usersBatchDisableDialogOpen.value = true
+  disableDialogTargetUser.value = null
+  disableDialogBatchIds.value = [...userSelection.selectedIds.value]
+  disableUserDialogOpen.value = true
 }
 
 async function confirmUsersBatchDisable() {
@@ -6070,16 +6612,22 @@ async function handleUsageViewUser(userId: number) {
 async function loadOverview() {
   loadError.value = ''
   notOwnerError.value = false
+  const cacheGen = getViewCacheGeneration()
   try {
     const data = await subsiteAdminAPI.getOverview()
+    if (!isViewCacheGenerationCurrent(cacheGen)) return
     overview.value = data
+    setViewCache(SUBSITE_ADMIN_OVERVIEW_CACHE_KEY, data, { generation: cacheGen })
     erroredCountSource.value = 'overview'
     if (data.cname_target) domainCnameTarget.value = data.cname_target
     if (data.subsite?.id) hydrateOnboardingFlags(data.subsite.id)
   } catch (error) {
+    if (!isViewCacheGenerationCurrent(cacheGen)) return
     const code = extractApiErrorCode(error)
     if (code === 'SUBSITE_NOT_OWNER') {
+      overview.value = null
       notOwnerError.value = true
+      invalidateViewCache('user:subsite-admin')
     } else {
       loadError.value = extractSubsiteErrorMessage(error, t('subsiteAdmin.states.loadFailed'), t)
     }
@@ -6124,7 +6672,7 @@ watch(activeTab, (tab) => {
   if (!overview.value) return
   if (tab === 'domains' && !domainsLoaded.value && !domainsLoading.value) void loadDomains()
   else if (tab === 'brand' && (!brandLoaded.value || !announcementsLoaded.value)) void loadBrandAndAnnouncements()
-  else if (tab === 'pricing' && !groupsLoaded.value) void loadGroups()
+  else if (tab === 'pricing' && (!groupsLoaded.value || autoSyncRuleLoadFailed.value)) void loadGroups()
   else if (tab === 'selfOperated') void selfOperatedPanelRef.value?.ensureLoaded()
   else if (tab === 'affiliate') void affiliatePanelRef.value?.ensureLoaded()
   else if (tab === 'users' && !usersLoaded.value) void loadUsers()
@@ -6137,6 +6685,10 @@ watch(activeTab, (tab) => {
 })
 
 onMounted(() => {
+  if (cachedOverview) {
+    if (cachedOverview.cname_target) domainCnameTarget.value = cachedOverview.cname_target
+    if (cachedOverview.subsite?.id) hydrateOnboardingFlags(cachedOverview.subsite.id)
+  }
   void loadOverview()
 })
 

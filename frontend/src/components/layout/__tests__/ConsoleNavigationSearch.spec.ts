@@ -196,6 +196,37 @@ describe('console navigation search', () => {
     expect(wrapper.text()).not.toContain('nav.teams')
   })
 
+  it('hides /subsite-apply, /subsite-admin, and /admin/subsites when subsite_enabled is false', async () => {
+    const { wrapper } = await render('admin')
+    const app = useAppStore()
+    const auth = useAuthStore()
+    app.cachedPublicSettings = {
+      payment_enabled: false,
+      channel_monitor_enabled: false,
+      subsite_enabled: true,
+      subsite_self_apply_enabled: true,
+    } as NonNullable<typeof app.cachedPublicSettings>
+    auth.user = { id: 1, role: 'admin', owns_subsite: false } as NonNullable<typeof auth.user>
+
+    await search('/admin/subsites')
+    expect(wrapper.text()).toContain('nav.subsiteManagement')
+    await search('/subsite-apply')
+    expect(wrapper.text()).toContain('nav.openSubsite')
+
+    app.cachedPublicSettings = {
+      payment_enabled: false,
+      channel_monitor_enabled: false,
+      subsite_enabled: false,
+      subsite_self_apply_enabled: true,
+    } as NonNullable<typeof app.cachedPublicSettings>
+    auth.user = { id: 1, role: 'admin', owns_subsite: true } as NonNullable<typeof auth.user>
+
+    await search('subsite')
+    expect(wrapper.text()).not.toContain('nav.subsiteManagement')
+    expect(wrapper.text()).not.toContain('nav.subsiteAdmin')
+    expect(wrapper.text()).not.toContain('nav.openSubsite')
+  })
+
   it('never exposes /subsite-admin or /subsite-apply on subsite domains or for subsite users', async () => {
     const { wrapper } = await render('user')
     const app = useAppStore()
@@ -284,5 +315,18 @@ describe('console navigation search', () => {
     await search('发票')
     expect(wrapper.text()).toContain('nav.invoiceManagement')
     expect(wrapper.text()).toContain('nav.billing')
+  })
+
+  it('renders real monochrome brand SVGs for all 6 connect and quick-start search destinations', async () => {
+    const { wrapper } = await render('user')
+    await search('/connect/')
+    const brandIcons = wrapper
+      .findAll('[data-slot="item"] svg[data-brand-icon]')
+      .map((el) => el.attributes('data-brand-icon'))
+    expect(brandIcons).toEqual(['ccswitch', 'magpie', 'anthropic', 'openai', 'deepseek-harness', 'pi'])
+    for (const svg of wrapper.findAll('[data-slot="item"] svg[data-brand-icon]')) {
+      expect(svg.attributes('data-slot')).toBe('itemLeadingIcon')
+      expect(svg.html()).not.toMatch(/#[0-9a-fA-F]{3,8}/)
+    }
   })
 })

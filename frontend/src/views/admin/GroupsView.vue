@@ -153,7 +153,7 @@
         <DataTable
           :columns="columns"
           :data="groups"
-          :loading="loading"
+          :loading="tableLoading"
           row-key="id"
           selectable
           :selected-keys="selectedGroupIds"
@@ -3792,6 +3792,8 @@ import { useAuthStore } from "@/stores/auth";
 import { useOnboardingStore } from "@/stores/onboarding";
 import { adminAPI } from "@/api/admin";
 import type { GroupUsageSummary } from "@/api/admin/groups";
+import { getViewCache, getViewCacheGeneration, invalidateViewCache, isViewCacheGenerationCurrent, setViewCache } from "@/utils/viewCache";
+import { useDelayedLoading } from "@/composables/useDelayedLoading";
 import type {
   AdminGroup,
   CodexModelsManifestConfig,
@@ -3835,11 +3837,15 @@ import PricingEntryCard from "@/components/admin/channel/PricingEntryCard.vue";
 import type { PricingFormEntry } from "@/components/admin/channel/types";
 import {
   apiIntervalsToForm,
+  apiVideoPricingToForm,
   createDefaultTimePricingForm,
+  createDefaultVideoPricingForm,
   formIntervalsToAPI,
+  formVideoPricingToAPI,
   mTokToPerToken,
   perTokenToMTok,
   toNullableNumber,
+  validateVideoPricing,
 } from "@/components/admin/channel/types";
 import type { ChannelModelPricing } from "@/api/admin/channels";
 import { VueDraggable } from "vue-draggable-plus";
@@ -3922,6 +3928,8 @@ const supportsLivePlatform = (platform: string): boolean =>
 const emptyGroupPricing = (): PricingFormEntry => ({
   models: [],
   billing_mode: "token",
+  pricing_currency: "USD",
+  cny_exchange_rate: null,
   input_price: null,
   output_price: null,
   cache_write_price: null,
@@ -3933,6 +3941,7 @@ const emptyGroupPricing = (): PricingFormEntry => ({
   per_request_price: null,
   intervals: [],
   time_pricing: createDefaultTimePricingForm(),
+  video_pricing: createDefaultVideoPricingForm(),
 });
 
 const addGroupPricing = (entries: PricingFormEntry[]) =>
@@ -3944,6 +3953,8 @@ const groupPricingFromAPI = (
   (pricing || []).map((entry) => ({
     models: entry.models || [],
     billing_mode: entry.billing_mode || "token",
+    pricing_currency: entry.pricing_currency === "CNY" ? "CNY" : "USD",
+    cny_exchange_rate: entry.cny_exchange_rate ?? null,
     input_price: perTokenToMTok(entry.input_price),
     output_price: perTokenToMTok(entry.output_price),
     cache_write_price: perTokenToMTok(entry.cache_write_price),
@@ -3955,6 +3966,7 @@ const groupPricingFromAPI = (
     per_request_price: entry.per_request_price,
     intervals: apiIntervalsToForm(entry.intervals || []),
     time_pricing: createDefaultTimePricingForm(),
+    video_pricing: apiVideoPricingToForm(entry.video_pricing),
   }));
 
 const groupPricingToAPI = (
@@ -3967,6 +3979,11 @@ const groupPricingToAPI = (
       platform,
       models: entry.models,
       billing_mode: entry.billing_mode,
+      pricing_currency: entry.pricing_currency === "CNY" ? "CNY" : "USD",
+      cny_exchange_rate:
+        entry.pricing_currency === "CNY"
+          ? toNullableNumber(entry.cny_exchange_rate)
+          : null,
       input_price: mTokToPerToken(entry.input_price),
       output_price: mTokToPerToken(entry.output_price),
       cache_write_price: mTokToPerToken(entry.cache_write_price),
@@ -3981,7 +3998,67 @@ const groupPricingToAPI = (
           ? []
           : formIntervalsToAPI(entry.intervals || []),
       time_pricing: null,
+      video_pricing: formVideoPricingToAPI(
+        entry.billing_mode,
+        entry.video_pricing,
+      ),
     }));
+
+const validateGroupModelPricing = (entries: PricingFormEntry[]): boolean => {
+  for (const entry of entries) {
+    if (entry.models.length === 0) continue;
+    const modelLabel =
+      entry.models.join(", ") || t("admin.channels.form.unnamed");
+    if (
+      entry.pricing_currency === "CNY" &&
+      entry.cny_exchange_rate != null &&
+      entry.cny_exchange_rate !== ""
+    ) {
+      const rate = Number(entry.cny_exchange_rate);
+      if (!Number.isFinite(rate) || rate <= 0 || rate > 1000) {
+        appStore.showError(
+          `${modelLabel}: ${t("admin.channels.form.invalidCnyExchangeRate")}`,
+        );
+        return false;
+      }
+    }
+    const hasCatchAllVideoTier =
+      entry.billing_mode === "video" &&
+      (entry.video_pricing?.duration_tiers?.some(
+        (tier) =>
+          tier.resolution.trim() === "" &&
+          (tier.duration_seconds == null ||
+            tier.duration_seconds === "" ||
+            Number(tier.duration_seconds) === 0) &&
+          tier.with_audio === "any" &&
+          tier.price != null &&
+          tier.price !== "",
+      ) ?? false);
+    if (
+      (entry.billing_mode === "per_request" ||
+        entry.billing_mode === "image" ||
+        entry.billing_mode === "video") &&
+      (entry.per_request_price == null || entry.per_request_price === "") &&
+      (!entry.intervals || entry.intervals.length === 0) &&
+      !hasCatchAllVideoTier
+    ) {
+      appStore.showError(
+        `${modelLabel}: ${t("admin.channels.form.perRequestPriceRequired")}`,
+      );
+      return false;
+    }
+    const videoErr = validateVideoPricing(
+      entry.billing_mode,
+      entry.video_pricing,
+      t,
+    );
+    if (videoErr) {
+      appStore.showError(`${modelLabel}: ${videoErr}`);
+      return false;
+    }
+  }
+  return true;
+};
 
 const { t } = useI18n();
 const appStore = useAppStore();
@@ -4383,10 +4460,26 @@ const copyAccountsGroupOptionsForEdit = computed(() => {
   }));
 });
 
+interface AdminGroupsInitCache {
+  items: AdminGroup[];
+  total: number;
+  pages: number;
+  pageSize: number;
+  sortBy: string;
+  sortOrder: "asc" | "desc";
+}
+
+const GROUPS_CACHE_KEY = "admin:groups:init";
+
 const groups = ref<AdminGroup[]>([]);
 const selectedGroupIds = ref<Array<string | number>>([]);
 const bulkDeleting = ref(false);
 const loading = ref(false);
+const hasLoadedOnce = ref(false);
+const tableLoading = useDelayedLoading(loading, {
+  delayMs: 180,
+  hasData: () => hasLoadedOnce.value || groups.value.length > 0,
+});
 const usageMap = shallowRef<Map<number, GroupUsageSummary> | null>(null);
 const usageLoading = ref(false);
 const usageSummaryFailed = ref(false);
@@ -5423,14 +5516,26 @@ const cancelUnsupportedLive = () => {
   pendingLiveForm.value = null;
 };
 
-const loadGroups = async () => {
+const isDefaultGroupsQuery = () =>
+  pagination.page === 1 &&
+  !searchQuery.value.trim() &&
+  !filters.platform &&
+  !filters.status &&
+  !filters.is_exclusive &&
+  !filters.redact_upstream_errors;
+
+const fetchGroups = async (silent = false) => {
   if (abortController) {
     abortController.abort();
   }
   const currentController = new AbortController();
   abortController = currentController;
   const { signal } = currentController;
-  loading.value = true;
+  const cacheGen = getViewCacheGeneration();
+  const isSilent = silent === true && hasLoadedOnce.value;
+  if (!isSilent) {
+    loading.value = true;
+  }
   try {
     const response = await adminAPI.groups.list(
       pagination.page,
@@ -5450,16 +5555,27 @@ const loadGroups = async () => {
       },
       { signal },
     );
-    if (signal.aborted) return;
+    if (signal.aborted || !isViewCacheGenerationCurrent(cacheGen)) return;
     if (response.pages > 0 && pagination.page > response.pages) {
       pagination.page = response.pages;
-      void loadGroups();
+      void fetchGroups(false);
       return;
     }
     groups.value = response.items;
     selectedGroupIds.value = [];
     pagination.total = response.total;
     pagination.pages = response.pages;
+    hasLoadedOnce.value = true;
+    if (isDefaultGroupsQuery()) {
+      setViewCache<AdminGroupsInitCache>(GROUPS_CACHE_KEY, {
+        items: response.items,
+        total: response.total,
+        pages: response.pages,
+        pageSize: pagination.page_size,
+        sortBy: sortState.sort_by,
+        sortOrder: sortState.sort_order,
+      }, { generation: cacheGen });
+    }
     void loadUsageSummary();
     if (hasVisibleCapacityColumn.value) {
       loadCapacitySummary();
@@ -5472,7 +5588,9 @@ const loadGroups = async () => {
     ) {
       return;
     }
-    appStore.showError(t("admin.groups.failedToLoad"));
+    if (!isSilent) {
+      appStore.showError(t("admin.groups.failedToLoad"));
+    }
     console.error("Error loading groups:", error);
   } finally {
     if (abortController === currentController && !signal.aborted) {
@@ -5480,6 +5598,8 @@ const loadGroups = async () => {
     }
   }
 };
+
+const loadGroups = () => fetchGroups(false);
 
 const formatCost = (cost: number): string => {
   if (cost >= 1000) return cost.toFixed(0);
@@ -5822,7 +5942,8 @@ const handleCreateGroup = async () => {
   if (
     !validateProfitControlForm(createForm) ||
     !validateDeepseekToolPrices(createForm) ||
-    !validateOpenAITierMultipliers("create", createForm)
+    !validateOpenAITierMultipliers("create", createForm) ||
+    !validateGroupModelPricing(createForm.model_pricing)
   ) {
     return;
   }
@@ -5991,6 +6112,7 @@ const handleCreateGroup = async () => {
         }
       : requestData;
     await adminAPI.groups.create(payload);
+    invalidateViewCache("admin:groups");
     appStore.showSuccess(t("admin.groups.groupCreated"));
     closeCreateModal();
     void refreshGroups();
@@ -6247,7 +6369,8 @@ const handleUpdateGroup = async () => {
   if (
     !validateProfitControlForm(editForm) ||
     !validateDeepseekToolPrices(editForm) ||
-    !validateOpenAITierMultipliers("edit", editForm)
+    !validateOpenAITierMultipliers("edit", editForm) ||
+    !validateGroupModelPricing(editForm.model_pricing)
   ) {
     return;
   }
@@ -6447,6 +6570,7 @@ const handleUpdateGroup = async () => {
       editingGroup.value.id,
       requestData,
     );
+    invalidateViewCache("admin:groups");
     appStore.showSuccess(t("admin.groups.groupUpdated"));
     const updatedGroupId = editingGroup.value.id;
     closeEditModal();
@@ -6501,6 +6625,7 @@ const handleDuplicate = async (group: AdminGroup) => {
   duplicatingGroupIds.add(group.id);
   try {
     const duplicate = await adminAPI.groups.duplicate(group.id);
+    invalidateViewCache("admin:groups");
     appStore.showSuccess(
       t("admin.groups.duplicateSuccess", { name: duplicate.name }),
     );
@@ -6813,6 +6938,7 @@ const confirmDelete = async () => {
   const snapshot = removeGroupsOptimistically([target.id]);
   try {
     await adminAPI.groups.delete(target.id);
+    invalidateViewCache("admin:groups");
     appStore.showSuccess(t("admin.groups.groupDeleted"));
   } catch (error: any) {
     restoreGroupsOptimistically(snapshot);
@@ -6840,6 +6966,7 @@ const handleBulkDelete = async () => {
   clearGroupSelection();
   try {
     const result = await adminAPI.groups.batchDelete(ids);
+    invalidateViewCache("admin:groups");
     if (result.failed > 0) {
       const failedIDs = new Set(result.failed_ids);
       const failedRows = snapshot.filter((entry) =>
@@ -7078,6 +7205,7 @@ const saveSortOrder = async () => {
       sort_order: index * 10,
     }));
     await adminAPI.groups.updateSortOrder(updates);
+    invalidateViewCache("admin:groups");
     appStore.showSuccess(t("admin.groups.sortOrderUpdated"));
     closeSortModal();
     loadGroups();
@@ -7091,8 +7219,21 @@ const saveSortOrder = async () => {
   }
 };
 
+const cachedInitialGroups = getViewCache<AdminGroupsInitCache>(GROUPS_CACHE_KEY);
+if (
+  cachedInitialGroups &&
+  cachedInitialGroups.pageSize === pagination.page_size &&
+  cachedInitialGroups.sortBy === sortState.sort_by &&
+  cachedInitialGroups.sortOrder === sortState.sort_order
+) {
+  groups.value = cachedInitialGroups.items;
+  pagination.total = cachedInitialGroups.total;
+  pagination.pages = cachedInitialGroups.pages;
+  hasLoadedOnce.value = true;
+}
+
 onMounted(() => {
-  loadGroups();
+  void fetchGroups(hasLoadedOnce.value);
   if (!authStore.isSimpleMode) {
     void loadLiveCapability();
     loadModelAllowlistCandidates("create", 0, createForm.platform);

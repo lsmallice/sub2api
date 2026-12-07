@@ -246,7 +246,15 @@ func TestDSHostedBufferedGapsOrdinaryAndPassthroughSettlement(t *testing.T) {
 				if tc.wantErr {
 					require.Error(t, err)
 					require.True(t, IsResponseCommitted(c), recorder.Body.String())
-					require.Contains(t, err.Error(), "upstream response failed:")
+					if strings.HasPrefix(tc.name, "untyped_") {
+						require.False(t, isOpenAIRequestFailure(err))
+						require.Equal(t, http.StatusBadGateway, recorder.Code)
+						require.Contains(t, err.Error(), "upstream response failed:")
+					} else {
+						require.True(t, isOpenAIRequestFailure(err))
+						require.Equal(t, http.StatusBadRequest, recorder.Code)
+					}
+					require.Contains(t, recorder.Body.String(), "unknown parameter synthetic")
 				} else {
 					require.NoError(t, err)
 				}

@@ -10,10 +10,13 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 )
 
 const maxAPIKeyAuthorizationHeaderBytes = service.MaxAPIKeyCredentialBytes + 128
@@ -115,6 +118,9 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 			if errors.Is(err, service.ErrAPIKeyAuthOverloaded) {
 				MarkIngressRejected(c, IngressRejectAPIKeyAuthOverloaded)
 				AbortWithError(c, http.StatusServiceUnavailable, "API_KEY_AUTH_OVERLOADED", "API key authentication is temporarily unavailable")
+				return
+			}
+			if abortIfAPIKeyLookupClientGone(c, err) {
 				return
 			}
 			AbortWithError(c, 500, "INTERNAL_ERROR", "Failed to validate API key")
@@ -331,6 +337,10 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 					return
 				}
 			} else if service.IsSelfOperatedBonusOnly(selfOperatedSnap) {
+				if apiKey.User.BalanceDisabled {
+					abortWithBalanceDisabled(c)
+					return
+				}
 				// 自营 bonus_only 仅校验子站点赠送余额，忽略 users.balance。
 				var bonusBalance float64
 				if subSvc := apiKeyService.SubsiteService(); subSvc != nil {
@@ -349,6 +359,10 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 				}
 			} else {
 				// 非订阅模式 或 订阅模式但 subscriptionService 未注入：回退到余额检查
+				if apiKey.User.BalanceDisabled {
+					abortWithBalanceDisabled(c)
+					return
+				}
 				if apiKeyBalanceBelowAuthThreshold(apiKey.User.Balance, cfg) {
 					notifyBalanceExhausted(c.Request.Context(), apiKey.User)
 					abortWithInsufficientBalance(c)
@@ -434,6 +448,16 @@ func abortWithInsufficientSubsiteBonus(c *gin.Context) {
 		return
 	}
 	AbortWithError(c, http.StatusTooManyRequests, "INSUFFICIENT_BONUS_BALANCE", message)
+}
+
+func abortWithBalanceDisabled(c *gin.Context) {
+	const message = "Account balance is disabled"
+	if isAnthropicMessagesAPIKeyRequest(c) {
+		AnthropicErrorWriter(c, http.StatusForbidden, message)
+		c.Abort()
+		return
+	}
+	AbortWithError(c, http.StatusForbidden, "BALANCE_DISABLED", message)
 }
 
 func abortWithAPIKeyAuthError(c *gin.Context, statusCode int, code, message string) {
@@ -645,4 +669,17 @@ func validateAPIKeyGroupAvailable(apiKey *service.APIKey) (string, string, bool)
 		return "GROUP_DISABLED", "API Key 所属分组已停用", false
 	}
 	return "", "", true
+}
+
+// abortIfAPIKeyLookupClientGone handles non-business errors from GetByKey.
+// When the client disconnected and canceled the request context, return 499
+// instead of 500. Otherwise log a credential-free warning and let caller return 500.
+func abortIfAPIKeyLookupClientGone(c *gin.Context, err error) bool {
+	ctx := c.Request.Context()
+	if ctx.Err() != nil {
+		c.AbortWithStatus(pkghttputil.StatusClientClosedRequest)
+		return true
+	}
+	logger.FromContext(ctx).Warn("api key lookup failed", zap.Error(err))
+	return false
 }

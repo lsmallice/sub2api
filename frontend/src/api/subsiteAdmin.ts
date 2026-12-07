@@ -16,6 +16,8 @@ import type {
   CreateChannelRequest,
   ModelDefaultPricing,
   SyncPricingModelsResult,
+  SyncUpstreamTimePricingRequest,
+  SyncUpstreamTimePricingResult,
   UpdateChannelRequest
 } from './admin/channels'
 import type { AdminUsageStatsResponse, SimpleApiKey } from './admin/usage'
@@ -26,6 +28,8 @@ import type {
   ModelStat,
   PaginatedResponse,
   TrendDataPoint,
+  UpstreamBalanceAlertConfig,
+  UpstreamBalanceAlertState,
   UpstreamBillingProbeResult,
   UpstreamBillingProbeSnapshot,
   UpstreamBillingRatesResponse,
@@ -59,6 +63,8 @@ export interface SubsiteProfile {
   footer_text: string
   model_plaza_description?: string
   show_main_announcements?: boolean
+  show_self_operated_monitor?: boolean
+  usage_ranking_public_enabled?: boolean
   rebate_mode: SubsiteRebateMode
   max_markup_ratio: number
   commission_freeze_days: number
@@ -123,6 +129,8 @@ export interface SubsiteBrandConfig {
   footer_text: string
   model_plaza_description?: string
   show_main_announcements?: boolean
+  show_self_operated_monitor?: boolean
+  usage_ranking_public_enabled?: boolean
 }
 
 export interface SubsiteDomain {
@@ -185,6 +193,25 @@ export interface SubsiteGroupConfig {
   updated_at?: string
 }
 
+export type SubsiteGroupAutoSyncVisibility = 'show' | 'hide'
+export type SubsiteGroupAutoSyncPricingMode = 'percent' | 'fixed_delta' | 'floor'
+
+export interface SubsiteGroupAutoSyncRule {
+  enabled: boolean
+  visibility: SubsiteGroupAutoSyncVisibility
+  pricing_mode: SubsiteGroupAutoSyncPricingMode
+  pricing_value: number
+}
+
+export interface UpdateSubsiteGroupAutoSyncRuleRequest extends SubsiteGroupAutoSyncRule {
+  apply_existing?: boolean
+}
+
+export interface UpdateSubsiteGroupAutoSyncRuleResponse {
+  rule: SubsiteGroupAutoSyncRule
+  synced_count: number
+}
+
 export interface SubsiteAssignableGroup {
   group_id: number
   group_name: string
@@ -243,9 +270,11 @@ export interface SubsiteDownstreamUser {
   email: string
   username: string
   status: 'active' | 'disabled'
+  balance_disabled?: boolean
   balance: number
   bonus_balance?: number
   owner_net_funded?: number
+  max_refundable_clawback?: number
   max_balance_clawback?: number
   total_spent: number
   total_recharged: number
@@ -363,11 +392,15 @@ export interface SubsiteUserClawbackPreview {
   user_id: number
   user_email?: string
   username?: string
+  status?: 'active' | 'disabled'
+  balance_disabled?: boolean
   bonus_balance: number
   user_balance: number
   unsettled_balance: number
   available_balance: number
   owner_net_funded: number
+  max_refundable_clawback?: number
+  forfeitable_balance?: number
   max_balance_clawback: number
   owner_debt_balance: number
 }
@@ -389,7 +422,8 @@ export interface SubsiteUserBonusClawbackResult {
 }
 
 export interface SubsiteUserBalanceClawbackRequest {
-  amount: number
+  amount?: number
+  zero_out?: boolean
   reason: string
   idempotency_key: string
 }
@@ -399,11 +433,39 @@ export interface SubsiteUserBalanceClawbackResult {
   deducted_amount: number
   before_balance: number
   after_balance: number
+  zero_out?: boolean
   debt_offset: number
   owner_refunded: number
+  forfeited_amount?: number
   owner_net_funded_remaining: number
+  max_refundable_remaining?: number
   max_deductible_remaining: number
   idempotent_replay?: boolean
+}
+
+export type SubsiteDisableReclaimMode = 'none' | 'owner_funded' | 'all_available'
+
+export interface SubsiteDisableAndReclaimRequest {
+  reclaim_mode: SubsiteDisableReclaimMode
+  reason: string
+  idempotency_key: string
+}
+
+export interface SubsiteDisableAndReclaimResult {
+  user_id: number
+  status: 'disabled' | 'active'
+  reclaim_mode: SubsiteDisableReclaimMode
+  balance_deducted: number
+  before_balance: number
+  after_balance: number
+  bonus_deducted: number
+  before_bonus_balance: number
+  after_bonus_balance: number
+  debt_offset: number
+  owner_refunded: number
+  forfeited_amount: number
+  idempotent_replay?: boolean
+  user?: SubsiteDownstreamUser
 }
 
 export interface SubsiteCommissionLedgerItem {
@@ -527,6 +589,7 @@ export interface SubsiteListQuery {
   page_size?: number
   search?: string
   status?: string
+  balance_disabled?: string
   action?: string
 }
 
@@ -542,7 +605,7 @@ export async function getBrand(): Promise<SubsiteBrandConfig> {
   return data
 }
 
-export async function updateBrand(payload: SubsiteBrandConfig): Promise<SubsiteBrandConfig> {
+export async function updateBrand(payload: Partial<SubsiteBrandConfig>): Promise<SubsiteBrandConfig> {
   const { data } = await apiClient.put<SubsiteBrandConfig>('/subsite-admin/brand', payload)
   return data
 }
@@ -582,17 +645,42 @@ export async function deleteDomain(id: number): Promise<{ message: string }> {
   return data
 }
 
-export async function listGroups(): Promise<{ items: SubsiteGroupConfig[]; max_markup_ratio?: number }> {
-  const { data } = await apiClient.get<{ items?: SubsiteGroupConfig[]; max_markup_ratio?: number } | SubsiteGroupConfig[]>(
-    '/subsite-admin/groups',
-  )
+export async function listGroups(): Promise<{
+  items: SubsiteGroupConfig[]
+  max_markup_ratio?: number
+  auto_sync_rule?: SubsiteGroupAutoSyncRule
+}> {
+  const { data } = await apiClient.get<
+    | {
+        items?: SubsiteGroupConfig[]
+        max_markup_ratio?: number
+        auto_sync_rule?: SubsiteGroupAutoSyncRule
+      }
+    | SubsiteGroupConfig[]
+  >('/subsite-admin/groups')
   if (Array.isArray(data)) {
     return { items: data }
   }
   return {
     items: Array.isArray(data?.items) ? data.items : [],
     max_markup_ratio: data?.max_markup_ratio,
+    auto_sync_rule: data?.auto_sync_rule,
   }
+}
+
+export async function getGroupAutoSyncRule(): Promise<SubsiteGroupAutoSyncRule> {
+  const { data } = await apiClient.get<SubsiteGroupAutoSyncRule>('/subsite-admin/groups/auto-sync-rule')
+  return data
+}
+
+export async function updateGroupAutoSyncRule(
+  payload: UpdateSubsiteGroupAutoSyncRuleRequest,
+): Promise<UpdateSubsiteGroupAutoSyncRuleResponse> {
+  const { data } = await apiClient.put<UpdateSubsiteGroupAutoSyncRuleResponse>(
+    '/subsite-admin/groups/auto-sync-rule',
+    payload,
+  )
+  return data
 }
 
 export async function listAssignableGroups(): Promise<{ items: SubsiteAssignableGroup[] }> {
@@ -684,6 +772,30 @@ export async function updateUserStatus(
     status,
     ...(reason?.trim() ? { reason: reason.trim() } : {}),
   })
+  return data
+}
+
+export async function updateUserBalanceDisabled(
+  id: number,
+  balanceDisabled: boolean,
+  reason?: string,
+): Promise<SubsiteDownstreamUser> {
+  const { data } = await apiClient.put<SubsiteDownstreamUser>(`/subsite-admin/users/${id}/balance-disabled`, {
+    balance_disabled: balanceDisabled,
+    ...(reason?.trim() ? { reason: reason.trim() } : {}),
+  })
+  return data
+}
+
+export async function disableUserAndReclaim(
+  id: number,
+  payload: SubsiteDisableAndReclaimRequest,
+): Promise<SubsiteDisableAndReclaimResult> {
+  const { data } = await apiClient.post<SubsiteDisableAndReclaimResult>(
+    `/subsite-admin/users/${id}/disable-and-reclaim`,
+    payload,
+    { headers: { 'Idempotency-Key': payload.idempotency_key } },
+  )
   return data
 }
 
@@ -1009,6 +1121,7 @@ export interface SubsiteSecurityConfigDTO {
   smtp_from_name: string
   smtp_use_tls: boolean
   smtp_password_configured: boolean
+  email_verify_enabled?: boolean
   admin_disabled_captcha: boolean
   admin_disabled_oauth: boolean
   admin_disabled_smtp: boolean
@@ -1079,6 +1192,7 @@ export interface UpdateSubsiteSMTPSecurityRequest {
   smtp_from_name?: string
   smtp_use_tls?: boolean
   smtp_password?: string
+  email_verify_enabled?: boolean
 }
 
 export interface TestSubsiteSMTPSecurityRequest {
@@ -1241,6 +1355,8 @@ export interface SubsiteSelfOperatedAccount {
     upstream_billing_rate_sync_enabled?: boolean
     upstream_billing_probe_enabled?: boolean
     upstream_billing_probe?: UpstreamBillingProbeSnapshot
+    upstream_balance_alert?: UpstreamBalanceAlertConfig
+    upstream_balance_alert_state?: UpstreamBalanceAlertState
   } & Record<string, unknown>)
   concurrency: number
   current_concurrency?: number | null
@@ -1326,6 +1442,13 @@ export interface SubsiteSelfOperatedGroup {
   daily_limit_usd?: number | null
   weekly_limit_usd?: number | null
   monthly_limit_usd?: number | null
+  image_price_1k?: number | null
+  image_price_2k?: number | null
+  image_price_4k?: number | null
+  video_price_480p?: number | null
+  video_price_720p?: number | null
+  video_price_1080p?: number | null
+  video_model_prices?: Record<string, Record<string, number>> | null
   supported_model_scopes?: string[] | null
   subsite_id?: number | null
   is_self_operated?: boolean
@@ -1353,6 +1476,13 @@ export interface CreateSubsiteSelfOperatedGroupRequest {
   daily_limit_usd?: number | null
   weekly_limit_usd?: number | null
   monthly_limit_usd?: number | null
+  image_price_1k?: number | null
+  image_price_2k?: number | null
+  image_price_4k?: number | null
+  video_price_480p?: number | null
+  video_price_720p?: number | null
+  video_price_1080p?: number | null
+  video_model_prices?: Record<string, Record<string, number>> | null
   supported_model_scopes?: string[] | null
   account_ids?: number[]
 }
@@ -1368,6 +1498,13 @@ export interface UpdateSubsiteSelfOperatedGroupRequest {
   daily_limit_usd?: number | null
   weekly_limit_usd?: number | null
   monthly_limit_usd?: number | null
+  image_price_1k?: number | null
+  image_price_2k?: number | null
+  image_price_4k?: number | null
+  video_price_480p?: number | null
+  video_price_720p?: number | null
+  video_price_1080p?: number | null
+  video_model_prices?: Record<string, Record<string, number>> | null
   supported_model_scopes?: string[] | null
 }
 
@@ -1709,6 +1846,16 @@ export async function syncSelfOperatedChannelPricingModels(
   return data
 }
 
+export async function syncSelfOperatedChannelUpstreamTimePricing(
+  payload: SyncUpstreamTimePricingRequest,
+): Promise<SyncUpstreamTimePricingResult> {
+  const { data } = await apiClient.post<SyncUpstreamTimePricingResult>(
+    '/subsite-admin/self-operated/channels/pricing/sync-upstream-time-pricing',
+    payload,
+  )
+  return data
+}
+
 // ==================== R3: Zero-Cost Bonus Redeem Codes ====================
 
 export interface SubsiteBonusRedeemCode {
@@ -1840,6 +1987,39 @@ export async function getUsageModels(
   return data
 }
 
+export interface SubsiteUserBreakdownItem {
+  user_id: number
+  email: string
+  requests: number
+  input_tokens: number
+  output_tokens: number
+  cache_tokens: number
+  total_tokens: number
+  cost: number
+  actual_cost: number
+}
+
+export interface SubsiteUsageUserBreakdownParams extends SubsiteUsageChartParams {
+  sort_by?: string
+  limit?: number
+}
+
+export interface SubsiteUsageUserBreakdownResponse {
+  users: SubsiteUserBreakdownItem[]
+  start_date: string
+  end_date: string
+}
+
+export async function getUsageUserBreakdown(
+  params: SubsiteUsageUserBreakdownParams,
+): Promise<SubsiteUsageUserBreakdownResponse> {
+  const { data } = await apiClient.get<SubsiteUsageUserBreakdownResponse>(
+    '/subsite-admin/usage/dashboard/user-breakdown',
+    { params },
+  )
+  return data
+}
+
 export async function exportUsageCsv(params: SubsiteUsageQueryParams): Promise<Blob> {
   const { data } = await apiClient.get<Blob>('/subsite-admin/usage/export', {
     params,
@@ -1894,6 +2074,11 @@ export interface SubsiteBatchResult {
   failed_ids: number[]
   results?: SubsiteBatchItemResult[]
   refunded_amount?: number
+  reclaimed_balance?: number
+  reclaimed_bonus?: number
+  debt_offset?: number
+  owner_refunded?: number
+  forfeited_amount?: number
 }
 
 export type SubsiteSelfOperatedAccountBatchAction =
@@ -1933,9 +2118,11 @@ export interface BatchSelfOperatedGroupsRequest {
 
 export interface BatchSubsiteUsersRequest {
   ids: number[]
-  action: 'enable' | 'disable' | 'set_allowed_groups'
+  action: 'enable' | 'disable' | 'disable_balance' | 'enable_balance' | 'set_allowed_groups'
   allowed_groups?: number[]
   reason?: string
+  reclaim_mode?: SubsiteDisableReclaimMode
+  idempotency_key?: string
 }
 
 export type SubsiteTicketStatus = 'open' | 'resolved' | 'closed' | string
@@ -2113,6 +2300,8 @@ export const subsiteAdminAPI = {
   checkDomainHTTPS,
   deleteDomain,
   listGroups,
+  getGroupAutoSyncRule,
+  updateGroupAutoSyncRule,
   listAssignableGroups,
   updateGroup,
   batchUpdateGroups,
@@ -2124,6 +2313,8 @@ export const subsiteAdminAPI = {
   listUsers,
   getUser,
   updateUserStatus,
+  updateUserBalanceDisabled,
+  disableUserAndReclaim,
   updateUserAllowedGroups,
   batchUpdateUsers,
   setUserGroupRate,
@@ -2189,6 +2380,7 @@ export const subsiteAdminAPI = {
   deleteSelfOperatedChannel,
   getSelfOperatedChannelModelPricing,
   syncSelfOperatedChannelPricingModels,
+  syncSelfOperatedChannelUpstreamTimePricing,
   listTickets,
   createTicket,
   getTicket,
@@ -2202,6 +2394,7 @@ export const subsiteAdminAPI = {
   getUsageStats,
   getUsageTrend,
   getUsageModels,
+  getUsageUserBreakdown,
   exportUsageCsv,
   searchUsageUsers,
   searchUsageApiKeys,

@@ -692,8 +692,15 @@ func (e *EasyPay) resolveCID(paymentType string) string {
 }
 
 func (e *EasyPay) post(ctx context.Context, endpoint string, params map[string]string) ([]byte, error) {
-	body, _, err := e.postRaw(ctx, endpoint, params)
-	return body, err
+	body, status, err := e.postRaw(ctx, endpoint, params)
+	if err != nil {
+		return nil, err
+	}
+	if status < http.StatusOK || status >= http.StatusMultipleChoices {
+		// Proxy error pages must not be parsed as checkout success or exposed to clients.
+		return nil, fmt.Errorf("easypay gateway returned HTTP %d", status)
+	}
+	return body, nil
 }
 
 func (e *EasyPay) postRaw(ctx context.Context, endpoint string, params map[string]string) ([]byte, int, error) {

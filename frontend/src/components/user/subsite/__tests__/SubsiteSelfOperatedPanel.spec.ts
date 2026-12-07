@@ -47,6 +47,20 @@ const {
     deleteSelfOperatedChannel: vi.fn(),
     getSelfOperatedChannelModelPricing: vi.fn(),
     syncSelfOperatedChannelPricingModels: vi.fn(),
+    getBrand: vi.fn().mockResolvedValue({
+      site_name: 'Sub72',
+      logo_url: '',
+      contact_url: '',
+      footer_text: '',
+      show_self_operated_monitor: true,
+    }),
+    updateBrand: vi.fn().mockResolvedValue({
+      site_name: 'Sub72',
+      logo_url: '',
+      contact_url: '',
+      footer_text: '',
+      show_self_operated_monitor: false,
+    }),
   },
   showSuccessMock: vi.fn(),
   showErrorMock: vi.fn(),
@@ -173,7 +187,7 @@ function mountPanel() {
         },
         ModelWhitelistSelector: {
           name: 'ModelWhitelistSelector',
-          props: ['modelValue', 'platform', 'accountId', 'syncCredentials', 'syncOnly', 'syncUpstreamModelsFn', 'syncUpstreamPreviewFn'],
+          props: ['modelValue', 'platform', 'accountId', 'syncCredentials', 'syncBlockedReason', 'syncOnly', 'syncUpstreamModelsFn', 'syncUpstreamPreviewFn'],
           emits: ['update:modelValue', 'upstream-models'],
           template: '<div data-testid="model-whitelist-selector-stub" :data-sync-only="String(Boolean(syncOnly))" :data-has-preview-fn="String(Boolean(syncUpstreamPreviewFn))" :data-has-account-fn="String(Boolean(syncUpstreamModelsFn))"><button type="button" data-testid="select-demo-models" @click="$emit(\'update:modelValue\', [\'claude-sonnet-4-5\', \'claude-opus-4-6\'])">pick</button></div>',
         },
@@ -569,19 +583,60 @@ describe('SubsiteSelfOperatedPanel', () => {
     await (wrapper.vm as { refresh: () => Promise<void> }).refresh()
     expect(channelPanelRefreshMock).toHaveBeenCalledTimes(1)
 
-    // R5 Monitor subtab scope, refresh(), & empty-action back to groups
+    // R5 Monitor subtab scope, customer visibility toggle, refresh(), & empty-action back to groups
     await wrapper.get('[data-testid="self-operated-subtab-monitor"]').trigger('click')
+    await flushPromises()
     const monPanel = wrapper.get('[data-testid="subsite-monitor-panel-stub"]')
     expect(monPanel.attributes('data-scope')).toBe('subsite')
     expect(monPanel.attributes('data-throughput')).toBe('true')
     expect(monPanel.attributes('data-user-ranking')).toBe('true')
     expect(monPanel.attributes('data-error-details')).toBe('true')
     expect(monPanel.attributes('data-sync-query')).toBe('false')
+    expect(apiMock.getBrand).toHaveBeenCalledTimes(1)
+    const customerVisibleSwitch = wrapper.get('[data-testid="self-operated-monitor-customer-visible-switch"]')
+    await customerVisibleSwitch.trigger('click')
+    await flushPromises()
+    expect(apiMock.updateBrand).toHaveBeenCalledWith({ show_self_operated_monitor: false })
     await (wrapper.vm as { refresh: () => Promise<void> }).refresh()
     expect(monitorPanelReloadMock).toHaveBeenCalledWith(false)
     await wrapper.get('[data-testid="monitor-empty-cta"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="open-create-self-operated-group-btn"]').exists()).toBe(true)
+
+    wrapper.unmount()
+  })
+
+  it('prevents a delayed initial getBrand response from overwriting a saved customer visibility toggle', async () => {
+    let resolveDelayedBrand!: (value: { show_self_operated_monitor: boolean }) => void
+    apiMock.getBrand.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveDelayedBrand = resolve
+        }),
+    )
+    apiMock.updateBrand.mockResolvedValueOnce({ show_self_operated_monitor: false })
+
+    const wrapper = mountPanel()
+    await (wrapper.vm as { ensureLoaded: () => Promise<void> }).ensureLoaded()
+    await flushPromises()
+
+    // Switch to monitor tab: initial getBrand is now in-flight (not yet resolved).
+    await wrapper.get('[data-testid="self-operated-subtab-monitor"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.getBrand).toHaveBeenCalledTimes(1)
+
+    // User toggles customer visibility OFF before the initial GET finishes.
+    const toggle = wrapper.get('[data-testid="self-operated-monitor-customer-visible-switch"]')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    await toggle.trigger('click')
+    await flushPromises()
+    expect(apiMock.updateBrand).toHaveBeenCalledWith({ show_self_operated_monitor: false })
+    expect(toggle.attributes('aria-checked')).toBe('false')
+
+    // Delayed initial GET now resolves with stale `true`: saved `false` must remain displayed.
+    resolveDelayedBrand({ show_self_operated_monitor: true })
+    await flushPromises()
+    expect(toggle.attributes('aria-checked')).toBe('false')
 
     wrapper.unmount()
   })
@@ -1327,5 +1382,317 @@ describe('SubsiteSelfOperatedPanel', () => {
     expect(liveMeter.text().replace(/\s+/g, '')).toBe('3/10')
 
     wrapper.unmount()
+  })
+
+  it('preserves explicit 0 (free) media prices instead of sending null when saving a self-operated group', async () => {
+    apiMock.createSelfOperatedGroup.mockResolvedValue({
+      id: 8199,
+      name: 'Free Media Group',
+      platform: 'openai',
+      rate_multiplier: 1,
+      is_exclusive: false,
+      status: 'active',
+      self_operated_funding_mode: 'bonus_only',
+      image_price_1k: 0,
+      video_price_480p: 0,
+      created_at: '2026-10-01T00:00:00Z',
+      updated_at: '2026-10-01T00:00:00Z',
+    })
+
+    const wrapper = mountPanel()
+    await (wrapper.vm as { ensureLoaded: () => Promise<void> }).ensureLoaded()
+    await flushPromises()
+
+    await wrapper.get('[data-testid="open-create-self-operated-group-btn"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.get('[data-testid="self-operated-group-name-input"]').setValue('Free Media Group')
+    await wrapper.get('[data-testid="self-operated-group-image-1k"]').setValue('0')
+    await wrapper.get('[data-testid="self-operated-group-video-480p"]').setValue('0')
+    await wrapper.get('#self-operated-group-form').trigger('submit')
+    await flushPromises()
+
+    expect(apiMock.createSelfOperatedGroup).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'Free Media Group',
+        image_price_1k: 0,
+        image_price_2k: null,
+        image_price_4k: null,
+        video_price_480p: 0,
+        video_price_720p: null,
+        video_price_1080p: null,
+      }),
+    )
+
+    wrapper.unmount()
+  })
+
+  it('uses preview sync credentials when editing a self-operated Grok account with an unsaved new API key', async () => {
+    const grokAccount = {
+      id: 9301,
+      name: 'Grok Self-Op',
+      platform: 'grok',
+      type: 'apikey',
+      credentials: {
+        base_url: 'https://relay.example.test',
+        model_mapping: { 'glm-5.3-flash': 'glm-5.3-flash' },
+      },
+      concurrency: 10,
+      priority: 50,
+      rate_multiplier: 1,
+      status: 'active',
+      schedulable: true,
+      group_ids: [],
+      created_at: '2026-10-01T00:00:00Z',
+      updated_at: '2026-10-01T00:00:00Z',
+    }
+    apiMock.listSelfOperatedAccounts.mockResolvedValue({
+      items: [grokAccount],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+    apiMock.syncSelfOperatedAccountModelsPreview.mockResolvedValue({
+      models: ['grok-4.7', 'grok-4.7-build-fast'],
+    })
+
+    const wrapper = mountPanel()
+    await (wrapper.vm as { ensureLoaded: () => Promise<void> }).ensureLoaded()
+    await flushPromises()
+
+    await wrapper.get('[data-testid="self-operated-subtab-accounts"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="edit-self-operated-account-9301"]').trigger('click')
+    await flushPromises()
+
+    // Enter a new unsaved API key and click sync -> must hit preview endpoint with new key, not saved DB account 9301
+    await wrapper.get('[data-testid="self-operated-account-apikey-input"]').setValue('test-new-grok-key-001')
+    await flushPromises()
+
+    const selector = wrapper.findComponent({ name: 'ModelWhitelistSelector' })
+    expect(selector.exists()).toBe(true)
+    expect(selector.props('accountId')).toBeUndefined()
+    expect(selector.props('syncCredentials')).toEqual({
+      platform: 'grok',
+      type: 'apikey',
+      api_key: 'test-new-grok-key-001',
+      base_url: 'https://relay.example.test',
+    })
+
+    // Clearing the new key and changing Base URL blocks stale sync until key is re-entered
+    await wrapper.get('[data-testid="self-operated-account-apikey-input"]').setValue('')
+    await wrapper.get('[data-testid="self-operated-account-baseurl-input"]').setValue('https://other.example.test')
+    await flushPromises()
+    expect(selector.props('syncBlockedReason')).toBe('admin.accounts.syncUpstreamModelsReenterKeyForBaseUrl')
+
+    wrapper.unmount()
+  })
+
+  it('displays upstream balance alert table badges and saves upstream_balance_alert config on edit', async () => {
+    const alertingAccount = {
+      id: 9401,
+      name: 'Low Balance Self-Op',
+      platform: 'anthropic',
+      type: 'apikey',
+      credentials: { base_url: 'https://relay.example.test' },
+      extra: {
+        custom_base_url: 'https://relay.example.test',
+        upstream_billing_probe_enabled: true,
+        upstream_balance_alert: {
+          enabled: true,
+          threshold: 20,
+          cooldown_minutes: 30,
+          notify_email: true,
+          notify_bark: true,
+          custom_emails: ['owner@example.test'],
+        },
+        upstream_balance_alert_state: {
+          alerting: true,
+          last_balance: 6.5,
+          unit: 'USD',
+          last_notified_at: '2026-12-06T09:00:00Z',
+        },
+      },
+      concurrency: 10,
+      priority: 50,
+      rate_multiplier: 1,
+      status: 'active',
+      schedulable: true,
+      group_ids: [],
+      created_at: '2026-10-01T00:00:00Z',
+      updated_at: '2026-10-01T00:00:00Z',
+    }
+    const armedAccount = {
+      ...alertingAccount,
+      id: 9402,
+      name: 'Armed Self-Op',
+      extra: {
+        upstream_billing_probe_enabled: true,
+        upstream_balance_alert: {
+          enabled: true,
+          threshold: 50,
+          cooldown_minutes: 60,
+          notify_email: true,
+          notify_bark: true,
+        },
+      },
+    }
+    apiMock.listSelfOperatedAccounts.mockResolvedValue({
+      items: [alertingAccount, armedAccount],
+      total: 2,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+    apiMock.updateSelfOperatedAccount.mockResolvedValue(alertingAccount)
+
+    const wrapper = mountPanel()
+    await (wrapper.vm as { ensureLoaded: () => Promise<void> }).ensureLoaded()
+    await flushPromises()
+    await wrapper.get('[data-testid="self-operated-subtab-accounts"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="self-operated-account-balance-alerting-9401"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="self-operated-account-balance-alert-badge-9402"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="self-operated-account-balance-alert-badge-9402"]').text()).toContain('$50')
+
+    // Open edit dialog and submit -> preserves custom_base_url, sends normalized upstream_balance_alert, omits state
+    await wrapper.get('[data-testid="edit-self-operated-account-9401"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="upstream-balance-alert-card"]').exists()).toBe(true)
+
+    await wrapper.get('form#self-operated-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(apiMock.updateSelfOperatedAccount).toHaveBeenCalledTimes(1)
+    const sentPayload = apiMock.updateSelfOperatedAccount.mock.calls[0]?.[1]
+    expect(sentPayload?.extra?.custom_base_url).toBe('https://relay.example.test')
+    expect(sentPayload?.extra?.upstream_balance_alert).toEqual({
+      enabled: true,
+      threshold: 20,
+      cooldown_minutes: 30,
+      notify_email: true,
+      notify_bark: true,
+      custom_emails: ['owner@example.test'],
+    })
+    expect(sentPayload?.extra?.upstream_balance_alert_state).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('uses live probe unit on armed badge and refreshes balance_alert_state during background polling', async () => {
+    vi.useFakeTimers()
+    try {
+      const cnyArmedAccount = {
+        id: 9410,
+        name: 'CNY Armed Self-Op',
+        platform: 'anthropic',
+        type: 'apikey',
+        credentials: { base_url: 'https://cny-relay.example.test' },
+        extra: {
+          upstream_billing_probe_enabled: true,
+          upstream_billing_probe: {
+            status: 'ok',
+            last_attempt_at: '2026-12-06T10:00:00Z',
+            next_probe_at: '2026-12-06T10:30:00Z',
+            balance: {
+              status: 'ok',
+              last_attempt_at: '2026-12-06T10:00:00Z',
+              data: { remaining: 80, unit: 'CNY' },
+            },
+          },
+          upstream_balance_alert: {
+            enabled: true,
+            threshold: 50,
+            cooldown_minutes: 60,
+            notify_email: true,
+            notify_bark: true,
+          },
+        },
+        concurrency: 10,
+        priority: 50,
+        rate_multiplier: 1,
+        status: 'active',
+        schedulable: true,
+        group_ids: [],
+        created_at: '2026-10-01T00:00:00Z',
+        updated_at: '2026-10-01T00:00:00Z',
+      }
+      apiMock.listSelfOperatedAccounts.mockResolvedValue({
+        items: [cnyArmedAccount],
+        total: 1,
+        page: 1,
+        page_size: 20,
+        pages: 1,
+      })
+      apiMock.getSelfOperatedUpstreamBillingRatesWithEtag
+        .mockResolvedValueOnce({
+          notModified: false,
+          etag: '"poll-alerting"',
+          data: {
+            total: 1,
+            page: 1,
+            page_size: 20,
+            items: [
+              {
+                account_id: 9410,
+                snapshot: cnyArmedAccount.extra.upstream_billing_probe,
+                balance_alert_state: {
+                  alerting: true,
+                  last_balance: 12,
+                  unit: 'CNY',
+                  last_notified_at: '2026-12-06T10:05:00Z',
+                },
+              },
+            ],
+          },
+        })
+        .mockResolvedValueOnce({
+          notModified: false,
+          etag: '"poll-recovered"',
+          data: {
+            total: 1,
+            page: 1,
+            page_size: 20,
+            items: [
+              {
+                account_id: 9410,
+                snapshot: cnyArmedAccount.extra.upstream_billing_probe,
+                balance_alert_state: {
+                  alerting: false,
+                  last_balance: 95,
+                  unit: 'CNY',
+                  last_recovered_at: '2026-12-06T10:10:00Z',
+                },
+              },
+            ],
+          },
+        })
+
+      const wrapper = mountPanel()
+      await (wrapper.vm as { ensureLoaded: () => Promise<void> }).ensureLoaded()
+      await flushPromises()
+      await wrapper.get('[data-testid="self-operated-subtab-accounts"]').trigger('click')
+      await flushPromises()
+
+      // Before any alert state exists, armed badge must format threshold with probe unit (CNY -> ¥50).
+      expect(wrapper.get('[data-testid="self-operated-account-balance-alert-badge-9410"]').text()).toContain('¥50')
+      expect(wrapper.find('[data-testid="self-operated-account-balance-alerting-9410"]').exists()).toBe(false)
+
+      // Poll #1 delivers balance_alert_state.alerting=true -> switches to alerting badge without reloading accounts.
+      await vi.advanceTimersByTimeAsync(30_000)
+      await flushPromises()
+      expect(wrapper.find('[data-testid="self-operated-account-balance-alerting-9410"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="self-operated-account-balance-alert-badge-9410"]').exists()).toBe(false)
+
+      // Poll #2 delivers balance_alert_state.alerting=false -> returns to armed badge (¥50).
+      await vi.advanceTimersByTimeAsync(30_000)
+      await flushPromises()
+      expect(wrapper.find('[data-testid="self-operated-account-balance-alerting-9410"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="self-operated-account-balance-alert-badge-9410"]').text()).toContain('¥50')
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

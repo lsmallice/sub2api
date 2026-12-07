@@ -633,7 +633,7 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 			_ = s.service.refreshStickySessionTTL(ctx, req.GroupID, sessionHash, s.service.openAIWSSessionStickyTTL())
 		}
 		return attachSelectionProfitGate(ctx, &AccountSelectionResult{
-			Account:          account,
+			Account:          s.service.isolateSelectedAccount(account),
 			Acquired:         true,
 			ReleaseFunc:      result.ReleaseFunc,
 			AccountRequestID: result.RequestID,
@@ -654,7 +654,7 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 			return nil, true, nil
 		}
 		return attachSelectionProfitGate(ctx, &AccountSelectionResult{
-			Account: account,
+			Account: s.service.isolateSelectedAccount(account),
 			WaitPlan: &AccountWaitPlan{
 				AccountID:      accountID,
 				MaxConcurrency: account.Concurrency,
@@ -1435,7 +1435,7 @@ func (s *defaultOpenAIAccountScheduler) tryAcquireOpenAISelectionOrderWithBudget
 			_ = s.service.bindOpenAIStickySessionDuringSelection(ctx, req.GroupID, req.SessionHash, fresh.ID)
 		}
 		return attachSelectionProfitGate(ctx, &AccountSelectionResult{
-			Account:          fresh,
+			Account:          s.service.isolateSelectedAccount(fresh),
 			Acquired:         true,
 			ReleaseFunc:      result.ReleaseFunc,
 			AccountRequestID: result.RequestID,
@@ -1527,7 +1527,7 @@ func (s *defaultOpenAIAccountScheduler) tryFallbackToWeightedSticky(
 				_ = s.service.bindOpenAIStickySessionDuringSelection(ctx, req.GroupID, req.SessionHash, account.ID)
 			}
 			return attachSelectionProfitGate(ctx, &AccountSelectionResult{
-				Account:          account,
+				Account:          s.service.isolateSelectedAccount(account),
 				Acquired:         true,
 				ReleaseFunc:      result.ReleaseFunc,
 				AccountRequestID: result.RequestID,
@@ -1536,7 +1536,7 @@ func (s *defaultOpenAIAccountScheduler) tryFallbackToWeightedSticky(
 		if s.service.concurrencyService != nil {
 			cfg := s.service.schedulingConfig()
 			return attachSelectionProfitGate(ctx, &AccountSelectionResult{
-				Account: account,
+				Account: s.service.isolateSelectedAccount(account),
 				WaitPlan: &AccountWaitPlan{
 					AccountID:      account.ID,
 					MaxConcurrency: account.Concurrency,
@@ -1962,7 +1962,7 @@ func (s *defaultOpenAIAccountScheduler) finishLoadBalanceSelectionFallback(
 				continue
 			}
 			return attachSelectionProfitGate(ctx, &AccountSelectionResult{
-				Account: fresh,
+				Account: s.service.isolateSelectedAccount(fresh),
 				WaitPlan: &AccountWaitPlan{
 					AccountID:      fresh.ID,
 					MaxConcurrency: fresh.Concurrency,
@@ -1997,7 +1997,7 @@ func (s *defaultOpenAIAccountScheduler) lookupShadowParentAccount(ctx context.Co
 		var account *Account
 		var err error
 		if schedulerSnapshotOnlyFromContext(ctx) {
-			account, err = s.service.schedulerSnapshot.getAccountForRequest(ctx, id)
+			account, err = s.service.schedulerSnapshot.getAccountForRequestReadOnly(ctx, id)
 		} else {
 			account, err = s.service.schedulerSnapshot.GetAccount(ctx, id)
 		}
@@ -2471,11 +2471,14 @@ func (s *OpenAIGatewayService) RefreshSchedulerAccountFreshness(ctx context.Cont
 		// model mappings, and transient pauses advance between turns without a
 		// PostgreSQL fallback. A missing snapshot entry is treated as no longer
 		// schedulable and asks the client to reconnect.
-		latest, err := s.schedulerSnapshot.GetAccountSnapshot(ctx, account.ID)
+		latest, err := s.schedulerSnapshot.getAccountSnapshotReadOnly(ctx, account.ID)
 		if err != nil || latest == nil {
 			return nil, false
 		}
-		account = latest
+		if !latest.IsSchedulable() {
+			return nil, false
+		}
+		return isolateSelectedSnapshotAccount(latest), true
 	}
 	if state == nil || !state.enabled() {
 		if !account.IsSchedulable() {
@@ -2496,8 +2499,8 @@ func (s *OpenAIGatewayService) RefreshSchedulerAccountFreshness(ctx context.Cont
 	if s.isOpenAIAccountRequestRuntimeBlocked(ctx, fresh, requestedModel, false) || s.isOpenAIProxyStreamQuarantined(ctx, fresh) || s.isOpenAIAccountBlockedBySchedulingThreshold(ctx, fresh) {
 		return nil, false
 	}
-	rememberSchedulerHydratedAccount(ctx, fresh)
-	return fresh, true
+	rememberSchedulerHydratedAccountReadOnly(ctx, fresh)
+	return isolateSelectedSnapshotAccount(fresh), true
 }
 
 // SelectAccountWithSchedulerForCapability 按能力要求调度账号。
@@ -2934,6 +2937,9 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(account *Accoun
 		return false
 	}
 	if account == nil {
+		return false
+	}
+	if !success && len(observedErr) > 0 && IsKimiMediaValidationError(observedErr[0]) {
 		return false
 	}
 	accountID := account.ID

@@ -4,6 +4,7 @@
     <template #left>
       <div class="dashboard-toolbar-controls flex w-full min-w-0 items-center gap-1 sm:gap-2">
         <DateRangePicker
+          ref="dateRangeRef"
           class="dash-range min-w-0 flex-1 sm:max-w-96 sm:flex-none"
           :start-date="startDate"
           :end-date="endDate"
@@ -29,7 +30,7 @@
           :title="refreshLabel"
           :aria-label="refreshLabel"
           :disabled="refreshing"
-          @click="emit('refresh')"
+          @click="onRefresh"
         />
       </div>
     </template>
@@ -39,10 +40,11 @@
 <script setup lang="ts">
 // Dashboard filters in the frame's toolbar row (the template's UDashboardToolbar):
 // Keep these three controls together so the mobile frame does not stack refresh below the filters.
+import { ref } from 'vue'
 import DateRangePicker from '@/components/common/DateRangePicker.vue'
 import PageToolbar from '@/components/layout/PageToolbar.vue'
 
-defineProps<{
+const props = defineProps<{
   startDate: string
   endDate: string
   granularity: string
@@ -61,10 +63,31 @@ const emit = defineEmits<{
   refresh: []
 }>()
 
+const dateRangeRef = ref<InstanceType<typeof DateRangePicker> | null>(null)
+
+function refreshActivePreset() {
+  return dateRangeRef.value?.refreshActivePreset?.() ?? null
+}
+
+function resetToPreset(presetValue: string) {
+  return dateRangeRef.value?.resetToPreset?.(presetValue) ?? null
+}
+
+function onRefresh() {
+  const refreshed = refreshActivePreset()
+  if (refreshed) {
+    if (refreshed.startDate !== props.startDate) emit('update:startDate', refreshed.startDate)
+    if (refreshed.endDate !== props.endDate) emit('update:endDate', refreshed.endDate)
+  }
+  emit('refresh')
+}
+
 function onGranularity(value: unknown) {
   emit('update:granularity', String(value))
   emit('granularityChange', String(value))
 }
+
+defineExpose({ refreshActivePreset, resetToPreset })
 </script>
 
 <style scoped>
@@ -86,6 +109,15 @@ function onGranularity(value: unknown) {
     border-color: var(--ui-border);
     background: var(--ui-bg-elevated);
     box-shadow: none;
+  }
+}
+
+@media (max-width: 639px) {
+  .dash-range.dash-range :deep(.date-picker-trigger) {
+    height: 36px;
+    min-height: 36px;
+    border-color: color-mix(in oklab, var(--ui-border-accented) 80%, transparent);
+    background: var(--ui-bg);
   }
 }
 

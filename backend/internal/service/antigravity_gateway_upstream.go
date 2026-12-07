@@ -119,6 +119,9 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 	if v := clientBeta; v != "" {
 		req.Header.Set("anthropic-beta", v)
 	}
+	if c != nil && c.Request != nil {
+		copyAnthropicSigSelfHeader(req.Header, c.Request.Header)
+	}
 
 	// 代理 URL
 	proxyURL := boundAccountProxyURL(account)
@@ -133,7 +136,7 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 			if clientErr == nil && c != nil && c.Request != nil {
 				clientErr = c.Request.Context().Err()
 			}
-			if attemptTrace.dispatched() {
+			if geminiClientCancelDispatched(ctx, c, err, attemptTrace) {
 				return geminiClientGoneForwardResult(
 					"antigravity_usage.client_gone_estimated", account, body, originalModel, originalModel, claudeReq.Stream, startTime,
 				), clientErr
@@ -356,14 +359,21 @@ func (s *AntigravityGatewayService) streamUpstreamResponse(c *gin.Context, resp 
 		select {
 		case ev, ok := <-events:
 			if !ok {
-				return &antigravityStreamResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: cw.Disconnected(), hasFinalOutput: hasFinalOutput && usage.OutputTokens > 0}
+				finalReported := hasFinalOutput && usage.OutputTokens > 0
+				return &antigravityStreamResult{
+					usage:            usage,
+					firstTokenMs:     firstTokenMs,
+					clientDisconnect: cw.Disconnected() || (!finalReported && geminiClientGone(c)),
+					outputTokens:     meter.tokens(),
+					hasFinalOutput:   finalReported,
+				}
 			}
 			if ev.err != nil {
-				if disconnect, handled := handleStreamReadError(ev.err, cw.Disconnected(), "antigravity upstream"); handled {
+				if disconnect, handled := handleStreamReadError(ev.err, cw.Disconnected() || geminiClientGone(c), "antigravity upstream"); handled {
 					return &antigravityStreamResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: disconnect, outputTokens: meter.tokens(), hasFinalOutput: hasFinalOutput && usage.OutputTokens > 0}
 				}
 				logger.LegacyPrintf("service.antigravity_gateway", "Stream read error (antigravity upstream): %v", ev.err)
-				return &antigravityStreamResult{usage: usage, firstTokenMs: firstTokenMs}
+				return &antigravityStreamResult{usage: usage, firstTokenMs: firstTokenMs, outputTokens: meter.tokens(), hasFinalOutput: hasFinalOutput && usage.OutputTokens > 0}
 			}
 
 			lastDataAt = time.Now()
@@ -412,12 +422,12 @@ func (s *AntigravityGatewayService) streamUpstreamResponse(c *gin.Context, resp 
 			if time.Since(lastRead) < streamInterval {
 				continue
 			}
-			if cw.Disconnected() {
+			if cw.Disconnected() || geminiClientGone(c) {
 				logger.LegacyPrintf("service.antigravity_gateway", "Upstream timeout after client disconnect (antigravity upstream), returning collected usage")
-				return &antigravityStreamResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}
+				return &antigravityStreamResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true, outputTokens: meter.tokens(), hasFinalOutput: hasFinalOutput && usage.OutputTokens > 0}
 			}
 			logger.LegacyPrintf("service.antigravity_gateway", "Stream data interval timeout (antigravity upstream)")
-			return &antigravityStreamResult{usage: usage, firstTokenMs: firstTokenMs}
+			return &antigravityStreamResult{usage: usage, firstTokenMs: firstTokenMs, outputTokens: meter.tokens(), hasFinalOutput: hasFinalOutput && usage.OutputTokens > 0}
 
 		case <-keepaliveCh:
 			if cw.Disconnected() {
@@ -450,6 +460,9 @@ func (s *AntigravityGatewayService) extractSSEUsage(line string, usage *ClaudeUs
 		return
 	}
 	dataStr := strings.TrimPrefix(line, "data: ")
+	if !strings.Contains(dataStr, "usage") && !strings.Contains(dataStr, `\u`) {
+		return
+	}
 	var event map[string]any
 	if json.Unmarshal([]byte(dataStr), &event) != nil {
 		return

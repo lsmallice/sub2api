@@ -310,8 +310,9 @@ func parseGatewayRequestCurrentBody(parsed *ParsedRequest, protocol string) erro
 
 	bodyBytes := parsed.Body.Bytes()
 	// Keep the hard JSON validity gate: callers rely on rejecting malformed
-	// bodies before any downstream rewrite runs.
-	if !gjson.ValidBytes(bodyBytes) {
+	// bodies before any downstream rewrite runs. validJSON is exact RFC 8259
+	// SWAR validation; fall back to gjson.ValidBytes only when validJSON rejects.
+	if !validJSON(bodyBytes) && !gjson.ValidBytes(bodyBytes) {
 		return DescribeInvalidJSON(bodyBytes)
 	}
 	clearGatewayRequestDerivedState(parsed)
@@ -1336,20 +1337,71 @@ func stripAnthropicMessageOutputConfigUnlessBeta(body []byte, anthropicBetaHeade
 	if !bytes.Contains(body, []byte("output_config")) {
 		return body, false
 	}
-	msgsRes := gjson.GetBytes(body, "messages")
+	msgsRes := parseRawJSONView(body).Get("messages")
 	if !msgsRes.Exists() || !msgsRes.IsArray() {
+		return body, false
+	}
+	if !strings.Contains(msgsRes.Raw, "output_config") && strings.IndexByte(msgsRes.Raw, '\\') < 0 {
 		return body, false
 	}
 
 	hasMessageOutputConfig := false
-	for _, msg := range msgsRes.Array() {
+	msgsRes.ForEach(func(_, msg gjson.Result) bool {
 		if msg.Get("output_config").Exists() {
 			hasMessageOutputConfig = true
-			break
+			return false
 		}
-	}
+		return true
+	})
 	if !hasMessageOutputConfig {
 		return body, false
+	}
+
+	// Fast single-allocation splice: validate the messages array span once via
+	// SWAR validJSON and rebuild body directly without copying/unmarshaling/
+	// marshaling every untouched message.
+	if msgStart, msgEnd, ok := jsonResultSpan(body, msgsRes); ok {
+		if !validJSON(body[msgStart:msgEnd]) {
+			// gjson 的 IsArray 只做形态判断、不保证 JSON 完整合法；此分支保守返回原 body。
+			return body, false
+		}
+		out := make([]byte, 0, len(body))
+		out = append(out, body[:msgStart]...)
+		out = append(out, '[')
+		changed := false
+		written := 0
+		msgsRes.ForEach(func(_, msg gjson.Result) bool {
+			if !msg.Get("output_config").Exists() {
+				if written > 0 {
+					out = append(out, ',')
+				}
+				out = append(out, msg.Raw...)
+				written++
+				return true
+			}
+			changed = true
+			// 空正文的 system 控制消息整条删除；其余消息只剥字段。
+			if msg.Get("role").String() == "system" && !anthropicMessageContentHasBody(msg.Get("content")) {
+				return true
+			}
+			stripped, err := sjson.DeleteBytes([]byte(msg.Raw), "output_config")
+			if written > 0 {
+				out = append(out, ',')
+			}
+			if err != nil {
+				out = append(out, msg.Raw...)
+			} else {
+				out = append(out, stripped...)
+			}
+			written++
+			return true
+		})
+		if !changed {
+			return body, false
+		}
+		out = append(out, ']')
+		out = append(out, body[msgEnd:]...)
+		return out, true
 	}
 
 	var messages []json.RawMessage
@@ -1854,7 +1906,8 @@ func ApplyThinkingEnabledFallback(effort *string, body []byte, mappedModel strin
 }
 
 // NormalizeGLMOpenAIReasoningEffort rewrites OpenAI Chat Completions
-// reasoning_effort values to the GLM native scale used by z.ai: high/max.
+// reasoning_effort values to the GLM native scale used by z.ai: high/max
+// (plus native low on forced-thinking 3-tier models like glm-5.3/5.3-flash/5.4).
 // It only applies to glm-* mapped models and leaves all other providers untouched.
 func NormalizeGLMOpenAIReasoningEffort(body []byte, mappedModel string) ([]byte, bool) {
 	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(mappedModel)), "glm-") {
@@ -1872,7 +1925,7 @@ func NormalizeGLMOpenAIReasoningEffort(body []byte, mappedModel string) ([]byte,
 	}
 
 	mapped := normalizeGLMOpenAIReasoningEffort(raw)
-	if isGLM53Model(mappedModel) && mapped == "high" && normalizeEffortToken(raw) == "low" {
+	if isGLMThreeTierForcedThinkingModel(mappedModel) && mapped == "high" && normalizeEffortToken(raw) == "low" {
 		mapped = "low"
 	}
 	if mapped == "" || mapped == raw {
@@ -1891,8 +1944,14 @@ func normalizeEffortToken(raw string) string {
 	return strings.NewReplacer("-", "", "_", "", " ", "").Replace(value)
 }
 
-func isGLM53Model(model string) bool {
-	return strings.EqualFold(strings.TrimSpace(model), "glm-5.3")
+func isGLMThreeTierForcedThinkingModel(model string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(model))
+	switch normalized {
+	case "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx", "glm-5.4":
+		return true
+	default:
+		return strings.HasPrefix(normalized, "glm-5.3-") || strings.HasPrefix(normalized, "glm-5.4-")
+	}
 }
 
 func normalizeGLMOpenAIReasoningEffort(raw string) string {
@@ -1912,10 +1971,11 @@ func normalizeGLMOpenAIReasoningEffort(raw string) string {
 }
 
 // NormalizeGLM53AnthropicThinking maps explicit client thinking effort onto the
-// GLM-5.3 Anthropic-compatible scale. Requests without an effort or thinking
-// preference are left unchanged so the upstream default remains in effect.
+// GLM-5.3 / GLM-5.4 Anthropic-compatible scale (low / high / max). Requests
+// without an effort or thinking preference are left unchanged so the upstream
+// default remains in effect.
 func NormalizeGLM53AnthropicThinking(body []byte, mappedModel string) ([]byte, bool) {
-	if !isGLM53Model(mappedModel) {
+	if !isGLMThreeTierForcedThinkingModel(mappedModel) {
 		return body, false
 	}
 

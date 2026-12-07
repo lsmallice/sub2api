@@ -125,6 +125,12 @@ describe('local demo API contracts', () => {
     expect(snapshot.models).toEqual(expect.arrayContaining([expect.objectContaining({ model: 'gpt-5' })]))
     expect(api.handle('GET', '/api/v1/admin/dashboard/users-trend', query('limit=4'))).toMatchObject({ trend: expect.any(Array) })
     expect(api.handle('GET', '/api/v1/admin/dashboard/users-ranking', query('limit=5'))).toMatchObject({ ranking: expect.any(Array) })
+
+    const refreshed = api.handle('GET', '/api/v1/admin/dashboard/snapshot-v2', query('include_stats=true&include_trend=false&refresh=true')) as {
+      stats: DashboardStats; generated_at: string
+    }
+    expect(refreshed.stats.today_requests).toBe(snapshot.stats.today_requests + 1)
+    expect(refreshed.stats.stats_updated_at).not.toBe(snapshot.stats.stats_updated_at)
   })
 
   it('paginates and filters admin accounts, groups, users, keys and usage', () => {
@@ -606,8 +612,13 @@ describe('local custom usage fixtures', () => {
       models: Array<{ name: string }>
       data: Array<{ id: string }>
     }
-    expect(models.data.map(m => m.id)).toEqual(['gemini-2.5-pro', 'gemini-2.5-flash'])
-    expect(models.models.map(m => m.name)).toEqual(['models/gemini-2.5-pro', 'models/gemini-2.5-flash'])
+    expect(models.data.map(m => m.id)).toEqual(['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-3.8-flash'])
+    expect(models.models.map(m => m.name)).toEqual([
+      'models/gemini-4-neon',
+      'models/gemini-4-hydrogen',
+      'models/gemini-4-carbon',
+      'models/gemini-3.8-flash',
+    ])
   })
 
   it('serves payment dashboard, plugins, traffic, security, prompt-audit, ip-risk, ip-audit and pending oauth exchange fixtures', () => {
@@ -732,7 +743,8 @@ describe('local custom usage fixtures', () => {
     })
     expect(() => api.handle('PUT', '/api/v1/admin/subsites/config', query(), { cname_target: '127.0.0.1' })).toThrow(PreviewError)
     expect(api.handle('GET', '/api/v1/subsite-admin/groups', query())).toMatchObject({ items: expect.any(Array) })
-    expect(api.handle('GET', '/api/v1/subsite-admin/users', query())).toMatchObject({ total: 2 })
+    expect(api.handle('GET', '/api/v1/subsite-admin/users', query())).toMatchObject({ total: 3 })
+    expect(api.handle('GET', '/api/v1/subsite-admin/users', query('balance_disabled=true'))).toMatchObject({ total: 1 })
     expect(api.handle('GET', '/api/v1/subsite-admin/tickets', query())).toMatchObject({ total: 1 })
     expect(
       api.handle('POST', '/api/v1/subsite-admin/tickets', query(), {
@@ -812,7 +824,18 @@ describe('local custom usage fixtures', () => {
 
     // Self-service subsite applications & config
     expect(api.handle('GET', '/api/v1/auth/me', query())).toMatchObject({ is_subsite_user: false })
-    expect(api.handle('GET', '/api/v1/settings/public', query())).toMatchObject({ subsite_self_apply_enabled: true })
+    expect(api.handle('GET', '/api/v1/settings/public', query())).toMatchObject({
+      subsite_enabled: true,
+      subsite_self_apply_enabled: true,
+    })
+    expect(api.handle('PUT', '/api/v1/admin/settings', query(), { subsite_enabled: false })).toMatchObject({
+      subsite_enabled: false,
+    })
+    expect(api.handle('GET', '/api/v1/settings/public', query())).toMatchObject({ subsite_enabled: false })
+    expect(api.handle('PUT', '/api/v1/admin/settings', query(), { subsite_enabled: true })).toMatchObject({
+      subsite_enabled: true,
+    })
+    expect(api.handle('GET', '/api/v1/settings/public', query())).toMatchObject({ subsite_enabled: true })
     expect(
       api.handle('PUT', '/api/v1/admin/subsites/config', query(), {
         self_apply_enabled: false,
@@ -1529,18 +1552,22 @@ describe('local custom usage fixtures', () => {
       }),
     ).toThrow('幂等')
 
-    // Channels A & B: clawback-preview, bonus-clawback & balance-clawback
+    // Channels A & B: two-tier clawback-preview, bonus-clawback, balance-clawback, balance-disabled & disable-and-reclaim
     const preview910002 = api.handle('GET', '/api/v1/subsite-admin/users/910002/clawback-preview', query()) as {
       bonus_balance: number
       available_balance: number
       owner_net_funded: number
+      max_refundable_clawback: number
+      forfeitable_balance: number
       max_balance_clawback: number
     }
     expect(preview910002).toMatchObject({
       bonus_balance: 12.5,
       available_balance: 16.2,
       owner_net_funded: 10,
-      max_balance_clawback: 10,
+      max_refundable_clawback: 10,
+      forfeitable_balance: 6.2,
+      max_balance_clawback: 16.2,
     })
 
     const bonusCb = api.handle('POST', '/api/v1/subsite-admin/users/910002/bonus-clawback', query(), {
@@ -1552,21 +1579,42 @@ describe('local custom usage fixtures', () => {
 
     expect(() =>
       api.handle('POST', '/api/v1/subsite-admin/users/910002/balance-clawback', query(), {
-        amount: 11,
-        reason: 'Exceeds owner_net_funded 10',
+        amount: 20,
+        reason: 'Exceeds available balance 16.2',
         idempotency_key: 'cb-bal-over',
       }),
-    ).toThrow('上限')
+    ).toThrow('可用主余额')
 
     const balCb = api.handle('POST', '/api/v1/subsite-admin/users/910002/balance-clawback', query(), {
-      amount: 6,
-      reason: 'Offline refund settlement',
+      amount: 12,
+      reason: 'Two-tier refund settlement',
       idempotency_key: 'cb-bal-1',
-    }) as { deducted_amount: number; after_balance: number; owner_net_funded_remaining: number }
+    }) as { deducted_amount: number; after_balance: number; owner_net_funded_remaining: number; forfeited_amount: number }
     expect(balCb).toMatchObject({
-      deducted_amount: 6,
-      after_balance: 12.2,
-      owner_net_funded_remaining: 4,
+      deducted_amount: 12,
+      after_balance: 6.2,
+      owner_net_funded_remaining: 0,
+      forfeited_amount: 2,
+    })
+
+    expect(
+      api.handle('PUT', '/api/v1/subsite-admin/users/910002/balance-disabled', query(), {
+        balance_disabled: true,
+        reason: 'Risk freeze',
+      }),
+    ).toMatchObject({ id: 910002, balance_disabled: true })
+
+    expect(
+      api.handle('POST', '/api/v1/subsite-admin/users/910003/disable-and-reclaim', query(), {
+        reclaim_mode: 'owner_funded',
+        reason: 'Redeem code refund',
+        idempotency_key: 'dr-910003',
+      }),
+    ).toMatchObject({
+      user_id: 910003,
+      status: 'disabled',
+      balance_deducted: 1,
+      forfeited_amount: 0,
     })
   })
 
@@ -1868,5 +1916,32 @@ describe('local custom usage fixtures', () => {
     expect(() => api.handle('POST', '/api/v1/payment/invoices/preview', query(), {
       redeem_code_ids: [9105], category: 'normal', seller: 'default', tax_rate: 'EXEMPT',
     })).toThrow(expect.objectContaining({ reason: 'INVOICE_DISABLED' }))
+  })
+
+  it('supports bare ID and #ID search with exact-ID-first ordering across admin users, usage search-users, and accounts', () => {
+    const api = createMockApi(date)
+    const allUsers = api.handle('GET', '/api/v1/admin/users', query('page=1&page_size=50')) as PaginatedResponse<{ id: number; email: string }>
+    expect(allUsers.items.length).toBeGreaterThan(1)
+    const targetUser = allUsers.items[allUsers.items.length - 1]
+
+    for (const search of [String(targetUser.id), `#${targetUser.id}`, `  #${targetUser.id}  `]) {
+      const usersPage = api.handle('GET', '/api/v1/admin/users', query(`search=${encodeURIComponent(search)}&sort_by=email&sort_order=asc`)) as PaginatedResponse<{ id: number }>
+      expect(usersPage.items.length).toBeGreaterThan(0)
+      expect(usersPage.items[0].id).toBe(targetUser.id)
+
+      const autocomplete = api.handle('GET', '/api/v1/admin/usage/search-users', query(`q=${encodeURIComponent(search)}`)) as Array<{ id: number }>
+      expect(autocomplete.length).toBeGreaterThan(0)
+      expect(autocomplete[0].id).toBe(targetUser.id)
+    }
+
+    const allAccounts = api.handle('GET', '/api/v1/admin/accounts', query('page=1&page_size=50')) as PaginatedResponse<{ id: number; name: string }>
+    expect(allAccounts.items.length).toBeGreaterThan(1)
+    const targetAccount = allAccounts.items[allAccounts.items.length - 1]
+
+    for (const search of [String(targetAccount.id), `#${targetAccount.id}`]) {
+      const accountsPage = api.handle('GET', '/api/v1/admin/accounts', query(`search=${encodeURIComponent(search)}&sort_by=name&sort_order=asc`)) as PaginatedResponse<{ id: number }>
+      expect(accountsPage.items.length).toBeGreaterThan(0)
+      expect(accountsPage.items[0].id).toBe(targetAccount.id)
+    }
   })
 })
