@@ -170,7 +170,7 @@ describe('public API documentation page', () => {
     await router.push('/docs?page=key-self-service')
     await flushPromises()
     await wrapper.get('[data-testid="docs-copy-endpoint-key-info-account"]').trigger('click')
-    expect(mocks.copy.mock.calls[1][0]).toBe('https://api.smallice.xyz/v1/sub2api/account')
+    expect(mocks.copy.mock.calls[1][0]).toBe('https://api.smallice.xyz/v1/account')
     wrapper.unmount()
   })
 

@@ -4232,7 +4232,7 @@ describe('floating dropdown clamping, scroll tracking, and reduced-motion polish
       disabledSubsiteWrapper.unmount()
     }
 
-    // 3) Open-source default (empty site_name & api_base_url) uses generic site name & window.location.origin.
+    // 3) The main-site default uses distribution branding and window.location.origin.
     writeTextMock.mockClear()
     getPublicSettings.mockResolvedValue({
       site_name: '',
@@ -4248,7 +4248,7 @@ describe('floating dropdown clamping, scroll tracking, and reduced-motion polish
       expect(writeTextMock).toHaveBeenCalledTimes(1)
       const copiedPrompt = String(writeTextMock.mock.calls[0]?.[0] ?? '')
       expect(copiedPrompt).toContain(`${window.location.origin}/agent-setup/prompt.md`)
-      expect(copiedPrompt).toContain('AI API Gateway')
+      expect(copiedPrompt).toContain('AI2Jarvis')
       expect(copiedPrompt.toLowerCase()).not.toContain('sub2api')
     } finally {
       defaultWrapper.unmount()

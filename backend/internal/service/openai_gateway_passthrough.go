@@ -715,7 +715,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				releaseOpenAIResponsesRejectedFieldRetryBodies(c)
 			}
 			inPassthroughStream = true
-			result, handleErr := s.handleStreamingResponsePassthrough(streamCtx, resp, c, account, startTime, reqModel, upstreamPassthroughModel)
+			result, handleErr := s.handleStreamingResponsePassthrough(streamCtx, resp, c, account, startTime, reqModel, actualModel)
 			inPassthroughStream = false
 			if handleErr != nil {
 				if account.IsCopilotSDKEnabled() && !isBalanceHoldTopUpError(handleErr) {
@@ -785,7 +785,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			if !compactFallbackArmed && !isCompactFallbackPossible(ctx) {
 				releaseOpenAIResponsesRejectedFieldRetryBodies(c)
 			}
-			result, handleErr := s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, upstreamPassthroughModel)
+			result, handleErr := s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, actualModel)
 			if handleErr != nil {
 				if result != nil && (result.balanceAborted || isBalanceHoldTopUpError(handleErr)) {
 					incompleteStream = true

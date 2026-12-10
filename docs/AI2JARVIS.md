@@ -1,8 +1,16 @@
 # AI2Jarvis Distribution
 
-This branch adapts Kedaya v2.4.40 for AI2Jarvis. Upstream copyright notices and the
+This branch adapts Kedaya v2.4.50 for AI2Jarvis. Upstream copyright notices and the
 LGPL license are retained. The original source snapshot is preserved on
 `kedaya-v2.4.3`.
+
+## 2.4.50 Integration
+
+See [the integration report](merges/kedaya-v2.4.50.md) for the stable-line merge,
+retained customizations, verification and migrations 431-447. The distribution
+version is `2.4.50`. Upstream's eligible zero-output user-charge waiver is retained,
+while upstream account costs remain visible. This source merge does not publish
+a release, deploy production, or include the abandoned SmartWS/operations beta.
 
 ## 2.4.40 Integration
 

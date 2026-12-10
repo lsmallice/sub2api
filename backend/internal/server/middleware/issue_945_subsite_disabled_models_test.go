@@ -20,7 +20,7 @@ func newSubsiteBlacklistRouter(apiKey *service.APIKey) (*gin.Engine, *[]string) 
 		}
 		c.Next()
 	})
-	r.Use(GroupModelAllowlist())
+	r.Use(GroupModelAllowlist(0))
 	reg := func(method, path string) {
 		r.Handle(method, path, func(c *gin.Context) {
 			calls = append(calls, method+" "+path)

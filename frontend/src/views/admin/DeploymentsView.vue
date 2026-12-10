@@ -22,7 +22,7 @@
               <UBadge color="neutral" variant="subtle">{{ tx(slot === candidate ? 'candidate' : percent(slot) > 0 ? 'serving' : 'reserve') }}</UBadge>
               <span class="ml-auto text-2xl font-semibold tabular-nums">{{ percent(slot) }}<span class="ml-0.5 text-sm text-muted">%</span></span>
             </div>
-            <div class="h-1 overflow-hidden rounded-sm bg-elevated"><div class="h-full transition-all" :class="slot === 'blue' ? 'bg-sky-500' : 'bg-emerald-500'" :style="{ width: percent(slot) + '%' }" /></div>
+                  <div class="h-1 overflow-hidden rounded-sm bg-elevated"><div class="h-full transition-[width]" :class="slot === 'blue' ? 'bg-sky-500' : 'bg-emerald-500'" :style="{ width: percent(slot) + '%' }" /></div>
             <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
               <span class="inline-flex items-center gap-1" :class="state.slots[slot].healthy ? 'text-success' : 'text-warning'"><UIcon :name="state.slots[slot].healthy ? 'i-lucide-circle-check' : 'i-lucide-triangle-alert'" class="size-3.5" />{{ tx(!state.slots[slot].running ? 'stopped' : state.slots[slot].healthy ? 'healthy' : 'unhealthy') }}</span>
               <span class="text-muted">{{ tx('background') }} · {{ tx(state.slots[slot].background ? 'owner' : 'standby') }}</span>
