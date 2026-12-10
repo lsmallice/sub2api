@@ -361,6 +361,9 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 	if input.GroupRates != nil && s.userGroupRateRepo != nil {
 		if err := s.userGroupRateRepo.SyncUserGroupRates(ctx, user.ID, input.GroupRates); err != nil {
 			logger.LegacyPrintf("service.admin", "failed to sync user group rates: user_id=%d err=%v", user.ID, err)
+		} else if s.subsiteService != nil {
+			// Owner personal discounted rates act as subsite wholesale floor; broadcast invalidation cluster-wide.
+			s.subsiteService.InvalidateCaches(ctx)
 		}
 	}
 
@@ -1517,13 +1520,15 @@ func (s *adminServiceImpl) GenerateRedeemCodes(ctx context.Context, input *Gener
 }
 
 func (s *adminServiceImpl) DeleteRedeemCode(ctx context.Context, id int64) error {
+	// redeemCodeRepo.Delete atomically guards against deleting status='used' rows
+	// (returning ErrRedeemCodeDeleteUsed) to preserve funding/redemption history.
 	return s.redeemCodeRepo.Delete(ctx, id)
 }
 
 func (s *adminServiceImpl) BatchDeleteRedeemCodes(ctx context.Context, ids []int64) (int64, error) {
 	var deleted int64
 	for _, id := range ids {
-		if err := s.redeemCodeRepo.Delete(ctx, id); err == nil {
+		if err := s.DeleteRedeemCode(ctx, id); err == nil {
 			deleted++
 		}
 	}
@@ -1534,6 +1539,9 @@ func (s *adminServiceImpl) ExpireRedeemCode(ctx context.Context, id int64) (*Red
 	code, err := s.redeemCodeRepo.GetByID(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	if code.IsUsed() || code.UsedBy != nil || code.UsedAt != nil {
+		return nil, ErrRedeemCodeUsed
 	}
 	code.Status = StatusExpired
 	if err := s.redeemCodeRepo.Update(ctx, code); err != nil {

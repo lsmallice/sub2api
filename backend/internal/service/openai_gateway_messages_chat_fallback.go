@@ -83,8 +83,9 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	// assistant turn without a tool call. Other compatible providers reject
 	// this vendor field, so keep the generic bridge default elsewhere.
 	chatReq, err := apicompat.AnthropicToChatCompletionsRequestWithOptions(&anthropicReq, &apicompat.AnthropicToChatCompletionsOptions{
-		PreserveThinking:    account != nil && account.Platform == PlatformDeepseek,
-		PreserveSafetyCheck: account != nil && account.Platform == PlatformDeepseek,
+		PreserveThinking:           account != nil && account.Platform == PlatformDeepseek,
+		PreserveSafetyCheck:        account != nil && account.Platform == PlatformDeepseek,
+		PreservePromptCacheOptions: account != nil && account.Platform == PlatformKimi,
 	})
 	if err != nil {
 		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -163,8 +164,8 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 			if errors.Is(err, errOpenAIRequestNotSent) {
 				return nil, clientErr
 			}
-			return newClientGoneOpenAIForwardResult(
-				c, account, chatBody, originalModel, billingModel, upstreamModel, reasoningEffort, clientStream, startTime,
+			return newClientGoneOpenAIForwardResultForProtocol(
+				c, account, chatBody, originalModel, billingModel, upstreamModel, reasoningEffort, clientStream, startTime, incompleteProtocolOpenAIChat,
 			), clientErr
 		}
 		return nil, err
@@ -205,7 +206,7 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	// 5. Convert response
 	// Keep the body that went upstream: a request that ends without a usage report is
 	// billed for the input it really sent (see applyCompatIncompleteUsage).
-	stashCompatUpstreamRequestBody(c, account, chatBody)
+	stashCompatUpstreamRequestBodyForProtocol(c, account, chatBody, incompleteProtocolOpenAIChat)
 	if clientStream {
 		ctx, releaseFallback := PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 			body = nil
@@ -259,7 +260,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsAnthropic(
 				return result, nil
 			}
 		}
-		return nil, err
+		return nil, normalizeNonClientCancelError(err)
 	}
 	if err == nil {
 		anthropicResp := apicompat.ChatCompletionsResponseToAnthropic(ccResp, originalModel)
@@ -345,7 +346,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	if scan.NonBillableUpstreamError && !errors.Is(scan.Err, errOpenAIUpstreamWaitLimit) && !isBalanceHoldTopUpError(scan.Err) {
 		upstreamErr = writeCompatUpstreamStreamError(c, "messages", originalModel, scan.UpstreamError)
 	}
-	if gone := clientDisconnected || watch.Gone(); upstreamErr != nil || scan.Err != nil || (gone && !scan.SawDone) {
+	if gone := isGinClientStreamDisconnect(c, clientDisconnected, watch.Gone()); upstreamErr != nil || scan.Err != nil || (gone && !scan.SawDone) {
 		nonBillable := scan.NonBillableUpstreamError
 		if isBalanceHoldTopUpError(scan.Err) {
 			nonBillable = false
@@ -365,6 +366,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 			Duration:                    time.Since(startTime),
 			FirstTokenMs:                scan.FirstTokenMs,
 			ClientDisconnect:            gone,
+			IncompleteStream:            upstreamErr == nil && !nonBillable,
 		}
 		if upstreamErr != nil {
 			return result, upstreamErr
@@ -372,6 +374,8 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 		cause := scan.Err
 		if cause == nil {
 			cause = errors.New("missing done sentinel")
+		} else if !gone {
+			cause = normalizeNonClientCancelError(cause)
 		}
 		replaceUpTo := 0
 		if !scan.SawFinalOutput {

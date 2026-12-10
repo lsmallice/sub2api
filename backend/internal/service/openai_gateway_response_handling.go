@@ -530,6 +530,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	if !ok {
 		return nil, errors.New("streaming not supported")
 	}
+	// Read once: Responses usage arrives on the terminal frame while MSH per-TTL
+	// buckets arrive on upstream response headers.
+	streamCacheFiveMinute, streamCacheOneHour, streamCacheBucketsOK := ParseMSHCacheWriteBuckets(resp.Header)
 	if isPreOutputFailoverDisabled(ctx) && !isCompactFallbackPossible(ctx) {
 		TriggerRequestBodyRelease(ctx, c, account)
 	}
@@ -947,6 +950,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	var streamSearchSeen map[string]struct{}
 	searchSkipFunctionTools := openAINativeSearchSkipFunctionTools(c)
 	resultWithUsage := func() *openaiStreamingResult {
+		applyMSHCacheWriteBucketsToOpenAIUsage(usage, resp.Header)
 		balanceAborted := isBalanceHoldTopUpError(streamEarlyErr)
 		incompleteStream := (!sawTerminalEvent && !nonBillableUpstreamError) || balanceAborted
 		incompleteOutputTokens := 0
@@ -1131,12 +1135,13 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		}
 		// 客户端断开/取消请求时，上游读取往往会返回 context canceled。
 		// /v1/responses 的 SSE 事件必须符合 OpenAI 协议；这里不注入自定义 error event，避免下游 SDK 解析失败。
-		// 但若客户端仍在线且尚未向客户端写出任何输出，上游自身的 DeadlineExceeded 应交由下方走 failover 换号。
-		clientCtxEnded := ctx.Err() != nil || (c != nil && c.Request != nil && c.Request.Context().Err() != nil)
-		if errors.Is(scanErr, context.Canceled) ||
-			(errors.Is(scanErr, context.DeadlineExceeded) && (clientDisconnected || clientCtxEnded || openAIStreamClientOutputStarted(c, clientOutputStarted) || eventShouldFlush)) {
-			if !clientCtxEnded && !clientDisconnected {
+		// 但若客户端仍在线且尚未向客户端写出任何输出，上游自身的 Canceled / DeadlineExceeded 应交由下方走 failover 换号。
+		clientGone := isClientStreamDisconnect(ctx, c, clientDisconnected, false)
+		if (errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded)) &&
+			(clientGone || openAIStreamClientOutputStarted(c, clientOutputStarted) || eventShouldFlush) {
+			if !clientGone {
 				s.markOpenAIStreamFinalFailure(c, account, false, upstreamRequestID, false)
+				scanErr = normalizeNonClientCancelError(scanErr)
 			}
 			if eventShouldFlush {
 				flushPending("Client disconnected during canceled stream flush, returning collected usage")
@@ -1149,14 +1154,18 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			return resultWithUsage(), scanErr, true
 		}
 		if !openAIStreamClientOutputStarted(c, clientOutputStarted) && !eventShouldFlush {
+			s.observeOpenAIUpstreamStreamReadError(ctx, account, scanErr, clientGone)
 			msg := "OpenAI stream disconnected before completion"
 			if errText := strings.TrimSpace(scanErr.Error()); errText != "" {
 				msg += ": " + errText
 			}
-			return resultWithUsage(), markOpenAIStreamEndedWithoutTerminal(
-				s.newOpenAIStreamFailoverErrorWithModel(c, account, false, upstreamRequestID, nil, msg, mappedModel),
-			), true
+			failoverErr := s.newOpenAIStreamFailoverErrorWithModel(c, account, false, upstreamRequestID, nil, msg, mappedModel)
+			if !errors.Is(scanErr, context.Canceled) && !errors.Is(scanErr, ErrUpstreamContextCanceled) {
+				failoverErr = markOpenAIStreamEndedWithoutTerminal(failoverErr)
+			}
+			return resultWithUsage(), failoverErr, true
 		}
+		s.observeOpenAIUpstreamStreamReadError(ctx, account, scanErr, clientGone)
 		s.recordOpenAIProxyStreamDisconnect(account, scanErr, upstreamRequestID)
 		sendErrorEvent("stream_read_error")
 		return resultWithUsage(), fmt.Errorf("stream read error: %w", scanErr), true
@@ -1187,6 +1196,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			if sawResponseFailed && (eventType == "response.failed" || eventType == "error") {
 				if frame.mayContainUsage() {
 					s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
+					applyMSHCacheWriteBucketsToOpenAIUsage(usage, resp.Header)
 				}
 				return
 			}
@@ -1230,6 +1240,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				// generic terminal sanitization/failover must not replace either.
 				if frame.mayContainUsage() {
 					s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
+					applyMSHCacheWriteBucketsToOpenAIUsage(usage, resp.Header)
 				}
 				s.recordOpenAIStreamUpstreamError(c, account, false, upstreamRequestID, "stream_failed", dataBytes, extractOpenAISSEErrorMessage(dataBytes))
 				s.markOpenAIStreamFinalFailure(c, account, false, upstreamRequestID, true)
@@ -1279,6 +1290,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				// 而漏记真实用量。对齐 WS V2 / Chat 流式路径（均先解析 usage 再 Mark）。
 				if frame.mayContainUsage() {
 					s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
+					applyMSHCacheWriteBucketsToOpenAIUsage(usage, resp.Header)
 				}
 				if hit, code, msg := detectOpenAICyberPolicy(dataBytes); hit {
 					cyberHit = true
@@ -1398,6 +1410,8 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			if responsesStreamEventMayContributeToOutput(eventType) {
 				observeResponsesStreamOutputFrame(streamOutputAccumulator, frame)
 			}
+			upstreamCompletedEmpty := (eventType == "response.completed" || eventType == "response.done") &&
+				openAIResponsesCompletedFrameIsEmpty(frame, usage)
 			if normalizedData, normalized := normalizeResponsesStreamingTerminalFrameOutput(frame, streamOutputAccumulator, streamDoneItems, streamImageOutputs); normalized {
 				dataBytes = normalizedData
 				line = prependSSEDataPrefix(normalizedData)
@@ -1485,6 +1499,20 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 					frame = parseTrustedOpenAISSEDataFrame(dataBytes, eventType)
 				}
 			}
+			if frame.mayContainUsage() {
+				// Merge the upstream frame's own usage before applying any MSH
+				// header fallback so an explicit body split from an earlier or
+				// current frame can never be overwritten by response headers.
+				s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
+			}
+			if streamCacheBucketsOK && frame.mayContainUsage() && !openAIUsageHasExplicitCacheCreationBuckets(usage) &&
+				(!usage.cacheCreationInputTokensZero || (streamCacheFiveMinute == 0 && streamCacheOneHour == 0)) {
+				if injectedData, injected := InjectResponsesCacheCreationIntoDataBytes(dataBytes, streamCacheFiveMinute, streamCacheOneHour); injected {
+					dataBytes = injectedData
+					line = prependSSEDataPrefix(injectedData)
+					frame = parseTrustedOpenAISSEDataFrame(dataBytes, eventType)
+				}
+			}
 			// Replace model in response if needed.
 			// Fast path: most events do not contain model field values.
 			if needModelReplace && len(mappedModelBytes) > 0 && bytes.Contains(line, mappedModelBytes) {
@@ -1518,7 +1546,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			if account != nil && (account.Platform == PlatformOpenAI || account.Platform == PlatformGrok) &&
 				(eventType == "response.completed" || eventType == "response.done") &&
 				!clientDisconnected && !sawFailedEvent && !responsesSemanticOutputSeen && !clientOutputStarted &&
-				openAIResponsesCompletedFrameIsEmpty(frame, usage) {
+				(upstreamCompletedEmpty || openAIResponsesCompletedFrameIsEmpty(frame, usage)) {
 				sawTerminalEvent = true
 				streamEarlyErr = newOpenAIResponsesEmptyCompletedFailoverError(c, account, upstreamRequestID)
 				return
@@ -1638,9 +1666,6 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				ms := int(time.Since(startTime).Milliseconds())
 				firstTokenMs = &ms
 				stopFirstOutputTimer()
-			}
-			if frame.mayContainUsage() {
-				s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
 			}
 			return
 		}
@@ -3039,7 +3064,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 		// Preserve a provider rejection even if usage validation discards this round.
 		observeDeepSeekHostedUpstreamEvent(ctx, "error")
 	}
-	usageValue, usageOK := extractOpenAIUsageFromJSONBytes(body)
+	usageValue, usageOK := extractOpenAIUsageFromJSONBytes(InjectResponsesCacheCreation(body, resp.Header))
 	if !usageOK {
 		if bodyLooksLikeSSE {
 			return s.handleSSEToJSON(resp, c, account, body, originalModel, mappedModel)
@@ -3092,7 +3117,13 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 		return nil, fmt.Errorf("restore OpenAI namespace response: %w", err)
 	}
 	body = restoreCodexToolNamesFromContext(c, body)
+	body = InjectResponsesCacheCreation(body, resp.Header)
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	if account != nil && account.Platform == PlatformKimi {
+		if five, one, ok := parseCacheCreationBucketsFromJSONBytes(body); ok {
+			writeSyntheticMSHCacheWriteHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter, five, one)
+		}
+	}
 	// Codex 协议要求 /responses/compact JSON 响应携带 x-codex-turn-state
 	// （codex-api/src/endpoint/compact.rs 从响应头捕获），显式回传。
 	s.relayOpenAICodexTurnState(c, account, resp.Header)
@@ -3174,7 +3205,7 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 	finalResponse, ok := extractCodexFinalResponse(bodyText)
 
 	if ok {
-		if parsedUsage, parsed := extractOpenAIUsageFromJSONBytes(finalResponse); parsed {
+		if parsedUsage, parsed := extractOpenAIUsageFromJSONBytes(InjectResponsesCacheCreation(finalResponse, resp.Header)); parsed {
 			*usage = parsedUsage
 		}
 		// When the terminal event has an empty output array, reconstruct
@@ -3208,15 +3239,21 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 			return nil, fmt.Errorf("restore OpenAI namespace response: %w", restoreErr)
 		}
 		restoredBody = restoreCodexToolNamesFromContext(c, restoredBody)
-		body = restoredBody
+		body = InjectResponsesCacheCreation(restoredBody, resp.Header)
 	} else {
 		if originalModel != mappedModel {
 			bodyText = s.replaceModelInSSEBody(bodyText, mappedModel, originalModel)
 		}
 		body = []byte(bodyText)
 	}
+	applyMSHCacheWriteBucketsToOpenAIUsage(usage, resp.Header)
 
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	if account != nil && account.Platform == PlatformKimi && ok {
+		if five, one, parsed := parseCacheCreationBucketsFromJSONBytes(body); parsed {
+			writeSyntheticMSHCacheWriteHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter, five, one)
+		}
+	}
 	logOpenAISuccessMissingUsage(c.Request.Context(), c, account, resp, usage, terminalType, false)
 	s.relayOpenAICodexTurnState(c, account, resp.Header)
 

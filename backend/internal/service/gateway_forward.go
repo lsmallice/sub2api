@@ -459,6 +459,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		// 构建上游请求（每次重试需要重新构建，因为请求体需要重新读取）
 		upstreamReq, wireBody, err := s.buildUpstreamRequest(upstream.attempt(), c, account, body, token, tokenType, reqModel, reqStream, shouldMimicClaudeCode)
 		if err != nil {
+			if !isClientContextEnded(ctx, c) {
+				return nil, normalizeNonClientCancelError(err)
+			}
 			return nil, err
 		}
 		// 记录本次实际发送的 wire body；只有请求成功后才写回 ParsedRequest，避免 400 retry 基于已签名 CCH 再改写。
@@ -887,17 +890,18 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	var usage *ClaudeUsage
 	var firstTokenMs *int
 	var clientDisconnect bool
+	var incompleteStream bool
 	var nonBillableUpstreamError bool
 	if reqStream {
 		writerSizeBeforeStream := c.Writer.Size()
 		modelMaxOutputTokens := resolveModelMaxOutputTokens(s.billingService, account, reqModel, originalModel)
-		incompleteOutputCap := resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokens(body), modelMaxOutputTokens)
+		incompleteOutputCap := resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokensForProtocol(body, incompleteProtocolAnthropic), modelMaxOutputTokens)
 		var estimatedInputTokens int
 		var hasEstimatedInputTokens bool
 		var popRelease func()
 		ctx, popRelease = PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 			if !IsStreamInputUsageObserved(ctx, c) && len(body) > 0 {
-				estimatedInputTokens = estimateRequestInputTokens(body)
+				estimatedInputTokens = estimateRequestInputTokensForProtocol(body, incompleteProtocolAnthropic, reqModel, originalModel)
 				hasEstimatedInputTokens = true
 			}
 			body = nil
@@ -973,6 +977,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		usage = streamResult.usage
 		firstTokenMs = streamResult.firstTokenMs
 		clientDisconnect = streamResult.clientDisconnect
+		incompleteStream = streamResult.incompleteStream
 		nonBillableUpstreamError = streamResult.nonBillableUpstreamError
 	} else {
 		nonStreamResult, err := s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, reqModel)
@@ -981,7 +986,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			if upstream.departedClient(err) {
 				return anthropicClientGoneResult(account, body, originalModel, mappedModel, false, startTime, resp), newAnthropicClientGoneError(anthropicGoneRequest, err)
 			}
-			return nil, err
+			return nil, normalizeAnthropicNonStreamingReadError(c, resp, err)
 		}
 		usage = nonStreamResult.ClaudeUsage
 		nonBillableUpstreamError = nonStreamResult.nonBillableUpstreamError
@@ -1004,6 +1009,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		Duration:                      time.Since(startTime),
 		FirstTokenMs:                  firstTokenMs,
 		ClientDisconnect:              clientDisconnect,
+		IncompleteStream:              incompleteStream,
 		NonBillableUpstreamError:      nonBillableUpstreamError,
 		SearchCount:                   usage.WebSearchRequests,
 	}, nil
@@ -1218,4 +1224,26 @@ func (s *GatewayService) isStickyAccountUpstreamRestricted(ctx context.Context, 
 		return false
 	}
 	return s.isUpstreamModelRestrictedByChannel(ctx, *groupID, account, requestedModel)
+}
+
+// normalizeAnthropicNonStreamingReadError normalizes a non-client context.Canceled
+// read error on Anthropic/Bedrock/passthrough non-streaming paths. When nothing
+// has been written to the client yet, it returns an *UpstreamFailoverError
+// wrapping ErrUpstreamContextCanceled so the handler can transparently fail
+// over to another account instead of terminating with a raw non-failover error.
+func normalizeAnthropicNonStreamingReadError(c *gin.Context, resp *http.Response, err error) error {
+	normalized := normalizeNonClientCancelError(err)
+	if errors.Is(normalized, ErrUpstreamContextCanceled) && (c == nil || c.Writer == nil || !c.Writer.Written()) {
+		var headers http.Header
+		if resp != nil {
+			headers = resp.Header
+		}
+		return &UpstreamFailoverError{
+			StatusCode:      http.StatusBadGateway,
+			ResponseBody:    anthropicTransportFailoverBody,
+			ResponseHeaders: headers,
+			Cause:           normalized,
+		}
+	}
+	return normalized
 }

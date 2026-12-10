@@ -12,6 +12,7 @@ import type {
 } from '../src/types'
 import type { MonitorMatrixGroupBy, MonitorMatrixRow } from '../src/api/channelMonitorV2'
 import { VENDOR_STATUS_CATALOG, type VendorStatusSnapshot } from '../src/api/vendorStatusCatalog'
+import { parsePositiveSearchId } from '../src/utils/searchId'
 import type { DashboardStats as PaymentDashboardStats, PaymentOrder } from '../src/types/payment'
 import type { PluginInstallation } from '../src/api/admin/plugins'
 import type { TrafficDeliveryHealth, TrafficPeriod, TrafficReport } from '../src/api/traffic'
@@ -107,14 +108,6 @@ export class PreviewError extends Error {
     public reason?: string,
     public metadata?: Record<string, unknown>,
   ) { super(message) }
-}
-
-function parsePositiveSearchId(raw: string | null | undefined): number | null {
-  const trimmed = (raw ?? '').trim()
-  const match = /^#?([1-9]\d*)$/.exec(trimmed)
-  if (!match) return null
-  const parsed = Number(match[1])
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null
 }
 
 function prioritizeExactId<T extends { id: number }>(items: T[], exactId: number | null): T[] {
@@ -638,6 +631,10 @@ export function createMockApi(now = new Date()) {
   const usedDemoCodes = new Set<string>()
   let createVerificationMode: 'auto' | 'on' | 'off' = 'auto'
   const demoBarkSettings = { configured: false, enabled: false }
+  const demoNotifyChannels: Record<'feishu' | 'wecom', { channel_type: 'feishu' | 'wecom'; configured: boolean; secret_configured: boolean; enabled: boolean }> = {
+    feishu: { channel_type: 'feishu', configured: false, secret_configured: false, enabled: false },
+    wecom: { channel_type: 'wecom', configured: false, secret_configured: false, enabled: false },
+  }
   const demoGroupWatchSubscriptions = new Set<number>(
     data.groups.length > 0 ? [data.groups[0].id] : []
   )
@@ -1382,6 +1379,24 @@ export function createMockApi(now = new Date()) {
     },
     exportSubsiteUsageCsv(query: URLSearchParams) {
       return subsiteMock.exportUsageCsv(query)
+    },
+    uploadSubsitePayoutAlipayQR(input: {
+      mime: string
+      sha256: string
+      width: number
+      height: number
+      alipay_account_name?: string
+      verify_method: string
+      verify_code?: string
+      blobKey: string
+    }) {
+      return subsiteMock.uploadPayoutAlipayQR(input)
+    },
+    getSubsitePayoutAlipayQRKey() {
+      return subsiteMock.getOwnerPayoutAlipayQRKey()
+    },
+    getSubsiteWithdrawalAlipayQRKey(id: number, isAdmin: boolean) {
+      return subsiteMock.getWithdrawalAlipayQRKey(id, isAdmin)
     },
     downloadInvoice(id: number, admin = false, _format = 'pdf') {
       const found = demoInvoices.find(
@@ -3371,6 +3386,12 @@ export function createMockApi(now = new Date()) {
         if (path === '/api/v1/user/totp/verification-method') return { method: 'password' }
         if (path === '/api/v1/user/passkeys') return []
         if (path === '/api/v1/user/bark') return { data: { ...demoBarkSettings } }
+        if (path === '/api/v1/user/notify-channels') {
+          const channels = []
+          if (settings.feishu_notify_enabled !== false) channels.push({ ...demoNotifyChannels.feishu })
+          if (settings.wecom_notify_enabled !== false) channels.push({ ...demoNotifyChannels.wecom })
+          return { data: { channels } }
+        }
         if (path === '/api/v1/group-watch/subscriptions') {
           return { group_ids: [...demoGroupWatchSubscriptions].sort((a, b) => a - b) }
         }
@@ -3621,6 +3642,41 @@ export function createMockApi(now = new Date()) {
       if (method === 'POST' && path === '/api/v1/admin/accounts/today-stats/batch') {
         if (!Array.isArray(body.account_ids) || body.account_ids.some(id => !Number.isSafeInteger(id))) throw new PreviewError(422, '无效的账号列表')
         return { stats: Object.fromEntries(body.account_ids.map(id => [String(id), data.todayStatsByAccount[String(id)] ?? { requests: 0, tokens: 0, cost: 0 }])) }
+      }
+      if (method === 'POST' && path === '/api/v1/admin/accounts/upstream-request-id-header/detect-preview') {
+        const baseUrl = typeof body.base_url === 'string' ? body.base_url.trim().toLowerCase() : ''
+        if (baseUrl.includes('oneapi') || baseUrl.includes('newapi')) {
+          return {
+            detected_header: 'X-Oneapi-Request-Id',
+            candidates: [
+              { header: 'X-Oneapi-Request-Id', source: 'known' },
+              { header: 'x-request-id', source: 'known' },
+            ],
+            status_code: 200,
+            found: true,
+          }
+        }
+        return {
+          detected_header: 'X-Client-Request-ID',
+          candidates: [
+            { header: 'X-Client-Request-ID', source: 'known' },
+            { header: 'x-request-id', source: 'known' },
+          ],
+          status_code: 200,
+          found: true,
+        }
+      }
+      const adminDetectReqIdMatch = path.match(/^\/api\/v1\/admin\/accounts\/(\d+)\/upstream-request-id-header\/detect$/)
+      if (method === 'POST' && adminDetectReqIdMatch) {
+        return {
+          detected_header: 'X-Client-Request-ID',
+          candidates: [
+            { header: 'X-Client-Request-ID', source: 'known' },
+            { header: 'x-request-id', source: 'known' },
+          ],
+          status_code: 200,
+          found: true,
+        }
       }
       if (method === 'POST' && path === '/api/v1/admin/user-attributes/batch') {
         if (!Array.isArray(body.user_ids) || body.user_ids.some(id => !Number.isSafeInteger(id))) throw new PreviewError(422, '无效的用户列表')
@@ -4252,15 +4308,26 @@ export function createMockApi(now = new Date()) {
       }
       if (method === 'PUT' && path === '/api/v1/admin/settings') {
         const hasInvoicePatch = Object.keys(body).some(k => k.startsWith('invoice_'))
-        const hasSubsiteEnabledPatch = 'subsite_enabled' in body
-        if (!('payment_recharge_center_enabled' in body) && !hasInvoicePatch && !hasSubsiteEnabledPatch) throw new PreviewError(405, '演示不支持修改其他系统设置')
+        const featureToggleKeys = [
+          'subsite_enabled',
+          'ai_tools_enabled',
+          'personal_api_key_enabled',
+          'api_key_create_verification_enabled',
+          'bark_notify_enabled',
+          'feishu_notify_enabled',
+          'wecom_notify_enabled',
+        ] as const
+        const hasFeatureTogglePatch = featureToggleKeys.some(k => k in body)
+        if (!('payment_recharge_center_enabled' in body) && !hasInvoicePatch && !hasFeatureTogglePatch) throw new PreviewError(405, '演示不支持修改其他系统设置')
         if ('payment_recharge_center_enabled' in body) {
           if (typeof body.payment_recharge_center_enabled !== 'boolean') throw new PreviewError(422, '页面开关必须是布尔值')
           data.checkoutInfo.recharge_center_enabled = body.payment_recharge_center_enabled
         }
-        if (hasSubsiteEnabledPatch) {
-          if (typeof body.subsite_enabled !== 'boolean') throw new PreviewError(422, '分站开关必须是布尔值')
-          settings.subsite_enabled = body.subsite_enabled
+        for (const toggleKey of featureToggleKeys) {
+          if (toggleKey in body) {
+            if (typeof body[toggleKey] !== 'boolean') throw new PreviewError(422, `${toggleKey} 必须是布尔值`)
+            settings[toggleKey] = body[toggleKey]
+          }
         }
         if (typeof body.invoice_enabled === 'boolean') {
           demoInvoiceConfig.invoice_enabled = body.invoice_enabled
@@ -4321,6 +4388,36 @@ export function createMockApi(now = new Date()) {
           demoBarkSettings.enabled = demoBarkSettings.configured && body.enabled
         }
         return { data: { ...demoBarkSettings } }
+      }
+      const notifyChannelMatch = path.match(/^\/api\/v1\/user\/notify-channels\/(feishu|wecom)(\/test)?$/)
+      if (notifyChannelMatch) {
+        const ch = notifyChannelMatch[1] as 'feishu' | 'wecom'
+        const isTest = Boolean(notifyChannelMatch[2])
+        if (isTest && method === 'POST') {
+          if (!demoNotifyChannels[ch].configured) throw new PreviewError(400, '请先保存 Webhook 地址再发送测试通知')
+          return { data: { sent: true } }
+        }
+        if (!isTest && method === 'PUT') {
+          if (typeof body.enabled !== 'boolean') throw new PreviewError(422, '无效的通知开关')
+          if (typeof body.webhook_url === 'string') {
+            const trimmed = body.webhook_url.trim()
+            if (!trimmed) {
+              demoNotifyChannels[ch] = { channel_type: ch, configured: false, secret_configured: false, enabled: false }
+              return { data: { ...demoNotifyChannels[ch] } }
+            }
+            demoNotifyChannels[ch].configured = true
+          }
+          if (ch === 'feishu') {
+            if (body.clear_secret === true) demoNotifyChannels[ch].secret_configured = false
+            else if (typeof body.secret === 'string' && body.secret.trim()) demoNotifyChannels[ch].secret_configured = true
+          }
+          demoNotifyChannels[ch].enabled = demoNotifyChannels[ch].configured && body.enabled
+          return { data: { ...demoNotifyChannels[ch] } }
+        }
+        if (!isTest && method === 'DELETE') {
+          demoNotifyChannels[ch] = { channel_type: ch, configured: false, secret_configured: false, enabled: false }
+          return { data: { ...demoNotifyChannels[ch] } }
+        }
       }
       const groupWatchSubPath = path.match(/^\/api\/v1\/group-watch\/subscriptions\/(\d+)$/)
       if (groupWatchSubPath) {

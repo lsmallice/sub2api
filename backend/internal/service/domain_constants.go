@@ -811,6 +811,7 @@ const (
 	SettingKeySubsiteApplyAutoApprove       = "subsite_apply_auto_approve"
 	SettingKeySubsiteApplyMinTotalRecharged = "subsite_apply_min_total_recharged"
 	SettingKeySubsiteApplyBalanceFee        = "subsite_apply_balance_fee"
+	SettingKeySubsiteMinWithdrawalAmount    = "subsite_min_withdrawal_amount"
 )
 
 const (
@@ -818,6 +819,9 @@ const (
 	SubsiteDefaultApplyAutoApprove       = true
 	SubsiteDefaultApplyMinTotalRecharged = 1000.0
 	SubsiteDefaultApplyBalanceFee        = 188.0
+	SubsiteDefaultMinWithdrawalAmount    = 10.0
+	SubsiteMinWithdrawalAmountMin        = 1.0
+	SubsiteMinWithdrawalAmountMax        = 100000.0
 )
 
 // Teams feature flag key and default.
@@ -830,4 +834,20 @@ const (
 const (
 	SettingKeySubsiteEnabled = "subsite_enabled"
 	SubsiteEnabledDefault    = true
+)
+
+// Issue #953 feature switches (opt-out defaults to true for backwards compatibility).
+const (
+	SettingKeyAIToolsEnabled                  = "ai_tools_enabled"
+	AIToolsEnabledDefault                     = true
+	SettingKeyPersonalAPIKeyEnabled           = "personal_api_key_enabled"
+	PersonalAPIKeyEnabledDefault              = true
+	SettingKeyAPIKeyCreateVerificationEnabled = "api_key_create_verification_enabled"
+	APIKeyCreateVerificationEnabledDefault    = true
+	SettingKeyBarkNotifyEnabled               = "bark_notify_enabled"
+	BarkNotifyEnabledDefault                  = true
+	SettingKeyFeishuNotifyEnabled             = "feishu_notify_enabled"
+	FeishuNotifyEnabledDefault                = true
+	SettingKeyWeComNotifyEnabled              = "wecom_notify_enabled"
+	WeComNotifyEnabledDefault                 = true
 )

@@ -35,6 +35,7 @@ import (
 
 const geminiStickySessionTTL = time.Hour
 const geminiNativeNonBillableErrorKey = "gemini_native_non_billable_upstream_error"
+const geminiNativePolicyRefusalKey = "gemini_native_policy_refusal_billed"
 
 const (
 	// geminiDefaultSameAccountRetries 是未注入配置时的同账号重试次数，
@@ -874,9 +875,10 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		attemptCtx, attemptTrace := trackGeminiAttempt(ctx)
 		upstreamReq, idHeader, err := buildReq(attemptCtx)
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if isClientContextErrorMatch(ctx, c, err) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
 			}
+			err = normalizeNonClientCancelError(err)
 			// Local build error: don't retry.
 			if strings.Contains(err.Error(), "missing project_id") {
 				return nil, s.writeClaudeError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -895,8 +897,8 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 					clientErr = c.Request.Context().Err()
 				}
 				if geminiClientCancelDispatched(ctx, c, err, attemptTrace) {
-					return geminiClientGoneForwardResult(
-						"gemini_usage.client_gone_estimated", account, body, originalModel, mappedModel, req.Stream, startTime,
+					return geminiClientGoneForwardResultForProtocol(
+						"gemini_usage.client_gone_estimated", account, body, originalModel, mappedModel, req.Stream, startTime, incompleteProtocolAnthropic,
 					), clientErr
 				}
 				return nil, clientErr
@@ -1206,6 +1208,8 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	var usage *ClaudeUsage
 	var firstTokenMs *int
 	nonBillableUpstreamError := false
+	incompleteStream := false
+	policyRefusalBilled := false
 	// Keep partial results for explicit provider errors and hold top-up aborts so the
 	// usage task can retain counters and finalize or refund the preauthorization.
 	var responseErr error
@@ -1223,8 +1227,8 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		var popRelease func()
 		ctx, popRelease = PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 			if len(body) > 0 {
-				estimatedInputTokens = estimateRequestInputTokens(body)
-				requestedMaxOutputTokens = extractRequestedMaxOutputTokens(body)
+				estimatedInputTokens = estimateRequestInputTokensForProtocol(body, incompleteProtocolAnthropic, mappedModel, originalModel)
+				requestedMaxOutputTokens = extractRequestedMaxOutputTokensForProtocol(body, incompleteProtocolAnthropic)
 				hasEstimatedInputTokens = true
 			}
 			body = nil
@@ -1262,16 +1266,25 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		}
 		if streamRes != nil {
 			nonBillableUpstreamError = streamRes.nonBillableUpstreamError
+			incompleteStream = streamRes.incompleteStream
+			policyRefusalBilled = streamRes.policyRefusalBilled
 		}
 	} else {
 		if useUpstreamStream {
 			collectCtx, _ := balancePreauthorizationGuardForRequest(ctx, c)
-			collected, usageObj, stats, err := collectGeminiSSEObservedWithLimit(collectCtx, resp.Body, true, resolveGeminiSSELineLimit(s.cfg), nil)
+			collected, usageObj, stats, err := collectGeminiSSEObservedWithLimits(collectCtx, resp.Body, true, resolveGeminiSSELineLimit(s.cfg), resolveUpstreamResponseReadLimit(s.cfg), nil)
 			if stats.dataEvents == 0 && !stats.fallback.Truncated() {
-				stats.errorSignal, _ = detectGeminiResponseSignalInBody(stats.fallback.Bytes())
+				fallbackBytes := stats.fallback.Bytes()
+				stats.errorSignal, _ = detectGeminiResponseSignalInBody(fallbackBytes)
 				stats.nonBillableUpstreamError = stats.errorSignal.Kind == geminiSignalError
+				if stats.errorSignal.Kind == geminiSignalPromptBlocked {
+					stats.policyRefusalBilled = true
+					stats.sawUpstreamTerminal = true
+				} else if unwrapped := unwrapIfNeeded(true, fallbackBytes); len(bytes.TrimSpace(unwrapped)) > 0 && !isGeminiEmptyResponseBody(unwrapped) && geminiChunkHasUpstreamTerminal(unwrapped, geminiChunkHasFinishReason(unwrapped)) {
+					stats.sawUpstreamTerminal = true
+				}
 				if stats.nonBillableUpstreamError {
-					usageObj = extractGeminiUsage(unwrapIfNeeded(true, stats.fallback.Bytes()))
+					usageObj = extractGeminiUsage(unwrapIfNeeded(true, fallbackBytes))
 					if usageObj == nil {
 						usageObj = &ClaudeUsage{}
 					}
@@ -1296,7 +1309,10 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 					return nil, s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", "Failed to read upstream stream")
 				}
 				clientGone, usage, goneOutputTokens, hasFinalOutput = true, usageObj, stats.meter.tokens(), stats.hasFinalOutput
+				policyRefusalBilled = !nonBillableUpstreamError && stats.policyRefusalBilled
 			} else {
+				incompleteStream = !nonBillableUpstreamError && !stats.sawUpstreamTerminal
+				policyRefusalBilled = !nonBillableUpstreamError && stats.policyRefusalBilled
 				collectedBytes, _ := json.Marshal(collected)
 				upstreamResponseModelObserverFromContext(c).ObserveGemini(collectedBytes)
 				observeGeminiImageOutputs(c, collectedBytes)
@@ -1311,12 +1327,13 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 			var signal geminiResponseSignal
 			usage, signal, err = s.handleNonStreamingResponse(c, resp, originalModel)
 			nonBillableUpstreamError = signal.Kind == geminiSignalError
+			policyRefusalBilled = signal.Kind == geminiSignalPromptBlocked
 			if err != nil {
 				if nonBillableUpstreamError {
 					responseErr = err
 				} else {
 					if !geminiClientGoneCtx(ctx, c) {
-						return nil, err
+						return nil, normalizeNonClientCancelError(err)
 					}
 					clientGone, usage = true, nil
 				}
@@ -1331,7 +1348,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		if balanceAborted {
 			event = "gemini_usage.balance_abort_estimated"
 		}
-		applyIncompleteGeminiUsageWithCap(event, account, mappedModel, usage, goneOutputTokens, body, estimatedInputTokens, hasEstimatedInputTokens, requestedMaxOutputTokens, hasFinalOutput, originalModel)
+		applyIncompleteGeminiUsageWithCapForProtocol(event, account, mappedModel, usage, goneOutputTokens, body, estimatedInputTokens, hasEstimatedInputTokens, requestedMaxOutputTokens, hasFinalOutput, incompleteProtocolAnthropic, originalModel)
 	}
 
 	imageCount := resolveGeminiImageCount(c, originalModel, mappedModel)
@@ -1352,6 +1369,8 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		Duration:                      time.Since(startTime),
 		FirstTokenMs:                  firstTokenMs,
 		ClientDisconnect:              clientGone,
+		IncompleteStream:              incompleteStream,
+		PolicyRefusalBilled:           policyRefusalBilled,
 		NonBillableUpstreamError:      nonBillableUpstreamError,
 		ImageCount:                    imageCount,
 		ImageSize:                     imageSize,
@@ -1558,9 +1577,10 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		attemptCtx, attemptTrace := trackGeminiAttempt(ctx)
 		upstreamReq, idHeader, err := buildReq(attemptCtx)
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if isClientContextErrorMatch(ctx, c, err) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
 			}
+			err = normalizeNonClientCancelError(err)
 			// Local build error: don't retry, and always sanitize before writing
 			// so malformed or private relay base URLs never leak even when the
 			// group disables upstream-error redaction.
@@ -1582,8 +1602,8 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 					clientErr = c.Request.Context().Err()
 				}
 				if action != "countTokens" && geminiClientCancelDispatched(ctx, c, err, attemptTrace) {
-					return geminiClientGoneForwardResult(
-						"gemini_usage.client_gone_estimated", account, body, originalModel, mappedModel, stream, startTime,
+					return geminiClientGoneForwardResultForProtocol(
+						"gemini_usage.client_gone_estimated", account, body, originalModel, mappedModel, stream, startTime, incompleteProtocolGemini,
 					), clientErr
 				}
 				return nil, clientErr
@@ -1735,14 +1755,15 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			estimated := estimateGeminiCountTokens(body)
 			c.JSON(http.StatusOK, map[string]any{"totalTokens": estimated})
 			return &ForwardResult{
-				RequestID:       requestID,
-				UpstreamHeaders: resp.Header,
-				Usage:           ClaudeUsage{},
-				Model:           originalModel,
-				UpstreamModel:   mappedModel,
-				Stream:          false,
-				Duration:        time.Since(startTime),
-				FirstTokenMs:    nil,
+				RequestID:        requestID,
+				UpstreamHeaders:  resp.Header,
+				Usage:            ClaudeUsage{},
+				Model:            originalModel,
+				UpstreamModel:    mappedModel,
+				Stream:           false,
+				Duration:         time.Since(startTime),
+				FirstTokenMs:     nil,
+				noOutputExpected: isGeminiNonGenerationAction(action),
 			}, nil
 		}
 
@@ -1864,6 +1885,8 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 	var firstTokenMs *int
 	var responseErr error
 	nonBillableUpstreamError := false
+	incompleteStream := false
+	policyRefusalBilled := false
 	// clientGone: the client left after the upstream accepted the request. The upstream
 	// body is closed by the deferred close above, with no drain window, and the request
 	// is billed from what was observed plus the estimates (gemini_family_incomplete_usage.go).
@@ -1885,8 +1908,8 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		var popRelease func()
 		ctx, popRelease = PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 			if len(body) > 0 {
-				estimatedInputTokens = estimateRequestInputTokens(body)
-				requestedMaxOutputTokens = extractRequestedMaxOutputTokens(body)
+				estimatedInputTokens = estimateRequestInputTokensForProtocol(body, incompleteProtocolGemini, mappedModel, originalModel)
+				requestedMaxOutputTokens = extractRequestedMaxOutputTokensForProtocol(body, incompleteProtocolGemini)
 				hasEstimatedInputTokens = true
 			}
 			body = nil
@@ -1909,12 +1932,14 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			goneOutputTokens = streamRes.outputTokens
 			hasFinalOutput = streamRes.hasFinalOutput
 			nonBillableUpstreamError = streamRes.nonBillableUpstreamError
+			incompleteStream = streamRes.incompleteStream
+			policyRefusalBilled = streamRes.policyRefusalBilled
 		}
 	} else {
 		if useUpstreamStream {
 			var best geminiResponseSignal
 			collectCtx, _ := balancePreauthorizationGuardForRequest(ctx, c)
-			collected, usageObj, stats, err := collectGeminiSSEObservedWithLimit(collectCtx, resp.Body, isOAuth, resolveGeminiSSELineLimit(s.cfg), func(rawBytes []byte) {
+			collected, usageObj, stats, err := collectGeminiSSEObservedWithLimits(collectCtx, resp.Body, isOAuth, resolveGeminiSSELineLimit(s.cfg), resolveUpstreamResponseReadLimit(s.cfg), func(rawBytes []byte) {
 				if observeGrounding != nil {
 					observeGrounding(rawBytes)
 				}
@@ -1926,11 +1951,22 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 				best = stats.errorSignal
 			}
 			if stats.dataEvents == 0 && !stats.fallback.Truncated() {
-				stats.errorSignal, _ = detectGeminiResponseSignalInBody(stats.fallback.Bytes())
-				stats.nonBillableUpstreamError = stats.errorSignal.Kind == geminiSignalError
+				fallbackBytes := stats.fallback.Bytes()
+				fallbackSig, ok := detectGeminiResponseSignalInBody(fallbackBytes)
+				stats.errorSignal = fallbackSig
+				stats.nonBillableUpstreamError = fallbackSig.Kind == geminiSignalError
+				if ok && fallbackSig.Kind > best.Kind {
+					best = fallbackSig
+				}
+				if fallbackSig.Kind == geminiSignalPromptBlocked {
+					stats.policyRefusalBilled = true
+					stats.sawUpstreamTerminal = true
+				} else if unwrapped := unwrapIfNeeded(isOAuth, fallbackBytes); len(bytes.TrimSpace(unwrapped)) > 0 && !isGeminiEmptyResponseBody(unwrapped) && geminiChunkHasUpstreamTerminal(unwrapped, geminiChunkHasFinishReason(unwrapped)) {
+					stats.sawUpstreamTerminal = true
+				}
 				if stats.nonBillableUpstreamError {
 					best = stats.errorSignal
-					if reported := extractGeminiUsage(unwrapIfNeeded(isOAuth, stats.fallback.Bytes())); reported != nil {
+					if reported := extractGeminiUsage(unwrapIfNeeded(isOAuth, fallbackBytes)); reported != nil {
 						usageObj = reported
 					}
 				}
@@ -1963,7 +1999,10 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 					return nil, errGeminiClientGone
 				}
 				clientGone, usage, goneOutputTokens, hasFinalOutput = true, usageObj, stats.meter.tokens(), stats.hasFinalOutput
+				policyRefusalBilled = !nonBillableUpstreamError && (best.Kind == geminiSignalPromptBlocked || stats.policyRefusalBilled)
 			} else {
+				incompleteStream = !nonBillableUpstreamError && !stats.sawUpstreamTerminal
+				policyRefusalBilled = !nonBillableUpstreamError && (best.Kind == geminiSignalPromptBlocked || stats.policyRefusalBilled)
 				s.finalizeGeminiSSESignal(c, account, false, requestID, best, stats.dataEvents > 0, stats.fallback)
 				b, _ := json.Marshal(collected)
 				if upstreamFinancialFailureEnvelope(b) {
@@ -1976,11 +2015,13 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			}
 		} else {
 			c.Set(geminiNativeNonBillableErrorKey, false)
+			c.Set(geminiNativePolicyRefusalKey, false)
 			usageResp, err := s.handleNativeNonStreamingResponse(c, resp, isOAuth, account, requestID, observeGrounding)
 			nonBillableUpstreamError = c.GetBool(geminiNativeNonBillableErrorKey)
+			policyRefusalBilled = c.GetBool(geminiNativePolicyRefusalKey)
 			if err != nil {
 				if errors.Is(err, ErrUpstreamResponseBodyTooLarge) || !geminiClientGoneCtx(ctx, c) {
-					return nil, err
+					return nil, normalizeNonClientCancelError(err)
 				}
 				if action == "countTokens" {
 					return nil, geminiClientErr(ctx, c, err)
@@ -2000,7 +2041,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		if balanceAborted {
 			event = "gemini_usage.balance_abort_estimated"
 		}
-		applyIncompleteGeminiUsageWithCap(event, account, mappedModel, usage, goneOutputTokens, body, estimatedInputTokens, hasEstimatedInputTokens, requestedMaxOutputTokens, hasFinalOutput, originalModel)
+		applyIncompleteGeminiUsageWithCapForProtocol(event, account, mappedModel, usage, goneOutputTokens, body, estimatedInputTokens, hasEstimatedInputTokens, requestedMaxOutputTokens, hasFinalOutput, incompleteProtocolGemini, originalModel)
 	}
 
 	imageCount := resolveGeminiImageCount(c, originalModel, mappedModel)
@@ -2029,12 +2070,24 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		Duration:                      time.Since(startTime),
 		FirstTokenMs:                  firstTokenMs,
 		ClientDisconnect:              clientGone,
+		IncompleteStream:              incompleteStream,
+		PolicyRefusalBilled:           policyRefusalBilled,
 		NonBillableUpstreamError:      nonBillableUpstreamError,
 		ImageCount:                    imageCount,
 		ImageSize:                     imageSize,
 		ImageInputSize:                imageInputSize,
 		geminiGroundingQueryCount:     queryCount,
+		noOutputExpected:              isGeminiNonGenerationAction(action),
 	}, responseErr
+}
+
+func isGeminiNonGenerationAction(action string) bool {
+	switch strings.TrimSpace(action) {
+	case "countTokens", "embedContent", "batchEmbedContents":
+		return true
+	default:
+		return false
+	}
 }
 
 // checkErrorPolicyInLoop 在重试循环内预检查错误策略。
@@ -2440,6 +2493,8 @@ type geminiStreamResult struct {
 	outputTokens             int
 	hasFinalOutput           bool
 	nonBillableUpstreamError bool
+	incompleteStream         bool
+	policyRefusalBilled      bool
 	balanceAborted           bool
 }
 
@@ -2495,9 +2550,13 @@ func (s *GeminiMessagesCompatService) handleNonStreamingResponse(c *gin.Context,
 	if signal := geminiParsedResponseSignal(geminiResp, unwrappedBody); signal.Kind == geminiSignalError {
 		return usage, signal, s.writeGeminiMessagesSignalError(c, signal, false)
 	}
+	var nonStreamSig geminiResponseSignal
+	if geminiChunkHasPromptBlockReason(unwrappedBody) {
+		nonStreamSig.Kind = geminiSignalPromptBlocked
+	}
 	c.JSON(http.StatusOK, claudeResp)
 
-	return usage, geminiResponseSignal{}, nil
+	return usage, nonStreamSig, nil
 }
 
 // writeGeminiMessagesSignalError never turns a provider error into a successful message_stop.
@@ -2564,6 +2623,8 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	sawDataEvent := false
 	var fallback geminiSSEFallbackBody
 	finishReason := ""
+	sawUpstreamTerminal := false
+	policyRefusalBilled := false
 	sawToolUse := false
 	// 流式预扣补扣：仅当请求持有带 tracker 的活动预扣 guard 时非空；逐个输出增量
 	// 仅整数累加，跨输出窗口时才原子补扣一次，补扣失败中止上游流并保留已交付计费量。
@@ -2587,6 +2648,8 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 			outputTokens:             meter.tokens(),
 			hasFinalOutput:           finishReason != "" && usage.OutputTokens > 0,
 			nonBillableUpstreamError: nonBillableUpstreamError,
+			incompleteStream:         !nonBillableUpstreamError && !sawUpstreamTerminal,
+			policyRefusalBilled:      !nonBillableUpstreamError && policyRefusalBilled,
 		}, nil
 	}
 	balanceAbortResult := func(unwrappedBytes []byte, topUpErr error) (*geminiStreamResult, error) {
@@ -2620,7 +2683,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 			if nonBillableUpstreamError {
 				return &geminiStreamResult{usage: &usage, firstTokenMs: firstTokenMs, nonBillableUpstreamError: true}, s.writeGeminiMessagesSignalError(c, errorSignal, true)
 			}
-			return nil, fmt.Errorf("stream read error: %w", readErr)
+			return nil, fmt.Errorf("stream read error: %w", normalizeNonClientCancelError(readErr))
 		}
 
 		trimmed := strings.TrimRight(line, "\r\n")
@@ -2666,8 +2729,16 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 		if signal.Kind == geminiSignalError {
 			errorSignal = signal
 		}
-		if fr := extractGeminiFinishReason(geminiResp); fr != "" {
+		hasFinish := geminiChunkHasFinishReason(unwrappedBytes)
+		if fr := strings.TrimSpace(extractGeminiFinishReason(geminiResp)); fr != "" {
 			finishReason = fr
+			hasFinish = true
+		}
+		if geminiChunkHasPromptBlockReason(unwrappedBytes) {
+			policyRefusalBilled = true
+			sawUpstreamTerminal = true
+		} else if hasFinish {
+			sawUpstreamTerminal = true
 		}
 
 		parts := extractGeminiParts(geminiResp)
@@ -2872,10 +2943,17 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	}
 
 	if !sawDataEvent && !fallback.Truncated() {
-		errorSignal, _ = detectGeminiResponseSignalInBody(fallback.Bytes())
+		fallbackBytes := fallback.Bytes()
+		errorSignal, _ = detectGeminiResponseSignalInBody(fallbackBytes)
 		nonBillableUpstreamError = errorSignal.Kind == geminiSignalError
+		if errorSignal.Kind == geminiSignalPromptBlocked {
+			policyRefusalBilled = true
+			sawUpstreamTerminal = true
+		} else if unwrapped := unwrapIfNeeded(true, fallbackBytes); len(bytes.TrimSpace(unwrapped)) > 0 && !isGeminiEmptyResponseBody(unwrapped) && geminiChunkHasUpstreamTerminal(unwrapped, geminiChunkHasFinishReason(unwrapped)) {
+			sawUpstreamTerminal = true
+		}
 		if nonBillableUpstreamError {
-			if reported := extractGeminiUsage(unwrapIfNeeded(true, fallback.Bytes())); reported != nil {
+			if reported := extractGeminiUsage(unwrapIfNeeded(true, fallbackBytes)); reported != nil {
 				usage = *reported
 			}
 		}
@@ -2908,7 +2986,12 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	})
 	flusher.Flush()
 
-	return &geminiStreamResult{usage: &usage, firstTokenMs: firstTokenMs}, nil
+	return &geminiStreamResult{
+		usage:               &usage,
+		firstTokenMs:        firstTokenMs,
+		incompleteStream:    !sawUpstreamTerminal,
+		policyRefusalBilled: policyRefusalBilled,
+	}, nil
 }
 
 func writeSSE(w io.Writer, event string, data any) {
@@ -2981,6 +3064,8 @@ type geminiSSECollectStats struct {
 	// meter estimates the content collected so far, for a read that fails midway.
 	meter                    geminiOutputMeter
 	hasFinalOutput           bool
+	sawUpstreamTerminal      bool
+	policyRefusalBilled      bool
 	errorSignal              geminiResponseSignal
 	nonBillableUpstreamError bool
 }
@@ -2994,8 +3079,50 @@ func collectGeminiSSEObservedWithContext(ctx context.Context, body io.Reader, is
 }
 
 func collectGeminiSSEObservedWithLimit(ctx context.Context, body io.Reader, isOAuth bool, maxLineSize int, observe func(rawBytes []byte)) (map[string]any, *ClaudeUsage, geminiSSECollectStats, error) {
+	return collectGeminiSSEObservedWithLimits(ctx, body, isOAuth, maxLineSize, resolveUpstreamResponseReadLimit(nil), observe)
+}
+
+var errUpstreamStreamCollectTooLarge = errors.New("upstream stream response exceeds total size limit")
+
+type boundedTotalBytesReader struct {
+	r     io.Reader
+	limit int64
+	read  int64
+}
+
+func newBoundedTotalBytesReader(r io.Reader, limit int64) io.Reader {
+	if r == nil || limit <= 0 {
+		return r
+	}
+	return &boundedTotalBytesReader{r: r, limit: limit}
+}
+
+func (b *boundedTotalBytesReader) Read(p []byte) (int, error) {
+	if b.read > b.limit {
+		return 0, errUpstreamStreamCollectTooLarge
+	}
+	remaining := b.limit - b.read
+	if remaining < math.MaxInt64 && int64(len(p)) > remaining+1 {
+		p = p[:remaining+1]
+	}
+	n, err := b.r.Read(p)
+	b.read += int64(n)
+	if b.read > b.limit {
+		return 0, errUpstreamStreamCollectTooLarge
+	}
+	return n, err
+}
+
+func collectGeminiSSEObservedWithLimits(ctx context.Context, body io.Reader, isOAuth bool, maxLineSize int, maxTotalBytes int64, observe func(rawBytes []byte)) (map[string]any, *ClaudeUsage, geminiSSECollectStats, error) {
 	streamBalanceGuard, _ := BalancePreauthorizationGuardFromContext(ctx)
-	reader := bufio.NewReader(body)
+	if maxTotalBytes <= 0 {
+		maxTotalBytes = resolveUpstreamResponseReadLimit(nil)
+	}
+	frameLimit := int64(maxLineSize)
+	if frameLimit <= 0 || frameLimit > maxTotalBytes {
+		frameLimit = maxTotalBytes
+	}
+	reader := bufio.NewReader(newUpstreamErrorFrameReader(newBoundedTotalBytesReader(body, maxTotalBytes), frameLimit))
 	var parser openAICompatSSEFrameParser
 	var last map[string]any
 	var lastWithParts map[string]any
@@ -3028,8 +3155,15 @@ func collectGeminiSSEObservedWithLimit(ctx context.Context, body io.Reader, isOA
 				var parsed map[string]any
 				_ = json.Unmarshal(rawBytes, &parsed)
 				stats.dataEvents++
-				if geminiChunkHasFinishReason(rawBytes) {
+				hasFinish := geminiChunkHasFinishReason(rawBytes)
+				if hasFinish {
 					sawFinishReason = true
+				}
+				if geminiChunkHasPromptBlockReason(rawBytes) {
+					stats.policyRefusalBilled = true
+					stats.sawUpstreamTerminal = true
+				} else if hasFinish {
+					stats.sawUpstreamTerminal = true
 				}
 				observedBytes := stats.meter.observe(rawBytes)
 				if observe != nil {
@@ -3180,6 +3314,8 @@ type geminiNativeStreamResult struct {
 	outputTokens             int
 	hasFinalOutput           bool
 	nonBillableUpstreamError bool
+	incompleteStream         bool
+	policyRefusalBilled      bool
 	balanceAborted           bool
 }
 
@@ -3245,9 +3381,10 @@ func estimateTokensForText(s string) int {
 }
 
 type UpstreamHTTPResult struct {
-	StatusCode int
-	Headers    http.Header
-	Body       []byte
+	StatusCode      int
+	Headers         http.Header
+	WWWAuthenticate string
+	Body            []byte
 }
 
 func (s *GeminiMessagesCompatService) handleNativeNonStreamingResponse(c *gin.Context, resp *http.Response, isOAuth bool, account *Account, upstreamRequestID string, observeGrounding func([]byte)) (*ClaudeUsage, error) {
@@ -3286,6 +3423,7 @@ func (s *GeminiMessagesCompatService) handleNativeNonStreamingResponse(c *gin.Co
 	observeGeminiImageOutputs(c, respBody)
 	if sig, ok := detectGeminiResponseSignalInBody(respBody); ok {
 		c.Set(geminiNativeNonBillableErrorKey, sig.Kind == geminiSignalError)
+		c.Set(geminiNativePolicyRefusalKey, sig.Kind == geminiSignalPromptBlocked)
 		s.markGeminiResponseSignal(c, account, sig, false, upstreamRequestID)
 		if sig.Kind == geminiSignalError && WriteUpstreamFinancialError(c, sig.Status, respBody) {
 			usage := extractGeminiUsage(respBody)
@@ -3380,6 +3518,18 @@ func (f *geminiNativeSSEFramer) SuppressKeepalive() bool {
 	return f.suppressKeepalive
 }
 
+func geminiChunkHasPromptBlockReason(raw []byte) bool {
+	if !bytes.Contains(raw, geminiPromptFeedbackNeedle) || !bytes.Contains(raw, geminiBlockReasonNeedle) {
+		return false
+	}
+	reason := strings.ToUpper(strings.TrimSpace(gjson.GetBytes(raw, "promptFeedback.blockReason").String()))
+	return reason != "" && reason != "BLOCKED_REASON_UNSPECIFIED"
+}
+
+func geminiChunkHasUpstreamTerminal(raw []byte, hasFinishReason bool) bool {
+	return hasFinishReason || geminiChunkHasPromptBlockReason(raw)
+}
+
 // ObserveTerminal marks the stream as having emitted a terminal finishReason or
 // top-level promptFeedback.blockReason chunk so no trailing synthetic data: {}
 // is emitted (preserving legacy @google/generative-ai last-chunk semantics).
@@ -3387,15 +3537,8 @@ func (f *geminiNativeSSEFramer) ObserveTerminal(raw []byte, hasFinishReason bool
 	if f.suppressKeepalive {
 		return
 	}
-	if hasFinishReason {
+	if geminiChunkHasUpstreamTerminal(raw, hasFinishReason) {
 		f.suppressKeepalive = true
-		return
-	}
-	if bytes.Contains(raw, geminiPromptFeedbackNeedle) && bytes.Contains(raw, geminiBlockReasonNeedle) {
-		reason := strings.ToUpper(strings.TrimSpace(gjson.GetBytes(raw, "promptFeedback.blockReason").String()))
-		if reason != "" && reason != "BLOCKED_REASON_UNSPECIFIED" {
-			f.suppressKeepalive = true
-		}
 	}
 }
 
@@ -3582,6 +3725,7 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 	}
 	var meter geminiOutputMeter
 	sawFinishReason := false
+	sawUpstreamTerminal := false
 	streamCtx, streamBalanceGuard := balancePreauthorizationGuardForRequest(context.Background(), c)
 	// goneResult ends the stream for a client that left. An upstream that produced only an
 	// error envelope, with no usage and no content, is a failure the client did not wait
@@ -3597,6 +3741,8 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 			outputTokens:             meter.tokens(),
 			hasFinalOutput:           sawFinishReason && usage.OutputTokens > 0,
 			nonBillableUpstreamError: nonBillableUpstreamError,
+			incompleteStream:         !nonBillableUpstreamError && !sawUpstreamTerminal,
+			policyRefusalBilled:      !nonBillableUpstreamError && best.Kind == geminiSignalPromptBlocked,
 		}, nil
 	}
 
@@ -3650,6 +3796,9 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 				hasFinish := geminiChunkHasFinishReason(rawBytes)
 				if hasFinish {
 					sawFinishReason = true
+				}
+				if geminiChunkHasUpstreamTerminal(rawBytes, hasFinish) {
+					sawUpstreamTerminal = true
 				}
 				framer.ObserveTerminal(rawBytes, hasFinish)
 				if u := extractGeminiUsage(rawBytes); u != nil {
@@ -3713,17 +3862,32 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 			break
 		}
 		if err != nil {
-			return nil, err
+			return nil, normalizeNonClientCancelError(err)
 		}
 	}
 
 	s.finalizeGeminiSSESignal(c, account, true, upstreamRequestID, best, sawDataEvent, fallback)
 	if !sawDataEvent && !fallback.Truncated() {
-		sig, _ := detectGeminiResponseSignalInBody(fallback.Bytes())
+		fallbackBytes := fallback.Bytes()
+		sig, ok := detectGeminiResponseSignalInBody(fallbackBytes)
 		nonBillableUpstreamError = sig.Kind == geminiSignalError
+		if ok && sig.Kind > best.Kind {
+			best = sig
+		}
+		if sig.Kind == geminiSignalPromptBlocked {
+			sawUpstreamTerminal = true
+		} else if unwrapped := unwrapIfNeeded(isOAuth, fallbackBytes); len(bytes.TrimSpace(unwrapped)) > 0 && !isGeminiEmptyResponseBody(unwrapped) && geminiChunkHasUpstreamTerminal(unwrapped, geminiChunkHasFinishReason(unwrapped)) {
+			sawUpstreamTerminal = true
+		}
 	}
 
-	return &geminiNativeStreamResult{usage: usage, firstTokenMs: firstTokenMs, nonBillableUpstreamError: nonBillableUpstreamError}, nil
+	return &geminiNativeStreamResult{
+		usage:                    usage,
+		firstTokenMs:             firstTokenMs,
+		nonBillableUpstreamError: nonBillableUpstreamError,
+		incompleteStream:         !nonBillableUpstreamError && !sawUpstreamTerminal,
+		policyRefusalBilled:      !nonBillableUpstreamError && best.Kind == geminiSignalPromptBlocked,
+	}, nil
 }
 
 // ForwardAIStudioGET forwards a GET request to AI Studio (generativelanguage.googleapis.com) for
@@ -3786,13 +3950,11 @@ func (s *GeminiMessagesCompatService) ForwardAIStudioGET(ctx context.Context, ac
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	wwwAuthenticate := resp.Header.Get("Www-Authenticate")
 	filteredHeaders := responseheaders.FilterHeaders(resp.Header, s.responseHeaderFilter)
-	if wwwAuthenticate != "" {
-		filteredHeaders.Set("Www-Authenticate", wwwAuthenticate)
-	}
 	return &UpstreamHTTPResult{
-		StatusCode: resp.StatusCode,
-		Headers:    filteredHeaders,
-		Body:       body,
+		StatusCode:      resp.StatusCode,
+		Headers:         filteredHeaders,
+		WWWAuthenticate: wwwAuthenticate,
+		Body:            body,
 	}, nil
 }
 

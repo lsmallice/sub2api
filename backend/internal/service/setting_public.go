@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -63,7 +64,7 @@ func (s *SettingService) PublicSettingsCacheToken(ctx context.Context) (repoVers
 	if !ok || vp == nil {
 		return 0, "", false
 	}
-	repoVersion = vp.CacheVersion()
+	repoVersion = vp.CacheVersion() + s.SettingsInjectionVersion()
 
 	if tenant, hasTenant := SubsiteTenantFromContext(ctx); hasTenant && tenant != nil && tenant.IsActive() {
 		if secSvc, ok := s.subsiteSecurityReader.(*SubsiteSecurityService); ok && secSvc != nil {
@@ -280,19 +281,33 @@ func cryptoConfigEnabled(raw string) bool {
 
 // GetFrontendURL 获取前端基础URL（数据库优先，fallback 到配置文件）
 func (s *SettingService) GetFrontendURL(ctx context.Context) string {
+	val, _ := s.GetFrontendURLWithError(ctx)
+	return val
+}
+
+// GetFrontendURLWithError resolves frontend_url (DB preferred, config fallback)
+// and returns any transient DB error (non-ErrSettingNotFound) alongside the
+// config fallback so callers such as SEO response caching can avoid serving
+// public max-age headers for degraded reads.
+func (s *SettingService) GetFrontendURLWithError(ctx context.Context) (string, error) {
 	if s == nil {
-		return ""
+		return "", nil
 	}
+	var readErr error
 	if s.settingRepo != nil {
 		val, err := s.settingRepo.GetValue(ctx, SettingKeyFrontendURL)
-		if err == nil && strings.TrimSpace(val) != "" {
-			return strings.TrimSpace(val)
+		if err == nil {
+			if trimmed := strings.TrimSpace(val); trimmed != "" {
+				return trimmed, nil
+			}
+		} else if !errors.Is(err, ErrSettingNotFound) {
+			readErr = err
 		}
 	}
 	if s.cfg != nil {
-		return s.cfg.Server.FrontendURL
+		return s.cfg.Server.FrontendURL, readErr
 	}
-	return ""
+	return "", readErr
 }
 
 // GetPublicSettings 获取公开设置（无需登录）
@@ -335,6 +350,7 @@ func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*Public
 		SettingKeySiteName,
 		SettingKeySiteLogo,
 		SettingKeySiteSubtitle,
+		SettingKeyFrontendURL,
 		SettingKeyAPIBaseURL,
 		SettingKeyContactInfo,
 		SettingKeyDocURL,
@@ -396,6 +412,12 @@ func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*Public
 		SettingKeyUsageUserRankingEnabled,
 		SettingKeyTeamsEnabled,
 		SettingKeySubsiteEnabled,
+		SettingKeyAIToolsEnabled,
+		SettingKeyPersonalAPIKeyEnabled,
+		SettingKeyAPIKeyCreateVerificationEnabled,
+		SettingKeyBarkNotifyEnabled,
+		SettingKeyFeishuNotifyEnabled,
+		SettingKeyWeComNotifyEnabled,
 		SettingKeyCryptoConfig,
 		SettingKeySubsiteSelfApplyEnabled,
 	}
@@ -556,7 +578,13 @@ func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*Public
 		AllowUserViewErrorRequests: settings[SettingKeyAllowUserViewErrorRequests] == "true",
 		UsageUserRankingEnabled:    settings[SettingKeyUsageUserRankingEnabled] == "true",
 
-		TeamsEnabled: !isFalseSettingValue(settings[SettingKeyTeamsEnabled]),
+		TeamsEnabled:                    !isFalseSettingValue(settings[SettingKeyTeamsEnabled]),
+		AIToolsEnabled:                  !isFalseSettingValue(settings[SettingKeyAIToolsEnabled]),
+		PersonalAPIKeyEnabled:           !isFalseSettingValue(settings[SettingKeyPersonalAPIKeyEnabled]),
+		APIKeyCreateVerificationEnabled: !isFalseSettingValue(settings[SettingKeyAPIKeyCreateVerificationEnabled]),
+		BarkNotifyEnabled:               !isFalseSettingValue(settings[SettingKeyBarkNotifyEnabled]),
+		FeishuNotifyEnabled:             !isFalseSettingValue(settings[SettingKeyFeishuNotifyEnabled]),
+		WeComNotifyEnabled:              !isFalseSettingValue(settings[SettingKeyWeComNotifyEnabled]),
 
 		SubsiteEnabled:          !isFalseSettingValue(settings[SettingKeySubsiteEnabled]),
 		SubsiteSelfApplyEnabled: !isFalseSettingValue(settings[SettingKeySubsiteSelfApplyEnabled]),
@@ -606,7 +634,16 @@ func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*Public
 			pub.SiteName = defaultSiteName
 		}
 		pub.SiteSubtitle = strings.TrimSpace(tenant.SiteSubtitle)
-		pub.SiteLogo = strings.TrimSpace(tenant.LogoURL)
+		var cfgFrontendURL string
+		if s.cfg != nil {
+			cfgFrontendURL = s.cfg.Server.FrontendURL
+		}
+		pub.SiteLogo = SanitizeSubsiteLogoURL(
+			tenant.LogoURL,
+			settings[SettingKeyFrontendURL],
+			cfgFrontendURL,
+			settings[SettingKeyAPIBaseURL],
+		)
 		pub.ContactInfo = strings.TrimSpace(tenant.ContactURL)
 		pub.APIBaseURL = buildSubsiteAPIBaseURL(tenant.Domain, settings[SettingKeyAPIBaseURL])
 
@@ -1063,18 +1100,24 @@ type PublicSettingsInjectionPayload struct {
 	// monitors; fail-closed (absent/false = hidden). Admin UI always shows it.
 	// ChannelMonitorHideUserRanking hides the user ranking tab and /users payload
 	// from non-admin channel-monitor v2 viewers; default false (visible).
-	ChannelMonitorHideUserRanking bool `json:"channel_monitor_hide_user_ranking"`
-	ChannelMonitorShowQuota       bool `json:"channel_monitor_show_quota"`
-	AvailableChannelsEnabled      bool `json:"available_channels_enabled"`
-	InfiniteCanvasMenuEnabled     bool `json:"infinite_canvas_menu_enabled"`
-	ModelPlazaEnabled             bool `json:"model_plaza_enabled"`
-	ModelPlazaRequireAuth         bool `json:"model_plaza_require_auth"`
-	PluginManagementEnabled       bool `json:"plugin_management_enabled"`
-	AffiliateEnabled              bool `json:"affiliate_enabled"`
-	RiskControlEnabled            bool `json:"risk_control_enabled"`
-	AllowUserViewErrorRequests    bool `json:"allow_user_view_error_requests"`
-	UsageUserRankingEnabled       bool `json:"usage_user_ranking_enabled"`
-	TeamsEnabled                  bool `json:"teams_enabled"`
+	ChannelMonitorHideUserRanking   bool `json:"channel_monitor_hide_user_ranking"`
+	ChannelMonitorShowQuota         bool `json:"channel_monitor_show_quota"`
+	AvailableChannelsEnabled        bool `json:"available_channels_enabled"`
+	InfiniteCanvasMenuEnabled       bool `json:"infinite_canvas_menu_enabled"`
+	ModelPlazaEnabled               bool `json:"model_plaza_enabled"`
+	ModelPlazaRequireAuth           bool `json:"model_plaza_require_auth"`
+	PluginManagementEnabled         bool `json:"plugin_management_enabled"`
+	AffiliateEnabled                bool `json:"affiliate_enabled"`
+	RiskControlEnabled              bool `json:"risk_control_enabled"`
+	AllowUserViewErrorRequests      bool `json:"allow_user_view_error_requests"`
+	UsageUserRankingEnabled         bool `json:"usage_user_ranking_enabled"`
+	TeamsEnabled                    bool `json:"teams_enabled"`
+	AIToolsEnabled                  bool `json:"ai_tools_enabled"`
+	PersonalAPIKeyEnabled           bool `json:"personal_api_key_enabled"`
+	APIKeyCreateVerificationEnabled bool `json:"api_key_create_verification_enabled"`
+	BarkNotifyEnabled               bool `json:"bark_notify_enabled"`
+	FeishuNotifyEnabled             bool `json:"feishu_notify_enabled"`
+	WeComNotifyEnabled              bool `json:"wecom_notify_enabled"`
 
 	// Site theme: allowlisted names only; the frontend maps them to built-in palettes.
 	ThemePrimary     string  `json:"theme_primary"`
@@ -1196,6 +1239,12 @@ func (s *SettingService) GetPublicSettingsForInjection(ctx context.Context) (any
 		AllowUserViewErrorRequests:           settings.AllowUserViewErrorRequests,
 		UsageUserRankingEnabled:              settings.UsageUserRankingEnabled,
 		TeamsEnabled:                         settings.TeamsEnabled,
+		AIToolsEnabled:                       settings.AIToolsEnabled,
+		PersonalAPIKeyEnabled:                settings.PersonalAPIKeyEnabled,
+		APIKeyCreateVerificationEnabled:      settings.APIKeyCreateVerificationEnabled,
+		BarkNotifyEnabled:                    settings.BarkNotifyEnabled,
+		FeishuNotifyEnabled:                  settings.FeishuNotifyEnabled,
+		WeComNotifyEnabled:                   settings.WeComNotifyEnabled,
 
 		ThemePrimary:     settings.SiteTheme.Primary,
 		ThemeNeutral:     settings.SiteTheme.Neutral,
@@ -1320,6 +1369,80 @@ func extractOriginFromURL(rawURL string) string {
 		return ""
 	}
 	return u.Scheme + "://" + u.Host
+}
+
+// MainSiteURLs returns configured main-site URLs (DB frontend_url, config FrontendURL,
+// and DB api_base_url) so downstream white-label sanitizers can strip main-site references.
+func (s *SettingService) MainSiteURLs(ctx context.Context) []string {
+	if s == nil {
+		return nil
+	}
+	urls := make([]string, 0, 3)
+	if s.settingRepo != nil {
+		if vals, err := s.settingRepo.GetMultiple(ctx, []string{SettingKeyFrontendURL, SettingKeyAPIBaseURL}); err == nil {
+			if v := strings.TrimSpace(vals[SettingKeyFrontendURL]); v != "" {
+				urls = append(urls, v)
+			}
+			if v := strings.TrimSpace(vals[SettingKeyAPIBaseURL]); v != "" {
+				urls = append(urls, v)
+			}
+		}
+	}
+	if s.cfg != nil {
+		if v := strings.TrimSpace(s.cfg.Server.FrontendURL); v != "" {
+			urls = append(urls, v)
+		}
+	}
+	return urls
+}
+
+// SanitizeSubsiteLogoURL trims logoURL and strips it to "" when it is an http(s) URL
+// pointing to any configured main-site host (or subdomain thereof), preventing legacy
+// or misconfigured subsite logo URLs from leaking main-site origins in HTML/API output.
+func SanitizeSubsiteLogoURL(logoURL string, mainSiteURLs ...string) string {
+	trimmed := strings.TrimSpace(logoURL)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return trimmed
+	}
+	logoHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if logoHost == "" {
+		return trimmed
+	}
+	for _, rawMain := range mainSiteURLs {
+		mainHost := extractNormalizedHostname(rawMain)
+		if mainHost == "" {
+			continue
+		}
+		if logoHost == mainHost || (strings.Contains(mainHost, ".") && strings.HasSuffix(logoHost, "."+mainHost)) {
+			return ""
+		}
+	}
+	return trimmed
+}
+
+func extractNormalizedHostname(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.Contains(trimmed, "://") {
+		if u, err := url.Parse(trimmed); err == nil {
+			return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+		}
+		return ""
+	}
+	if u, err := url.Parse("https://" + trimmed); err == nil {
+		return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	}
+	return ""
 }
 
 // parseCustomMenuItemURLs extracts URLs from a raw JSON array of custom menu items.

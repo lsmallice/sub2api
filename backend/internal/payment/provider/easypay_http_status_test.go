@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/payment"
+	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 	"github.com/stretchr/testify/require"
 )
 
@@ -28,10 +29,10 @@ func TestEasyPayCreateRejectsHTTPFailure(t *testing.T) {
 				_, _ = w.Write([]byte(tc.body))
 			}))
 			defer server.Close()
-			provider, err := NewEasyPay("fixture", map[string]string{
+			provider, err := newEasyPayWithPolicy("fixture", map[string]string{
 				"pid": "1000", "pkey": "fixture-secret", "apiBase": server.URL,
 				"notifyUrl": "https://merchant.example.test/notify", "returnUrl": "https://merchant.example.test/return",
-			})
+			}, urlvalidator.OutboundPolicy{AllowPrivate: true, AllowInsecureHTTP: true})
 			require.NoError(t, err)
 			result, err := provider.CreatePayment(context.Background(), payment.CreatePaymentRequest{
 				OrderID: "fixture-order", Amount: "10.20", PaymentType: "usdt_bep20",

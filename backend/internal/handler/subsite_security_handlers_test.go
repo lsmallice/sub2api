@@ -565,8 +565,8 @@ func TestSubsiteSecurity_N7_WeChatPaymentOAuthSubsiteOriginValidation(t *testing
 	authH.WeChatPaymentOAuthStart(cBad)
 	require.Equal(t, http.StatusBadRequest, wBad.Code)
 
-	// Subsite-origin start (simulating browser following CreateOrder's relative authorize_url on pay.sub.example.com)
-	// MUST 302-redirect to main-site broker start URL with ?subsite_domain=pay.sub.example.com and ZERO cookies set on subsite host!
+	// Zero-trace white-label isolation: active subsite hosts MUST return neutral 404
+	// with no Location header and zero cookies (never 302-redirecting to main.example.com).
 	subTenant := &service.SubsiteTenant{
 		ID:           1,
 		Status:       service.SubsiteStatusActive,
@@ -578,22 +578,21 @@ func TestSubsiteSecurity_N7_WeChatPaymentOAuthSubsiteOriginValidation(t *testing
 	reqSubBad := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oauth/wechat/payment/start?payment_type=wxpay&subsite_domain=evil.example.com", nil)
 	cSubBad.Request = reqSubBad.WithContext(service.WithSubsiteTenant(reqSubBad.Context(), subTenant))
 	authH.WeChatPaymentOAuthStart(cSubBad)
-	require.Equal(t, http.StatusBadRequest, wSubBad.Code)
+	require.Equal(t, http.StatusNotFound, wSubBad.Code)
+	require.Empty(t, wSubBad.Header().Get("Location"))
+	require.Empty(t, wSubBad.Result().Cookies())
 
 	wSubHop := httptest.NewRecorder()
 	cSubHop, _ := gin.CreateTestContext(wSubHop)
 	reqSubHop := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oauth/wechat/payment/start?payment_type=wxpay&amount=25&order_type=balance&redirect=/purchase", nil)
 	cSubHop.Request = reqSubHop.WithContext(service.WithSubsiteTenant(reqSubHop.Context(), subTenant))
 	authH.WeChatPaymentOAuthStart(cSubHop)
-	require.Equal(t, http.StatusFound, wSubHop.Code)
+	require.Equal(t, http.StatusNotFound, wSubHop.Code)
+	require.Empty(t, wSubHop.Header().Get("Location"))
 	require.Empty(t, wSubHop.Result().Cookies(), "must not strand OAuth cookies on subsite host")
-	hopLocation := wSubHop.Header().Get("Location")
-	require.Contains(t, hopLocation, "https://main.example.com/api/v1/auth/oauth/wechat/payment/start?")
-	require.Contains(t, hopLocation, "subsite_domain=pay.sub.example.com")
-	require.Contains(t, hopLocation, "payment_type=wxpay")
-	require.Contains(t, hopLocation, "amount=25")
 
-	// Broker host receives the hopped start URL -> 302 redirect to WeChat + payment-specific subsite origin & state cookies set on broker host
+	// Broker host receives explicit subsite payment start URL -> 302 redirect to WeChat + payment-specific subsite origin & state cookies set on broker host
+	hopLocation := "https://main.example.com/api/v1/auth/oauth/wechat/payment/start?subsite_domain=pay.sub.example.com&payment_type=wxpay&amount=25&order_type=balance&redirect=/purchase"
 	wOK := httptest.NewRecorder()
 	cOK, _ := gin.CreateTestContext(wOK)
 	cOK.Request = httptest.NewRequest(http.MethodGet, hopLocation, nil)
@@ -755,4 +754,76 @@ func TestSubsite_ModelPlazaDescriptionResolutionAndTenantIsolation(t *testing.T)
 	desc, ok = apiKeySvc.ResolveSubsitePlazaDescription(ctx, 0, tenantSuspended)
 	require.False(t, ok)
 	require.Empty(t, desc)
+}
+
+func TestSubsiteSecurity_OpenAIWSTurnRefreshEnforcesActiveSubsiteHostIsolation(t *testing.T) {
+	subA := int64(77)
+	subB := int64(88)
+	gid := int64(20)
+	tenantA := &service.SubsiteTenant{
+		ID:           subA,
+		OwnerUserID:  1,
+		Status:       service.SubsiteStatusActive,
+		Domain:       "a.example.test",
+		DomainStatus: service.SubsiteDomainStatusActive,
+	}
+	subACtx := service.WithSubsiteTenant(context.Background(), tenantA)
+
+	subRepo := &h4SubsiteRepoStub{
+		subsites: map[int64]*service.Subsite{
+			subA: {ID: subA, OwnerUserID: 1, Status: service.SubsiteStatusActive, MaxMarkupRatio: 3.0},
+			subB: {ID: subB, OwnerUserID: 2, Status: service.SubsiteStatusActive, MaxMarkupRatio: 3.0},
+		},
+		distGroups: []service.SubsiteDistributableGroup{
+			{ID: gid, Name: "G20", RateMultiplier: 1.0, SubsiteDistributable: true},
+		},
+		groupConfigs: map[int64][]service.SubsiteGroupConfig{
+			subA: {{SubsiteID: subA, GroupID: gid, Enabled: true, RateMultiplier: 1.5}},
+			subB: {{SubsiteID: subB, GroupID: gid, Enabled: true, RateMultiplier: 1.6}},
+		},
+	}
+	subSvc := service.NewSubsiteService(subRepo, nil, nil, nil, nil, nil)
+
+	makeConnKey := func(role string, userSubID *int64) *service.APIKey {
+		return &service.APIKey{
+			ID:      101,
+			UserID:  500,
+			Key:     "test-key-ws-subsite-host-iso",
+			Status:  service.StatusAPIKeyActive,
+			GroupID: &gid,
+			User:    &service.User{ID: 500, Role: role, Status: service.StatusActive, SubsiteID: userSubID},
+			Group:   &service.Group{ID: gid, Name: "G20", Platform: service.PlatformOpenAI, Status: service.StatusActive, SubscriptionType: service.SubscriptionTypeStandard, SubsiteDistributable: true},
+		}
+	}
+
+	// Foreign users (main-site, admin, Subsite B) rejected on active Subsite A ctx with neutral ErrAPIKeyNotFound.
+	for name, key := range map[string]*service.APIKey{
+		"main_site_user": makeConnKey(service.RoleUser, nil),
+		"admin_user":     makeConnKey(service.RoleAdmin, nil),
+		"subsite_B_user": makeConnKey(service.RoleUser, &subB),
+	} {
+		lookup := &h6WSLookupStub{key: key, subsiteSvc: subSvc}
+		_, err := refreshOpenAIWSTurnBillingAPIKey(subACtx, lookup, key)
+		require.ErrorIs(t, err, service.ErrAPIKeyNotFound, name)
+		_, reason := openAIWSAPIKeyCloseStatusAndReason(err)
+		require.Equal(t, "api key is no longer valid", reason, name)
+
+		// Unqueryable / nil lookup path also enforces active subsite host isolation.
+		_, nilLookupErr := refreshOpenAIWSTurnBillingAPIKey(subACtx, nil, key)
+		require.ErrorIs(t, nilLookupErr, service.ErrAPIKeyNotFound, name)
+	}
+
+	// Subsite A user passes on active Subsite A ctx.
+	subAKey := makeConnKey(service.RoleUser, &subA)
+	lookupA := &h6WSLookupStub{key: subAKey, subsiteSvc: subSvc}
+	refreshed, err := refreshOpenAIWSTurnBillingAPIKey(subACtx, lookupA, subAKey)
+	require.NoError(t, err)
+	require.NotNil(t, refreshed)
+
+	// Main-site host (nil tenant) preserves compatibility for Subsite A user and main-site user.
+	_, err = refreshOpenAIWSTurnBillingAPIKey(context.Background(), lookupA, subAKey)
+	require.NoError(t, err)
+	mainKey := makeConnKey(service.RoleUser, nil)
+	_, err = refreshOpenAIWSTurnBillingAPIKey(context.Background(), &h6WSLookupStub{key: mainKey, subsiteSvc: subSvc}, mainKey)
+	require.NoError(t, err)
 }

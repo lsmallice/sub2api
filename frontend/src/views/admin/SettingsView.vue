@@ -5960,6 +5960,82 @@
         </SettingsSection>
 
         <SettingsSection
+          :title="t('admin.settings.features.aiTools.title')"
+          :description="t('admin.settings.features.aiTools.description')"
+        >
+          <SettingPanel hide-summary>
+            <SettingGroup>
+              <SettingRow
+                :label="t('admin.settings.features.aiTools.enabled')"
+                :hint="t('admin.settings.features.aiTools.enabledHint')"
+                :on="form.ai_tools_enabled">
+                <template #control>
+                  <Toggle v-model="form.ai_tools_enabled" data-testid="ai-tools-enabled-toggle" />
+                </template>
+              </SettingRow>
+            </SettingGroup>
+          </SettingPanel>
+        </SettingsSection>
+
+        <SettingsSection
+          :title="t('admin.settings.features.userProfile.title')"
+          :description="t('admin.settings.features.userProfile.description')"
+        >
+          <SettingPanel hide-summary>
+            <SettingGroup>
+              <SettingRow
+                :label="t('admin.settings.features.userProfile.personalApiKey')"
+                :hint="t('admin.settings.features.userProfile.personalApiKeyHint')"
+                :on="form.personal_api_key_enabled">
+                <template #control>
+                  <Toggle v-model="form.personal_api_key_enabled" data-testid="personal-api-key-enabled-toggle" />
+                </template>
+              </SettingRow>
+              <SettingRow
+                :label="t('admin.settings.features.userProfile.apiKeyCreateVerification')"
+                :hint="t('admin.settings.features.userProfile.apiKeyCreateVerificationHint')"
+                :on="form.api_key_create_verification_enabled">
+                <template #control>
+                  <Toggle v-model="form.api_key_create_verification_enabled" data-testid="api-key-create-verification-enabled-toggle" />
+                </template>
+              </SettingRow>
+              <SettingRow
+                :label="t('admin.settings.features.userProfile.barkNotify')"
+                :hint="t('admin.settings.features.userProfile.barkNotifyHint')"
+                :on="form.bark_notify_enabled">
+                <template #control>
+                  <Toggle v-model="form.bark_notify_enabled" data-testid="bark-notify-enabled-toggle" />
+                </template>
+              </SettingRow>
+              <SettingRow
+                :label="t('admin.settings.features.userProfile.feishuNotify')"
+                :hint="t('admin.settings.features.userProfile.feishuNotifyHint')"
+                :on="form.feishu_notify_enabled">
+                <template #control>
+                  <Toggle
+                    v-model="form.feishu_notify_enabled"
+                    :aria-label="t('admin.settings.features.userProfile.feishuNotify')"
+                    data-testid="feishu-notify-enabled-toggle"
+                  />
+                </template>
+              </SettingRow>
+              <SettingRow
+                :label="t('admin.settings.features.userProfile.wecomNotify')"
+                :hint="t('admin.settings.features.userProfile.wecomNotifyHint')"
+                :on="form.wecom_notify_enabled">
+                <template #control>
+                  <Toggle
+                    v-model="form.wecom_notify_enabled"
+                    :aria-label="t('admin.settings.features.userProfile.wecomNotify')"
+                    data-testid="wecom-notify-enabled-toggle"
+                  />
+                </template>
+              </SettingRow>
+            </SettingGroup>
+          </SettingPanel>
+        </SettingsSection>
+
+        <SettingsSection
           :title="t('admin.settings.features.modelPlaza.title')"
           :description="t('admin.settings.features.modelPlaza.description')"
         >
@@ -7250,6 +7326,7 @@
 
       <!-- Provider dialogs placed outside the settings form to prevent form submission bubbling -->
       <PaymentProviderDialog
+        v-if="showProviderDialog"
         ref="providerDialogRef"
         :show="showProviderDialog"
         :saving="providerSaving"
@@ -7289,7 +7366,7 @@
 import { ref, reactive, computed, getCurrentInstance, nextTick, onMounted, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import type { TableColumn, TabsItem } from "@nuxt/ui";
-import { adminAPI } from "@/api";
+import { adminAPI } from "@/api/admin";
 import {
   appendAuthSourceDefaultsToUpdateRequest,
   buildAuthSourceDefaultsState,
@@ -7329,7 +7406,14 @@ import ConfirmDialog from "@/components/common/ConfirmDialog.vue";
 import BaseDialog from "@/components/common/BaseDialog.vue";
 import PaymentProviderList from "@/components/payment/PaymentProviderList.vue";
 import InvoiceSettingsSection, { type InvoiceSettingsFormModel } from "@/components/admin/settings/InvoiceSettingsSection.vue";
-import PaymentProviderDialog from "@/components/payment/PaymentProviderDialog.vue";
+import { defineAsyncModal, useIdleModalPrewarm } from "@/composables/useAsyncModal";
+
+const paymentProviderDialog = defineAsyncModal(
+  () => import("@/components/payment/PaymentProviderDialog.vue"),
+  { name: "PaymentProviderDialog", width: "wide" },
+);
+const PaymentProviderDialog = paymentProviderDialog.component;
+const idleSettingsModalsPrewarm = useIdleModalPrewarm([paymentProviderDialog]);
 import GroupBadge from "@/components/common/GroupBadge.vue";
 import GroupOptionItem from "@/components/common/GroupOptionItem.vue";
 import Toggle from "@/components/common/Toggle.vue";
@@ -8240,6 +8324,12 @@ type SettingsForm = Omit<
   openai_advanced_scheduler_weight_session_sticky: string;
   teams_enabled: boolean;
   subsite_enabled: boolean;
+  ai_tools_enabled: boolean;
+  personal_api_key_enabled: boolean;
+  api_key_create_verification_enabled: boolean;
+  bark_notify_enabled: boolean;
+  feishu_notify_enabled: boolean;
+  wecom_notify_enabled: boolean;
   smtp_dispatch_strategy: "failover" | "weighted_round_robin";
   // 系统全局平台限额 map；form 内始终归一化为全 4 平台对象（模板非空绑定依赖此不变量）
   default_platform_quotas: DefaultPlatformQuotasMap;
@@ -8564,6 +8654,13 @@ const form = reactive<SettingsForm>({
   teams_enabled: true,
   // Subsite feature switch
   subsite_enabled: true,
+  // AI tools & user profile feature switches
+  ai_tools_enabled: true,
+  personal_api_key_enabled: true,
+  api_key_create_verification_enabled: true,
+  bark_notify_enabled: true,
+  feishu_notify_enabled: true,
+  wecom_notify_enabled: true,
   // Allow user view error requests
   allow_user_view_error_requests: false,
   // Allow user view masked usage ranking
@@ -10288,6 +10385,12 @@ function buildSettingsPayload(): UpdateSettingsRequest {
       affiliate_enabled: form.affiliate_enabled,
       teams_enabled: form.teams_enabled,
       subsite_enabled: form.subsite_enabled,
+      ai_tools_enabled: form.ai_tools_enabled,
+      personal_api_key_enabled: form.personal_api_key_enabled,
+      api_key_create_verification_enabled: form.api_key_create_verification_enabled,
+      bark_notify_enabled: form.bark_notify_enabled,
+      feishu_notify_enabled: form.feishu_notify_enabled,
+      wecom_notify_enabled: form.wecom_notify_enabled,
       allow_user_view_error_requests: form.allow_user_view_error_requests,
       usage_user_ranking_enabled: form.usage_user_ranking_enabled,
     };
@@ -11413,9 +11516,11 @@ const showProviderDialog = ref(false);
 const showDeleteProviderDialog = ref(false);
 const editingProvider = ref<ProviderInstance | null>(null);
 const deletingProviderId = ref<number | null>(null);
-const providerDialogRef = ref<InstanceType<
-  typeof PaymentProviderDialog
-> | null>(null);
+interface PaymentProviderDialogInstance {
+  reset: (defaultKey: string) => void;
+  loadProvider: (provider: ProviderInstance) => void;
+}
+const providerDialogRef = ref<PaymentProviderDialogInstance | null>(null);
 
 const providerKeyOptions = computed(() => [
   { value: "easypay", label: t("admin.settings.payment.providerEasypay") },
@@ -11573,7 +11678,7 @@ async function loadProviders() {
 
 function openCreateProvider() {
   editingProvider.value = null;
-  providerDialogRef.value?.reset(
+  providerDialogRef.value?.reset?.(
     enabledProviderKeyOptions.value[0]?.value || "easypay",
   );
   showProviderDialog.value = true;
@@ -11581,7 +11686,7 @@ function openCreateProvider() {
 
 function openEditProvider(provider: ProviderInstance) {
   editingProvider.value = provider;
-  providerDialogRef.value?.loadProvider(provider);
+  providerDialogRef.value?.loadProvider?.(provider);
   showProviderDialog.value = true;
 }
 
@@ -11758,6 +11863,7 @@ onMounted(() => {
   loadRectifierSettings();
   loadBetaPolicySettings();
   loadProviders();
+  idleSettingsModalsPrewarm.start();
 });
 
 // =========================

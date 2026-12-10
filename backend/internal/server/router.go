@@ -146,6 +146,7 @@ func configureAccountVerificationBudgets(handlers *handler.Handlers, redisClient
 	}
 	if handlers.Passkey != nil {
 		handlers.Passkey.SetTwoFactorRateLimiter(twoFactorLimiter)
+		handlers.Passkey.SetPasswordAttemptLimiter(middleware2.NewAPIKeyPasswordRateLimiter(redisClient))
 	}
 	if handlers.APIKey != nil {
 		handlers.APIKey.SetPasswordAttemptLimiter(middleware2.NewAPIKeyPasswordRateLimiter(redisClient))
@@ -155,6 +156,22 @@ func configureAccountVerificationBudgets(handlers *handler.Handlers, redisClient
 	}
 	if handlers.TeamAPIKey != nil {
 		handlers.TeamAPIKey.SetPasswordAttemptLimiter(middleware2.NewAPIKeyPasswordRateLimiter(redisClient))
+	}
+}
+
+// configureProfileFeatureGates 装配用户端个人设置与推送相关的系统功能开关依赖。
+func configureProfileFeatureGates(handlers *handler.Handlers, settingService *service.SettingService) {
+	if handlers == nil || settingService == nil {
+		return
+	}
+	if handlers.APIKey != nil {
+		handlers.APIKey.SetVerificationSettingService(settingService)
+	}
+	if handlers.Bark != nil {
+		handlers.Bark.SetSettingService(settingService)
+	}
+	if handlers.WebhookNotify != nil {
+		handlers.WebhookNotify.SetSettingService(settingService)
 	}
 }
 
@@ -185,7 +202,13 @@ func SetupRouter(
 		r.Use(middleware2.DelegatedPaymentRoutesGuard())
 	}
 	adminhandler.ConfigureReportCacheRedis(redisClient)
+	if handlers != nil && handlers.Admin != nil && handlers.Admin.Dashboard != nil {
+		adminhandler.ConfigureDashboardStatsInvalidator(handlers.Admin.Dashboard.InvalidateStatsCache)
+	} else {
+		adminhandler.ConfigureDashboardStatsInvalidator(nil)
+	}
 	configureAccountVerificationBudgets(handlers, redisClient)
+	configureProfileFeatureGates(handlers, settingService)
 	if handlers.Admin != nil && handlers.Admin.Setting != nil && settingService != nil {
 		regional, err := service.NewServerlessRouting(settingService, db, redisClient, cfg)
 		if err != nil {
@@ -305,15 +328,29 @@ func SetupRouter(
 	} else {
 		r.Use(middleware2.CORS(cfg.CORS))
 	}
+	isAIToolsEnabled := func(ctx context.Context) bool {
+		if settingService == nil {
+			return true
+		}
+		enabled, err := settingService.IsAIToolsEnabled(ctx)
+		if err != nil {
+			return false
+		}
+		return enabled
+	}
 	r.Use(middleware2.SecurityHeaders(cfg.Security.CSP, func() []string {
 		if p := cachedFrameOrigins.Load(); p != nil {
 			return *p
 		}
 		return nil
-	}))
+	}, middleware2.WithAIToolsEnabledCheck(isAIToolsEnabled)))
 	r.Use(middleware2.ServerTiming(cfg.Server.EnableServerTiming))
 	r.Use(middleware2.Honeypot(redisClient, cfg.Security.HoneypotExemptNets...))
-	r.Use(web.InfiniteCanvasHandler())
+	var canvasOpts []web.InfiniteCanvasOption
+	if settingService != nil {
+		canvasOpts = append(canvasOpts, web.WithAIToolsEnabledProvider(settingService))
+	}
+	r.Use(web.InfiniteCanvasHandler(canvasOpts...))
 
 	// Serve embedded frontend with settings injection if available
 	if web.HasEmbeddedFrontend() {
@@ -382,6 +419,11 @@ func registerRoutes(
 	// 面板 API 限流器：认证接口按用户 ID、公开接口按安全客户端 IP，
 	// 防止高频刷管理面接口打爆数据库（阈值可在系统设置中调整）。
 	panelRateLimiter := middleware2.NewPanelRateLimiter(redisClient, settingService)
+
+	// 公开 AI Agent 接入指引（按 Host 分租户动态渲染，零主站品牌泄漏）
+	agentSetupPrompt := handler.NewAgentSetupPromptHandler(settingService)
+	r.GET("/agent-setup/prompt.md", panelRateLimiter.PublicIP(), agentSetupPrompt.Get)
+	r.HEAD("/agent-setup/prompt.md", panelRateLimiter.PublicIP(), agentSetupPrompt.Get)
 
 	// 注册各模块路由
 	if h.Admin != nil && h.Admin.Serverless != nil {

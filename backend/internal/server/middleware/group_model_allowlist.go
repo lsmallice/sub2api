@@ -32,11 +32,10 @@ import (
 func GroupModelAllowlist(maxBodySize int64) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		apiKey, ok := GetAPIKeyFromContext(c)
-		if !ok || apiKey == nil || apiKey.Group == nil || (!apiKey.Group.ModelAllowlistEnabled() && apiKey.ConcurrencyLimit <= 0) {
+		if !ok || apiKey == nil || apiKey.Group == nil || (!apiKey.HasModelRestrictionsAtIngress() && apiKey.ConcurrencyLimit <= 0) {
 			c.Next()
 			return
 		}
-		allowlist := apiKey.Group.ModelAllowlist
 		if c.Request == nil {
 			c.Next()
 			return
@@ -75,13 +74,13 @@ func GroupModelAllowlist(maxBodySize int64) gin.HandlerFunc {
 			permissions.Models = models
 			c.Request = c.Request.WithContext(service.WithAPIKeyQueueRequestPermissions(c.Request.Context(), permissions))
 		}
-		if !apiKey.Group.ModelAllowlistEnabled() {
+		if !apiKey.HasModelRestrictionsAtIngress() {
 			c.Next()
 			return
 		}
 		blocked := ""
 		for _, candidate := range models {
-			if !allowlist.Allows(candidate) {
+			if !apiKey.AllowsModelAtIngress(candidate) {
 				blocked = candidate
 				break
 			}
@@ -172,6 +171,12 @@ func groupModelAllowlistModelFromParams(c *gin.Context) string {
 		return modelAction
 	}
 	return ""
+}
+
+// GroupModelAllowlistErrorWriter selects the protocol-appropriate error writer
+// for model admission rejections (Google / Anthropic / OpenAI).
+func GroupModelAllowlistErrorWriter(c *gin.Context) GatewayErrorWriter {
+	return groupModelAllowlistErrorWriter(c)
 }
 
 // groupModelAllowlistErrorWriter 按入口协议选择错误格式：

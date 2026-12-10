@@ -101,8 +101,8 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	requestedMaxOutputTokens := 0
 	ctx, releaseGrokSvc := PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 		if inGrokStream && !hasEstimatedInputTokens && len(patchedBody) > 0 {
-			estimatedInputTokens, _ = estimateIncompleteResponsesInput(patchedBody)
-			requestedMaxOutputTokens = extractRequestedMaxOutputTokens(patchedBody)
+			estimatedInputTokens, _ = estimateIncompleteResponsesInput(patchedBody, upstreamModel, originalModel)
+			requestedMaxOutputTokens = extractRequestedMaxOutputTokensForProtocol(patchedBody, incompleteProtocolOpenAIResponses)
 			hasEstimatedInputTokens = true
 		}
 		body = nil
@@ -266,6 +266,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	imageCount := 0
 	var imageOutputSizes []string
 	clientDisconnect := false
+	incompleteStream := false
 	nonBillableUpstreamError := false
 	reasoningEffort := extractOpenAIReasoningEffortFromBody(c, patchedBody, originalModel)
 	buildForwardResult := func() *OpenAIForwardResult {
@@ -274,6 +275,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		}
 		result := &OpenAIForwardResult{
 			RequestID:                firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id")),
+			UpstreamHeaders:          resp.Header,
 			ResponseID:               responseID,
 			Usage:                    *usage,
 			Model:                    originalModel,
@@ -285,6 +287,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			Duration:                 time.Since(startTime),
 			FirstTokenMs:             firstTokenMs,
 			ClientDisconnect:         clientDisconnect,
+			IncompleteStream:         incompleteStream,
 			NonBillableUpstreamError: nonBillableUpstreamError,
 		}
 		if searchCount > 0 {
@@ -316,12 +319,13 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			imageCount = streamResult.imageCount
 			imageOutputSizes = streamResult.imageOutputSizes
 			clientDisconnect = streamResult.clientDisconnect
+			incompleteStream = streamResult.incompleteStream
 			nonBillableUpstreamError = streamResult.nonBillableUpstreamError
 		}
 		if err != nil {
 			reqMaxOut := requestedMaxOutputTokens
 			if reqMaxOut <= 0 && len(patchedBody) > 0 {
-				reqMaxOut = extractRequestedMaxOutputTokens(patchedBody)
+				reqMaxOut = extractRequestedMaxOutputTokensForProtocol(patchedBody, incompleteProtocolOpenAIResponses)
 			}
 			outputCap := resolveIncompleteOutputTokenCap(reqMaxOut, resolveModelMaxOutputTokens(s.billingService, account, upstreamModel, originalModel))
 			applyIncompleteOpenAIStreamUsageWithCap(account, streamResult, patchedBody, estimatedInputTokens, hasEstimatedInputTokens, outputCap, upstreamModel, err)
@@ -333,12 +337,13 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		nonStreamResult, err := s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel)
 		if err != nil {
 			if nonStreamResult != nil && (nonStreamResult.balanceAborted || isBalanceHoldTopUpError(err)) {
+				incompleteStream = true
 				usage = nonStreamResult.usage
 				if usage == nil {
 					usage = &OpenAIUsage{}
 				}
-				outputCap := resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokens(patchedBody), resolveModelMaxOutputTokens(s.billingService, account, upstreamModel, originalModel))
-				fillIncompleteStreamUsageWithCap(usage, nonStreamResult.incompleteOutputTokens, patchedBody, 0, false, outputCap, false)
+				outputCap := resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokensForProtocol(patchedBody, incompleteProtocolOpenAIResponses), resolveModelMaxOutputTokens(s.billingService, account, upstreamModel, originalModel))
+				fillIncompleteStreamUsageWithCapForProtocol(usage, nonStreamResult.incompleteOutputTokens, patchedBody, 0, false, outputCap, false, incompleteProtocolOpenAIResponses, upstreamModel, originalModel)
 				return buildForwardResult(), err
 			}
 			if clientErr := clientCtx.Err(); clientErr != nil {
@@ -352,7 +357,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 					partialHasFinalOutput = nonStreamResult.hasFinalOutput
 				}
 				return newClientGoneOpenAIForwardResultWithPartial(
-					c, account, patchedBody, originalModel, "", upstreamModel, reasoningEffortAtDispatch, reqStream, startTime, partialUsage, partialOutputTokens, partialHasFinalOutput,
+					c, account, patchedBody, originalModel, "", upstreamModel, reasoningEffortAtDispatch, reqStream, startTime, partialUsage, partialOutputTokens, partialHasFinalOutput, resp.Header,
 				), clientErr
 			}
 			return nil, err

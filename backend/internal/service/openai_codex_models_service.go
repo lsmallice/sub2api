@@ -85,8 +85,8 @@ func FilterCodexModelIDsForGroup(modelIDs []string, group *Group) []string {
 		}
 		filtered = append(filtered, modelID)
 	}
-	if group != nil && group.ModelAllowlistEnabled() {
-		filtered = group.ModelAllowlist.FilterForListing(filtered)
+	if group != nil && group.HasModelRestrictions() {
+		filtered = group.FilterModelsForListing(filtered)
 	}
 	return filtered
 }
@@ -160,6 +160,12 @@ func (s *OpenAIGatewayService) BuildGroupConfiguredCodexModelsManifest(
 	if err != nil {
 		return nil, false, fmt.Errorf("build group configured Codex models: %w", err)
 	}
+	if group.HasSubsiteModelRestrictions() {
+		body, _, err = filterCodexManifestBodyBySubsiteDisabledModels(body, group)
+		if err != nil {
+			return nil, false, fmt.Errorf("filter group configured Codex models: %w", err)
+		}
+	}
 	manifest := &OpenAIModelsResponse{
 		Body: body,
 		ETag: codexModelsManifestBodyETag(body),
@@ -212,6 +218,16 @@ func (s *OpenAIGatewayService) MergeGroupConfiguredCodexModels(
 		}
 		changed = true
 	}
+	if group.HasSubsiteModelRestrictions() {
+		filteredBody, subsiteChanged, filterErr := filterCodexManifestBodyBySubsiteDisabledModels(body, group)
+		if filterErr != nil {
+			return fmt.Errorf("filter Codex models by subsite blacklist: %w", filterErr)
+		}
+		if subsiteChanged {
+			body = filteredBody
+			changed = true
+		}
+	}
 	if changed {
 		manifest.Body = body
 		manifest.ETag = codexModelsManifestBodyETag(body)
@@ -221,6 +237,62 @@ func (s *OpenAIGatewayService) MergeGroupConfiguredCodexModels(
 		manifest.NotModified = true
 	}
 	return nil
+}
+
+func filterCodexManifestBodyBySubsiteDisabledModels(body []byte, group *Group) ([]byte, bool, error) {
+	if group == nil || !group.HasSubsiteModelRestrictions() || len(body) == 0 {
+		return body, false, nil
+	}
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return nil, false, err
+	}
+	rawModels, hasModels := envelope["models"]
+	if !hasModels {
+		return body, false, nil
+	}
+	var models []json.RawMessage
+	if err := json.Unmarshal(rawModels, &models); err != nil {
+		return nil, false, err
+	}
+	kept := make([]json.RawMessage, 0, len(models))
+	for _, rawModel := range models {
+		var descriptor struct {
+			Slug string `json:"slug"`
+		}
+		if err := json.Unmarshal(rawModel, &descriptor); err != nil {
+			if group.SubsiteModelsFailClosed {
+				continue
+			}
+			kept = append(kept, rawModel)
+			continue
+		}
+		slug := strings.TrimSpace(descriptor.Slug)
+		if slug == "" {
+			if group.SubsiteModelsFailClosed {
+				continue
+			}
+			kept = append(kept, rawModel)
+			continue
+		}
+		if group.IsModelDisabledBySubsite(slug) {
+			continue
+		}
+		kept = append(kept, rawModel)
+	}
+	if len(kept) == len(models) {
+		return body, false, nil
+	}
+	encoded, err := json.Marshal(kept)
+	if err != nil {
+		return nil, false, err
+	}
+	envelope["models"] = encoded
+	out, err := json.Marshal(envelope)
+	if err != nil {
+		return nil, false, err
+	}
+	return out, true, nil
 }
 
 func (s *OpenAIGatewayService) groupConfiguredCodexModelIDs(ctx context.Context, group *Group) ([]string, error) {
@@ -334,7 +406,7 @@ func openAIConfiguredCodexModelIDsForGroup(accounts []Account, group *Group) []s
 
 const (
 	configuredCodexModelPriority       = 50
-	configuredCodexCustomDescription   = "Custom model routed through Sub2API."
+	configuredCodexCustomDescription   = "Custom model routed through the API gateway."
 	configuredCodexFallbackContext     = 272_000
 	configuredCodexDeepSeekV4Context   = 1_000_000
 	configuredCodexGrokContext         = 500_000
@@ -472,7 +544,7 @@ func newConfiguredCodexModelDescriptor(modelID string) configuredCodexModelDescr
 	if isDeepSeekCodexModel(modelID) {
 		defaultReasoningLevel := "high"
 		descriptor.DisplayName = deepSeekCodexDisplayName(modelID)
-		descriptor.Description = "DeepSeek coding and reasoning model routed through Sub2API."
+		descriptor.Description = "DeepSeek coding and reasoning model routed through the API gateway."
 		descriptor.DefaultReasoningLevel = &defaultReasoningLevel
 		descriptor.SupportedReasoningLevels = []configuredCodexReasoningLevel{
 			{Effort: "none", Description: configuredCodexReasoningLevelDescription("none")},
@@ -511,7 +583,7 @@ func newConfiguredCodexModelDescriptor(modelID string) configuredCodexModelDescr
 
 	if isGrokCodexModel(modelID) {
 		descriptor.DisplayName = grokCodexDisplayName(modelID)
-		descriptor.Description = "Grok coding and reasoning model routed through Sub2API."
+		descriptor.Description = "Grok coding and reasoning model routed through the API gateway."
 		descriptor.SupportsParallelToolCalls = true
 		descriptor.ContextWindow = grokCodexContextWindow(modelID)
 		descriptor.MaxContextWindow = descriptor.ContextWindow
@@ -524,7 +596,7 @@ func newConfiguredCodexModelDescriptor(modelID string) configuredCodexModelDescr
 
 	if isClaudeCodexModel(modelID) {
 		descriptor.DisplayName = claudeCodexDisplayName(modelID)
-		descriptor.Description = "Claude coding and reasoning model routed through Sub2API."
+		descriptor.Description = "Claude coding and reasoning model routed through the API gateway."
 		descriptor.SupportsParallelToolCalls = true
 		if levels := configuredCodexClaudeReasoningLevels(modelID); len(levels) > 0 {
 			defaultReasoningLevel := claudeCodexDefaultReasoningLevel(levels)
@@ -535,7 +607,7 @@ func newConfiguredCodexModelDescriptor(modelID string) configuredCodexModelDescr
 
 	if isOpenAICodexGPTModel(modelID) {
 		descriptor.DisplayName = openaiCodexDisplayName(modelID)
-		descriptor.Description = "OpenAI GPT coding model routed through Sub2API."
+		descriptor.Description = "OpenAI GPT coding model routed through the API gateway."
 		descriptor.SupportsParallelToolCalls = true
 		descriptor.ServiceTiers = configuredCodexServiceTiersForModel(modelID)
 		if isOpenAICodexReasoningGPTModel(modelID) {

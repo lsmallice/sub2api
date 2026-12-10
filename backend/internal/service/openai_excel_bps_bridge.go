@@ -125,6 +125,7 @@ func (s *OpenAIGatewayService) forwardSelectedExcelBPS(ctx context.Context, c *g
 			}
 			result.ResponseID, result.FirstTokenMs = v.responseID, v.firstTokenMs
 			result.ClientDisconnect = v.clientDisconnect
+			result.IncompleteStream = v.incompleteStream
 			result.NonBillableUpstreamError = v.nonBillableUpstreamError
 			result.ImageCount = v.imageCount
 			result.ImageOutputSizes = append([]string{}, v.imageOutputSizes...)
@@ -144,15 +145,18 @@ func (s *OpenAIGatewayService) forwardSelectedExcelBPS(ctx context.Context, c *g
 			result.NonBillableUpstreamError = v.nonBillableUpstreamError
 			result.ImageCount = v.imageCount
 			result.ImageOutputSizes = append([]string{}, v.imageOutputSizes...)
-		}
-		if v == nil {
+		} else {
 			result.Usage = tap.usage
 			result.NonBillableUpstreamError = tap.nonBillableUpstreamError
+		}
+		if relayErr != nil && !tap.sawTerminal && !tap.nonBillableUpstreamError && !result.NonBillableUpstreamError {
+			result.IncompleteStream = true
 		}
 		err = relayErr
 	}
 	if localFailure != nil && localFailure.LocalFailure() {
 		result.NonBillableUpstreamError = false
+		result.IncompleteStream = true
 	}
 	result.Duration = time.Since(start)
 	if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
@@ -160,7 +164,7 @@ func (s *OpenAIGatewayService) forwardSelectedExcelBPS(ctx context.Context, c *g
 		result.UpstreamResponseModelConflict = observer.Conflict()
 		result.UpstreamResponseServiceTier = observer.ServiceTier()
 	}
-	if err != nil && clientCtx.Err() != nil {
+	if err != nil && isClientContextEnded(clientCtx, c) {
 		// The client left mid-turn and the upstream body was closed with it. What the
 		// upstream already reported is kept; an input side it never reported is
 		// estimated from the request (95% as cache read). Output is not invented here.
@@ -177,12 +181,12 @@ func (s *OpenAIGatewayService) forwardSelectedExcelBPS(ctx context.Context, c *g
 			}
 			c.JSON(status, gin.H{"error": gin.H{"type": "upstream_error", "message": "Excel upstream did not complete this turn"}})
 		}
-		if errors.Is(err, context.Canceled) {
+		if result.ClientDisconnect || isClientContextErrorMatch(clientCtx, c, err) {
 			return result, true, fmt.Errorf("excel relay canceled: %w", context.Canceled)
 		}
 		// Shared relay can return a typed failover after a generation has been
 		// accepted. Do not replay that paid generation on another account.
-		return result, true, fmt.Errorf("excel relay failed: %v", err)
+		return result, true, fmt.Errorf("excel relay failed: %v", normalizeNonClientCancelError(err))
 	}
 	return result, true, nil
 }
@@ -192,7 +196,25 @@ type excelBPSUsageBody struct {
 	pending                  []byte
 	usage                    OpenAIUsage
 	nonBillableUpstreamError bool
+	sawTerminal              bool
 	parse                    func([]byte, string, *OpenAIUsage)
+}
+
+func (b *excelBPSUsageBody) consumeLine(line []byte) {
+	line = bytes.TrimSuffix(line, []byte{'\r'})
+	if bytes.HasPrefix(line, []byte("data:")) {
+		data := bytes.TrimSpace(line[5:])
+		root := gjson.ParseBytes(data)
+		eventType := root.Get("type").String()
+		b.parse(data, eventType, &b.usage)
+		if openAIExplicitUpstreamError(root, eventType) {
+			b.nonBillableUpstreamError = true
+			b.sawTerminal = true
+		} else if eventType == "response.completed" || eventType == "response.done" {
+			b.nonBillableUpstreamError = false
+			b.sawTerminal = true
+		}
+	}
 }
 
 func (b *excelBPSUsageBody) Read(p []byte) (int, error) {
@@ -204,23 +226,16 @@ func (b *excelBPSUsageBody) Read(p []byte) (int, error) {
 			if at < 0 {
 				break
 			}
-			line := bytes.TrimSuffix(b.pending[:at], []byte{'\r'})
-			if bytes.HasPrefix(line, []byte("data:")) {
-				data := bytes.TrimSpace(line[5:])
-				root := gjson.ParseBytes(data)
-				eventType := root.Get("type").String()
-				b.parse(data, eventType, &b.usage)
-				if openAIExplicitUpstreamError(root, eventType) {
-					b.nonBillableUpstreamError = true
-				} else if eventType == "response.completed" || eventType == "response.done" {
-					b.nonBillableUpstreamError = false
-				}
-			}
+			b.consumeLine(b.pending[:at])
 			b.pending = b.pending[at+1:]
 		}
 		if len(b.pending) > 16<<20 {
 			b.pending = nil
 		}
+	}
+	if errors.Is(err, io.EOF) && len(b.pending) > 0 {
+		b.consumeLine(b.pending)
+		b.pending = nil
 	}
 	return n, err
 }

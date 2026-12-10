@@ -18,6 +18,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/zerooutputdiag"
 	"github.com/Wei-Shaw/sub2api/internal/requestcapture"
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -121,7 +123,7 @@ func shouldReportOpenAIWSProxyAccountFailure(err error) bool {
 // context.DeadlineExceeded is left out as well — the idle-timeout path wraps it
 // in a 1000 close error and stays benign through the first check, while any
 // other deadline is a genuine stall worth reporting.
-func openAIWSIngressEndedByClient(err error) bool {
+func openAIWSIngressEndedByClient(ctx context.Context, c *gin.Context, err error) bool {
 	if err == nil {
 		return true
 	}
@@ -132,7 +134,10 @@ func openAIWSIngressEndedByClient(err error) bool {
 	if coderws.CloseStatus(err) == coderws.StatusNormalClosure {
 		return true
 	}
-	return errors.Is(err, context.Canceled)
+	if errors.Is(err, service.ErrOpenAIWSClientDisconnected) {
+		return true
+	}
+	return service.IsClientContextErrorMatch(ctx, c, err)
 }
 
 func openAIWSTurnBillingModel(result *service.OpenAIForwardResult, mapping service.ChannelMappingResult, requestedModel, upstreamModel string) string {
@@ -283,6 +288,15 @@ func usageRecordContext(parent context.Context, base context.Context) context.Co
 	base = service.WithSchedulerSnapshotContext(parent, base)
 	base = service.WithUserPlatformQuotaContext(parent, base)
 	base = requestcapture.WithSmallHandle(base, requestcapture.SmallFromContext(parent))
+	if snap := zerooutputdiag.SnapshotFrom(parent); snap != nil {
+		base = zerooutputdiag.WithSnapshot(base, snap)
+	} else if cap := zerooutputdiag.CaptureFrom(parent); cap != nil && !cap.IsDiscarded() {
+		downstreamBytes, requestWritten := requesttiming.From(parent).CurrentProgress()
+		if snap := cap.Snapshot(downstreamBytes, requestWritten); snap != nil {
+			base = zerooutputdiag.WithSnapshot(base, snap)
+		}
+		cap.Discard()
+	}
 	if snap, ok := service.SubsiteSelfOperatedSnapshotFromContext(parent); ok && snap != nil {
 		base = service.WithSubsiteSelfOperatedSnapshot(base, snap)
 	}
@@ -1047,6 +1061,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		if !account.IsPoolMode() && !fillSchedulingSwitchAllowed(switchCount, maxAccountSwitches) {
 			forwardCtx = service.WithPreOutputFailoverDisabled(forwardCtx)
 		}
+		service.ClearOpsUpstreamStatusCode(c)
 		result, err := func(fwdBody []byte) (*service.OpenAIForwardResult, error) {
 			defer func() {
 				if accountReleaseFunc != nil {
@@ -1290,7 +1305,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					retainedUsage.retain(openAISettleUsage(result, submitResponsesUsage))
 					continue
 				}
-				if openAIForwardFailureCountsAsAccountFailure(err) {
+				if openAIForwardFailureCountsAsAccountFailure(c, err) {
 					h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), false, nil, err)
 				}
 				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
@@ -1860,6 +1875,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		if !account.IsPoolMode() && !fillSchedulingSwitchAllowed(switchCount, maxAccountSwitches) {
 			forwardCtx = service.WithPreOutputFailoverDisabled(forwardCtx)
 		}
+		service.ClearOpsUpstreamStatusCode(c)
 		result, err := func() (*service.OpenAIForwardResult, error) {
 			defer func() {
 				if accountReleaseFunc != nil {
@@ -2070,6 +2086,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					// 断开排水期间上游已计量的 usage 必须入账（此前直接 return 丢弃，
 					// payg 上游照常计费而平台漏记）。
 					retainedUsage.settle(openAISettleUsage(result, submitMessagesUsage))
+					failoverClientGone(c)
 					return
 				}
 				if failoverClientGone(c) {
@@ -2080,7 +2097,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					retainedUsage.settle(openAISettleUsage(result, submitMessagesUsage))
 					return
 				}
-				if openAIForwardFailureCountsAsAccountFailure(err) {
+				if openAIForwardFailureCountsAsAccountFailure(c, err) {
 					h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), false, nil, err)
 				}
 				wroteFallback := h.ensureAnthropicErrorResponse(c, streamStarted)
@@ -2391,7 +2408,7 @@ var (
 	errOpenAIWSTeamMemberInactive     = errors.New("team member is no longer active")
 	errOpenAIWSTeamMemberQuotaExhaust = errors.New("team member quota exhausted")
 	errOpenAIWSTeamBudgetExhausted    = errors.New("team budget limit exceeded")
-	errOpenAIWSTeamSubsiteMismatch    = errors.New("team subsite mismatch")
+	errOpenAIWSTeamSubsiteMismatch    = errors.New("team site mismatch")
 )
 
 func openAIWSInt64PtrEqual(a, b *int64) bool {
@@ -2435,7 +2452,7 @@ func openAIWSAPIKeyCloseStatusAndReason(err error) (coderws.StatusCode, string) 
 	case errors.Is(err, errOpenAIWSTeamBudgetExhausted):
 		return coderws.StatusPolicyViolation, "team budget limit exceeded"
 	case errors.Is(err, errOpenAIWSTeamSubsiteMismatch):
-		return coderws.StatusPolicyViolation, "team subsite mismatch"
+		return coderws.StatusPolicyViolation, "team site mismatch"
 	case errors.Is(err, errOpenAIWSAPIKeyDisabled):
 		return coderws.StatusPolicyViolation, "api key disabled"
 	case errors.Is(err, service.ErrAPIKeyNotFound):
@@ -2567,7 +2584,7 @@ func (k *openAIWSTurnBillingAPIKeys) begin(ctx context.Context, lookup openAIWSA
 func resolveOpenAIWSTurnSelfOperatedContext(ctx, turnBillingCtx context.Context, turnKey *service.APIKey) (context.Context, context.Context, error) {
 	if turnKey != nil && turnKey.Group != nil && turnKey.Group.IsSelfOperated() {
 		if turnKey.TeamID != nil && *turnKey.TeamID > 0 {
-			return ctx, turnBillingCtx, service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "team api keys are not supported on self-operated groups", service.ErrTeamSelfOperatedNotSupported)
+			return ctx, turnBillingCtx, service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "team api keys are not supported on this group", service.ErrTeamSelfOperatedNotSupported)
 		}
 		snap := service.ResolveSubsiteSelfOperatedSnapshot(turnKey.Group, nil)
 		ctx = service.WithSubsiteSelfOperatedSnapshot(ctx, snap)
@@ -2607,6 +2624,11 @@ func refreshOpenAIWSTurnBillingAPIKey(ctx context.Context, lookup openAIWSAPIKey
 		return nil, service.ErrAPIKeyNotFound
 	}
 	if !openAIWSLookupCanQuery(lookup) {
+		if tenant, ok := service.SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.IsActive() {
+			if err := service.EnsureSubsiteAllowsUser(ctx, conn.User); err != nil {
+				return nil, service.ErrAPIKeyNotFound
+			}
+		}
 		if err := validateOpenAIWSTurnAPIKey(conn, false); err != nil {
 			return nil, err
 		}
@@ -2621,6 +2643,11 @@ func refreshOpenAIWSTurnBillingAPIKey(ctx context.Context, lookup openAIWSAPIKey
 	}
 	if latest == nil || latest.ID != conn.ID || !openAIWSInt64PtrEqual(conn.TeamID, latest.TeamID) {
 		return nil, service.ErrAPIKeyNotFound
+	}
+	if tenant, ok := service.SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.IsActive() {
+		if err := service.EnsureSubsiteAllowsUser(ctx, latest.User); err != nil {
+			return nil, service.ErrAPIKeyNotFound
+		}
 	}
 	if err := validateOpenAIWSTurnAPIKey(latest, true); err != nil {
 		return nil, err
@@ -2716,6 +2743,11 @@ func refreshOpenAIWSTurnBillingAPIKey(ctx context.Context, lookup openAIWSAPIKey
 				return nil, errOpenAIWSGroupUnauthorized
 			}
 			turnKey.Group = liveGroup
+		}
+		if subsiteConstraint, ok := lookup.(interface {
+			ApplySubsiteRuntimeGroupConstraints(context.Context, *service.APIKey)
+		}); ok && turnKey.Group != nil {
+			subsiteConstraint.ApplySubsiteRuntimeGroupConstraints(ctx, &turnKey)
 		}
 		checkGroup := liveGroup
 		if checkGroup == nil {
@@ -2904,10 +2936,7 @@ func openAIAccountSlotErrorShouldRotate(c *gin.Context, err error) bool {
 	if err == nil {
 		return true
 	}
-	if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
-		return false
-	}
-	if errors.Is(err, context.Canceled) {
+	if service.IsGinClientContextEnded(c) || service.IsGinClientContextErrorMatch(c, err) {
 		return false
 	}
 	var waitQueueFullErr *WaitQueueFullError
@@ -3117,10 +3146,10 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlotWithFailover(
 			return nil, openAISlotAcquireBusy
 		}
 		reqLog.Warn("openai.account_slot_quick_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
-		if !failoverClientGone(c) && !errors.Is(err, context.Canceled) && emitLastFailover() {
+		if !failoverClientGone(c) && !service.IsGinClientContextErrorMatch(c, err) && emitLastFailover() {
 			return nil, openAISlotAcquireFailed
 		}
-		status, errType, code, message := concurrencyErrorResponse(err, "account")
+		status, errType, code, message := concurrencyErrorResponse(c, err, "account")
 		writeError(status, errType, code, message)
 		return nil, openAISlotAcquireFailed
 	}
@@ -3276,7 +3305,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	// 必须在 ensureCompositeTargetPlatform（合成路由改写）之前执行。
 	// 与 HTTP 准入一致：帧内重复 model 键/大小写变体可能被上游按末值绑定，
 	// 全部候选值逐一校验，任一未命中即拒绝。
-	if blocked := blockedModelAllowlistCandidate(apiKey.Group, requestmodel.FromBodyCandidates("", "application/json", firstMessage)); blocked != "" {
+	if blocked := blockedModelCandidateForIngress(apiKey, requestmodel.FromBodyCandidates("", "application/json", firstMessage)); blocked != "" {
 		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
 		middleware2.MarkIngressRejected(c, middleware2.IngressRejectModelNotAllowed)
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, fmt.Sprintf("Model %q is not available for this group", blocked))
@@ -3688,6 +3717,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			)
 			if lastFailoverErr != nil {
 				closeOpenAIWSFailoverExhausted(c, wsConn, lastFailoverErr)
+			} else if errors.Is(err, service.ErrGroupModelNotAllowed) {
+				service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+				middleware2.MarkIngressRejected(c, middleware2.IngressRejectModelNotAllowed)
+				closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, fmt.Sprintf("Model %q is not available for this group", reqModel))
 			} else if accountSlotBusySeen {
 				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "account is busy, please retry later")
 			} else {
@@ -3773,7 +3806,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					return
 				}
 				reqLog.Warn("openai.websocket_account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
-				if ctx.Err() == nil && !errors.Is(err, context.Canceled) && lastFailoverErr != nil {
+				if !service.IsClientContextEnded(ctx, c) && !service.IsClientContextErrorMatch(ctx, c, err) && lastFailoverErr != nil {
 					closeOpenAIWSFailoverExhausted(c, wsConn, lastFailoverErr)
 					return
 				}
@@ -3820,6 +3853,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			reqLog.Warn("openai.websocket_bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 		}
 
+		service.ClearOpsUpstreamStatusCode(c)
 		token, _, err := h.gatewayService.GetRequestCredential(ctx, c, account)
 		if err != nil {
 			reqLog.Warn("openai.websocket_get_access_token_failed", zap.Int64("account_id", account.ID), zap.Error(err))
@@ -3887,7 +3921,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				setTurnEstimateModel(turn, originalModel)
 			},
 			BeforeRequest: func(turn int, payload []byte, originalModel string) ([]byte, error) {
-				turnPermissions := service.APIKeyQueueRequestPermissions{Models: []string{originalModel}, Capabilities: service.APIKeyQueueCapabilityForbiddenWhenClaudeCodeOnly}
+				turnModels := []string{originalModel}
+				if turn > 1 {
+					turnModels = append(turnModels, requestmodel.FromBodyCandidates("", "application/json", payload)...)
+				}
+				turnPermissions := service.APIKeyQueueRequestPermissions{Models: turnModels, Capabilities: service.APIKeyQueueCapabilityForbiddenWhenClaudeCodeOnly}
 				if service.IsExplicitImageGenerationIntent(nil, "/v1/responses", originalModel, payload) {
 					turnPermissions.Capabilities |= service.APIKeyQueueCapabilityImageGeneration
 				}
@@ -3944,6 +3982,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					writeSecurityAuditWSError(ctx, wsConn, decision)
 					return nil, service.NewOpenAIWSClientCloseError(securityAuditWSCloseStatus(decision), securityAuditWSCloseReason(decision), nil)
 				}
+				if service.IsExplicitImageGenerationIntent(nil, "/v1/responses", model, payload) &&
+					!service.GroupAllowsImageGenerationLatest(ctx, apiKey.Group) {
+					return nil, service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, service.ImageGenerationPermissionMessage(), nil)
+				}
 				effectiveModel := model
 				if snap := turnChannelMapping.Load(); snap != nil && snap.turn == turn && strings.TrimSpace(snap.mapping.MappedModel) != "" {
 					effectiveModel = strings.TrimSpace(snap.mapping.MappedModel)
@@ -3989,6 +4031,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				}
 				setOpsRequestContext(c, model, true)
 				mapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(ctx, apiKey.GroupID, model)
+				turnKey := turnBillingAPIKeys.forTurn(turn, apiKey)
+				if turnKey != nil && turnKey.Group != nil && strings.TrimSpace(mapping.MappedModel) != "" && turnKey.Group.IsModelDisabledBySubsite(mapping.MappedModel) {
+					service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+					middleware2.MarkIngressRejected(c, middleware2.IngressRejectModelNotAllowed)
+					return "", service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, fmt.Sprintf("Model %q is not available for this group", model), nil)
+				}
 				freshAccount, freshOK := h.gatewayService.RefreshSchedulerAccountFreshness(ctx, account, mapping.MappedModel)
 				if !freshOK {
 					return "", service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account is no longer schedulable for this model, please reconnect", nil)
@@ -4055,6 +4103,33 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 						turnBody = wsAttemptMessage
 					}
 					turnModel := openAIWSTurnEstimateModel(turnBody, readTurnEstimateModel(turn, reqModel))
+					if turnKey != nil && turnKey.Group != nil {
+						turnCandidates := append([]string{turnModel}, requestmodel.FromBodyCandidates("", "application/json", turnBody)...)
+						if blocked := blockedModelAllowlistCandidate(turnKey.Group, turnCandidates); blocked != "" {
+							service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+							middleware2.MarkIngressRejected(c, middleware2.IngressRejectModelNotAllowed)
+							return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, fmt.Sprintf("Model %q is not available for this group", blocked), nil)
+						}
+						if snap := turnChannelMapping.Load(); snap != nil && snap.turn == turn && snap.mapping.Mapped && strings.TrimSpace(snap.mapping.MappedModel) != "" && turnKey.Group.IsModelDisabledBySubsite(snap.mapping.MappedModel) {
+							service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+							middleware2.MarkIngressRejected(c, middleware2.IngressRejectModelNotAllowed)
+							return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, fmt.Sprintf("Model %q is not available for this group", turnModel), nil)
+						}
+					}
+					if turn > 1 {
+						if permission := service.APIKeyQueueImagePermissionFromContext(ctx); permission != nil && turnKey != nil && turnKey.Group != nil {
+							permission.Set(service.GroupAllowsImageGeneration(turnKey.Group))
+						}
+					}
+					turnImageIntent := service.IsExplicitImageGenerationIntent(nil, "/v1/responses", turnModel, turnBody)
+					if !turnImageIntent {
+						if snap := turnChannelMapping.Load(); snap != nil && snap.turn == turn && snap.mapping.Mapped {
+							turnImageIntent = service.IsExplicitImageGenerationIntent(nil, "/v1/responses", snap.mapping.MappedModel, nil)
+						}
+					}
+					if turnImageIntent && !service.GroupAllowsImageGeneration(turnKey.Group) {
+						return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, service.ImageGenerationPermissionMessage(), nil)
+					}
 					reservedInflightThisCall := false
 					if turn > 1 || !turnInflight.has(turn) {
 						inflightCtx, inflightDone, inflightErr := reserveInflightBalanceCtx(
@@ -4520,7 +4595,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 
 			var closeErr *service.OpenAIWSClientCloseError
 			hasClientCloseErr := errors.As(err, &closeErr)
-			if openAIWSIngressEndedByClient(err) {
+			if openAIWSIngressEndedByClient(ctx, c, err) {
 				closedFields := []zap.Field{zap.Int64("account_id", account.ID)}
 				if hasClientCloseErr {
 					closedFields = append(closedFields, zap.String("reason", closeErr.Reason()))
@@ -4687,6 +4762,11 @@ func (h *OpenAIGatewayHandler) submitUsageRecordTask(parent context.Context, tas
 }
 
 func (h *OpenAIGatewayHandler) submitOpenAIUsageRecordTask(parent context.Context, result *service.OpenAIForwardResult, task service.UsageRecordTask) {
+	// Release zero-output diagnostic capture immediately on normal output_tokens > 0
+	// requests so async usage queues retain zero bytes of upstream response buffers.
+	if result != nil && result.Usage.OutputTokens > 0 {
+		zerooutputdiag.Discard(parent)
+	}
 	// 结果里的模型名等字符串可能是请求体的零拷贝子串：任务在队列里排队期间会通过它们钉住整份请求体。
 	result.DetachRequestStrings()
 	// Money-critical bills never drop on pool overflow: media, search surcharge, voice.
@@ -4755,7 +4835,7 @@ func (h *OpenAIGatewayHandler) acquireImageGenerationSlot(c *gin.Context, stream
 // handleConcurrencyError handles concurrency-related acquire errors.
 
 func (h *OpenAIGatewayHandler) handleConcurrencyError(c *gin.Context, err error, slotType string, streamStarted bool) {
-	status, errType, code, message := concurrencyErrorResponse(err, slotType)
+	status, errType, code, message := concurrencyErrorResponse(c, err, slotType)
 	h.handleStreamingAwareErrorWithCode(c, status, errType, code, message, streamStarted, false)
 }
 
@@ -5045,8 +5125,7 @@ func (h *OpenAIGatewayHandler) ensureForwardErrorResponse(c *gin.Context, stream
 	if c == nil || c.Writer == nil {
 		return false
 	}
-	if c.Request != nil && errors.Is(c.Request.Context().Err(), context.Canceled) {
-		failoverClientGone(c)
+	if failoverClientGone(c) {
 		return false
 	}
 	// 先停 compact 心跳再读 Writer 状态，避免与心跳 goroutine 竞争。
@@ -5082,9 +5161,9 @@ func (h *OpenAIGatewayHandler) ensureForwardErrorResponse(c *gin.Context, stream
 // failures (unhydratable replayed encrypted content) describe the request, not
 // the selected account: counting them would raise the account error rate and feed
 // the sticky-escape loop that produced the failure.
-func openAIForwardFailureCountsAsAccountFailure(err error) bool {
+func openAIForwardFailureCountsAsAccountFailure(c *gin.Context, err error) bool {
 	return err != nil &&
-		!errors.Is(err, context.Canceled) &&
+		!service.IsGinClientContextErrorMatch(c, err) &&
 		!service.IsOpenAIInvalidEncryptedContentError(err) &&
 		!service.IsKimiMediaValidationError(err) &&
 		!service.IsDeepSeekContentExistsRiskError(err)
@@ -5291,15 +5370,30 @@ func duplicateWSFrameFieldMessage(field string) string {
 	return fmt.Sprintf("request payload declares field %.64q more than once", field)
 }
 
-// blockedModelAllowlistCandidate 对全部候选模型逐一校验分组白名单，返回第一个
-// 未命中的值（全部命中或白名单未开启返回空串）。WS 帧与 HTTP 请求体共用该
+// blockedModelAllowlistCandidate 对全部候选模型逐一校验分组白名单及分站黑名单，返回第一个
+// 未命中的值（全部命中或未启用限制返回空串）。WS 帧与 HTTP 请求体共用该
 // 规则：重复 model 键/大小写变体可能被上游按末值绑定，任一未命中即拒绝。
 func blockedModelAllowlistCandidate(group *service.Group, candidates []string) string {
-	if group == nil || !group.ModelAllowlistEnabled() {
+	if group == nil || !group.HasModelRestrictions() {
 		return ""
 	}
 	for _, candidate := range candidates {
-		if !group.ModelAllowlist.Allows(candidate) {
+		if !group.AllowsModel(candidate) {
+			return candidate
+		}
+	}
+	return ""
+}
+
+// blockedModelCandidateForIngress checks all candidate model names against
+// ingress-level group allowlist and subsite blacklist constraints (handling
+// multi-group smart-routing keys by only blocking models disabled on all candidates).
+func blockedModelCandidateForIngress(apiKey *service.APIKey, candidates []string) string {
+	if apiKey == nil || apiKey.Group == nil || !apiKey.HasModelRestrictionsAtIngress() {
+		return ""
+	}
+	for _, candidate := range candidates {
+		if !apiKey.AllowsModelAtIngress(candidate) {
 			return candidate
 		}
 	}

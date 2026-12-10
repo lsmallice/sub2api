@@ -146,6 +146,7 @@
           </InflightUsagePanel>
           <UsageTable
             :observer="isObserver"
+            :allow-zero-output-diagnostic="!isObserver"
             flat
             :data="usageLogs"
             :loading="tableLoading"
@@ -156,6 +157,7 @@
             :default-sort-order="'desc'"
             @sort="handleSort"
             @userClick="handleUserClick"
+            @inspectZeroOutput="openZeroOutputDiagnostic"
             @ipGeoBatchFailed="handleIpGeoBatchFailed"
           />
           <Pagination v-if="pagination.total > 0" :page="pagination.page" :total="pagination.total" :page-size="pagination.page_size" @update:page="handlePageChange" @update:pageSize="handlePageSizeChange" />
@@ -186,7 +188,7 @@
           />
         </div>
       </section>
-      <OpsErrorDetailModal v-model:show="showErrorModal" :error-id="selectedErrorId" :error-type="'request'" />
+      <OpsErrorDetailModal v-if="showErrorModal" v-model:show="showErrorModal" :error-id="selectedErrorId" :error-type="'request'" />
     </div>
   </AppLayout>
   <UsageExportProgress :show="exportProgress.show" :progress="exportProgress.progress" :current="exportProgress.current" :total="exportProgress.total" :estimated-time="exportProgress.estimatedTime" @cancel="cancelExport" />
@@ -201,11 +203,18 @@
   />
   <!-- Balance history modal triggered from usage table user click -->
   <UserBalanceHistoryModal
-    v-if="!isObserver"
+    v-if="!isObserver && showBalanceHistoryModal"
     :show="showBalanceHistoryModal"
     :user="balanceHistoryUser"
     :hide-actions="true"
     @close="showBalanceHistoryModal = false; balanceHistoryUser = null"
+  />
+  <!-- Super-admin-only zero-output raw upstream diagnostic modal -->
+  <UsageZeroOutputDiagnosticModal
+    v-if="!isObserver && zeroOutputDiagVisible"
+    :show="zeroOutputDiagVisible"
+    :row="zeroOutputDiagRow"
+    @close="closeZeroOutputDiagnostic"
   />
 </template>
 
@@ -228,10 +237,30 @@ import UsageStatsCards from '@/components/admin/usage/UsageStatsCards.vue'; impo
 import UsageTable from '@/components/admin/usage/UsageTable.vue'; import UsageExportProgress from '@/components/admin/usage/UsageExportProgress.vue'
 import UserTokenRanking from '@/components/admin/usage/UserTokenRanking.vue'
 import InflightUsagePanel from '@/components/admin/usage/InflightUsagePanel.vue'
-import UsageCleanupDialog from '@/components/admin/usage/UsageCleanupDialog.vue'
-import UserBalanceHistoryModal from '@/components/admin/user/UserBalanceHistoryModal.vue'
 import OpsErrorLogTable from '@/views/admin/ops/components/OpsErrorLogTable.vue'
-import OpsErrorDetailModal from '@/views/admin/ops/components/OpsErrorDetailModal.vue'
+import { defineAsyncModal, useIdleModalPrewarm } from '@/composables/useAsyncModal'
+
+const usageCleanupDialog = defineAsyncModal(
+  () => import('@/components/admin/usage/UsageCleanupDialog.vue'),
+  { name: 'UsageCleanupDialog', titleKey: 'admin.usage.cleanup.title', width: 'wide' },
+)
+const UsageCleanupDialog = usageCleanupDialog.component
+const userBalanceHistoryModal = defineAsyncModal(
+  () => import('@/components/admin/user/UserBalanceHistoryModal.vue'),
+  { name: 'UserBalanceHistoryModal', width: 'wide' },
+)
+const UserBalanceHistoryModal = userBalanceHistoryModal.component
+const opsErrorDetailModal = defineAsyncModal(
+  () => import('@/views/admin/ops/components/OpsErrorDetailModal.vue'),
+  { name: 'OpsErrorDetailModal', width: 'full' },
+)
+const OpsErrorDetailModal = opsErrorDetailModal.component
+const usageZeroOutputDiagnosticModal = defineAsyncModal(
+  () => import('@/components/admin/usage/UsageZeroOutputDiagnosticModal.vue'),
+  { name: 'UsageZeroOutputDiagnosticModal', titleKey: 'admin.usage.zeroOutputDiag.title', width: 'wide' },
+)
+const UsageZeroOutputDiagnosticModal = usageZeroOutputDiagnosticModal.component
+const idleUsageModalsPrewarm = useIdleModalPrewarm([opsErrorDetailModal, usageCleanupDialog])
 import { listErrorLogs } from '@/api/admin/ops'
 import type { OpsErrorLog } from '@/api/admin/ops'
 import ModelDistributionChart from '@/components/charts/ModelDistributionChart.vue'; import GroupDistributionChart from '@/components/charts/GroupDistributionChart.vue'; import TokenUsageTrend from '@/components/charts/TokenUsageTrend.vue'
@@ -860,6 +889,7 @@ const getRequestTypeLabel = (log: AdminUsageLog): string => {
   const requestType = resolveUsageRequestType(log)
   if (requestType === 'cyber') return t('usage.cyber')
   if (requestType === 'claude_refusal') return t('usage.claudeRefusal')
+  if (requestType === 'upstream_zero_output') return t('usage.upstreamZeroOutput')
   if (requestType === 'live') return t('usage.live')
   if (requestType === 'ws_v2') return t('usage.ws')
   if (requestType === 'stream') return t('usage.stream')
@@ -1195,6 +1225,18 @@ const onErrPage = (p: number) => { errPage.value = p; loadAdminErrors() }
 const onErrPageSize = (s: number) => { errPageSize.value = s; errPage.value = 1; loadAdminErrors() }
 const openError = (id: number) => { selectedErrorId.value = id; showErrorModal.value = true }
 
+const zeroOutputDiagVisible = ref(false)
+const zeroOutputDiagRow = ref<AdminUsageLog | null>(null)
+const openZeroOutputDiagnostic = (row: AdminUsageLog) => {
+  if (isObserver.value) return
+  zeroOutputDiagRow.value = row
+  zeroOutputDiagVisible.value = true
+}
+const closeZeroOutputDiagnostic = () => {
+  zeroOutputDiagVisible.value = false
+  zeroOutputDiagRow.value = null
+}
+
 // 列设置收进筛选卡的「更多」菜单（UsageFilters 渲染），默认显示全部列（行为与改前一致）。
 const columnMenuItems = computed<DropdownMenuItem[]>(() => (
   activeTab.value === 'ranking'
@@ -1222,9 +1264,11 @@ onMounted(() => {
   }, 120)
   loadSavedColumns()
   loadSavedErrColumns()
+  idleUsageModalsPrewarm.start()
 })
 onUnmounted(() => {
   unmounted = true
+  idleUsageModalsPrewarm.cancel()
   if (chartInitTimer !== null) {
     clearTimeout(chartInitTimer)
     chartInitTimer = null

@@ -247,6 +247,10 @@ type OpenAIUsage struct {
 	// when no usage frame arrived (see incomplete_request_usage.go). It never comes
 	// from the upstream, so it is not part of the wire format.
 	CacheReadEstimated bool `json:"-"`
+	// Refusal preserves Anthropic stop_reason=refusal across OpenAI-gateway native
+	// Anthropic passthrough/compat paths so type=6 (claude_refusal) always takes
+	// precedence over type=7 (upstream_zero_output).
+	Refusal bool `json:"-"`
 }
 
 // OpenAIForwardResult represents the result of forwarding
@@ -311,6 +315,13 @@ type OpenAIForwardResult struct {
 	Duration            time.Duration
 	FirstTokenMs        *int
 	ClientDisconnect    bool
+	// IncompleteStream is true when an upstream stream ended before receiving
+	// any protocol terminal frame (used to keep issue #456 truncated-stream
+	// billing distinct from completed zero-output 200 responses).
+	IncompleteStream bool
+	// PolicyRefusalBilled marks an upstream policy/safety refusal whose
+	// zero-output input charge must be preserved (e.g. DeepSeek Safety 400).
+	PolicyRefusalBilled bool
 	ImageCount          int
 	ImageSize           string
 	ImageInputSize      string

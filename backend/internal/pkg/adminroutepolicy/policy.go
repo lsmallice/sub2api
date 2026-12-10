@@ -65,24 +65,25 @@ const (
 	// masked metadata (code prefix/mask + accounting columns), but a single
 	// request still walks up to 10000 business records off the box, so it keeps
 	// the same step-up bar as the backup exports.
-	ReasonRedeemCodeExport    Reason = "redeem_code_bulk_export_metadata"
-	ReasonPromoCodes          Reason = "promo_code_grant_value"
-	ReasonProxyPasswords      Reason = "proxy_passwords"
-	ReasonChannelKeys         Reason = "channel_upstream_keys"
-	ReasonAdminSecrets        Reason = "settings_secret_writes_and_key_management"
-	ReasonPaymentSecrets      Reason = "payment_provider_keys_and_finance"
-	ReasonBackupSecrets       Reason = "backup_artifacts_and_s3_credentials"
-	ReasonCapturedTraffic     Reason = "captured_traffic_write_operations"
-	ReasonPluginCode          Reason = "plugin_install_and_config_writes"
-	ReasonDebugDumps          Reason = "debug_dump_payloads"
-	ReasonAccountOpsSecrets   Reason = "account_ops_webhook_and_channel_writes"
-	ReasonCredentialGuard     Reason = "credential_guard_writes_and_relogin"
-	ReasonExcelGrantSecrets   Reason = "excel_grant_authorization_writes"
-	ReasonMihomoConfig        Reason = "mihomo_proxy_config_writes"
-	ReasonUserAPIKeys         Reason = "user_api_key_material"
-	ReasonRevenueOperations   Reason = "money_moving_operation"
-	ReasonDataManagementWrite Reason = "backup_source_and_s3_writes"
-	ReasonHostLifecycleWrite  Reason = "dangerous_host_lifecycle_action"
+	ReasonRedeemCodeExport      Reason = "redeem_code_bulk_export_metadata"
+	ReasonPromoCodes            Reason = "promo_code_grant_value"
+	ReasonProxyPasswords        Reason = "proxy_passwords"
+	ReasonChannelKeys           Reason = "channel_upstream_keys"
+	ReasonAdminSecrets          Reason = "settings_secret_writes_and_key_management"
+	ReasonPaymentSecrets        Reason = "payment_provider_keys_and_finance"
+	ReasonBackupSecrets         Reason = "backup_artifacts_and_s3_credentials"
+	ReasonCapturedTraffic       Reason = "captured_traffic_write_operations"
+	ReasonPluginCode            Reason = "plugin_install_and_config_writes"
+	ReasonDebugDumps            Reason = "debug_dump_payloads"
+	ReasonZeroOutputDiagnostics Reason = "zero_output_upstream_diagnostics"
+	ReasonAccountOpsSecrets     Reason = "account_ops_webhook_and_channel_writes"
+	ReasonCredentialGuard       Reason = "credential_guard_writes_and_relogin"
+	ReasonExcelGrantSecrets     Reason = "excel_grant_authorization_writes"
+	ReasonMihomoConfig          Reason = "mihomo_proxy_config_writes"
+	ReasonUserAPIKeys           Reason = "user_api_key_material"
+	ReasonRevenueOperations     Reason = "money_moving_operation"
+	ReasonDataManagementWrite   Reason = "backup_source_and_s3_writes"
+	ReasonHostLifecycleWrite    Reason = "dangerous_host_lifecycle_action"
 	// ReasonAccountSecurityReset covers the break-glass 2FA reset: an admin
 	// wipes another account's TOTP (including their own when they locked
 	// themselves out) and revokes every factor's step-up grant. It weakens the
@@ -163,6 +164,13 @@ const (
 	// account id is 0, so no snapshot is persisted) and returns model IDs plus
 	// public capability metadata only.
 	ReasonUpstreamModelCatalogPreview Reason = "upstream_model_catalog_preview_no_secret"
+	// ReasonUpstreamRequestIDHeaderDetect covers the "自动探测" button next to
+	// the account's upstream_request_id_header input. It performs one read-only
+	// GET against the account's (or unsaved preview's) upstream models endpoint
+	// under the same URL allowlist / public-hosts-only / no-redirects guard as
+	// model sync, writes nothing to DB, and returns only detected header names
+	// plus sanitized request-ID samples.
+	ReasonUpstreamRequestIDHeaderDetect Reason = "upstream_request_id_header_detect_no_secret"
 	// ReasonEmailTemplatePreview covers the notification email template preview:
 	// it renders the unsaved subject/HTML with sample variables in memory and
 	// returns the rendered subject/HTML. No DB write, no outbound request and no
@@ -308,8 +316,12 @@ var stepUpExact = []exactRule{
 	// 备份下载与 S3 凭证读取
 	{method: "GET", path: "/api/v1/admin/backups/:id/download-url", res: Resolved{ClassStepUpRequired, ReasonBackupSecrets, ResourceBackups, "exact:backups.download"}},
 	{method: "GET", path: "/api/v1/admin/backups/s3-config", res: Resolved{ClassStepUpRequired, ReasonBackupSecrets, ResourceBackups, "exact:backups.s3-config"}},
+	// 插件解密配置读取（可能含上游 API Key 等凭据原文）
+	{method: "GET", path: "/api/v1/admin/plugins/:id/config", res: Resolved{ClassStepUpRequired, ReasonPluginCode, ResourcePlugins, "exact:plugins.config"}},
 	// 上游失败 dump 正文
 	{method: "GET", path: "/api/v1/admin/debug-dumps/:name", res: Resolved{ClassStepUpRequired, ReasonDebugDumps, ResourceDebugDumps, "exact:debug-dumps.payload"}},
+	// 零输出计费请求的上游原始响应诊断（可能包含部分上游响应体，仅超管 step-up 可读）
+	{method: "GET", path: "/api/v1/admin/usage/:id/zero-output-diagnostic", res: Resolved{ClassStepUpRequired, ReasonZeroOutputDiagnostics, ResourceDebugDumps, "exact:usage.zero-output-diagnostic"}},
 	// 用户删号/建号/改余额/新增登录身份
 	// 建号会按请求体写入初始余额与授权分组：绕过 step-up 等于凭空发钱与授权。
 	// 任何建号都要求真人 2FA；余额写入本身已由 service 拒绝，必须走带流水与
@@ -345,6 +357,7 @@ var stepUpExact = []exactRule{
 	// 机器凭据默认拒绝（只有 machine_allowlisted 才接受机器凭据）。
 	// 原因必填、审计同步落库、邮件通知目标用户，详见 service.Admin2FAResetService。
 	{method: "POST", path: "/api/v1/admin/users/:id/reset-2fa", res: Resolved{ClassStepUpRequired, ReasonAccountSecurityReset, ResourceAccountSecurity, "exact:users.reset-2fa"}},
+	{method: "POST", path: "/api/v1/admin/users/:id/unlock-login", res: Resolved{ClassStepUpRequired, ReasonAccountSecurityReset, ResourceAccountSecurity, "exact:users.unlock-login"}},
 	// 危险的主机生命周期操作
 	{method: "POST", path: "/api/v1/admin/system/update", res: Resolved{ClassStepUpRequired, ReasonHostLifecycleWrite, ResourceRevenueOperations, "exact:system.update"}},
 	{method: "POST", path: "/api/v1/admin/system/deployments/actions", res: Resolved{ClassStepUpRequired, ReasonHostLifecycleWrite, ResourceRevenueOperations, "exact:system.deployments.actions"}},
@@ -409,12 +422,19 @@ var secretFreeExact = []exactRule{
 	//     ID=0，不落库、不改账号配置。
 	// 二者 base_url 都走 validateUpstreamBaseURL（urlvalidator allowlist + 私网拦截），
 	// 与已放开的「账号测试」同一出站校验口径；响应只有模型列表与公开元数据。
-	// 每次点击都要求 TOTP 会让「配模型白名单」变成不可用的逐次弹码，属误伤。
+	// 路由层已挂载 panelRateLimiter.Heavy() 限流；当 sync-upstream-preview /
+	// detect-preview 传入 proxy_id（使用库内已保存代理凭据与出口）时，处理器内强制
+	// 触发 middleware.EnforceStepUp 二次验证，未传 proxy_id 的直连探测保持免弹码。
 	// 凭据回读（GET /:id/credential）、账号导出（GET /data）、账号写操作
 	// （PUT /:id、batch-update-credentials 等）仍由 stepUpExact /
 	// mutating:accounts 保持 step_up_required。
 	{method: "POST", path: "/api/v1/admin/accounts/:id/models/sync-upstream", res: Resolved{ClassSecretFree, ReasonUpstreamModelCatalogSync, ResourceNone, "exact:accounts.sync-upstream-models"}},
 	{method: "POST", path: "/api/v1/admin/accounts/models/sync-upstream-preview", res: Resolved{ClassSecretFree, ReasonUpstreamModelCatalogPreview, ResourceNone, "exact:accounts.sync-upstream-models-preview"}},
+	// 上游请求 ID 响应头自动探测（新建/编辑账号「上游ID → 自动探测」按钮）：
+	// 只读探测上游响应头，不写库、不返回任何凭据，与 sync-upstream 同等 SSRF/公网/禁重定向护栏；
+	// 路由层挂载 panelRateLimiter.Heavy()，preview 传入 proxy_id 时处理器内强制 step-up。
+	{method: "POST", path: "/api/v1/admin/accounts/:id/upstream-request-id-header/detect", res: Resolved{ClassSecretFree, ReasonUpstreamRequestIDHeaderDetect, ResourceNone, "exact:accounts.detect-upstream-request-id-header"}},
+	{method: "POST", path: "/api/v1/admin/accounts/upstream-request-id-header/detect-preview", res: Resolved{ClassSecretFree, ReasonUpstreamRequestIDHeaderDetect, ResourceNone, "exact:accounts.detect-upstream-request-id-header-preview"}},
 	// 上游渠道公告同步：用库内渠道会话拉公告并 upsert，响应只有 fetched/added/
 	// updated/unread 计数，不回渠道密码/子密钥/会话。
 	{method: "POST", path: "/api/v1/admin/upstream-monitor/channels/:id/announcements/sync", res: Resolved{ClassSecretFree, ReasonChannelAnnouncementSync, ResourceNone, "exact:upstream-monitor.announcements-sync"}},
@@ -436,10 +456,10 @@ var secretFreeExact = []exactRule{
 // DELETE routes mint or replace upstream credentials and must be step-up
 // gated, while GET status reads stay secret-free.
 var providerCredentialPrefixes = []string{
-	"/api/v1/admin/openai/",
-	"/api/v1/admin/gemini/",
-	"/api/v1/admin/antigravity/",
-	"/api/v1/admin/grok/",
+	"/api/v1/admin/openai",
+	"/api/v1/admin/gemini",
+	"/api/v1/admin/antigravity",
+	"/api/v1/admin/grok",
 }
 
 // maskedReadExact releases read-only GET routes that belong to a resource family
@@ -591,16 +611,18 @@ var secretFreeFamilies = []prefixRule{
 // resolves to step_up_required through a rule missing here, so adding a new
 // read gate requires an explicit, reviewable reason.
 var stepUpReadRuleJustifications = map[string]string{
-	"exact:users.api-keys":      "GET returns plaintext user API keys",
-	"exact:groups.api-keys":     "GET returns plaintext group API keys",
-	"exact:accounts.credential": "GET returns the decrypted upstream credential",
-	"exact:accounts.export":     "GET streams every upstream credential in plaintext",
-	"exact:backups.download":    "GET mints a download URL for a full database backup",
-	"exact:backups.s3-config":   "GET returns the S3 object-storage credentials",
-	"exact:debug-dumps.payload": "GET returns captured request/response bodies",
-	"exact:proxies.data":        "GET exports proxy username/password in plaintext",
-	"exact:redeem-codes.export": "GET streams up to 10000 business records as CSV (masked, but bulk)",
-	"prefix:promo-codes":        "read model returns promo grant values",
+	"exact:users.api-keys":               "GET returns plaintext user API keys",
+	"exact:groups.api-keys":              "GET returns plaintext group API keys",
+	"exact:accounts.credential":          "GET returns the decrypted upstream credential",
+	"exact:accounts.export":              "GET streams every upstream credential in plaintext",
+	"exact:backups.download":             "GET mints a download URL for a full database backup",
+	"exact:backups.s3-config":            "GET returns the S3 object-storage credentials",
+	"exact:plugins.config":               "GET decrypts and returns raw plugin configuration JSON which may contain secrets",
+	"exact:debug-dumps.payload":          "GET returns captured request/response bodies",
+	"exact:usage.zero-output-diagnostic": "GET returns captured raw upstream response headers and body snippets for zero-output requests",
+	"exact:proxies.data":                 "GET exports proxy username/password in plaintext",
+	"exact:redeem-codes.export":          "GET streams up to 10000 business records as CSV (masked, but bulk)",
+	"prefix:promo-codes":                 "read model returns promo grant values",
 }
 
 // StepUpReadRuleJustification returns the documented reason why a registry rule
@@ -680,6 +702,9 @@ func ruleMatches(rule *prefixRule, method, fullPath string) bool {
 // segment boundary so "/api/v1/admin/backups" never swallows
 // "/api/v1/admin/backupsomething".
 func pathHasPrefix(path, prefix string) bool {
+	if len(prefix) > 1 {
+		prefix = strings.TrimRight(prefix, "/")
+	}
 	if !strings.HasPrefix(path, prefix) {
 		return false
 	}

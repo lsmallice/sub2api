@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -87,7 +88,7 @@ func (h *AuthHandler) PersonalAPIKeyRevoker() service.PersonalAPIKeyRevoker {
 // RegisterRequest represents the registration request payload
 type RegisterRequest struct {
 	Email                 string `json:"email" binding:"required,email"`
-	Password              string `json:"password" binding:"required,min=6"`
+	Password              string `json:"password" binding:"required,min=8"`
 	VerifyCode            string `json:"verify_code"`
 	TurnstileToken        string `json:"turnstile_token"`
 	TencentCaptchaTicket  string `json:"tencent_captcha_ticket"`
@@ -177,6 +178,31 @@ func (h *AuthHandler) SetBindLoginRateLimiter(limiter OAuthBindLoginRateLimitFun
 		return
 	}
 	h.bindLoginLimiter = limiter
+}
+
+// SetLoginLockoutStore wires the per-email failed-login lockout store
+// (configured from routes/auth.go using the repository Redis cache).
+func (h *AuthHandler) SetLoginLockoutStore(store service.LoginLockoutStore) {
+	if h == nil || h.authService == nil {
+		return
+	}
+	h.authService.SetLoginLockoutStore(store)
+}
+
+// LoginLockoutUnlocker exposes the email lockout unlocker for admin user unlock routes.
+func (h *AuthHandler) LoginLockoutUnlocker() service.LoginLockoutUnlocker {
+	if h == nil || h.authService == nil {
+		return nil
+	}
+	return h.authService
+}
+
+func setLoginLockoutRetryAfterHeader(c *gin.Context, retryAfter time.Duration) {
+	secs := int64((retryAfter + time.Second - 1) / time.Second)
+	if secs < 1 {
+		secs = 1
+	}
+	c.Header("Retry-After", strconv.FormatInt(secs, 10))
 }
 
 // respondWithTokenPair 生成 Token 对并返回认证响应。
@@ -433,12 +459,28 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		return
 	}
 
+	if locked, retryAfter := h.authService.CheckLoginLockout(c.Request.Context(), req.Email); locked {
+		markAuthAuditEmail(c, req.Email)
+		markAuthAuditFailureFromError(c, service.ErrLoginLocked)
+		setLoginLockoutRetryAfterHeader(c, retryAfter)
+		response.ErrorFrom(c, service.ErrLoginLocked)
+		return
+	}
+
 	token, user, err := h.authService.Login(c.Request.Context(), req.Email, req.Password)
 	if err != nil {
 		// 审计：失败也登记被尝试账号的邮箱指纹（不含明文），便于反查撞库。
 		markAuthAuditEmail(c, req.Email)
 		if service.IsSubsiteLoginForbiddenError(err) {
 			err = service.ErrInvalidCredentials
+		}
+		if errors.Is(err, service.ErrInvalidCredentials) {
+			if lockedNow, retryAfter := h.authService.RecordFailedLogin(c.Request.Context(), req.Email); lockedNow {
+				markAuthAuditFailureFromError(c, service.ErrLoginLocked)
+				setLoginLockoutRetryAfterHeader(c, retryAfter)
+				response.ErrorFrom(c, service.ErrLoginLocked)
+				return
+			}
 		}
 		markAuthAuditFailureFromError(c, err)
 		// 默认行为（login_shape_disguise_enabled 关闭）：
@@ -461,12 +503,26 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	if err := h.ensureLoginPolicyAllowsUser(c.Request.Context(), user); err != nil {
 		if service.IsSubsiteLoginForbiddenError(err) {
 			markAuthAuditEmail(c, req.Email)
+			if lockedNow, retryAfter := h.authService.RecordFailedLogin(c.Request.Context(), req.Email); lockedNow {
+				markAuthAuditFailureFromError(c, service.ErrLoginLocked)
+				setLoginLockoutRetryAfterHeader(c, retryAfter)
+				response.ErrorFrom(c, service.ErrLoginLocked)
+				return
+			}
 			markAuthAuditFailureFromError(c, service.ErrInvalidCredentials)
 			response.ErrorFrom(c, service.ErrInvalidCredentials)
 			return
 		}
 		response.ErrorFrom(c, err)
 		return
+	}
+
+	// Clear failed-login lockout only after BOTH credential verification and
+	// login policy checks accept the user, so policy-rejected attempts (e.g.
+	// cross-subsite logins) still accumulate lockout counters.
+	_ = h.authService.ClearLoginLockout(c.Request.Context(), req.Email)
+	if user.Email != "" && !strings.EqualFold(user.Email, req.Email) {
+		_ = h.authService.ClearLoginLockout(c.Request.Context(), user.Email)
 	}
 
 	// 双因子因子策略（唯一入口：TotpService.LoginRequiredFactors）：
@@ -574,6 +630,10 @@ func (h *AuthHandler) respondLoginFactorChallenge(
 		"two_factor_next_factor":      next.String(),
 	})
 	if next == service.FactorPasskey {
+		if tenant, ok := service.SubsiteTenantFromContext(c.Request.Context()); ok && tenant != nil && tenant.IsActive() {
+			response.ErrorFrom(c, service.ErrTwoFactorPasskeyUnavailable)
+			return
+		}
 		if user == nil || h.passkeys == nil {
 			response.ErrorFrom(c, service.ErrTwoFactorPasskeyUnavailable)
 			return
@@ -1274,6 +1334,13 @@ type ValidatePromoCodeResponse struct {
 // ValidatePromoCode 验证优惠码（公开接口，注册前调用）
 // POST /api/v1/auth/validate-promo-code
 func (h *AuthHandler) ValidatePromoCode(c *gin.Context) {
+	if tenant, ok := service.SubsiteTenantFromContext(c.Request.Context()); ok && tenant != nil && tenant.IsActive() {
+		response.Success(c, ValidatePromoCodeResponse{
+			Valid:     false,
+			ErrorCode: "PROMO_CODE_DISABLED",
+		})
+		return
+	}
 	// 检查优惠码功能是否启用
 	if h.settingSvc != nil && !h.settingSvc.IsPromoCodeEnabled(c.Request.Context()) {
 		response.Success(c, ValidatePromoCodeResponse{
@@ -1341,6 +1408,13 @@ type ValidateInvitationCodeResponse struct {
 // ValidateInvitationCode 验证邀请码（公开接口，注册前调用）
 // POST /api/v1/auth/validate-invitation-code
 func (h *AuthHandler) ValidateInvitationCode(c *gin.Context) {
+	if tenant, ok := service.SubsiteTenantFromContext(c.Request.Context()); ok && tenant != nil && tenant.IsActive() {
+		response.Success(c, ValidateInvitationCodeResponse{
+			Valid:     false,
+			ErrorCode: "INVITATION_CODE_DISABLED",
+		})
+		return
+	}
 	// 检查邀请码功能是否启用
 	if h.settingSvc == nil || !h.settingSvc.IsInvitationCodeEnabled(c.Request.Context()) {
 		response.Success(c, ValidateInvitationCodeResponse{
@@ -1439,7 +1513,7 @@ func (h *AuthHandler) ForgotPassword(c *gin.Context) {
 type ResetPasswordRequest struct {
 	Email       string `json:"email" binding:"required,email"`
 	Token       string `json:"token" binding:"required"`
-	NewPassword string `json:"new_password" binding:"required,min=6"`
+	NewPassword string `json:"new_password" binding:"required,min=8"`
 }
 
 // ResetPasswordResponse 重置密码响应

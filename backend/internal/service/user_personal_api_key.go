@@ -51,6 +51,8 @@ var (
 	ErrUserPersonalAPIKeyUnavailable = infraerrors.ServiceUnavailable("PERSONAL_API_KEY_UNAVAILABLE", "Personal API key service is unavailable")
 	// ErrUserPersonalAPIKeyForbidden 表示个人接口密钥试图访问仅限交互式会话的账户安全/凭证管理接口。
 	ErrUserPersonalAPIKeyForbidden = infraerrors.Forbidden("PERSONAL_API_KEY_FORBIDDEN", "Personal API key cannot access account security or credential management endpoints")
+	// ErrUserPersonalAPIKeyDisabled 表示管理员已关闭个人接口密钥功能。
+	ErrUserPersonalAPIKeyDisabled = infraerrors.Forbidden("PERSONAL_API_KEY_DISABLED", "Personal API key feature is disabled")
 )
 
 // UserPersonalAPIKey 是 user_personal_api_keys 表的领域模型。
@@ -173,10 +175,28 @@ func (s *UserPersonalAPIKeyService) EffectiveRateLimits(ctx context.Context) (re
 	return readRPM, writeRPM
 }
 
+// EnsureEnabled 检查个人接口密钥全局开关；未配置 settingService 时按启用处理（兼容既有单测）。
+func (s *UserPersonalAPIKeyService) EnsureEnabled(ctx context.Context) error {
+	if s == nil || s.settingService == nil {
+		return nil
+	}
+	enabled, err := s.settingService.IsPersonalAPIKeyEnabled(ctx)
+	if err != nil {
+		return err
+	}
+	if !enabled {
+		return ErrUserPersonalAPIKeyDisabled
+	}
+	return nil
+}
+
 // GetStatus 返回指定用户个人接口密钥的当前状态（永不返回明文）。
 func (s *UserPersonalAPIKeyService) GetStatus(ctx context.Context, userID int64) (*UserPersonalAPIKeyStatus, error) {
 	if s == nil || s.repo == nil || userID <= 0 {
 		return nil, ErrUserPersonalAPIKeyUnavailable
+	}
+	if err := s.EnsureEnabled(ctx); err != nil {
+		return nil, err
 	}
 	readRPM, writeRPM := s.EffectiveRateLimits(ctx)
 	record, err := s.repo.GetByUserID(ctx, userID)
@@ -199,6 +219,9 @@ func (s *UserPersonalAPIKeyService) GetStatus(ctx context.Context, userID int64)
 func (s *UserPersonalAPIKeyService) CreateOrRegenerate(ctx context.Context, userID int64, allowAPIKeyWrite bool) (string, *UserPersonalAPIKeyStatus, bool, error) {
 	if s == nil || s.repo == nil || userID <= 0 {
 		return "", nil, false, ErrUserPersonalAPIKeyUnavailable
+	}
+	if err := s.EnsureEnabled(ctx); err != nil {
+		return "", nil, false, err
 	}
 	rawBytes := make([]byte, userPersonalAPIKeyRandomBytes)
 	if _, err := rand.Read(rawBytes); err != nil {
@@ -230,6 +253,9 @@ func (s *UserPersonalAPIKeyService) UpdatePermissions(ctx context.Context, userI
 	if s == nil || s.repo == nil || userID <= 0 {
 		return nil, ErrUserPersonalAPIKeyUnavailable
 	}
+	if err := s.EnsureEnabled(ctx); err != nil {
+		return nil, err
+	}
 	record, err := s.repo.UpdatePermissions(ctx, userID, allowAPIKeyWrite, time.Now().UTC())
 	if err != nil {
 		if errors.Is(err, ErrUserPersonalAPIKeyNotFound) {
@@ -241,11 +267,28 @@ func (s *UserPersonalAPIKeyService) UpdatePermissions(ctx context.Context, userI
 	return statusFromPersonalAPIKey(record, readRPM, writeRPM), nil
 }
 
-// Delete 立即吊销并删除用户的个人接口密钥。
+// Delete 立即吊销并删除用户的个人接口密钥（用户自助入口，受功能开关约束）。
 func (s *UserPersonalAPIKeyService) Delete(ctx context.Context, userID int64) (bool, error) {
 	if s == nil || s.repo == nil || userID <= 0 {
 		return false, ErrUserPersonalAPIKeyUnavailable
 	}
+	if err := s.EnsureEnabled(ctx); err != nil {
+		return false, err
+	}
+	return s.revokeWithoutFeatureGate(ctx, userID)
+}
+
+// Revoke 无条件吊销并删除用户的个人接口密钥，供改密、撤销会话、关闭/重置 2FA、删除 Passkey 等
+// 安全事件路径调用；即使个人接口密钥功能当前被管理员临时关闭，也必须立即删除存量密钥，
+// 防止功能重新开启后旧密钥复活。
+func (s *UserPersonalAPIKeyService) Revoke(ctx context.Context, userID int64) (bool, error) {
+	if s == nil || s.repo == nil || userID <= 0 {
+		return false, ErrUserPersonalAPIKeyUnavailable
+	}
+	return s.revokeWithoutFeatureGate(ctx, userID)
+}
+
+func (s *UserPersonalAPIKeyService) revokeWithoutFeatureGate(ctx context.Context, userID int64) (bool, error) {
 	deleted, err := s.repo.DeleteByUserID(ctx, userID)
 	if err != nil {
 		return false, fmt.Errorf("delete user personal api key: %w", err)
@@ -265,6 +308,9 @@ func (s *UserPersonalAPIKeyService) clearTouchDebounce(userID int64) {
 func (s *UserPersonalAPIKeyService) Authenticate(ctx context.Context, rawKey, clientIP string) (*UserPersonalAPIKey, error) {
 	if s == nil || s.repo == nil {
 		return nil, ErrUserPersonalAPIKeyUnavailable
+	}
+	if err := s.EnsureEnabled(ctx); err != nil {
+		return nil, err
 	}
 	rawKey = strings.TrimSpace(rawKey)
 	if !IsUserPersonalAPIKeyFormat(rawKey) {

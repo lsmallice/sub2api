@@ -94,6 +94,7 @@ func RegisterSubsiteAdminRoutesWithSettings(
 	group.PUT("/groups/auto-sync-rule", stepUp, h.SubsiteAdmin.UpdateGroupAutoSyncRule)
 	group.GET("/assignable-groups", h.SubsiteAdmin.ListAssignableGroups)
 	group.PUT("/groups/batch", h.SubsiteAdmin.BatchUpdateGroups)
+	group.GET("/groups/:group_id/models", h.SubsiteAdmin.ListGroupModels)
 	group.PUT("/groups/:group_id", h.SubsiteAdmin.UpdateGroup)
 
 	// Subsite Announcements (strictly scoped to subsite_id)
@@ -148,6 +149,19 @@ func RegisterSubsiteAdminRoutesWithSettings(
 	group.GET("/commission-ledger", heavy, h.SubsiteAdmin.ListCommissionLedger)
 	group.POST("/commission/transfer-to-balance", stepUp, h.SubsiteAdmin.TransferCommissionToBalance)
 
+	// Payout Account & Commission Withdrawals
+	// Payout-account routes intentionally omit SubsiteOwnerStepUpMiddleware so owners
+	// without 2FA can verify edits via purpose-isolated Email Code inside the service gate.
+	group.GET("/payout-account", h.SubsiteAdmin.GetPayoutAccount)
+	group.GET("/payout-account/alipay-qr", h.SubsiteAdmin.GetPayoutAlipayQR)
+	group.POST("/payout-account/send-verify-code", heavy, h.SubsiteAdmin.SendPayoutVerifyCode)
+	group.PUT("/payout-account", heavy, h.SubsiteAdmin.UpdatePayoutAccount)
+	group.POST("/payout-account/alipay-qr", heavy, h.SubsiteAdmin.UploadPayoutAlipayQR)
+	group.GET("/withdrawals", heavy, h.SubsiteAdmin.ListWithdrawals)
+	group.POST("/withdrawals", stepUp, h.SubsiteAdmin.CreateWithdrawal)
+	group.POST("/withdrawals/:id/cancel", h.SubsiteAdmin.CancelWithdrawal)
+	group.GET("/withdrawals/:id/alipay-qr", h.SubsiteAdmin.GetWithdrawalAlipayQR)
+
 	// Subsite-Scoped Redeem Codes & Direct Transfers
 	group.GET("/redeem-codes", h.SubsiteAdmin.ListRedeemCodes)
 	group.POST("/redeem-codes", stepUp, h.SubsiteAdmin.CreateRedeemCodes)
@@ -191,6 +205,7 @@ func RegisterSubsiteAdminRoutesWithSettings(
 	selfAccounts.POST("", stepUp, h.SubsiteAdmin.CreateSelfOperatedAccount)
 	selfAccounts.POST("/batch", stepUp, h.SubsiteAdmin.BatchSelfOperatedAccounts)
 	selfAccounts.POST("/models/sync-upstream-preview", stepUp, heavy, h.SubsiteAdmin.SyncSelfOperatedAccountUpstreamModelsPreview)
+	selfAccounts.POST("/upstream-request-id-header/detect-preview", stepUp, heavy, h.SubsiteAdmin.DetectSelfOperatedAccountUpstreamRequestIDHeaderPreview)
 	selfAccounts.POST("/upstream-billing-probe/batch", heavy, h.SubsiteAdmin.ProbeSelfOperatedAccountsUpstreamBillingBatch)
 	selfAccounts.GET("/:id", h.SubsiteAdmin.GetSelfOperatedAccount)
 	selfAccounts.POST("/:id/duplicate", stepUp, h.SubsiteAdmin.DuplicateSelfOperatedAccount)
@@ -201,6 +216,7 @@ func RegisterSubsiteAdminRoutesWithSettings(
 	selfAccounts.POST("/:id/test", heavy, h.SubsiteAdmin.TestSelfOperatedAccount)
 	selfAccounts.GET("/:id/models", h.SubsiteAdmin.GetSelfOperatedAccountModels)
 	selfAccounts.POST("/:id/models/sync-upstream", stepUp, h.SubsiteAdmin.SyncSelfOperatedAccountUpstreamModels)
+	selfAccounts.POST("/:id/upstream-request-id-header/detect", stepUp, heavy, h.SubsiteAdmin.DetectSelfOperatedAccountUpstreamRequestIDHeader)
 	selfAccounts.POST("/:id/upstream-billing-probe", heavy, h.SubsiteAdmin.ProbeSelfOperatedAccountUpstreamBilling)
 	selfAccounts.PUT("/:id/upstream-billing-probe", stepUp, h.SubsiteAdmin.SetSelfOperatedAccountUpstreamBillingProbeEnabled)
 

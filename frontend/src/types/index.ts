@@ -353,6 +353,12 @@ export interface PublicSettings {
   subsite_enabled?: boolean
   subsite_self_apply_enabled?: boolean
   teams_enabled?: boolean
+  ai_tools_enabled?: boolean
+  personal_api_key_enabled?: boolean
+  api_key_create_verification_enabled?: boolean
+  bark_notify_enabled?: boolean
+  feishu_notify_enabled?: boolean
+  wecom_notify_enabled?: boolean
 }
 
 export interface AuthResponse {
@@ -2182,7 +2188,7 @@ export interface CodexSessionImportResult {
 // ==================== Usage & Redeem Types ====================
 
 export type RedeemCodeType = 'balance' | 'concurrency' | 'subscription' | 'invitation' | 'bonus' | 'subsite_bonus'
-export type UsageRequestType = 'unknown' | 'sync' | 'stream' | 'ws_v2' | 'cyber' | 'live' | 'claude_refusal'
+export type UsageRequestType = 'unknown' | 'sync' | 'stream' | 'ws_v2' | 'cyber' | 'live' | 'claude_refusal' | 'upstream_zero_output'
 export type ImageSizeSource = 'output' | 'input' | 'default' | 'legacy'
 export type ImageSizeBreakdown = Record<string, number>
 

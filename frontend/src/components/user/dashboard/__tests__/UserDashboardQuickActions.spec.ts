@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
+import { createPinia, setActivePinia } from 'pinia'
 import { ref } from 'vue'
 import { isRestrictedInSimpleMode } from '@/router/simpleMode'
 
@@ -8,6 +9,7 @@ const canUseBatchImage = ref(false)
 const refreshBatchImageAccess = vi.fn()
 const isSimpleMode = ref(false)
 const canvasMenuEnabled = ref<boolean | undefined>(undefined)
+const aiToolsEnabled = ref<boolean | undefined>(undefined)
 
 vi.mock('vue-i18n', async (original) => ({
   ...await original<typeof import('vue-i18n')>(),
@@ -21,7 +23,10 @@ vi.mock('@/stores/auth', () => ({
   useAuthStore: () => ({ get isSimpleMode() { return isSimpleMode.value } }),
 }))
 vi.mock('@/stores/app', () => ({
-  useAppStore: () => ({ get cachedPublicSettings() { return { infinite_canvas_menu_enabled: canvasMenuEnabled.value } } }),
+  useAppStore: () => ({ get cachedPublicSettings() { return {
+    infinite_canvas_menu_enabled: canvasMenuEnabled.value,
+    ai_tools_enabled: aiToolsEnabled.value,
+  } } }),
 }))
 
 import UserDashboardQuickActions from '../UserDashboardQuickActions.vue'
@@ -33,7 +38,9 @@ async function mountActions() {
     .map(path => ({ path, component: Page }))
   const router = createRouter({ history: createMemoryHistory(), routes })
   await router.push('/')
-  const wrapper = mount(UserDashboardQuickActions, { global: { plugins: [router] } })
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  const wrapper = mount(UserDashboardQuickActions, { global: { plugins: [pinia, router] } })
   await flushPromises()
   return { router, wrapper }
 }
@@ -46,6 +53,7 @@ beforeEach(() => {
   canUseBatchImage.value = false
   isSimpleMode.value = false
   canvasMenuEnabled.value = undefined
+  aiToolsEnabled.value = undefined
 })
 
 describe('user dashboard quick actions', () => {
@@ -110,5 +118,17 @@ describe('user dashboard quick actions', () => {
     expect(hrefs(wrapper)).not.toContain('/infinite-canvas')
     expect(hrefs(wrapper)).toContain('/keys')
     wrapper.unmount()
+  })
+
+  it('hides AI tool quick actions and skips batch-image probing when ai_tools_enabled is false', async () => {
+    aiToolsEnabled.value = false
+    canvasMenuEnabled.value = true
+    canUseBatchImage.value = true
+    const { wrapper } = await mountActions()
+
+    expect(refreshBatchImageAccess).not.toHaveBeenCalled()
+    expect(hrefs(wrapper)).toEqual(['/keys', '/connect/magpie', '/usage', '/redeem'])
+    wrapper.unmount()
+    setActivePinia(undefined)
   })
 })

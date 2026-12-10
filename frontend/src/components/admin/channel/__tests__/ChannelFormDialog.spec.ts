@@ -668,4 +668,129 @@ describe('ChannelFormDialog regressions', () => {
     })
     wrapper.unmount()
   })
+
+  it('sanitizes invalid/duplicate pricing-rule IDs while preserving valid positive group_ids when options lag', async () => {
+    const updateChannel = vi.fn().mockResolvedValue(makeChannel())
+    const adapter = createAdapter({ updateChannel, allowAccountStatsRules: true })
+
+    const { wrapper } = mountDialog({
+      channel: makeChannel({
+        group_ids: [11],
+        apply_pricing_to_account_stats: true,
+        account_stats_pricing_rules: [
+          {
+            id: 1,
+            channel_id: 1,
+            name: 'Rule with lagging group option and invalid IDs',
+            group_ids: [11, 0, -3, 11, 77777],
+            account_ids: [0, -1, 501, 501],
+            sort_order: 0,
+            pricing: [
+              {
+                platform: 'anthropic',
+                models: ['claude-sonnet-4'],
+                billing_mode: 'token',
+                input_price: 3e-6,
+                output_price: 15e-6,
+                cache_write_price: null,
+                cache_read_price: null,
+                image_input_price: null,
+                image_output_price: null,
+                per_request_price: null,
+                intervals: [],
+                time_pricing: null,
+              },
+            ],
+          },
+        ],
+      }),
+      adapter,
+    })
+    await flushPromises()
+
+    await wrapper.get('#channel-form').trigger('submit')
+    await flushPromises()
+
+    expect(updateChannel).toHaveBeenCalledTimes(1)
+    const payload = updateChannel.mock.calls[0][1] as UpdateChannelRequest
+    expect(payload.group_ids).toEqual([11])
+    expect(payload.account_stats_pricing_rules).toHaveLength(1)
+    // Invalid/non-positive/duplicate IDs are stripped; valid positive ID 77777 not yet in props.groups is preserved.
+    expect(payload.account_stats_pricing_rules?.[0].group_ids).toEqual([11, 77777])
+    expect(payload.account_stats_pricing_rules?.[0].account_ids).toEqual([501])
+    wrapper.unmount()
+  })
+
+  it('normalizes Unicode dashes in time-pricing sync lookup and marks conflicting normalized schedules ambiguous', async () => {
+    const updateChannel = vi.fn().mockResolvedValue(makeChannel())
+    const syncUpstreamTimePricing = vi.fn().mockResolvedValue({
+      matched_models: {
+        'qwen3.8-2.4t-a95b': {
+          timezone: 'Asia/Shanghai',
+          weekdays_only: false,
+          periods: [{ start_time: '00:00:00', end_time: '08:00:00', multiplier: 0.5 }],
+        },
+        'qwen-conflict-1': {
+          timezone: 'Asia/Shanghai',
+          weekdays_only: false,
+          periods: [{ start_time: '00:00:00', end_time: '08:00:00', multiplier: 0.5 }],
+        },
+        'qwen\u2011conflict\u20111': {
+          timezone: 'Asia/Shanghai',
+          weekdays_only: false,
+          periods: [{ start_time: '00:00:00', end_time: '08:00:00', multiplier: 0.8 }],
+        },
+      },
+      ambiguous_models: [],
+      default_time_pricing: null,
+      source: 'model_plaza',
+      upstream_host: 'relay.example.com',
+      scanned_accounts: 1,
+    })
+    const adapter = createAdapter({ updateChannel, syncUpstreamTimePricing })
+
+    const { wrapper } = mountDialog({
+      channel: makeChannel({
+        group_ids: [11],
+        model_pricing: [
+          {
+            platform: 'anthropic',
+            models: ['qwen3.8\u20112.4t\u2011a95b', 'qwen-conflict-1'],
+            billing_mode: 'token',
+            input_price: 3e-6,
+            output_price: 15e-6,
+            cache_write_price: null,
+            cache_read_price: null,
+            image_input_price: null,
+            image_output_price: null,
+            per_request_price: null,
+            intervals: [],
+            time_pricing: null,
+          },
+        ],
+      }),
+      adapter,
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="sync-upstream-time-pricing-btn"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('#channel-form').trigger('submit')
+    await flushPromises()
+
+    const payload = updateChannel.mock.calls[0][1] as UpdateChannelRequest
+    const byModel = new Map<string, unknown>()
+    for (const row of payload.model_pricing || []) {
+      for (const m of row.models) {
+        byModel.set(m, row.time_pricing)
+      }
+    }
+    expect(byModel.get('qwen3.8\u20112.4t\u2011a95b')).toEqual({
+      timezone: 'Asia/Shanghai',
+      weekdays_only: false,
+      periods: [{ start_time: '00:00:00', end_time: '08:00:00', multiplier: 0.5 }],
+    })
+    expect(byModel.get('qwen-conflict-1')).toBeNull()
+    wrapper.unmount()
+  })
 })

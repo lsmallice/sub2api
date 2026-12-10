@@ -61,20 +61,19 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { marked } from 'marked'
 import { useI18n } from 'vue-i18n'
 import LocaleSwitcher from '@/components/common/LocaleSwitcher.vue'
 import { getLocale } from '@/i18n'
 import { LEGAL_UPDATED_AT, interpolateLegalMarkdown, mergeLegalDocuments, resolveLegalDocumentId } from '@/legal/catalog'
+import { applyRouteSeoMeta, expandSeoDescription } from '@/router/seo'
 import { sanitizeMarkdownHtml } from '@/utils/sanitize'
 import { sanitizeUrl } from '@/utils/url'
 import { resolveSiteDisplayName } from '@/utils/siteBrand'
 import { useAppStore } from '@/stores/app'
 import type { LoginAgreementDocument } from '@/types'
-import zhAdminCompliance from '../../../../docs/legal/admin-compliance.zh.md?raw'
-import enAdminCompliance from '../../../../docs/legal/admin-compliance.en.md?raw'
 
 const route = useRoute()
 const { t } = useI18n()
@@ -97,6 +96,33 @@ const isSubsite = computed(() =>
 )
 const isAdminComplianceDocument = computed(() => !isSubsite.value && documentId.value === 'admin-compliance')
 const locale = computed(() => getLocale())
+const adminComplianceContent = ref('')
+let adminComplianceLoadSeq = 0
+
+watch(
+  [isAdminComplianceDocument, locale],
+  ([isCompliance, activeLocale]) => {
+    const seq = ++adminComplianceLoadSeq
+    if (!isCompliance) {
+      adminComplianceContent.value = ''
+      return
+    }
+    const loader =
+      activeLocale === 'zh'
+        ? () => import('../../../../docs/legal/admin-compliance.zh.md?raw')
+        : () => import('../../../../docs/legal/admin-compliance.en.md?raw')
+    void loader()
+      .then((mod) => {
+        if (seq !== adminComplianceLoadSeq || !isAdminComplianceDocument.value) return
+        adminComplianceContent.value = mod.default
+      })
+      .catch(() => {
+        if (seq !== adminComplianceLoadSeq) return
+        adminComplianceContent.value = ''
+      })
+  },
+  { immediate: true },
+)
 const activeDomain = computed(() => {
   const configured = (settings.value?.subsite_domain || appStore.subsiteDomain || '').trim()
   if (configured) return configured
@@ -121,7 +147,7 @@ const sidebarDocuments = computed(() => {
     return [{
       id: 'admin-compliance',
       title: t('legal.adminCompliance'),
-      content_md: locale.value === 'zh' ? zhAdminCompliance : enAdminCompliance,
+      content_md: adminComplianceContent.value,
     }]
   }
   return mergeLegalDocuments(locale.value, settings.value?.login_agreement_documents)
@@ -137,7 +163,7 @@ const currentDocument = computed<LoginAgreementDocument | null>(() => {
     return {
       id: 'admin-compliance',
       title: t('adminCompliance.title'),
-      content_md: locale.value === 'zh' ? zhAdminCompliance : enAdminCompliance,
+      content_md: adminComplianceContent.value,
     }
   }
   const canonical = resolveLegalDocumentId(documentId.value) || documentId.value
@@ -162,6 +188,23 @@ const renderedHtml = computed(() => {
   const html = marked.parse(content) as string
   return sanitizeMarkdownHtml(html)
 })
+
+watch([currentDocument, activeId, siteName, isAdminComplianceDocument], () => {
+  if (typeof document === 'undefined') return
+  const docTitle = currentDocument.value?.title?.trim() || t('legal.notFound')
+  const title = `${docTitle} - ${siteName.value}`
+  document.title = title
+  const canonicalDocId = resolveLegalDocumentId(documentId.value)
+  const indexable = Boolean(currentDocument.value && canonicalDocId && !isAdminComplianceDocument.value)
+  applyRouteSeoMeta({
+    title,
+    description: expandSeoDescription('', docTitle, siteName.value),
+    canonicalPath: indexable && canonicalDocId ? `/legal/${canonicalDocId}` : undefined,
+    indexable,
+    siteName: siteName.value,
+    ogType: 'website',
+  })
+}, { immediate: true })
 
 onMounted(async () => {
   try {

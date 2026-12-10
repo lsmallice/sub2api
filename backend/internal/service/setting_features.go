@@ -148,40 +148,63 @@ func (s *SettingService) IsAffiliateEnabled(ctx context.Context) bool {
 	return value == "true"
 }
 
-// IsTeamsEnabled reports whether the Teams feature is enabled (defaults to true).
-func (s *SettingService) IsTeamsEnabled(ctx context.Context) (bool, error) {
+// isOptOutFeatureEnabled reads a boolean setting that defaults to defaultVal when unset
+// and fails closed with ErrServiceUnavailable on transient storage errors.
+func (s *SettingService) isOptOutFeatureEnabled(ctx context.Context, key string, defaultVal bool) (bool, error) {
 	if s == nil || s.settingRepo == nil {
-		return TeamsEnabledDefault, nil
+		return defaultVal, nil
 	}
-	value, err := s.settingRepo.GetValue(ctx, SettingKeyTeamsEnabled)
+	value, err := s.settingRepo.GetValue(ctx, key)
 	if err != nil {
 		if errors.Is(err, ErrSettingNotFound) {
-			return TeamsEnabledDefault, nil
+			return defaultVal, nil
 		}
 		return false, ErrServiceUnavailable.WithCause(err)
 	}
 	if strings.TrimSpace(value) == "" {
-		return TeamsEnabledDefault, nil
+		return defaultVal, nil
 	}
 	return !isFalseSettingValue(value), nil
 }
 
+// IsTeamsEnabled reports whether the Teams feature is enabled (defaults to true).
+func (s *SettingService) IsTeamsEnabled(ctx context.Context) (bool, error) {
+	return s.isOptOutFeatureEnabled(ctx, SettingKeyTeamsEnabled, TeamsEnabledDefault)
+}
+
 // IsSubsiteEnabled reports whether the Subsite feature is enabled (defaults to true).
 func (s *SettingService) IsSubsiteEnabled(ctx context.Context) (bool, error) {
-	if s == nil || s.settingRepo == nil {
-		return SubsiteEnabledDefault, nil
-	}
-	value, err := s.settingRepo.GetValue(ctx, SettingKeySubsiteEnabled)
-	if err != nil {
-		if errors.Is(err, ErrSettingNotFound) {
-			return SubsiteEnabledDefault, nil
-		}
-		return false, ErrServiceUnavailable.WithCause(err)
-	}
-	if strings.TrimSpace(value) == "" {
-		return SubsiteEnabledDefault, nil
-	}
-	return !isFalseSettingValue(value), nil
+	return s.isOptOutFeatureEnabled(ctx, SettingKeySubsiteEnabled, SubsiteEnabledDefault)
+}
+
+// IsAIToolsEnabled reports whether the AI Tools feature is enabled (defaults to true).
+func (s *SettingService) IsAIToolsEnabled(ctx context.Context) (bool, error) {
+	return s.isOptOutFeatureEnabled(ctx, SettingKeyAIToolsEnabled, AIToolsEnabledDefault)
+}
+
+// IsPersonalAPIKeyEnabled reports whether user personal API keys (uak_) are enabled (defaults to true).
+func (s *SettingService) IsPersonalAPIKeyEnabled(ctx context.Context) (bool, error) {
+	return s.isOptOutFeatureEnabled(ctx, SettingKeyPersonalAPIKeyEnabled, PersonalAPIKeyEnabledDefault)
+}
+
+// IsAPIKeyCreateVerificationEnabled reports whether create/rotate API key identity verification is enabled (defaults to true).
+func (s *SettingService) IsAPIKeyCreateVerificationEnabled(ctx context.Context) (bool, error) {
+	return s.isOptOutFeatureEnabled(ctx, SettingKeyAPIKeyCreateVerificationEnabled, APIKeyCreateVerificationEnabledDefault)
+}
+
+// IsBarkNotifyEnabled reports whether user-facing Bark push notifications are enabled (defaults to true).
+func (s *SettingService) IsBarkNotifyEnabled(ctx context.Context) (bool, error) {
+	return s.isOptOutFeatureEnabled(ctx, SettingKeyBarkNotifyEnabled, BarkNotifyEnabledDefault)
+}
+
+// IsFeishuNotifyEnabled reports whether user-facing Feishu bot notifications are enabled (defaults to true).
+func (s *SettingService) IsFeishuNotifyEnabled(ctx context.Context) (bool, error) {
+	return s.isOptOutFeatureEnabled(ctx, SettingKeyFeishuNotifyEnabled, FeishuNotifyEnabledDefault)
+}
+
+// IsWeComNotifyEnabled reports whether user-facing WeCom bot notifications are enabled (defaults to true).
+func (s *SettingService) IsWeComNotifyEnabled(ctx context.Context) (bool, error) {
+	return s.isOptOutFeatureEnabled(ctx, SettingKeyWeComNotifyEnabled, WeComNotifyEnabledDefault)
 }
 
 // IsAffiliateAdminRechargeEnabled reports whether admin balance
@@ -344,9 +367,12 @@ func (s *SettingService) LoginShapeDisguiseEnabled(ctx context.Context) bool {
 	return value == "true"
 }
 
-// PasskeyEnabled reports the effective runtime switch. WebAuthn deployment
+// PasskeyEnabled reports the effective global runtime switch. WebAuthn deployment
 // configuration remains the security boundary; the database setting can only
 // disable a valid configured relying party, never replace or weaken it.
+// Per-request/subsite usability checks belong in PasskeyUsableForRequest so
+// LoginRequiredFactors never downgrades platform admins or main-site users on
+// untrusted subsite domains.
 func (s *SettingService) PasskeyEnabled(ctx context.Context) (bool, error) {
 	if !s.passkeyConfigured() {
 		return false, nil
@@ -367,8 +393,13 @@ func (s *SettingService) PasskeyEnabled(ctx context.Context) (bool, error) {
 // PasskeyUsableForRequest reports whether Passkeys are enabled globally AND usable
 // for the current request environment (active subsite domain, request Host, and
 // Origin header against configured WebAuthn RPID / RPOrigins).
+// Active subsite domains never expose WebAuthn Passkeys because RPID / RPDisplayName
+// are bound to the main deployment and would leak main-site identity.
 // Storage read errors are returned so security gates can fail closed.
 func (s *SettingService) PasskeyUsableForRequest(ctx context.Context, host, origin string) (bool, error) {
+	if tenant, ok := SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.IsActive() {
+		return false, nil
+	}
 	enabled, err := s.PasskeyEnabled(ctx)
 	if err != nil {
 		return false, err
@@ -380,12 +411,6 @@ func (s *SettingService) PasskeyUsableForRequest(ctx context.Context, host, orig
 	rpID = strings.ToLower(strings.TrimSpace(rpID))
 	if rpID == "" {
 		return false, nil
-	}
-	if tenant, ok := SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.IsActive() {
-		domain, domainPort := parseWebAuthnHostCandidate(tenant.Domain)
-		if domain == "" || !isWebAuthnHostAllowed(domain, domainPort, rpID, rpOrigins, domainPort != "") {
-			return false, nil
-		}
 	}
 	if trimmedOrigin := strings.TrimSpace(origin); trimmedOrigin != "" {
 		if !isWebAuthnOriginAllowed(trimmedOrigin, rpID, rpOrigins) {

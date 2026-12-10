@@ -126,6 +126,9 @@ func (s *GatewayService) forwardBedrock(
 			}
 			return gone, newAnthropicClientGoneError(anthropicGoneRequest, err)
 		}
+		if !isClientContextEnded(ctx, c) {
+			return nil, normalizeNonClientCancelError(err)
+		}
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -150,16 +153,17 @@ func (s *GatewayService) forwardBedrock(
 	var usage *ClaudeUsage
 	var firstTokenMs *int
 	var clientDisconnect bool
+	var incompleteStream bool
 	var nonBillableUpstreamError bool
 	if reqStream {
 		modelMaxOutputTokens := resolveModelMaxOutputTokens(s.billingService, account, mappedModel, reqModel)
-		incompleteOutputCap := resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokens(body), modelMaxOutputTokens)
+		incompleteOutputCap := resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokensForProtocol(body, incompleteProtocolAnthropic), modelMaxOutputTokens)
 		var estimatedInputTokens int
 		var hasEstimatedInputTokens bool
 		var popRelease func()
 		ctx, popRelease = PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 			if !IsStreamInputUsageObserved(ctx, c) && len(body) > 0 {
-				estimatedInputTokens = estimateRequestInputTokens(body)
+				estimatedInputTokens = estimateRequestInputTokensForProtocol(body, incompleteProtocolAnthropic, mappedModel, reqModel)
 				hasEstimatedInputTokens = true
 			}
 			body = nil
@@ -184,6 +188,7 @@ func (s *GatewayService) forwardBedrock(
 		usage = streamResult.usage
 		firstTokenMs = streamResult.firstTokenMs
 		clientDisconnect = streamResult.clientDisconnect
+		incompleteStream = streamResult.incompleteStream
 		nonBillableUpstreamError = streamResult.nonBillableUpstreamError
 	} else {
 		nonStreamResult, err := s.handleBedrockNonStreamingResponse(ctx, resp, c, account)
@@ -192,7 +197,7 @@ func (s *GatewayService) forwardBedrock(
 			if upstream.departedClient(err) {
 				return anthropicClientGoneResult(account, body, reqModel, mappedModel, false, startTime, resp), newAnthropicClientGoneError(anthropicGoneRequest, err)
 			}
-			return nil, err
+			return nil, normalizeAnthropicNonStreamingReadError(c, resp, err)
 		}
 		usage = nonStreamResult.ClaudeUsage
 		nonBillableUpstreamError = nonStreamResult.nonBillableUpstreamError
@@ -213,6 +218,7 @@ func (s *GatewayService) forwardBedrock(
 		Duration:                 time.Since(startTime),
 		FirstTokenMs:             firstTokenMs,
 		ClientDisconnect:         clientDisconnect,
+		IncompleteStream:         incompleteStream,
 		// Bedrock 目前不支持 Anthropic 服务端 web_search，字段恒为 0；
 		// 一并接线，避免上游以后支持时又变成一条只对某平台开着的计费口子。
 		SearchCount: usage.WebSearchRequests,

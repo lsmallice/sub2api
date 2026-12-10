@@ -1128,6 +1128,12 @@ func TestAPIContracts(t *testing.T) {
 					"wechat_connect_scopes": "snsapi_login",
 					"teams_enabled": true,
 					"subsite_enabled": true,
+					"ai_tools_enabled": true,
+					"personal_api_key_enabled": true,
+					"api_key_create_verification_enabled": true,
+					"bark_notify_enabled": true,
+					"feishu_notify_enabled": true,
+					"wecom_notify_enabled": true,
 					"allow_user_view_error_requests": false,
 					"usage_user_ranking_enabled": false
 				}
@@ -1505,6 +1511,12 @@ func TestAPIContracts(t *testing.T) {
 					"force_email_on_third_party_signup": false,
 					"teams_enabled": true,
 					"subsite_enabled": true,
+					"ai_tools_enabled": true,
+					"personal_api_key_enabled": true,
+					"api_key_create_verification_enabled": true,
+					"bark_notify_enabled": true,
+					"feishu_notify_enabled": true,
+					"wecom_notify_enabled": true,
 					"allow_user_view_error_requests": false,
 					"usage_user_ranking_enabled": false
 				}

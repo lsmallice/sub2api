@@ -158,6 +158,19 @@
                 <div class="inline-flex items-center gap-1">
                   <Icon name="arrowUp" size="sm" class="h-3.5 w-3.5 text-violet-500" />
                   <span class="font-medium text-highlighted">{{ row.output_tokens?.toLocaleString() || 0 }}</span>
+                  <button
+                    v-if="canInspectZeroOutput(row)"
+                    type="button"
+                    data-testid="usage-zero-output-inspect"
+                    class="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded bg-amber-100 text-amber-700 ring-1 ring-inset ring-amber-300/80 transition-colors hover:bg-amber-200 dark:bg-amber-500/20 dark:text-amber-300 dark:ring-amber-500/40 dark:hover:bg-amber-500/30"
+                    :title="t('admin.usage.zeroOutputDiag.inspectTooltip')"
+                    :aria-label="t('admin.usage.zeroOutputDiag.inspectTooltip')"
+                    @click.stop="() => handleInspectZeroOutput(row)"
+                  >
+                    <svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-4.35-4.35m0 0A7.5 7.5 0 104.5 4.5a7.5 7.5 0 0012.15 12.15z" />
+                    </svg>
+                  </button>
                 </div>
               </div>
               <div v-if="row.cache_read_tokens > 0 || row.cache_creation_tokens > 0" class="usage-token-values flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -174,13 +187,13 @@
                   >{{ formatCacheHitRate(row) }}</span>
                 </div>
                 <div v-if="row.cache_creation_tokens > 0" class="inline-flex items-center gap-1">
-                  <svg class="h-3.5 w-3.5 text-amber-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>
+                  <svg class="h-3.5 w-3.5 shrink-0 text-amber-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>
                   <span class="font-medium text-amber-600 dark:text-amber-400">{{ formatCacheTokens(row.cache_creation_tokens) }}</span>
                   <span v-if="row.cache_creation_1h_tokens > 0" class="inline-flex items-center rounded-sm px-1 py-px text-[10px] font-medium leading-tight bg-orange-100 text-orange-600 ring-1 ring-inset ring-orange-200 dark:bg-orange-500/20 dark:text-orange-400 dark:ring-orange-500/30">1h</span>
                   <span v-if="row.cache_ttl_overridden" :title="t('usage.cacheTtlOverriddenHint')" class="inline-flex items-center rounded-sm px-1 py-px text-[10px] font-medium leading-tight bg-rose-100 text-rose-600 ring-1 ring-inset ring-rose-200 dark:bg-rose-500/20 dark:text-rose-400 dark:ring-rose-500/30 cursor-help">R</span>
                 </div>
               </div>
-              <div v-if="hasImageInputTokens(row)" class="flex items-center gap-2">
+              <div v-if="hasImageInputCost(row) && hasImageInputTokens(row)" class="flex items-center gap-2">
                 <div class="inline-flex items-center gap-1">
                   <svg class="h-3.5 w-3.5 text-fuchsia-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" /></svg>
                   <span class="font-medium text-fuchsia-600 dark:text-fuchsia-400">{{ row.image_input_tokens.toLocaleString() }}</span>
@@ -195,7 +208,7 @@
             </div>
             <!-- Token Detail Tooltip -->
             <div
-              class="group relative"
+              class="group relative shrink-0"
               @mouseenter="showTokenTooltip($event, row)"
               @mouseleave="hideTokenTooltip"
               @click.stop="showTokenTooltip($event, row)"
@@ -390,15 +403,15 @@
         <div class="space-y-1.5">
           <div>
             <div class="text-xs font-semibold text-highlighted mb-1">{{ t('usage.tokenDetails') }}</div>
-            <div v-if="tokenTooltipData && tokenTooltipData.input_tokens > 0 && !hasImageInputTokens(tokenTooltipData)" class="flex items-center justify-between gap-4">
+            <div v-if="tokenTooltipData && tokenTooltipData.input_tokens > 0 && !(hasImageInputCost(tokenTooltipData) && hasImageInputTokens(tokenTooltipData))" class="flex items-center justify-between gap-4">
               <span class="text-muted">{{ t('admin.usage.inputTokens') }}</span>
               <span class="font-medium text-highlighted">{{ tokenTooltipData.input_tokens.toLocaleString() }}</span>
             </div>
-            <div v-if="tokenTooltipData && hasImageInputTokens(tokenTooltipData) && textInputTokens(tokenTooltipData) > 0" class="flex items-center justify-between gap-4">
+            <div v-if="tokenTooltipData && hasImageInputCost(tokenTooltipData) && hasImageInputTokens(tokenTooltipData) && textInputTokens(tokenTooltipData) > 0" class="flex items-center justify-between gap-4">
               <span class="text-muted">{{ t('admin.usage.inputTokens') }}</span>
               <span class="font-medium text-highlighted">{{ textInputTokens(tokenTooltipData).toLocaleString() }}</span>
             </div>
-            <div v-if="tokenTooltipData && hasImageInputTokens(tokenTooltipData)" class="flex items-center justify-between gap-4">
+            <div v-if="tokenTooltipData && hasImageInputCost(tokenTooltipData) && hasImageInputTokens(tokenTooltipData)" class="flex items-center justify-between gap-4">
               <span class="text-muted">{{ t('usage.imageInputTokens') }}</span>
               <span class="font-medium text-fuchsia-600 dark:text-fuchsia-300">{{ tokenTooltipData.image_input_tokens.toLocaleString() }}</span>
             </div>
@@ -449,7 +462,7 @@
               <span class="text-muted">{{ t('admin.usage.cacheReadTokens') }}</span>
               <span class="font-medium text-highlighted">{{ tokenTooltipData.cache_read_tokens.toLocaleString() }}</span>
             </div>
-            <div v-if="tokenTooltipData && (cacheHitRatePercent(tokenTooltipData) ?? 0) > 0" class="flex items-center justify-between gap-4" :title="t('usage.cacheHitRateHint')">
+            <div v-if="tokenTooltipData && (cacheHitRatePercent(tokenTooltipData) ?? 0) > 0" data-testid="usage-tooltip-cache-hit-rate" class="flex items-center justify-between gap-4" :title="t('usage.cacheHitRateHint')">
               <span class="text-muted">{{ t('usage.cacheHitRate') }}</span>
               <span class="font-medium" :class="cacheHitRateClass(tokenTooltipData)">{{ formatCacheHitRate(tokenTooltipData) }}</span>
             </div>
@@ -508,9 +521,9 @@
                 <span class="text-muted">{{ t('usage.inputTokenPrice') }}</span>
                 <span class="font-medium text-sky-600 dark:text-sky-300">{{ formatTokenPricePerMillion(tooltipCosts.input_cost, textInputTokens(tooltipData)) }} {{ t('usage.perMillionTokens') }}</span>
               </div>
-              <div v-if="tooltipData && hasImageInputTokens(tooltipData)" class="flex items-center justify-between gap-4">
+              <div v-if="tooltipData && hasImageInputCost(tooltipData) && hasImageInputTokens(tooltipData)" class="flex items-center justify-between gap-4">
                 <span class="text-muted">{{ t('usage.imageInputTokenPrice') }}</span>
-                <span class="font-medium text-fuchsia-600 dark:text-fuchsia-300">{{ formatTokenPricePerMillion(tooltipData.image_input_cost ?? 0, tooltipData.image_input_tokens) }} {{ t('usage.perMillionTokens') }}</span>
+                <span class="font-medium text-fuchsia-600 dark:text-fuchsia-300">{{ formatTokenPricePerMillion(tooltipData.image_input_cost ?? 0, Math.min(tooltipData.image_input_tokens, tooltipData.input_tokens || tooltipData.image_input_tokens)) }} {{ t('usage.perMillionTokens') }}</span>
               </div>
               <div v-if="tooltipData && tooltipCosts.output_cost > 0 && textOutputTokens(tooltipData) > 0" class="flex items-center justify-between gap-4">
                 <span class="text-muted">{{ t('usage.outputTokenPrice') }}</span>
@@ -715,6 +728,57 @@ function isIndependentToolUsage(row: AdminUsageLog | null): boolean {
     row.cache_creation_tokens === 0 && row.cache_read_tokens === 0
 }
 
+function isExcludedZeroOutputRow(row: AdminUsageLog): boolean {
+  const model = (row.model ?? '').trim().toLowerCase()
+  if (
+    model.startsWith('deepseek-tools-') ||
+    model.includes('embedding') ||
+    model.includes('rerank') ||
+    model.startsWith('whisper') ||
+    model.startsWith('tts-') ||
+    model.includes('-tts') ||
+    model.includes('-asr') ||
+    model.includes('-ocr') ||
+    model.startsWith('gpt-image') ||
+    model.startsWith('dall-e') ||
+    model.startsWith('imagen') ||
+    model.startsWith('sora') ||
+    model.startsWith('veo') ||
+    model.startsWith('kling') ||
+    model.startsWith('cogvideo')
+  ) {
+    return true
+  }
+  const endpoints = [row.inbound_endpoint, row.upstream_endpoint]
+  for (const raw of endpoints) {
+    const lower = (raw ?? '').trim().toLowerCase()
+    if (
+      lower.includes('/embeddings') ||
+      lower.includes(':counttokens') ||
+      lower.includes(':embedcontent') ||
+      lower.includes(':batchembedcontents') ||
+      lower.includes('/count_tokens')
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+const canInspectZeroOutput = (row: AdminUsageLog): boolean => {
+  if (!props.allowZeroOutputDiagnostic || props.observer) return false
+  if (row.inflight || !(row.id > 0)) return false
+  if ((row.output_tokens ?? 0) !== 0 || (row.actual_cost ?? 0) <= 0) return false
+  if (isImageUsage(row) || isIndependentToolUsage(row)) return false
+  if (getDisplayBillingMode(row) !== BILLING_MODE_TOKEN) return false
+  if ((row.image_count ?? 0) > 0 || (row.image_output_tokens ?? 0) > 0) return false
+  return !isExcludedZeroOutputRow(row)
+}
+
+const handleInspectZeroOutput = (row: AdminUsageLog) => {
+  emit('inspectZeroOutput', row)
+}
+
 
 import DataTable from '@/components/common/DataTable.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
@@ -736,6 +800,8 @@ interface Props {
   observer?: boolean
   /** 分站后台：行内 owner_cost 的标签（空=不显示），由调用方传入，共享表格不带分站文案 */
   ownerCostLabel?: string
+  /** 仅主站超管用量页开启：允许点击查看 0 输出计费请求的上游原始响应诊断 */
+  allowZeroOutputDiagnostic?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -747,12 +813,14 @@ const props = withDefaults(defineProps<Props>(), {
   showUpstreamEndpoint: true,
   flat: false,
   observer: false,
-  ownerCostLabel: ''
+  ownerCostLabel: '',
+  allowZeroOutputDiagnostic: false
 })
 const emit = defineEmits<{
   requestIdClick: [requestID: string]
   userClick: [userID: number, email?: string]
   sort: [key: string, order: 'asc' | 'desc']
+  inspectZeroOutput: [row: AdminUsageLog]
 }>()
 const { t } = useI18n()
 const displayUser = (row: AdminUsageLog) => row.user ?? row.user_summary
@@ -883,6 +951,7 @@ const getRequestTypeLabel = (row: AdminUsageLog): string => {
   const requestType = resolveUsageRequestType(row)
   if (requestType === 'cyber') return t('usage.cyber')
   if (requestType === 'claude_refusal') return t('usage.claudeRefusal')
+  if (requestType === 'upstream_zero_output') return t('usage.upstreamZeroOutput')
   if (requestType === 'live') return t('usage.live')
   if (requestType === 'ws_v2') return t('usage.ws')
   if (requestType === 'stream') return t('usage.stream')
@@ -894,6 +963,7 @@ const getRequestTypeBadgeClass = (row: AdminUsageLog): string => {
   const requestType = resolveUsageRequestType(row)
   if (requestType === 'cyber') return 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200'
   if (requestType === 'claude_refusal') return 'bg-orange-100 text-orange-800 dark:bg-orange-900 dark:text-orange-200'
+  if (requestType === 'upstream_zero_output') return 'bg-amber-100 text-amber-900 ring-1 ring-inset ring-amber-400/50 dark:bg-amber-900/80 dark:text-amber-200 dark:ring-amber-500/40'
   if (requestType === 'live') return 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200'
   if (requestType === 'ws_v2') return 'bg-violet-100 text-violet-800 dark:bg-violet-900 dark:text-violet-200'
   if (requestType === 'stream') return 'bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200'

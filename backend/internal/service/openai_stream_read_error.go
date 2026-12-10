@@ -36,6 +36,7 @@ func (e *openAIUpstreamStreamReadError) Error() string {
 func (e *openAIUpstreamStreamReadError) Unwrap() error { return e.cause }
 
 func newOpenAIUpstreamStreamReadError(err error) error {
+	err = normalizeNonClientCancelError(err)
 	code, message := classifyOpenAIUpstreamStreamReadError(err)
 	return &openAIUpstreamStreamReadError{
 		cause:         err,
@@ -47,13 +48,21 @@ func newOpenAIUpstreamStreamReadError(err error) error {
 // shouldClassifyOpenAIUpstreamStreamReadError excludes cancellation and
 // response-size enforcement from upstream retry.
 func shouldClassifyOpenAIUpstreamStreamReadError(err error, contexts ...context.Context) bool {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
+	if err == nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
 		return false
 	}
+	hasLiveContext := false
 	for _, ctx := range contexts {
-		if ctx != nil && ctx.Err() != nil {
+		if ctx == nil {
+			continue
+		}
+		if ctx.Err() != nil {
 			return false
 		}
+		hasLiveContext = true
+	}
+	if errors.Is(err, context.Canceled) {
+		return hasLiveContext
 	}
 	return true
 }
@@ -83,4 +92,44 @@ func classifyOpenAIUpstreamStreamReadError(err error) (code, message string) {
 		}
 	}
 	return OpenAIUpstreamStreamReadErrorCode, "Upstream response stream was interrupted"
+}
+
+func isOpenAIUpstreamHTTP2StreamError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if code, _, ok := OpenAIUpstreamStreamReadErrorDetails(err); ok {
+		return code == OpenAIUpstreamHTTP2StreamErrorCode
+	}
+	code, _ := classifyOpenAIUpstreamStreamReadError(err)
+	return code == OpenAIUpstreamHTTP2StreamErrorCode
+}
+
+// observeOpenAIUpstreamStreamReadError feeds non-client-disconnect HTTP/2
+// upstream stream errors into the account circuit breaker using its dedicated
+// ObserveUpstreamStreamError path so the already-counted HTTP 200 header is
+// promoted rather than double-counted.
+func (s *OpenAIGatewayService) observeOpenAIUpstreamStreamReadError(
+	ctx context.Context,
+	account *Account,
+	err error,
+	clientDisconnected bool,
+) {
+	if s == nil || account == nil || account.ID <= 0 || err == nil || clientDisconnected {
+		return
+	}
+	if ctx == nil || ctx.Err() != nil {
+		return
+	}
+	if s.rateLimitService == nil {
+		return
+	}
+	breaker := s.rateLimitService.AccountCircuitBreaker()
+	if breaker == nil {
+		return
+	}
+	if !isOpenAIUpstreamHTTP2StreamError(err) {
+		return
+	}
+	breaker.ObserveUpstreamStreamError(ctx, account.ID, err)
 }

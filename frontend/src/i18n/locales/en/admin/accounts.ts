@@ -474,8 +474,13 @@ export default {
         noEligibleAccounts: 'Select API key accounts',
         batchLimit: 'A batch can probe at most 20 accounts',
         batchCompleted: 'Probed {count} account(s)',
-        batchPartial: 'Probe partially completed: {success} succeeded, {failed} failed'
+        batchPartial: 'Probe partially completed: {success} succeeded, {failed} failed',
+        rateSyncAnomalyBadge: 'Rate anomaly',
+        rateSyncAnomalyOverride: 'Confirm & apply'
       },
+      viewModels: 'View Models',
+      saveAndTest: 'Save & Test',
+      originChangeSecretWarning: 'Changing the upstream Base URL origin requires re-entering the API key or credential.',
       allPrivacyModes: 'All Privacy States',
       privacyUnset: 'Unset',
       privacyTrainingOff: 'Training data sharing disabled',
@@ -641,6 +646,8 @@ export default {
         deleteSuccess: 'Deleted {count} account(s)',
         enableScheduling: 'Enable Scheduling',
         disableScheduling: 'Disable Scheduling',
+        enableAccount: 'Enable Accounts',
+        disableAccount: 'Disable Accounts',
         resetStatus: 'Reset Status',
         refreshToken: 'Refresh Token',
         probeUpstreamBilling: 'Probe Upstream Rate',
@@ -752,10 +759,20 @@ export default {
       upstreamRequestIdHeader: 'Upstream ID',
       upstreamRequestIdHeaderPlaceholder: 'Leave empty to record nothing',
       upstreamRequestIdHeaderHelp: {
-        intro: 'Name of the response header in which the direct upstream declares its request ID. The value is recorded in the "Upstream ID" column of the usage log; leave empty to record nothing.',
-        examplesTitle: 'Common values',
+        intro: 'Name of the response header in which the direct upstream declares its request ID (case-insensitive, e.g. x-client-request-id and X-Client-Request-ID both match). The value is recorded in the "Upstream ID" column of the usage log; leave empty to record nothing.',
+        examplesTitle: 'Common values (click to fill)',
         sub2apiNote: 'Matches the request ID column of its usage log',
         official: '{platform} official API'
+      },
+      upstreamRequestIdHeaderDetect: {
+        button: 'Auto-detect',
+        detecting: 'Detecting...',
+        clickToFill: 'Click to fill this header name',
+        found: 'Detected and filled {header} (HTTP {status})',
+        candidatesLabel: 'All matches',
+        notFound: 'Upstream responded (HTTP {status}), but no known request ID header was found. Enter it manually.',
+        notFoundNeedKey: 'Upstream responded (HTTP {status}), but no known request ID header was found. If the upstream requires auth, enter the API Key and retry.',
+        failed: 'Auto-detect failed. Check the upstream URL, network, or proxy settings.'
       },
       // OpenAI specific hints
       openai: {
@@ -1341,6 +1358,7 @@ export default {
       priorityHint: 'Lower value accounts are used first',
       billingRateMultiplier: 'Billing Rate Multiplier',
       billingRateMultiplierHint: '0 = free, affects account billing only',
+      billingRateMultiplierInvalid: 'Please enter a valid non-negative rate multiplier',
       expiresAt: 'Expires At',
       expiresAtHint: 'Leave empty for no expiration',
       expiresAtTimezoneHint: 'Input is interpreted in your browser time zone ({timezone}).',
@@ -1940,11 +1958,15 @@ export default {
       viewStats: 'View Stats',
       usageStatistics: 'Usage Statistics',
       last30DaysUsage: 'Last 30 days usage statistics (based on actual usage days)',
+      lastNDaysUsage: 'Last {days} days usage statistics (based on actual usage days)',
       stats: {
+        rangeDays: 'Last {days}d',
         totalCost: '30-Day Total Cost',
+        totalCostWindow: '{days}-Day Total Cost',
         accumulatedCost: 'Accumulated cost',
         standardCost: 'Standard',
         totalRequests: '30-Day Total Requests',
+        totalRequestsWindow: '{days}-Day Total Requests',
         totalCalls: 'Total API calls',
         avgDailyCost: 'Daily Avg Cost',
         basedOnActualDays: 'Based on {days} actual usage days',
@@ -1959,6 +1981,7 @@ export default {
         date: 'Date',
         accumulatedTokens: 'Accumulated Tokens',
         totalTokens: '30-Day Total',
+        totalTokensWindow: '{days}-Day Total',
         dailyAvgTokens: 'Daily Average',
         performance: 'Performance',
         avgResponseTime: 'Avg Response',
@@ -1968,7 +1991,13 @@ export default {
         todayTokens: 'Today Tokens',
         todayCost: 'Today Cost',
         usageTrend: '30-Day Cost & Request Trend',
-        noData: 'No usage data available for this account'
+        usageTrendWindow: '{days}-Day Cost & Request Trend',
+        noData: 'No usage data available for this account',
+        loadFailed: 'Failed to load usage statistics',
+        timeoutTitle: 'Usage stats for the last {days} days timed out',
+        timeoutDescription: 'This account has heavy traffic in the selected window. Retry or switch to a shorter range.',
+        retry: 'Retry',
+        retryWith7Days: 'View Last 7d'
       },
       usageWindow: {
         statsTitle: '5-Hour Window Usage Statistics',
@@ -2070,6 +2099,11 @@ export default {
         thresholdPlaceholder: 'e.g. 5',
         thresholdHint: 'Trigger a notification when balance drops below this value (USD)',
         rechargeUrl: 'Recharge URL',
+      },
+      subsiteSelfOperatedHint: {
+        title: 'Account #{id} ({name}) is a subsite self-operated account',
+        description: 'This account belongs to subsite "{subsite}" (#{subsiteId}) and is isolated from the main-site account pool.',
+        action: 'View in Subsite Self-Operated Monitor',
       },
     },
 

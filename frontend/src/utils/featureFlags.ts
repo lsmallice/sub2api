@@ -141,18 +141,48 @@ export const FeatureFlags = {
   }),
   subsite: defineFlag({
     key: 'subsite_enabled',
-    mode: 'opt-out',
+    mode: 'opt-in',
     label: 'Subsite',
   }),
   subsiteSelfApply: defineFlag({
     key: 'subsite_self_apply_enabled',
-    mode: 'opt-out',
+    mode: 'opt-in',
     label: 'Subsite Self Apply',
   }),
   teams: defineFlag({
     key: 'teams_enabled',
     mode: 'opt-out',
     label: 'Teams',
+  }),
+  aiTools: defineFlag({
+    key: 'ai_tools_enabled',
+    mode: 'opt-out',
+    label: 'AI Tools',
+  }),
+  personalApiKey: defineFlag({
+    key: 'personal_api_key_enabled',
+    mode: 'opt-out',
+    label: 'Personal API Key',
+  }),
+  apiKeyCreateVerification: defineFlag({
+    key: 'api_key_create_verification_enabled',
+    mode: 'opt-out',
+    label: 'API Key Create Verification',
+  }),
+  barkNotify: defineFlag({
+    key: 'bark_notify_enabled',
+    mode: 'opt-out',
+    label: 'Bark Push Notifications',
+  }),
+  feishuNotify: defineFlag({
+    key: 'feishu_notify_enabled',
+    mode: 'opt-out',
+    label: 'Feishu Bot Notifications',
+  }),
+  wecomNotify: defineFlag({
+    key: 'wecom_notify_enabled',
+    mode: 'opt-out',
+    label: 'WeCom Bot Notifications',
   }),
   invoice: defineFlag({
     key: 'invoice_enabled',

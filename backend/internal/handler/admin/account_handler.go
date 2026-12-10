@@ -1255,6 +1255,8 @@ func (h *AccountHandler) Create(c *gin.Context) {
 
 	if result != nil && result.Replayed {
 		c.Header("X-Idempotency-Replayed", "true")
+	} else {
+		invalidateDashboardStatsCaches(c.Request.Context())
 	}
 	// OpenAI APIKey 账号创建后异步探测上游 /v1/responses 能力。
 	// 探测失败不影响账号创建响应。
@@ -1306,6 +1308,8 @@ func (h *AccountHandler) Duplicate(c *gin.Context) {
 
 	if result != nil && result.Replayed {
 		c.Header("X-Idempotency-Replayed", "true")
+	} else {
+		invalidateDashboardStatsCaches(c.Request.Context())
 	}
 	response.Success(c, result.Data)
 }
@@ -1404,6 +1408,10 @@ func (h *AccountHandler) Update(c *gin.Context) {
 	if len(req.Credentials) > 0 {
 		h.scheduleOpenAIResponsesProbe(account)
 	}
+	if h.upstreamBillingProbe != nil {
+		h.upstreamBillingProbe.InvalidateAccountCache(accountID)
+	}
+	invalidateDashboardStatsCaches(c.Request.Context())
 
 	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), account))
 }
@@ -1447,6 +1455,10 @@ func (h *AccountHandler) Delete(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	if h.upstreamBillingProbe != nil {
+		h.upstreamBillingProbe.InvalidateAccountCache(accountID)
+	}
+	invalidateDashboardStatsCaches(c.Request.Context())
 
 	response.Success(c, gin.H{"message": "Account deleted successfully"})
 }
@@ -1533,6 +1545,7 @@ func (h *AccountHandler) RecoverState(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	invalidateDashboardStatsCaches(c.Request.Context())
 
 	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), account))
 }
@@ -1568,6 +1581,7 @@ func (h *AccountHandler) SyncFromCRS(c *gin.Context) {
 		return
 	}
 
+	invalidateDashboardStatsCaches(c.Request.Context())
 	response.Success(c, result)
 }
 
@@ -1968,6 +1982,7 @@ func (h *AccountHandler) ClearError(c *gin.Context) {
 			log.Printf("[WARN] Failed to invalidate token cache for account %d: %v", accountID, invalidateErr)
 		}
 	}
+	invalidateDashboardStatsCaches(c.Request.Context())
 
 	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), account))
 }
@@ -2111,6 +2126,14 @@ func (h *AccountHandler) BatchDelete(c *gin.Context) {
 	sort.Slice(errorsByAccount, func(i, j int) bool {
 		return errorsByAccount[i].AccountID < errorsByAccount[j].AccountID
 	})
+	if len(successIDs) > 0 {
+		if h.upstreamBillingProbe != nil {
+			for _, id := range successIDs {
+				h.upstreamBillingProbe.InvalidateAccountCache(id)
+			}
+		}
+		invalidateDashboardStatsCaches(c.Request.Context())
+	}
 
 	response.Success(c, gin.H{
 		"total":       len(accountIDs),
@@ -2180,6 +2203,9 @@ func (h *AccountHandler) BatchClearError(c *gin.Context) {
 	if err := g.Wait(); err != nil {
 		response.ErrorFrom(c, err)
 		return
+	}
+	if successCount > 0 {
+		invalidateDashboardStatsCaches(c.Request.Context())
 	}
 
 	response.Success(c, gin.H{
@@ -2422,6 +2448,9 @@ func (h *AccountHandler) BatchCreate(c *gin.Context) {
 			}()
 		}
 
+		if success > 0 {
+			invalidateDashboardStatsCaches(ctx)
+		}
 		return gin.H{
 			"success": success,
 			"failed":  failed,
@@ -2616,6 +2645,14 @@ func (h *AccountHandler) BulkUpdate(c *gin.Context) {
 		return
 	}
 
+	if result != nil && result.Success > 0 {
+		if h.upstreamBillingProbe != nil {
+			for _, id := range req.AccountIDs {
+				h.upstreamBillingProbe.InvalidateAccountCache(id)
+			}
+		}
+		invalidateDashboardStatsCaches(c.Request.Context())
+	}
 	response.Success(c, result)
 }
 
@@ -2824,6 +2861,7 @@ func (h *AccountHandler) ClearRateLimit(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	invalidateDashboardStatsCaches(c.Request.Context())
 
 	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), account))
 }
@@ -3019,6 +3057,7 @@ func (h *AccountHandler) SetSchedulable(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	invalidateDashboardStatsCaches(c.Request.Context())
 
 	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), account))
 }
@@ -3345,6 +3384,12 @@ func (h *AccountHandler) SyncUpstreamModelsPreview(c *gin.Context) {
 		Extra:       extra,
 	}
 	if req.ProxyID != nil && *req.ProxyID > 0 {
+		// Using a saved proxy routes an unsaved preview URL through stored
+		// proxy credentials and egress; require step-up 2FA before touching
+		// the proxy record or making outbound requests.
+		if !middleware.EnforceStepUp(c, h.totpService, h.userService, h.settingService) {
+			return
+		}
 		if h.adminService == nil {
 			response.InternalError(c, "Proxy service is not configured")
 			return
@@ -3386,6 +3431,156 @@ func (h *AccountHandler) SyncUpstreamModelsPreview(c *gin.Context) {
 	}
 
 	response.Success(c, catalog)
+}
+
+// DetectUpstreamRequestIDHeader probes a saved account's upstream response headers
+// and returns the highest-priority request ID header name plus all matched candidates.
+// POST /api/v1/admin/accounts/:id/upstream-request-id-header/detect
+func (h *AccountHandler) DetectUpstreamRequestIDHeader(c *gin.Context) {
+	middleware.SkipAudit(c)
+	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || accountID <= 0 {
+		response.BadRequest(c, "Invalid account ID")
+		return
+	}
+	if h.accountTestService == nil {
+		response.InternalError(c, "Account test service is not configured")
+		return
+	}
+	account, err := h.adminService.GetAccount(c.Request.Context(), accountID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	result, err := h.accountTestService.DetectUpstreamRequestIDHeader(c.Request.Context(), account)
+	if err != nil {
+		var syncErr *service.UpstreamModelSyncError
+		if errors.As(err, &syncErr) {
+			switch syncErr.Kind {
+			case service.UpstreamModelSyncErrorConfiguration, service.UpstreamModelSyncErrorUnsupported:
+				response.BadRequest(c, syncErr.SafeMessage())
+			case service.UpstreamModelSyncErrorInternal:
+				response.InternalError(c, syncErr.SafeMessage())
+			default:
+				slog.Warn("detect_upstream_request_id_header_failed", "account_id", accountID, "kind", syncErr.Kind)
+				response.Error(c, http.StatusBadGateway, syncErr.SafeMessage())
+			}
+			return
+		}
+		slog.Warn("detect_upstream_request_id_header_failed", "account_id", accountID)
+		response.Error(c, http.StatusBadGateway, "Failed to probe upstream response headers")
+		return
+	}
+	response.Success(c, result)
+}
+
+// DetectUpstreamRequestIDHeaderPreview probes upstream response headers using
+// unsaved connection settings from the account create/edit modal.
+// POST /api/v1/admin/accounts/upstream-request-id-header/detect-preview
+func (h *AccountHandler) DetectUpstreamRequestIDHeaderPreview(c *gin.Context) {
+	var req struct {
+		Platform                  string            `json:"platform" binding:"required"`
+		Type                      string            `json:"type" binding:"required"`
+		BaseURL                   string            `json:"base_url"`
+		AccountID                 string            `json:"account_id"`
+		APIKey                    string            `json:"api_key"`
+		APIProtocol               string            `json:"api_protocol"`
+		APIBaseURLs               map[string]string `json:"api_base_urls"`
+		AccountMode               string            `json:"account_mode"`
+		AnthropicAPIKeyAuthScheme string            `json:"anthropic_apikey_auth_scheme"`
+		ProxyID                   *int64            `json:"proxy_id"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		middleware.SkipAudit(c)
+		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+	if req.ProxyID == nil || *req.ProxyID <= 0 {
+		middleware.SkipAudit(c)
+	}
+
+	credentials := make(map[string]any, 6)
+	if apiKey := strings.TrimSpace(req.APIKey); apiKey != "" {
+		credentials["api_key"] = apiKey
+	}
+	if baseURL := strings.TrimSpace(req.BaseURL); baseURL != "" {
+		credentials["base_url"] = baseURL
+	}
+	if accountID := strings.TrimSpace(req.AccountID); accountID != "" {
+		credentials["account_id"] = accountID
+	}
+	if protocol := strings.TrimSpace(req.APIProtocol); protocol != "" {
+		credentials["api_protocol"] = protocol
+	}
+	if len(req.APIBaseURLs) > 0 {
+		apiBaseURLs := make(map[string]any, len(req.APIBaseURLs))
+		for protocol, baseURL := range req.APIBaseURLs {
+			apiBaseURLs[protocol] = baseURL
+		}
+		credentials["api_base_urls"] = apiBaseURLs
+	}
+	if mode := strings.TrimSpace(req.AccountMode); mode != "" {
+		credentials["account_mode"] = mode
+	}
+
+	var extra map[string]any
+	if scheme := strings.TrimSpace(req.AnthropicAPIKeyAuthScheme); scheme == "authorization_bearer" || scheme == "x_api_key" {
+		extra = map[string]any{"anthropic_apikey_auth_scheme": scheme}
+	}
+
+	tempAccount := &service.Account{
+		Platform:    req.Platform,
+		Type:        req.Type,
+		Credentials: credentials,
+		Extra:       extra,
+	}
+	if req.ProxyID != nil && *req.ProxyID > 0 {
+		// Using a saved proxy routes an unsaved preview URL through stored
+		// proxy credentials and egress; require step-up 2FA before touching
+		// the proxy record or making outbound requests.
+		if !middleware.EnforceStepUp(c, h.totpService, h.userService, h.settingService) {
+			return
+		}
+		if h.adminService == nil {
+			response.InternalError(c, "Proxy service is not configured")
+			return
+		}
+		proxy, err := h.adminService.GetProxy(c.Request.Context(), *req.ProxyID)
+		if err != nil || proxy == nil {
+			response.BadRequest(c, "Invalid proxy ID")
+			return
+		}
+		proxyID := *req.ProxyID
+		tempAccount.ProxyID = &proxyID
+		tempAccount.Proxy = proxy
+	}
+
+	if h.accountTestService == nil {
+		response.InternalError(c, "Account test service is not configured")
+		return
+	}
+
+	result, err := h.accountTestService.DetectUpstreamRequestIDHeader(c.Request.Context(), tempAccount)
+	if err != nil {
+		var syncErr *service.UpstreamModelSyncError
+		if errors.As(err, &syncErr) {
+			switch syncErr.Kind {
+			case service.UpstreamModelSyncErrorConfiguration, service.UpstreamModelSyncErrorUnsupported:
+				response.BadRequest(c, syncErr.SafeMessage())
+			case service.UpstreamModelSyncErrorInternal:
+				response.InternalError(c, syncErr.SafeMessage())
+			default:
+				slog.Warn("detect_upstream_request_id_header_preview_failed", "platform", req.Platform, "kind", syncErr.Kind)
+				response.Error(c, http.StatusBadGateway, syncErr.SafeMessage())
+			}
+			return
+		}
+		slog.Warn("detect_upstream_request_id_header_preview_failed", "platform", req.Platform)
+		response.Error(c, http.StatusBadGateway, "Failed to probe upstream response headers")
+		return
+	}
+	response.Success(c, result)
 }
 
 // SetPrivacy handles setting privacy for a single OpenAI/Antigravity OAuth account

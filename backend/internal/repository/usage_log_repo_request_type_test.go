@@ -255,12 +255,13 @@ func TestExecUsageLogInsertNoResult_PersistsRequestedModel(t *testing.T) {
 		CreatedAt:      time.Date(2025, 1, 4, 12, 0, 0, 0, time.UTC),
 	})
 
-	mock.ExpectExec("INSERT INTO usage_logs").
+	mock.ExpectQuery("INSERT INTO usage_logs").
 		WithArgs(anySliceToDriverValues(prepared.args)...).
-		WillReturnResult(sqlmock.NewResult(0, 1))
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(77)))
 
-	err := execUsageLogInsertNoResult(context.Background(), db, prepared)
+	id, err := execUsageLogInsertNoResult(context.Background(), db, prepared)
 	require.NoError(t, err)
+	require.Equal(t, int64(77), id)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -324,6 +325,34 @@ func TestPrepareUsageLogInsert_ClaudeRefusalKeepsStreamFlag(t *testing.T) {
 		require.Equal(t, stream, prepared.args[32], "拒答不覆盖真实 stream 字段")
 		require.Equal(t, false, prepared.args[33])
 		require.Equal(t, service.RequestTypeClaudeRefusal, log.RequestType)
+	}
+}
+
+func TestPrepareUsageLogInsert_UpstreamZeroOutputKeepsStreamFlag(t *testing.T) {
+	upstreamID := "oneapi-zero-insert"
+	for _, stream := range []bool{true, false} {
+		log := &service.UsageLog{
+			UserID:            1,
+			APIKeyID:          2,
+			AccountID:         3,
+			RequestID:         "req-upstream-zero-output",
+			UpstreamRequestID: &upstreamID,
+			Model:             "claude-sonnet-4",
+			RequestedModel:    "claude-sonnet-4",
+			InputTokens:       500,
+			OutputTokens:      0,
+			RequestType:       service.RequestTypeUpstreamZeroOutput,
+			Stream:            stream,
+			CreatedAt:         time.Date(2025, 1, 5, 14, 0, 0, 0, time.UTC),
+		}
+
+		prepared := prepareUsageLogInsert(log)
+
+		require.Len(t, prepared.args, len(usageLogInsertArgTypes))
+		require.Equal(t, int16(service.RequestTypeUpstreamZeroOutput), prepared.args[31], "request_type 入库值是 7")
+		require.Equal(t, stream, prepared.args[32], "上游零输出不覆盖真实 stream 字段")
+		require.Equal(t, false, prepared.args[33])
+		require.Equal(t, service.RequestTypeUpstreamZeroOutput, log.RequestType)
 	}
 }
 
@@ -952,6 +981,13 @@ func TestBuildRequestTypeFilterConditionLegacyFallback(t *testing.T) {
 			request:   int16(service.RequestTypeClaudeRefusal),
 			wantWhere: "request_type = $3",
 			wantArg:   int16(service.RequestTypeClaudeRefusal),
+		},
+		{
+			// 上游零输出是显式类型，没有 legacy 推导：只按 request_type 精确匹配，不能顺带命中 request_type=0 的旧行。
+			name:      "upstream_zero_output_exact_match",
+			request:   int16(service.RequestTypeUpstreamZeroOutput),
+			wantWhere: "request_type = $3",
+			wantArg:   int16(service.RequestTypeUpstreamZeroOutput),
 		},
 		{
 			name:      "invalid_request_type_normalized_to_unknown",

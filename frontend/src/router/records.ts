@@ -190,14 +190,14 @@ export const routes: RouteRecordRaw[] = [
     }
   },
   {
-    path: '/auth/subsite-callback',
-    alias: '/auth/handoff-callback',
+    path: '/auth/handoff-callback',
+    alias: '/auth/subsite-callback',
     name: 'AuthHandoffCallback',
     component: () => import('@/views/auth/SubsiteCallbackView.vue'),
     meta: {
       requiresAuth: false,
       title: 'Sign-In Callback',
-      titleKey: 'auth.subsiteCallback.pageTitle'
+      titleKey: 'auth.handoffCallback.pageTitle'
     }
   },
   {
@@ -326,6 +326,7 @@ export const routes: RouteRecordRaw[] = [
     meta: {
       requiresAuth: true,
       requiresAdmin: false,
+      requiresAITools: true,
       title: 'Batch Image Guide',
       titleKey: 'batchImageGuide.title',
       descriptionKey: 'batchImageGuide.description'
@@ -338,6 +339,7 @@ export const routes: RouteRecordRaw[] = [
     meta: {
       requiresAuth: true,
       requiresAdmin: false,
+      requiresAITools: true,
       title: 'Infinite Canvas',
       titleKey: 'infiniteCanvas.title',
       descriptionKey: 'infiniteCanvas.description'
@@ -1134,6 +1136,7 @@ export const routes: RouteRecordRaw[] = [
     name: 'NotFound',
     component: () => import('@/views/NotFoundView.vue'),
     meta: {
+      requiresAuth: false,
       title: '404 Not Found'
     }
   }

@@ -406,10 +406,16 @@ type UpdateSettingsRequest struct {
 	AuthSourceGooglePlatformQuotas   map[string]*service.DefaultPlatformQuotaSetting `json:"auth_source_default_google_platform_quotas"`
 	AuthSourceDingTalkPlatformQuotas map[string]*service.DefaultPlatformQuotaSetting `json:"auth_source_default_dingtalk_platform_quotas"`
 
-	AllowUserViewErrorRequests *bool `json:"allow_user_view_error_requests"`
-	UsageUserRankingEnabled    *bool `json:"usage_user_ranking_enabled"`
-	TeamsEnabled               *bool `json:"teams_enabled"`
-	SubsiteEnabled             *bool `json:"subsite_enabled"`
+	AllowUserViewErrorRequests      *bool `json:"allow_user_view_error_requests"`
+	UsageUserRankingEnabled         *bool `json:"usage_user_ranking_enabled"`
+	TeamsEnabled                    *bool `json:"teams_enabled"`
+	SubsiteEnabled                  *bool `json:"subsite_enabled"`
+	AIToolsEnabled                  *bool `json:"ai_tools_enabled"`
+	PersonalAPIKeyEnabled           *bool `json:"personal_api_key_enabled"`
+	APIKeyCreateVerificationEnabled *bool `json:"api_key_create_verification_enabled"`
+	BarkNotifyEnabled               *bool `json:"bark_notify_enabled"`
+	FeishuNotifyEnabled             *bool `json:"feishu_notify_enabled"`
+	WeComNotifyEnabled              *bool `json:"wecom_notify_enabled"`
 }
 
 // UpdateSettings 更新系统设置
@@ -712,6 +718,24 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	}
 	if req.SubsiteEnabled == nil {
 		omitted[service.SettingKeySubsiteEnabled] = struct{}{}
+	}
+	if req.AIToolsEnabled == nil {
+		omitted[service.SettingKeyAIToolsEnabled] = struct{}{}
+	}
+	if req.PersonalAPIKeyEnabled == nil {
+		omitted[service.SettingKeyPersonalAPIKeyEnabled] = struct{}{}
+	}
+	if req.APIKeyCreateVerificationEnabled == nil {
+		omitted[service.SettingKeyAPIKeyCreateVerificationEnabled] = struct{}{}
+	}
+	if req.BarkNotifyEnabled == nil {
+		omitted[service.SettingKeyBarkNotifyEnabled] = struct{}{}
+	}
+	if req.FeishuNotifyEnabled == nil {
+		omitted[service.SettingKeyFeishuNotifyEnabled] = struct{}{}
+	}
+	if req.WeComNotifyEnabled == nil {
+		omitted[service.SettingKeyWeComNotifyEnabled] = struct{}{}
 	}
 	passkeyEnabled := previousSettings.PasskeyEnabled
 	if req.PasskeyEnabled != nil {
@@ -2014,6 +2038,42 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.SubsiteEnabled
 		}(),
+		AIToolsEnabled: func() bool {
+			if req.AIToolsEnabled != nil {
+				return *req.AIToolsEnabled
+			}
+			return previousSettings.AIToolsEnabled
+		}(),
+		PersonalAPIKeyEnabled: func() bool {
+			if req.PersonalAPIKeyEnabled != nil {
+				return *req.PersonalAPIKeyEnabled
+			}
+			return previousSettings.PersonalAPIKeyEnabled
+		}(),
+		APIKeyCreateVerificationEnabled: func() bool {
+			if req.APIKeyCreateVerificationEnabled != nil {
+				return *req.APIKeyCreateVerificationEnabled
+			}
+			return previousSettings.APIKeyCreateVerificationEnabled
+		}(),
+		BarkNotifyEnabled: func() bool {
+			if req.BarkNotifyEnabled != nil {
+				return *req.BarkNotifyEnabled
+			}
+			return previousSettings.BarkNotifyEnabled
+		}(),
+		FeishuNotifyEnabled: func() bool {
+			if req.FeishuNotifyEnabled != nil {
+				return *req.FeishuNotifyEnabled
+			}
+			return previousSettings.FeishuNotifyEnabled
+		}(),
+		WeComNotifyEnabled: func() bool {
+			if req.WeComNotifyEnabled != nil {
+				return *req.WeComNotifyEnabled
+			}
+			return previousSettings.WeComNotifyEnabled
+		}(),
 		OpsMonitoringEnabled: func() bool {
 			if req.OpsMonitoringEnabled != nil {
 				return *req.OpsMonitoringEnabled
@@ -2877,14 +2937,20 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 
 		AffiliateEnabled: updatedSettings.AffiliateEnabled,
 
-		RiskControlEnabled:          updatedSettings.RiskControlEnabled,
-		CyberSessionBlockEnabled:    updatedSettings.CyberSessionBlockEnabled,
-		CyberSessionBlockTTLSeconds: updatedSettings.CyberSessionBlockTTLSeconds,
-		AccountSchedulingThresholds: updatedSettings.AccountSchedulingThresholds,
-		AllowUserViewErrorRequests:  updatedSettings.AllowUserViewErrorRequests,
-		UsageUserRankingEnabled:     updatedSettings.UsageUserRankingEnabled,
-		TeamsEnabled:                updatedSettings.TeamsEnabled,
-		SubsiteEnabled:              updatedSettings.SubsiteEnabled,
+		RiskControlEnabled:              updatedSettings.RiskControlEnabled,
+		CyberSessionBlockEnabled:        updatedSettings.CyberSessionBlockEnabled,
+		CyberSessionBlockTTLSeconds:     updatedSettings.CyberSessionBlockTTLSeconds,
+		AccountSchedulingThresholds:     updatedSettings.AccountSchedulingThresholds,
+		AllowUserViewErrorRequests:      updatedSettings.AllowUserViewErrorRequests,
+		UsageUserRankingEnabled:         updatedSettings.UsageUserRankingEnabled,
+		TeamsEnabled:                    updatedSettings.TeamsEnabled,
+		SubsiteEnabled:                  updatedSettings.SubsiteEnabled,
+		AIToolsEnabled:                  updatedSettings.AIToolsEnabled,
+		PersonalAPIKeyEnabled:           updatedSettings.PersonalAPIKeyEnabled,
+		APIKeyCreateVerificationEnabled: updatedSettings.APIKeyCreateVerificationEnabled,
+		BarkNotifyEnabled:               updatedSettings.BarkNotifyEnabled,
+		FeishuNotifyEnabled:             updatedSettings.FeishuNotifyEnabled,
+		WeComNotifyEnabled:              updatedSettings.WeComNotifyEnabled,
 	}
 	if fastPolicy, err := h.settingService.GetOpenAIFastPolicySettings(c.Request.Context()); err != nil {
 		slog.Error("openai_fast_policy_settings_get_failed", "error", err)

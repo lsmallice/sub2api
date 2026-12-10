@@ -720,7 +720,14 @@ type ForwardResult struct {
 	Duration                    time.Duration
 	FirstTokenMs                *int // 首字时间（流式请求）
 	ClientDisconnect            bool // 客户端是否在流式传输过程中断开
-	ReasoningEffort             *string
+	// IncompleteStream is true when an upstream stream ended before receiving
+	// any protocol terminal frame (used to keep issue #456 truncated-stream
+	// billing distinct from completed zero-output 200 responses).
+	IncompleteStream bool
+	// PolicyRefusalBilled marks an upstream policy/safety refusal whose
+	// zero-output input charge must be preserved (e.g. DeepSeek Safety 400).
+	PolicyRefusalBilled bool
+	ReasoningEffort     *string
 	// RequestedReasoningEffort is the client-requested effort before mapping.
 	RequestedReasoningEffort *string
 	// ServiceTier records the tier requested by the client. OpenAI uses
@@ -744,6 +751,9 @@ type ForwardResult struct {
 	FixedToolBilling          bool // tool surcharges use DeepSeek tool pricing & tool multiplier; model tokens retain their multiplier
 	AudioUsage                *AudioUsage
 	OCRPages                  int
+	// noOutputExpected 标记天然无文本输出 token 的非生成类动作（如 Gemini countTokens / embedContent），
+	// 防止其被归类为 RequestTypeUpstreamZeroOutput。
+	noOutputExpected bool
 }
 
 // GatewayFailureStage identifies which request stage failed. The zero value is
@@ -826,6 +836,17 @@ type UpstreamFailoverError struct {
 	// AnthropicPassthrough 记录本次上游 HTTP 错误来自 Anthropic API Key 透传账号，
 	// 供 failover 耗尽时在分组未开启错误脱敏的前提下原样回传上游 JSON 错误体。
 	AnthropicPassthrough bool
+	// Cause optionally retains an underlying sentinel error (such as
+	// ErrUpstreamContextCanceled) for errors.Is inspection without altering
+	// legacy Error() formatting.
+	Cause error
+}
+
+func (e *UpstreamFailoverError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
 }
 
 func (e *UpstreamFailoverError) Error() string {

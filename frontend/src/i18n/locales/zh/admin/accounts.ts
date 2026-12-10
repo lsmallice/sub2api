@@ -359,8 +359,13 @@ export default {
         noEligibleAccounts: '请选择 API Key 账号',
         batchLimit: '每次最多探测 20 个账号',
         batchCompleted: '已完成 {count} 个账号的倍率探测',
-        batchPartial: '倍率探测部分完成：成功 {success} 个，失败 {failed} 个'
+        batchPartial: '倍率探测部分完成：成功 {success} 个，失败 {failed} 个',
+        rateSyncAnomalyBadge: '倍率异常',
+        rateSyncAnomalyOverride: '确认并应用'
       },
+      viewModels: '查看可用模型',
+      saveAndTest: '保存并测试连接',
+      originChangeSecretWarning: '若修改了上游 Base URL 的域名/来源，必须重新输入 API Key 或凭据才能保存。',
       allPrivacyModes: '全部Privacy状态',
       privacyUnset: '未设置',
       privacyTrainingOff: '已关闭训练数据共享',
@@ -736,6 +741,8 @@ export default {
         deleteSuccess: '已成功删除 {count} 个账号',
         enableScheduling: '批量启用调度',
         disableScheduling: '批量停止调度',
+        enableAccount: '批量启用账号',
+        disableAccount: '批量禁用账号',
         resetStatus: '批量重置状态',
         refreshToken: '批量刷新令牌',
         probeUpstreamBilling: '探测上游倍率',
@@ -845,10 +852,20 @@ export default {
       upstreamRequestIdHeader: '上游ID',
       upstreamRequestIdHeaderPlaceholder: '留空不记录',
       upstreamRequestIdHeaderHelp: {
-        intro: '填写直接上游在响应头中声明请求标识的头名，记录到用量明细的“上游ID”列；留空则不记录。',
-        examplesTitle: '常见取值',
+        intro: '填写直接上游在响应头中声明请求标识的头名（不区分大小写，如 x-client-request-id / X-Client-Request-ID 均可识别），记录到用量明细的“上游ID”列；留空则不记录。',
+        examplesTitle: '常见取值（点击填入）',
         sub2apiNote: '对应对方用量明细的请求ID列',
         official: '{platform} 官方 API'
+      },
+      upstreamRequestIdHeaderDetect: {
+        button: '自动探测',
+        detecting: '探测中...',
+        clickToFill: '点击填入该响应头名',
+        found: '已识别并填入 {header}（HTTP {status}）',
+        candidatesLabel: '全部候选',
+        notFound: '上游已响应（HTTP {status}），未识别到常见请求 ID 响应头，请手动填写。',
+        notFoundNeedKey: '上游已响应（HTTP {status}），未识别到常见请求 ID 响应头；若上游需鉴权，请先填写 API Key 后重试。',
+        failed: '自动探测失败，请检查上游地址、网络或代理配置'
       },
       // OpenAI specific hints
       openai: {
@@ -1417,6 +1434,7 @@ export default {
       priorityHint: '优先级越小的账号优先使用',
       billingRateMultiplier: '账号计费倍率',
       billingRateMultiplierHint: '0 表示不计费，仅影响账号计费',
+      billingRateMultiplierInvalid: '请输入有效的非负账号计费倍率',
       expiresAt: '过期时间',
       expiresAtHint: '留空表示不过期',
       expiresAtTimezoneHint: '输入按浏览器本地时区（{timezone}）解释。',
@@ -2002,11 +2020,15 @@ export default {
       viewStats: '查看统计',
       usageStatistics: '使用统计',
       last30DaysUsage: '近30天使用统计（日均基于实际使用天数）',
+      lastNDaysUsage: '近{days}天使用统计（日均基于实际使用天数）',
       stats: {
+        rangeDays: '近{days}天',
         totalCost: '30天总费用',
+        totalCostWindow: '{days}天总费用',
         accumulatedCost: '累计成本',
         standardCost: '标准计费',
         totalRequests: '30天总请求',
+        totalRequestsWindow: '{days}天总请求',
         totalCalls: '累计调用次数',
         avgDailyCost: '日均费用',
         basedOnActualDays: '基于 {days} 天实际使用',
@@ -2021,6 +2043,7 @@ export default {
         date: '日期',
         accumulatedTokens: '累计 Token',
         totalTokens: '30天总计',
+        totalTokensWindow: '{days}天总计',
         dailyAvgTokens: '日均 Token',
         performance: '性能',
         avgResponseTime: '平均响应',
@@ -2030,7 +2053,13 @@ export default {
         todayTokens: '今日 Token',
         todayCost: '今日费用',
         usageTrend: '30天费用与请求趋势',
-        noData: '该账号暂无使用数据'
+        usageTrendWindow: '{days}天费用与请求趋势',
+        noData: '该账号暂无使用数据',
+        loadFailed: '加载使用统计失败',
+        timeoutTitle: '近{days}天使用统计查询超时',
+        timeoutDescription: '该账号在所选时间窗口内请求量较大，请重试或切换更短的时间范围。',
+        retry: '重试',
+        retryWith7Days: '改看近7天'
       },
       balanceAlert: {
         title: '余额告危通知',
@@ -2040,6 +2069,11 @@ export default {
         thresholdPlaceholder: '例如 5',
         thresholdHint: '余额低于此值\uff08美元\uff09时触发通知',
         rechargeUrl: '充值链接',
+      },
+      subsiteSelfOperatedHint: {
+        title: '该账号 #{id}（{name}）属于分站自营账号',
+        description: '该账号归属分站「{subsite}」（#{subsiteId}），不在主站账号池中展示。',
+        action: '前往分站自营监管查看',
       },
     },
 

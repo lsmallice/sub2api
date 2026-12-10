@@ -140,6 +140,8 @@ func TestSubsiteRepository_DistributableGroupListsExcludeSelfOperated(t *testing
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "name", "description", "platform", "status", "subscription_type",
 			"rate_multiplier", "subsite_distributable", "is_exclusive", "subsite_min_rate_multiplier",
+			"allow_image_generation", "allow_batch_image_generation", "image_rate_independent", "image_rate_multiplier",
+			"image_price_1k", "image_price_2k", "image_price_4k",
 		}))
 	_, err = repo.ListDistributableGroups(context.Background())
 	require.NoError(t, err)
@@ -147,7 +149,9 @@ func TestSubsiteRepository_DistributableGroupListsExcludeSelfOperated(t *testing
 	mock.ExpectQuery(regexp.QuoteMeta(`AND g.subsite_id IS NULL`)).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "name", "description", "platform", "status", "subscription_type",
-			"rate_multiplier", "subsite_distributable", "is_exclusive", "subsite_min_rate_multiplier", "active_subsites_count",
+			"rate_multiplier", "subsite_distributable", "is_exclusive", "subsite_min_rate_multiplier",
+			"allow_image_generation", "allow_batch_image_generation", "image_rate_independent", "image_rate_multiplier",
+			"image_price_1k", "image_price_2k", "image_price_4k", "active_subsites_count",
 		}))
 	_, err = repo.ListAllGroupsForSubsiteAdmin(context.Background())
 	require.NoError(t, err)
@@ -434,6 +438,137 @@ func TestGroupAndAccountRepositories_SelfOperatedIsolation_SQLite(t *testing.T) 
 	require.Len(t, allSelfOpAccs, 2)
 }
 
+func TestAccountRepository_ListBySubsiteIDWithFilters_GroupSortAndUpstreamHost(t *testing.T) {
+	client := newSelfOperatedSQLiteClient(t, "file:self_operated_list_filters?mode=memory&cache=shared")
+	ctx := context.Background()
+
+	groupRepo := newGroupRepositoryWithSQL(client, nil)
+	accountRepo := newAccountRepositoryWithSQL(client, nil, nil)
+	var filteredRepo service.SubsiteFilteredAccountRepository = accountRepo
+
+	sub1 := int64(101)
+	sub2 := int64(202)
+	modeBal := service.SubsiteFundingModeBalanceOnly
+
+	mainGroup := &service.Group{
+		Name:             "main-g-filter",
+		Platform:         service.PlatformOpenAI,
+		Status:           service.StatusActive,
+		SubscriptionType: service.SubscriptionTypeStandard,
+		RateMultiplier:   1.0,
+	}
+	require.NoError(t, groupRepo.Create(ctx, mainGroup))
+
+	sub1Group := &service.Group{
+		Name:                    "sub1-g-filter",
+		Platform:                service.PlatformOpenAI,
+		Status:                  service.StatusActive,
+		SubscriptionType:        service.SubscriptionTypeStandard,
+		RateMultiplier:          1.2,
+		SubsiteID:               &sub1,
+		SelfOperatedFundingMode: &modeBal,
+	}
+	require.NoError(t, groupRepo.Create(ctx, sub1Group))
+
+	accAlpha := &service.Account{
+		Name:        "alpha-bound",
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeAPIKey,
+		Concurrency: 5,
+		Priority:    10,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		SubsiteID:   &sub1,
+	}
+	require.NoError(t, accountRepo.Create(ctx, accAlpha))
+	accBeta := &service.Account{
+		Name:        "beta-ungrouped",
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeAPIKey,
+		Concurrency: 5,
+		Priority:    50,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		SubsiteID:   &sub1,
+	}
+	require.NoError(t, accountRepo.Create(ctx, accBeta))
+	accOtherSub := &service.Account{
+		Name:        "other-subsite",
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeAPIKey,
+		Concurrency: 5,
+		Priority:    99,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		SubsiteID:   &sub2,
+	}
+	require.NoError(t, accountRepo.Create(ctx, accOtherSub))
+
+	// Bind accAlpha to sub1Group (and simulate a mis-bound mainGroup link to verify defense-in-depth).
+	require.NoError(t, client.AccountGroup.Create().SetAccountID(accAlpha.ID).SetGroupID(sub1Group.ID).SetPriority(1).Exec(ctx))
+	require.NoError(t, client.AccountGroup.Create().SetAccountID(accAlpha.ID).SetGroupID(mainGroup.ID).SetPriority(2).Exec(ctx))
+
+	// 1. Owned group filter returns only accAlpha
+	boundList, boundPage, err := filteredRepo.ListBySubsiteIDWithFilters(ctx, sub1, pagination.PaginationParams{Page: 1, PageSize: 20}, service.SubsiteAccountListFilter{
+		GroupID: sub1Group.ID,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), boundPage.Total)
+	require.Len(t, boundList, 1)
+	require.Equal(t, accAlpha.ID, boundList[0].ID)
+
+	// 2. Ungrouped filter returns only accBeta
+	ungroupedList, ungroupedPage, err := filteredRepo.ListBySubsiteIDWithFilters(ctx, sub1, pagination.PaginationParams{Page: 1, PageSize: 20}, service.SubsiteAccountListFilter{
+		GroupID: service.AccountListGroupUngrouped,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), ungroupedPage.Total)
+	require.Len(t, ungroupedList, 1)
+	require.Equal(t, accBeta.ID, ungroupedList[0].ID)
+
+	// 3. Defense-in-depth: filtering by mainGroup ID returns 0 rows even if a stale account_groups row exists
+	foreignList, foreignPage, err := filteredRepo.ListBySubsiteIDWithFilters(ctx, sub1, pagination.PaginationParams{Page: 1, PageSize: 20}, service.SubsiteAccountListFilter{
+		GroupID: mainGroup.ID,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(0), foreignPage.Total)
+	require.Empty(t, foreignList)
+
+	// 4. Sort by priority desc puts accBeta (50) before accAlpha (10)
+	sortedDesc, _, err := filteredRepo.ListBySubsiteIDWithFilters(ctx, sub1, pagination.PaginationParams{
+		Page:      1,
+		PageSize:  20,
+		SortBy:    "priority",
+		SortOrder: "desc",
+	}, service.SubsiteAccountListFilter{})
+	require.NoError(t, err)
+	require.Len(t, sortedDesc, 2)
+	require.Equal(t, accBeta.ID, sortedDesc[0].ID)
+	require.Equal(t, accAlpha.ID, sortedDesc[1].ID)
+
+	// 5. Upstream host SQL predicate emits normalized host filter + subsite_id filter (Postgres dialect via sqlmock)
+	var capturedCountSQL string
+	pgCounter := &countingQueryMatcher{sql: &capturedCountSQL}
+	pgMockRepo, pgMock := newModelAvailabilityCandidateRepo(t, pgCounter)
+	pgMock.ExpectQuery("accounts").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+	pgMock.ExpectQuery("accounts").WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	hostItems, hostPage, err := pgMockRepo.ListBySubsiteIDWithFilters(ctx, sub1, pagination.PaginationParams{
+		Page:      1,
+		PageSize:  20,
+		SortBy:    "priority",
+		SortOrder: "desc",
+	}, service.SubsiteAccountListFilter{
+		UpstreamHost: "https://API.Relay.Test:443/v1",
+	})
+	require.NoError(t, err)
+	require.Empty(t, hostItems)
+	require.Equal(t, int64(0), hostPage.Total)
+	require.NoError(t, pgMock.ExpectationsWereMet())
+	require.Contains(t, capturedCountSQL, `"subsite_id"`)
+	require.Contains(t, capturedCountSQL, `regexp_replace`)
+	require.Contains(t, capturedCountSQL, `ORDER BY`)
+}
+
 func TestListModelAvailabilityCandidates_ProjectedSQL_EnforcesSubsiteIsolation(t *testing.T) {
 	// Grouped path enforces a.subsite_id IS NOT DISTINCT FROM g.subsite_id
 	{
@@ -496,4 +631,159 @@ func TestUsageLogInsert_PreservesSubsiteSelfOperatedFields(t *testing.T) {
 	bestEffortQuery, bestEffortArgs := buildUsageLogBestEffortInsertQuery([]usageLogInsertPrepared{prepared})
 	require.Contains(t, bestEffortQuery, "subsite_funding_mode")
 	require.Len(t, bestEffortArgs, len(usageLogInsertArgTypes))
+}
+
+func TestGroupAndAccountRepositories_SoftDeletedGroupDoesNotLeakIntoSubsiteAccountBindings_SQLite(t *testing.T) {
+	client := newSelfOperatedSQLiteClient(t, "file:self_operated_soft_del_group?mode=memory&cache=shared")
+	ctx := context.Background()
+
+	groupRepo := newGroupRepositoryWithSQL(client, nil)
+	accountRepo := newAccountRepositoryWithSQL(client, nil, nil)
+
+	sub1 := int64(301)
+	sub2 := int64(302)
+	modeBal := service.SubsiteFundingModeBalanceOnly
+
+	gDeleteForSubsite := &service.Group{
+		Name:                    "sub301-to-delete",
+		Platform:                service.PlatformOpenAI,
+		Status:                  service.StatusActive,
+		SubscriptionType:        service.SubscriptionTypeStandard,
+		RateMultiplier:          1.0,
+		SubsiteID:               &sub1,
+		SelfOperatedFundingMode: &modeBal,
+	}
+	gLive := &service.Group{
+		Name:                    "sub301-live",
+		Platform:                service.PlatformOpenAI,
+		Status:                  service.StatusActive,
+		SubscriptionType:        service.SubscriptionTypeStandard,
+		RateMultiplier:          1.0,
+		SubsiteID:               &sub1,
+		SelfOperatedFundingMode: &modeBal,
+	}
+	gLegacyOrphan := &service.Group{
+		Name:                    "sub301-legacy-orphan",
+		Platform:                service.PlatformOpenAI,
+		Status:                  service.StatusActive,
+		SubscriptionType:        service.SubscriptionTypeStandard,
+		RateMultiplier:          1.0,
+		SubsiteID:               &sub1,
+		SelfOperatedFundingMode: &modeBal,
+	}
+	gForeign := &service.Group{
+		Name:                    "sub302-foreign",
+		Platform:                service.PlatformOpenAI,
+		Status:                  service.StatusActive,
+		SubscriptionType:        service.SubscriptionTypeStandard,
+		RateMultiplier:          1.0,
+		SubsiteID:               &sub2,
+		SelfOperatedFundingMode: &modeBal,
+	}
+	for _, g := range []*service.Group{gDeleteForSubsite, gLive, gLegacyOrphan, gForeign} {
+		require.NoError(t, groupRepo.Create(ctx, g))
+	}
+
+	acc1 := &service.Account{
+		Name:        "sub301-acc-1",
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeAPIKey,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		Concurrency: 5,
+		Priority:    10,
+		SubsiteID:   &sub1,
+		Credentials: map[string]any{"api_key": "test-key-must-not-leak-1"},
+	}
+	acc2 := &service.Account{
+		Name:        "sub301-acc-orphan-only",
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeAPIKey,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		Concurrency: 5,
+		Priority:    10,
+		SubsiteID:   &sub1,
+		Credentials: map[string]any{"api_key": "test-key-must-not-leak-2"},
+	}
+	require.NoError(t, accountRepo.Create(ctx, acc1))
+	require.NoError(t, accountRepo.Create(ctx, acc2))
+	require.NoError(t, client.AccountGroup.Create().SetAccountID(acc1.ID).SetGroupID(gDeleteForSubsite.ID).SetPriority(1).Exec(ctx))
+	require.NoError(t, client.AccountGroup.Create().SetAccountID(acc1.ID).SetGroupID(gLive.ID).SetPriority(2).Exec(ctx))
+	require.NoError(t, client.AccountGroup.Create().SetAccountID(acc1.ID).SetGroupID(gLegacyOrphan.ID).SetPriority(3).Exec(ctx))
+	require.NoError(t, client.AccountGroup.Create().SetAccountID(acc1.ID).SetGroupID(gForeign.ID).SetPriority(4).Exec(ctx))
+	require.NoError(t, client.AccountGroup.Create().SetAccountID(acc2.ID).SetGroupID(gLegacyOrphan.ID).SetPriority(1).Exec(ctx))
+
+	// 1. DeleteForSubsite rejects wrong subsite and cleans account_groups atomically for the owner.
+	require.ErrorIs(t, groupRepo.DeleteForSubsite(ctx, gDeleteForSubsite.ID, sub2), service.ErrGroupNotFound)
+	require.NoError(t, groupRepo.DeleteForSubsite(ctx, gDeleteForSubsite.ID, sub1))
+
+	// 2. Simulate pre-existing production orphan data: soft-delete gLegacyOrphan via raw SQL
+	// without deleting its account_groups rows.
+	_, err := client.ExecContext(ctx, "UPDATE groups SET deleted_at = CURRENT_TIMESTAMP WHERE id = $1", gLegacyOrphan.ID)
+	require.NoError(t, err)
+
+	// 3. ListBySubsiteIDWithFilters must omit deleted AND foreign group IDs and return only live owned group IDs.
+	listed, pageRes, err := accountRepo.ListBySubsiteIDWithFilters(ctx, sub1, pagination.PaginationParams{Page: 1, PageSize: 20}, service.SubsiteAccountListFilter{})
+	require.NoError(t, err)
+	require.Equal(t, int64(2), pageRes.Total)
+	byID := make(map[int64]service.Account, len(listed))
+	for _, item := range listed {
+		byID[item.ID] = item
+	}
+	require.Equal(t, []int64{gLive.ID}, byID[acc1.ID].GroupIDs)
+	require.Len(t, byID[acc1.ID].AccountGroups, 1)
+	require.Empty(t, byID[acc2.ID].GroupIDs, "account whose only binding is a soft-deleted group must report empty group_ids")
+	require.Empty(t, byID[acc2.ID].AccountGroups)
+
+	// 4. Ungrouped filter must include acc2 even when an orphaned account_groups row points to a soft-deleted group.
+	ungrouped, ungroupedPage, err := accountRepo.ListBySubsiteIDWithFilters(ctx, sub1, pagination.PaginationParams{Page: 1, PageSize: 20}, service.SubsiteAccountListFilter{
+		GroupID: service.AccountListGroupUngrouped,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), ungroupedPage.Total)
+	require.Len(t, ungrouped, 1)
+	require.Equal(t, acc2.ID, ungrouped[0].ID)
+
+	// 5. GroupRepo.Delete also cleans account_groups so acc1 becomes ungrouped for sub1 cleanly.
+	require.NoError(t, groupRepo.Delete(ctx, gLive.ID))
+	ungroupedAfter, _, err := accountRepo.ListBySubsiteIDWithFilters(ctx, sub1, pagination.PaginationParams{Page: 1, PageSize: 20}, service.SubsiteAccountListFilter{
+		GroupID: service.AccountListGroupUngrouped,
+	})
+	require.NoError(t, err)
+	require.Len(t, ungroupedAfter, 2)
+
+	// 6. GetByIDForSubsite also omits deleted and cross-subsite groups.
+	gotAcc1, err := accountRepo.GetByIDForSubsite(ctx, acc1.ID, sub1)
+	require.NoError(t, err)
+	require.Empty(t, gotAcc1.GroupIDs)
+
+	// 7. GetOwnershipIncludingDeleted distinguishes live, soft-deleted, cross-tenant, and missing rows.
+	ownerSub, deleted, exists, err := groupRepo.GetOwnershipIncludingDeleted(ctx, gLegacyOrphan.ID)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.True(t, deleted)
+	require.NotNil(t, ownerSub)
+	require.Equal(t, sub1, *ownerSub)
+
+	ownerSub, deleted, exists, err = groupRepo.GetOwnershipIncludingDeleted(ctx, gForeign.ID)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.False(t, deleted)
+	require.NotNil(t, ownerSub)
+	require.Equal(t, sub2, *ownerSub)
+
+	_, _, exists, err = groupRepo.GetOwnershipIncludingDeleted(ctx, 999999)
+	require.NoError(t, err)
+	require.False(t, exists)
+
+	batchDelRes, err := accountRepo.BatchUpdateForSubsite(ctx, sub1, []int64{acc2.ID}, "delete", nil)
+	require.NoError(t, err)
+	require.Equal(t, []int64{acc2.ID}, batchDelRes.SuccessIDs)
+	accOwnerSub, accDeleted, accExists, err := accountRepo.GetOwnershipIncludingDeleted(ctx, acc2.ID)
+	require.NoError(t, err)
+	require.True(t, accExists)
+	require.True(t, accDeleted)
+	require.NotNil(t, accOwnerSub)
+	require.Equal(t, sub1, *accOwnerSub)
 }

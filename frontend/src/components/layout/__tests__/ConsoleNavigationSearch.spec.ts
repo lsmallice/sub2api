@@ -207,6 +207,7 @@ describe('console navigation search', () => {
       subsite_self_apply_enabled: true,
     } as NonNullable<typeof app.cachedPublicSettings>
     auth.user = { id: 1, role: 'admin', owns_subsite: false } as NonNullable<typeof auth.user>
+    await flushPromises()
 
     await search('/admin/subsites')
     expect(wrapper.text()).toContain('nav.subsiteManagement')
@@ -328,5 +329,28 @@ describe('console navigation search', () => {
       expect(svg.attributes('data-slot')).toBe('itemLeadingIcon')
       expect(svg.html()).not.toMatch(/#[0-9a-fA-F]{3,8}/)
     }
+  })
+
+  it('#953: hides AI tool destinations from command palette when ai_tools_enabled is false', async () => {
+    const { wrapper } = await render('user')
+    useAppStore().cachedPublicSettings = {
+      payment_enabled: false,
+      channel_monitor_enabled: false,
+      ai_tools_enabled: false,
+    } as NonNullable<ReturnType<typeof useAppStore>['cachedPublicSettings']>
+
+    await search('/infinite-canvas')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(0)
+    await search('/batch-image')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(0)
+
+    useAppStore().cachedPublicSettings = {
+      payment_enabled: false,
+      channel_monitor_enabled: false,
+      ai_tools_enabled: true,
+    } as NonNullable<ReturnType<typeof useAppStore>['cachedPublicSettings']>
+    await search('')
+    await search('/infinite-canvas')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(1)
   })
 })

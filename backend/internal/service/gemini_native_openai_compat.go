@@ -114,8 +114,8 @@ func (s *GeminiMessagesCompatService) forwardGeminiNativeViaOpenAICompat(
 				clientErr = c.Request.Context().Err()
 			}
 			if geminiClientCancelDispatched(ctx, c, err, attemptTrace) {
-				return geminiClientGoneForwardResult(
-					"gemini_usage.client_gone_estimated", account, body, originalModel, mappedModel, stream, start,
+				return geminiClientGoneForwardResultForProtocol(
+					"gemini_usage.client_gone_estimated", account, body, originalModel, mappedModel, stream, start, incompleteProtocolGemini,
 				), clientErr
 			}
 			return nil, clientErr
@@ -148,14 +148,12 @@ func (s *GeminiMessagesCompatService) forwardGeminiNativeViaOpenAICompat(
 		var requestedMaxOutputTokens int
 		var popRelease func()
 		ctx, popRelease = PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
-			if len(chatBody) > 0 {
-				requestedMaxOutputTokens = extractRequestedMaxOutputTokens(chatBody)
-			} else if len(body) > 0 {
-				requestedMaxOutputTokens = extractRequestedMaxOutputTokens(body)
-			}
 			if len(body) > 0 {
-				estimatedInputTokens = estimateRequestInputTokens(body)
+				requestedMaxOutputTokens = extractRequestedMaxOutputTokensForProtocol(body, incompleteProtocolGemini)
+				estimatedInputTokens = estimateRequestInputTokensForProtocol(body, incompleteProtocolGemini, mappedModel, originalModel)
 				hasEstimatedInputTokens = true
+			} else if len(chatBody) > 0 {
+				requestedMaxOutputTokens = extractRequestedMaxOutputTokensForProtocol(chatBody, incompleteProtocolForEndpoint(endpoint))
 			}
 			body = nil
 			chatBody = nil
@@ -175,7 +173,7 @@ func (s *GeminiMessagesCompatService) forwardGeminiNativeViaOpenAICompat(
 			if !result.ClientDisconnect {
 				event = "gemini_usage.balance_abort_estimated"
 			}
-			applyIncompleteGeminiUsageWithCap(event, account, mappedModel, &result.Usage, outputTokens, body, estimatedInputTokens, hasEstimatedInputTokens, requestedMaxOutputTokens, hasFinalOutput, originalModel)
+			applyIncompleteGeminiUsageWithCapForProtocol(event, account, mappedModel, &result.Usage, outputTokens, body, estimatedInputTokens, hasEstimatedInputTokens, requestedMaxOutputTokens, hasFinalOutput, incompleteProtocolGemini, originalModel)
 		}
 		return result, err
 	}
@@ -188,9 +186,16 @@ func (s *GeminiMessagesCompatService) forwardGeminiNativeViaOpenAICompat(
 			if clientErr == nil && c != nil && c.Request != nil {
 				clientErr = c.Request.Context().Err()
 			}
-			return geminiClientGoneForwardResult(
-				"gemini_usage.client_gone_estimated", account, body, originalModel, mappedModel, false, start,
-			), clientErr
+			res := geminiClientGoneForwardResultForProtocol(
+				"gemini_usage.client_gone_estimated", account, body, originalModel, mappedModel, false, start, incompleteProtocolGemini,
+			)
+			if res != nil && resp != nil {
+				// Preserve upstream headers so usage_logs.upstream_request_id is
+				// populated without overwriting res.RequestID (which can carry
+				// billing dedup semantics).
+				res.UpstreamHeaders = resp.Header
+			}
+			return res, clientErr
 		}
 		return nil, s.writeGoogleError(c, http.StatusBadGateway, "Invalid Gemini upstream response")
 	}
@@ -206,6 +211,8 @@ func (s *GeminiMessagesCompatService) forwardGeminiNativeViaOpenAICompat(
 	if status, explicitError := geminiBridgeFailureStatus(raw, "", gjson.ParseBytes(raw), false); status != 0 {
 		defer GuardUpstreamFinancialError(c, status, raw)()
 		result.NonBillableUpstreamError = explicitError && geminiBridgeNonBillableFailure(raw)
+		result.PolicyRefusalBilled = !geminiBridgeNonBillableFailure(raw)
+		result.IncompleteStream = !result.NonBillableUpstreamError
 		return result, s.writeGoogleError(c, status, sanitizeUpstreamErrorMessage(extractGeminiBridgeErrorMessage(raw)))
 	}
 	usageMetadata := geminiBridgeUsageMetadata(usage, geminiBridgeUsageObject(raw))
@@ -1604,6 +1611,7 @@ func (s *GeminiMessagesCompatService) pipeOpenAIStreamAsGemini(
 		}
 		if status, explicitError := geminiBridgeFailureStatus(parsed.data, failureEventType, parsed.root, true); status != 0 {
 			policyFailure = policyFailure || !geminiBridgeNonBillableFailure(parsed.data)
+			result.PolicyRefusalBilled = policyFailure
 			result.NonBillableUpstreamError = !policyFailure && (result.NonBillableUpstreamError || explicitError)
 			streamStatus = status
 			financialFailure = financialFailure || IsUpstreamFinancialError(status, parsed.data)
@@ -1808,6 +1816,7 @@ func (s *GeminiMessagesCompatService) pipeOpenAIStreamAsGemini(
 			streamErr = nil
 			financialFailure = false
 			policyFailure = false
+			result.PolicyRefusalBilled = false
 			result.NonBillableUpstreamError = false
 		}
 	}
@@ -1893,6 +1902,8 @@ func (s *GeminiMessagesCompatService) pipeOpenAIStreamAsGemini(
 		streamErr = errors.New("gemini upstream stream omitted usage")
 	}
 	if streamErr != nil {
+		result.PolicyRefusalBilled = policyFailure
+		result.IncompleteStream = !result.NonBillableUpstreamError
 		if financialFailure {
 			WriteUpstreamFinancialError(c, http.StatusPaymentRequired, nil)
 			return result, meter.tokens(), hasFinalOutput, streamErr

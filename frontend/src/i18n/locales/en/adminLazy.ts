@@ -1,8 +1,11 @@
 import adminAccessKeys from './adminAccessKeys'
 import { deploymentMessages } from '@/components/admin/operations/deploymentMessages'
 import { ipv6Messages } from '@/components/admin/proxy/ipv6Messages'
+import adminCompliance from './adminCompliance'
+import onboardingAdmin from './onboardingAdmin'
 import opsCenter from './opsCenter'
 import upstreamChannels from './upstreamChannels'
+import overview from './admin/overview'
 import channels from './admin/channels'
 import accounts from './admin/accounts'
 import resources from './admin/resources'
@@ -29,6 +32,10 @@ import { serverlessMessages } from '@/components/admin/operations/serverlessMess
 export default {
   deployment: deploymentMessages.en,
   ipv6: ipv6Messages.en,
+  ...adminCompliance,
+  onboarding: {
+    admin: onboardingAdmin,
+  },
   serverless: serverlessMessages.en.serverless,
   opsAutomation: opsAutomationMessages.en.opsAutomation,
   accountOps,
@@ -40,6 +47,7 @@ export default {
   ipAudit,
   moderationCategories,
   admin: {
+    ...overview,
     ...channels,
     ...accounts,
     ...resources,

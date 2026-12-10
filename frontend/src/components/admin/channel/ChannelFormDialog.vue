@@ -514,8 +514,8 @@
         <UButton
           type="submit"
           form="channel-form"
-          :disabled="submitting || readOnly"
-          :loading="submitting"
+          :disabled="submitting || readOnly || groupsLoading || !groupsReady"
+          :loading="submitting || groupsLoading || !groupsReady"
           :label="submitting
             ? t('common.submitting', 'Submitting...')
             : channel
@@ -579,11 +579,15 @@ const props = withDefaults(defineProps<{
   adapter: ChannelsAdapter
   groups: ChannelGroupOption[]
   groupsLoading?: boolean
+  groupsReady?: boolean
+  groupsVersion?: number
   allChannelsForConflict: Channel[]
   webSearchGlobalEnabled?: boolean
   readOnly?: boolean
 }>(), {
   groupsLoading: false,
+  groupsReady: true,
+  groupsVersion: 0,
   webSearchGlobalEnabled: false,
   readOnly: false,
 })
@@ -813,8 +817,14 @@ function addPricingEntry(sectionIdx: number) {
 const syncingSectionUids = reactive(new Set<string>())
 const syncingTimePricingSectionUids = reactive(new Set<string>())
 
+const UNICODE_DASH_RE = /[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/g
+
+function normalizeModelNameDashes(model: string): string {
+  return model.trim().replace(UNICODE_DASH_RE, '-')
+}
+
 function normalizeTimePricingModelKey(model: string): string {
-  const lower = model.trim().toLowerCase()
+  const lower = normalizeModelNameDashes(model).toLowerCase()
   return lower.startsWith('claude-') ? lower.replace(/\./g, '-') : lower
 }
 
@@ -972,8 +982,8 @@ async function syncUpstreamTimePricing(sectionUid: string) {
   const existingModels: string[] = []
   for (const entry of targetSection.model_pricing) {
     for (const m of entry.models) {
-      const trimmed = m.trim()
-      if (trimmed) existingModels.push(trimmed)
+      const normalized = normalizeModelNameDashes(m)
+      if (normalized) existingModels.push(normalized)
     }
   }
 
@@ -1020,18 +1030,29 @@ async function syncUpstreamTimePricing(sectionUid: string) {
     }
 
     const normalizedLookup = new Map<string, ChannelTimePricing>()
-    for (const [model, tp] of matchedEntries) {
-      const key = normalizeTimePricingModelKey(model)
-      if (key && !normalizedLookup.has(key)) {
-        normalizedLookup.set(key, tp)
-      }
-    }
+    const lookupSigs = new Map<string, string>()
     const unscheduledSet = new Set<string>(
       (result.unscheduled_models || []).map(m => normalizeTimePricingModelKey(m)).filter(Boolean),
     )
     const ambiguousSet = new Set<string>(
       (result.ambiguous_models || []).map(m => normalizeTimePricingModelKey(m)).filter(Boolean),
     )
+    for (const [model, tp] of matchedEntries) {
+      const key = normalizeTimePricingModelKey(model)
+      if (!key || ambiguousSet.has(key)) continue
+      const sig = canonicalTimePricingSignature(tp)
+      const prevSig = lookupSigs.get(key)
+      if (prevSig !== undefined) {
+        if (prevSig !== sig) {
+          ambiguousSet.add(key)
+          normalizedLookup.delete(key)
+          lookupSigs.delete(key)
+        }
+        continue
+      }
+      lookupSigs.set(key, sig)
+      normalizedLookup.set(key, tp)
+    }
 
     let updatedRuleCount = 0
     const nextEntries: PricingFormEntry[] = []
@@ -1694,11 +1715,27 @@ function distributeRulesToPlatforms(apiRules: AccountStatsPricingRule[]) {
     const section = form.platforms.find(s => s.platform === targetPlatform)
     if (!section) continue
 
+    // Preserve all valid positive group_ids (even if options lag or haven't hydrated yet)
+    // and only strip invalid/non-positive or duplicate values; deleted bindings are filtered server-side.
+    const ruleGroupIds = Array.from(
+      new Set(
+        (apiRule.group_ids || [])
+          .map(Number)
+          .filter((gid) => Number.isInteger(gid) && gid > 0),
+      ),
+    )
+
     const formRule: FormPricingRule = {
       _uid: createDraftUid('rule'),
       name: apiRule.name || '',
-      group_ids: [...(apiRule.group_ids || [])],
-      account_ids: [...(apiRule.account_ids || [])],
+      group_ids: ruleGroupIds,
+      account_ids: Array.from(
+        new Set(
+          (apiRule.account_ids || [])
+            .map(Number)
+            .filter((aid) => Number.isInteger(aid) && aid > 0),
+        ),
+      ),
       pricing: (apiRule.pricing || []).map(p => ({
         _uid: createDraftUid('pricing'),
         models: [...(p.models || [])],
@@ -1792,16 +1829,55 @@ async function initFormFromChannel(channel: Channel | null) {
   }
 }
 
+let hydratedGroupsVersion: number | null = null
+let globalListenersAttached = false
+
+function attachGlobalListeners() {
+  if (globalListenersAttached || typeof document === 'undefined' || typeof window === 'undefined') return
+  globalListenersAttached = true
+  document.addEventListener('click', handleRuleAccountClickOutside)
+  window.addEventListener('resize', updateAllOpenRuleAccountDropdowns)
+  window.addEventListener('scroll', updateAllOpenRuleAccountDropdowns, true)
+}
+
+function detachGlobalListeners() {
+  if (!globalListenersAttached || typeof document === 'undefined' || typeof window === 'undefined') return
+  globalListenersAttached = false
+  document.removeEventListener('click', handleRuleAccountClickOutside)
+  window.removeEventListener('resize', updateAllOpenRuleAccountDropdowns)
+  window.removeEventListener('scroll', updateAllOpenRuleAccountDropdowns, true)
+}
+
 watch(
-  [() => props.show, () => props.channel, () => props.groups],
-  ([show]) => {
+  [() => props.show, () => props.channel],
+  ([show, channel]) => {
     if (show) {
-      void initFormFromChannel(props.channel)
+      attachGlobalListeners()
+      hydratedGroupsVersion = props.groupsReady ? props.groupsVersion : null
+      void initFormFromChannel(channel)
     } else {
+      detachGlobalListeners()
+      hydratedGroupsVersion = null
       resetForm()
     }
   },
   { immediate: true },
+)
+
+watch(
+  [() => props.groupsReady, () => props.groupsVersion, () => props.groups],
+  ([ready, version]) => {
+    if (!props.show || !props.channel || !ready) return
+    if (hydratedGroupsVersion !== version) {
+      hydratedGroupsVersion = version
+      const sessionToken = dialogSessionToken.value
+      form.platforms = apiToForm(props.channel)
+      if (allowAccountStatsRules.value) {
+        distributeRulesToPlatforms(props.channel.account_stats_pricing_rules || [])
+        void populateRuleAccountNameCache(sessionToken)
+      }
+    }
+  },
 )
 
 function closeDialog() {
@@ -1809,7 +1885,7 @@ function closeDialog() {
 }
 
 async function handleSubmit() {
-  if (submitting.value || props.readOnly || syncingTimePricingSectionUids.size > 0) return
+  if (submitting.value || props.readOnly || props.groupsLoading || !props.groupsReady || syncingTimePricingSectionUids.size > 0) return
   if (!form.name.trim()) {
     activeTab.value = 'basic'
     appStore.showError(t('admin.channels.nameRequired', 'Please enter a channel name'))
@@ -2024,17 +2100,15 @@ async function handleSubmit() {
 }
 
 onMounted(() => {
-  document.addEventListener('click', handleRuleAccountClickOutside)
-  window.addEventListener('resize', updateAllOpenRuleAccountDropdowns)
-  window.addEventListener('scroll', updateAllOpenRuleAccountDropdowns, true)
+  if (props.show) {
+    attachGlobalListeners()
+  }
 })
 
 onUnmounted(() => {
   dialogSessionToken.value++
   syncingSectionUids.clear()
-  document.removeEventListener('click', handleRuleAccountClickOutside)
-  window.removeEventListener('resize', updateAllOpenRuleAccountDropdowns)
-  window.removeEventListener('scroll', updateAllOpenRuleAccountDropdowns, true)
+  detachGlobalListeners()
   ruleAccountSearchRunner.clearAll()
   clearAllRuleAccountSearchState()
 })

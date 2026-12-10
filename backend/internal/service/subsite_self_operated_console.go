@@ -69,51 +69,59 @@ type SubsiteSelfOperatedAccountBatchUpdateFields struct {
 }
 
 type SubsiteSelfOperatedGroupCreateInput struct {
-	Name                    string
-	Description             string
-	Platform                string
-	RateMultiplier          float64
-	IsExclusive             bool
-	SelfOperatedFundingMode string
-	DailyLimitUSD           *float64
-	WeeklyLimitUSD          *float64
-	MonthlyLimitUSD         *float64
-	ImagePrice1K            *float64
-	ImagePrice2K            *float64
-	ImagePrice4K            *float64
-	VideoPrice480P          *float64
-	VideoPrice720P          *float64
-	VideoPrice1080P         *float64
-	VideoModelPrices        map[string]map[string]float64
-	SupportedModelScopes    []string
-	AccountIDs              []int64
+	Name                      string
+	Description               string
+	Platform                  string
+	RateMultiplier            float64
+	IsExclusive               bool
+	SelfOperatedFundingMode   string
+	DailyLimitUSD             *float64
+	WeeklyLimitUSD            *float64
+	MonthlyLimitUSD           *float64
+	AllowImageGeneration      *bool
+	AllowBatchImageGeneration bool
+	ImageRateIndependent      bool
+	ImageRateMultiplier       *float64
+	ImagePrice1K              *float64
+	ImagePrice2K              *float64
+	ImagePrice4K              *float64
+	VideoPrice480P            *float64
+	VideoPrice720P            *float64
+	VideoPrice1080P           *float64
+	VideoModelPrices          map[string]map[string]float64
+	SupportedModelScopes      []string
+	AccountIDs                []int64
 }
 
 type SubsiteSelfOperatedGroupUpdateInput struct {
-	Name                    *string
-	Description             *string
-	Platform                *string
-	RateMultiplier          *float64
-	IsExclusive             *bool
-	Status                  *string
-	SelfOperatedFundingMode *string
-	DailyLimitUSD           *float64
-	WeeklyLimitUSD          *float64
-	MonthlyLimitUSD         *float64
-	ImagePrice1K            *float64
-	ImagePrice1KSet         bool
-	ImagePrice2K            *float64
-	ImagePrice2KSet         bool
-	ImagePrice4K            *float64
-	ImagePrice4KSet         bool
-	VideoPrice480P          *float64
-	VideoPrice480PSet       bool
-	VideoPrice720P          *float64
-	VideoPrice720PSet       bool
-	VideoPrice1080P         *float64
-	VideoPrice1080PSet      bool
-	VideoModelPrices        map[string]map[string]float64
-	SupportedModelScopes    *[]string
+	Name                      *string
+	Description               *string
+	Platform                  *string
+	RateMultiplier            *float64
+	IsExclusive               *bool
+	Status                    *string
+	SelfOperatedFundingMode   *string
+	DailyLimitUSD             *float64
+	WeeklyLimitUSD            *float64
+	MonthlyLimitUSD           *float64
+	AllowImageGeneration      *bool
+	AllowBatchImageGeneration *bool
+	ImageRateIndependent      *bool
+	ImageRateMultiplier       *float64
+	ImagePrice1K              *float64
+	ImagePrice1KSet           bool
+	ImagePrice2K              *float64
+	ImagePrice2KSet           bool
+	ImagePrice4K              *float64
+	ImagePrice4KSet           bool
+	VideoPrice480P            *float64
+	VideoPrice480PSet         bool
+	VideoPrice720P            *float64
+	VideoPrice720PSet         bool
+	VideoPrice1080P           *float64
+	VideoPrice1080PSet        bool
+	VideoModelPrices          map[string]map[string]float64
+	SupportedModelScopes      *[]string
 	// Explicitly rejected cross-site / unsupported fields if passed by callers:
 	FallbackGroupID             *int64
 	FallbackGroupIDOnInvalidReq *int64
@@ -567,14 +575,90 @@ func (s *SubsiteConsoleService) ListOwnerSelfOperatedAccounts(
 	params pagination.PaginationParams,
 	platform, accountType, status, search string,
 ) ([]Account, *pagination.PaginationResult, error) {
+	return s.ListOwnerSelfOperatedAccountsWithFilters(ctx, subsite, params, SubsiteAccountListFilter{
+		Platform:    platform,
+		AccountType: accountType,
+		Status:      status,
+		Search:      search,
+	})
+}
+
+func (s *SubsiteConsoleService) ListOwnerSelfOperatedAccountsWithFilters(
+	ctx context.Context,
+	subsite *Subsite,
+	params pagination.PaginationParams,
+	filter SubsiteAccountListFilter,
+) ([]Account, *pagination.PaginationResult, error) {
 	if s == nil || subsite == nil {
+		return nil, nil, ErrServiceUnavailable
+	}
+	if filter.GroupID < 0 && filter.GroupID != AccountListGroupUngrouped {
+		return nil, nil, infraerrors.BadRequest("INVALID_GROUP_FILTER", "invalid group filter")
+	}
+	// Fail-closed tenant isolation: any positive group_id must belong to this subsite.
+	if filter.GroupID > 0 {
+		if _, gErr := s.getOwnedSelfOperatedGroup(ctx, subsite.ID, filter.GroupID); gErr != nil {
+			return nil, nil, ErrSubsiteSelfOperatedIsolation
+		}
+	}
+	filter.Platform = strings.TrimSpace(filter.Platform)
+	filter.AccountType = strings.TrimSpace(filter.AccountType)
+	filter.Status = strings.TrimSpace(filter.Status)
+	filter.Search = strings.TrimSpace(filter.Search)
+	filter.UpstreamHost = NormalizeAccountUpstreamHostFilter(filter.UpstreamHost)
+	if filter.UpstreamHost != "" {
+		ctx = WithAccountListUpstreamHost(ctx, filter.UpstreamHost)
+	}
+	if filtered, ok := s.accountRepo.(SubsiteFilteredAccountRepository); ok && filtered != nil {
+		return filtered.ListBySubsiteIDWithFilters(ctx, subsite.ID, params, filter)
+	}
+	if filter.GroupID != 0 || filter.UpstreamHost != "" {
 		return nil, nil, ErrServiceUnavailable
 	}
 	scoped := s.scopedAccountRepo()
 	if scoped == nil {
 		return nil, nil, ErrServiceUnavailable
 	}
-	return scoped.ListBySubsiteID(ctx, subsite.ID, params, platform, accountType, status, search)
+	return scoped.ListBySubsiteID(ctx, subsite.ID, params, filter.Platform, filter.AccountType, filter.Status, filter.Search)
+}
+
+// LoadOwnerSelfOperatedAccountsConcurrency fetches live current_concurrency counts
+// via concurrencySvc.GetAccountsLoadBatch. Returns (nil, false) on nil service or
+// transient error so callers degrade gracefully.
+func (s *SubsiteConsoleService) LoadOwnerSelfOperatedAccountsConcurrency(
+	ctx context.Context,
+	accounts []Account,
+) (map[int64]int, bool) {
+	if s == nil || s.concurrencySvc == nil || len(accounts) == 0 {
+		return nil, false
+	}
+	loadReq := make([]AccountWithConcurrency, 0, len(accounts))
+	for i := range accounts {
+		if accounts[i].ID <= 0 {
+			continue
+		}
+		loadReq = append(loadReq, AccountWithConcurrency{
+			ID:             accounts[i].ID,
+			MaxConcurrency: accounts[i].EffectiveLoadFactor(),
+		})
+	}
+	if len(loadReq) == 0 {
+		return nil, false
+	}
+	loadMap, err := s.concurrencySvc.GetAccountsLoadBatch(ctx, loadReq)
+	if err != nil {
+		slog.Warn("subsite_self_operated_accounts_load_batch_failed", "error", err)
+		return nil, false
+	}
+	counts := make(map[int64]int, len(loadReq))
+	for _, req := range loadReq {
+		if info := loadMap[req.ID]; info != nil {
+			counts[req.ID] = info.CurrentConcurrency
+		} else {
+			counts[req.ID] = 0
+		}
+	}
+	return counts, true
 }
 
 func (s *SubsiteConsoleService) GetOwnerSelfOperatedAccount(ctx context.Context, subsite *Subsite, accountID int64) (*Account, error) {
@@ -661,6 +745,9 @@ func (s *SubsiteConsoleService) CreateOwnerSelfOperatedAccount(
 		}
 		stripSelfOperatedManagedExtraKeys(extra)
 		if err := ValidateUpstreamBalanceAlertExtra(extra); err != nil {
+			return nil, err
+		}
+		if err := s.validateSubsiteUpstreamBalanceAlertCustomEmails(ctx, subsite.ID, nil, extra); err != nil {
 			return nil, err
 		}
 	}
@@ -903,6 +990,9 @@ func (s *SubsiteConsoleService) UpdateOwnerSelfOperatedAccount(
 		if err := ValidateUpstreamBalanceAlertExtra(clonedExtra); err != nil {
 			return nil, err
 		}
+		if err := s.validateSubsiteUpstreamBalanceAlertCustomEmails(ctx, subsite.ID, account.Extra, clonedExtra); err != nil {
+			return nil, err
+		}
 		preserveManagedAccountExtra(account, clonedExtra)
 		account.Extra = clonedExtra
 	}
@@ -937,17 +1027,22 @@ func (s *SubsiteConsoleService) UpdateOwnerSelfOperatedAccount(
 	}
 	if !reflect.DeepEqual(previousProbeIdentity, upstreamBillingProbeIdentity(account)) && account.Extra != nil {
 		delete(account.Extra, UpstreamBillingProbeExtraKey)
-		delete(account.Extra, UpstreamBalanceAlertStateExtraKey)
+		resetUpstreamBalanceAlertStatePreservingCooldown(account.Extra)
 		if !isUpstreamBillingProbeAccount(account) {
 			delete(account.Extra, UpstreamBillingProbeEnabledExtraKey)
 			delete(account.Extra, UpstreamBillingRateSyncEnabledExtraKey)
+			delete(account.Extra, UpstreamBalanceAlertStateExtraKey)
 			disabled := false
 			requestedProbeEnabledUpdate = &disabled
 			requestedRateSyncEnabledUpdate = &disabled
 		}
 	}
-	if account.Extra != nil && (originsChanged || (requestedProbeEnabledUpdate != nil && !*requestedProbeEnabledUpdate) || !isUpstreamBillingProbeAccount(account)) {
-		delete(account.Extra, UpstreamBalanceAlertStateExtraKey)
+	if account.Extra != nil {
+		if (requestedProbeEnabledUpdate != nil && !*requestedProbeEnabledUpdate) || !isUpstreamBillingProbeAccount(account) {
+			delete(account.Extra, UpstreamBalanceAlertStateExtraKey)
+		} else if originsChanged {
+			resetUpstreamBalanceAlertStatePreservingCooldown(account.Extra)
+		}
 	}
 	if input.Concurrency != nil {
 		account.Concurrency = *input.Concurrency
@@ -1219,6 +1314,12 @@ func (s *SubsiteConsoleService) DuplicateOwnerSelfOperatedAccount(
 	extra, err := duplicateAccountExtra(source.Extra)
 	if err != nil {
 		return nil, fmt.Errorf("clone account extra configuration: %w", err)
+	}
+	stripSelfOperatedAdminOnlyExtraKeys(extra)
+	if extra != nil && !subsiteHasActiveCustomSMTP(ctx, s.subsiteSecurityReader(), subsite.ID) {
+		if alertMap, ok := extra[UpstreamBalanceAlertExtraKey].(map[string]any); ok {
+			delete(alertMap, "custom_emails")
+		}
 	}
 	if operationID != "" {
 		if extra == nil {
@@ -1621,11 +1722,12 @@ func (s *SubsiteConsoleService) CreateOwnerSelfOperatedGroup(
 	if s == nil || s.groupRepo == nil || subsite == nil {
 		return nil, ErrServiceUnavailable
 	}
-	name := strings.TrimSpace(input.Name)
-	if name == "" || utf8.RuneCountInString(name) > 100 {
-		return nil, infraerrors.BadRequest("INVALID_GROUP_NAME", "group name must be 1..100 characters")
+	name, err := normalizeGroupName(input.Name)
+	if err != nil {
+		return nil, err
 	}
-	if !isValidSelfOperatedPlatform(input.Platform) {
+	platform := strings.TrimSpace(input.Platform)
+	if !isValidSelfOperatedPlatform(platform) {
 		return nil, infraerrors.BadRequest("INVALID_PLATFORM", "unsupported self-operated group platform")
 	}
 	rateMult := input.RateMultiplier
@@ -1635,6 +1737,19 @@ func (s *SubsiteConsoleService) CreateOwnerSelfOperatedGroup(
 	if math.IsNaN(rateMult) || math.IsInf(rateMult, 0) || rateMult <= 0 || rateMult > subsiteMaxDBRateMultiplier {
 		return nil, ErrSubsiteRateOutOfBounds
 	}
+	imageRateMult := 1.0
+	if input.ImageRateMultiplier != nil {
+		ir := *input.ImageRateMultiplier
+		if math.IsNaN(ir) || math.IsInf(ir, 0) || ir < 0 || ir > subsiteMaxDBRateMultiplier {
+			return nil, ErrSubsiteRateOutOfBounds
+		}
+		imageRateMult = ir
+	}
+	allowImageGen := defaultAllowImageGenerationForPlatform(platform)
+	if input.AllowImageGeneration != nil {
+		allowImageGen = *input.AllowImageGeneration
+	}
+	allowBatchImageGen := input.AllowBatchImageGeneration && allowImageGen && platform == PlatformGemini
 	fundingMode, err := normalizeSelfOperatedFundingMode(input.SelfOperatedFundingMode)
 	if err != nil {
 		return nil, err
@@ -1698,28 +1813,34 @@ func (s *SubsiteConsoleService) CreateOwnerSelfOperatedGroup(
 
 	subID := subsite.ID
 	group := &Group{
-		Name:                    name,
-		Description:             SanitizeSubsitePlainText(input.Description, 500),
-		Platform:                strings.TrimSpace(input.Platform),
-		RateMultiplier:          rateMult,
-		IsExclusive:             false,
-		Status:                  StatusActive,
-		SubscriptionType:        SubscriptionTypeStandard,
-		DailyResetMode:          "calendar",
-		DailyLimitUSD:           input.DailyLimitUSD,
-		WeeklyLimitUSD:          input.WeeklyLimitUSD,
-		MonthlyLimitUSD:         input.MonthlyLimitUSD,
-		ImagePrice1K:            imagePrice1K,
-		ImagePrice2K:            imagePrice2K,
-		ImagePrice4K:            imagePrice4K,
-		VideoPrice480P:          videoPrice480P,
-		VideoPrice720P:          videoPrice720P,
-		VideoPrice1080P:         videoPrice1080P,
-		VideoModelPrices:        videoModelPrices,
-		SupportedModelScopes:    input.SupportedModelScopes,
-		SubsiteDistributable:    false,
-		SubsiteID:               &subID,
-		SelfOperatedFundingMode: &fundingMode,
+		Name:                         name,
+		Description:                  SanitizeSubsitePlainText(input.Description, 500),
+		Platform:                     platform,
+		RateMultiplier:               rateMult,
+		IsExclusive:                  false,
+		Status:                       StatusActive,
+		SubscriptionType:             SubscriptionTypeStandard,
+		DailyResetMode:               "calendar",
+		DailyLimitUSD:                input.DailyLimitUSD,
+		WeeklyLimitUSD:               input.WeeklyLimitUSD,
+		MonthlyLimitUSD:              input.MonthlyLimitUSD,
+		AllowImageGeneration:         allowImageGen,
+		AllowBatchImageGeneration:    allowBatchImageGen,
+		ImageRateIndependent:         input.ImageRateIndependent,
+		ImageRateMultiplier:          imageRateMult,
+		BatchImageDiscountMultiplier: defaultBatchImageDiscountMultiplier,
+		BatchImageHoldMultiplier:     defaultBatchImageHoldMultiplier,
+		ImagePrice1K:                 imagePrice1K,
+		ImagePrice2K:                 imagePrice2K,
+		ImagePrice4K:                 imagePrice4K,
+		VideoPrice480P:               videoPrice480P,
+		VideoPrice720P:               videoPrice720P,
+		VideoPrice1080P:              videoPrice1080P,
+		VideoModelPrices:             videoModelPrices,
+		SupportedModelScopes:         input.SupportedModelScopes,
+		SubsiteDistributable:         false,
+		SubsiteID:                    &subID,
+		SelfOperatedFundingMode:      &fundingMode,
 	}
 	if err := s.groupRepo.Create(ctx, group); err != nil {
 		return nil, err
@@ -1756,9 +1877,9 @@ func (s *SubsiteConsoleService) UpdateOwnerSelfOperatedGroup(
 	}
 
 	if input.Name != nil {
-		name := strings.TrimSpace(*input.Name)
-		if name == "" || utf8.RuneCountInString(name) > 100 {
-			return nil, infraerrors.BadRequest("INVALID_GROUP_NAME", "group name must be 1..100 characters")
+		name, nErr := normalizeGroupName(*input.Name)
+		if nErr != nil {
+			return nil, nErr
 		}
 		group.Name = name
 	}
@@ -1813,6 +1934,25 @@ func (s *SubsiteConsoleService) UpdateOwnerSelfOperatedGroup(
 	}
 	if input.MonthlyLimitUSD != nil {
 		group.MonthlyLimitUSD = input.MonthlyLimitUSD
+	}
+	if input.AllowImageGeneration != nil {
+		group.AllowImageGeneration = *input.AllowImageGeneration
+	}
+	if input.AllowBatchImageGeneration != nil {
+		group.AllowBatchImageGeneration = *input.AllowBatchImageGeneration
+	}
+	if !group.AllowImageGeneration || group.Platform != PlatformGemini {
+		group.AllowBatchImageGeneration = false
+	}
+	if input.ImageRateIndependent != nil {
+		group.ImageRateIndependent = *input.ImageRateIndependent
+	}
+	if input.ImageRateMultiplier != nil {
+		ir := *input.ImageRateMultiplier
+		if math.IsNaN(ir) || math.IsInf(ir, 0) || ir < 0 || ir > subsiteMaxDBRateMultiplier {
+			return nil, ErrSubsiteRateOutOfBounds
+		}
+		group.ImageRateMultiplier = ir
 	}
 	if input.ImagePrice1KSet || input.ImagePrice1K != nil {
 		val, vErr := validateAndNormalizeSubsiteMediaPrice("image_price_1k", input.ImagePrice1K)
@@ -2025,6 +2165,16 @@ func (s *SubsiteConsoleService) BindOwnerSelfOperatedGroupAccounts(
 	return unique, nil
 }
 
+func (s *SubsiteConsoleService) deleteOwnedSelfOperatedGroup(ctx context.Context, subsiteID, groupID int64) error {
+	if delRepo, ok := s.groupRepo.(SubsiteSelfOperatedDeleteGroupRepository); ok && delRepo != nil {
+		return delRepo.DeleteForSubsite(ctx, groupID, subsiteID)
+	}
+	if _, err := s.groupRepo.DeleteAccountGroupsByGroupID(ctx, groupID); err != nil {
+		return fmt.Errorf("clear self-operated group accounts: %w", err)
+	}
+	return s.groupRepo.Delete(ctx, groupID)
+}
+
 func (s *SubsiteConsoleService) DeleteOwnerSelfOperatedGroup(ctx context.Context, subsite *Subsite, groupID int64) error {
 	if s == nil || s.groupRepo == nil || subsite == nil {
 		return ErrServiceUnavailable
@@ -2032,7 +2182,7 @@ func (s *SubsiteConsoleService) DeleteOwnerSelfOperatedGroup(ctx context.Context
 	if _, err := s.getOwnedSelfOperatedGroup(ctx, subsite.ID, groupID); err != nil {
 		return err
 	}
-	if err := s.groupRepo.Delete(ctx, groupID); err != nil {
+	if err := s.deleteOwnedSelfOperatedGroup(ctx, subsite.ID, groupID); err != nil {
 		return err
 	}
 	s.notifySelfOperatedGroupChanged(ctx, groupID)
@@ -2115,11 +2265,12 @@ func (s *SubsiteConsoleService) DuplicateOwnerSelfOperatedGroup(
 		return s.groupRepo.Create(ctx, duplicate)
 	}
 
-	if trimmed := strings.TrimSpace(customName); trimmed != "" {
-		if utf8.RuneCountInString(trimmed) > maxGroupNameRunes {
-			return nil, infraerrors.BadRequest("INVALID_GROUP_NAME", "group name must be 1..100 characters")
+	if strings.TrimSpace(customName) != "" {
+		normalizedName, nErr := normalizeGroupName(customName)
+		if nErr != nil {
+			return nil, nErr
 		}
-		duplicate.Name = trimmed
+		duplicate.Name = normalizedName
 		if err := createGroupCopy(); err != nil {
 			if errors.Is(err, ErrGroupExists) && operationID != "" {
 				recovered, recErr := s.findDuplicateSelfOperatedGroupByOperationID(ctx, subsite.ID, operationID)
@@ -2227,7 +2378,7 @@ func (s *SubsiteConsoleService) BatchOwnerSelfOperatedGroups(
 			grp.SelfOperatedFundingMode = &m
 			opErr = s.groupRepo.Update(ctx, grp)
 		case "delete":
-			opErr = s.groupRepo.Delete(ctx, gid)
+			opErr = s.deleteOwnedSelfOperatedGroup(ctx, subsite.ID, gid)
 		}
 		if opErr != nil {
 			res.FailedCount++
@@ -2367,6 +2518,32 @@ func (s *SubsiteConsoleService) AdminUpdateSelfOperatedAccountStatus(
 	return account, nil
 }
 
+func stripSelfOperatedAdminOnlyExtraKeys(extra map[string]any) {
+	if len(extra) == 0 {
+		return
+	}
+	delete(extra, "enable_tls_fingerprint")
+	delete(extra, "tls_fingerprint_profile_id")
+	delete(extra, featureKeyWebSearchEmulation)
+	delete(extra, "mixed_scheduling")
+	delete(extra, GrokMediaEligibleExtraKey)
+	delete(extra, OpenAIAutoResetCreditEnabledExtraKey)
+	delete(extra, OpenAIAutoResetCredit5hThresholdExtraKey)
+	delete(extra, OpenAIAutoResetCredit7dThresholdExtraKey)
+	delete(extra, OpenAIAutoResetCredit5hDisabledExtraKey)
+	delete(extra, OpenAIAutoResetCredit7dDisabledExtraKey)
+	delete(extra, OpenAIAutoResetCreditExpiryEnabledExtraKey)
+	delete(extra, OpenAIAutoResetCreditExpiryMinutesExtraKey)
+	delete(extra, OpenAIAutoResetCreditStateExtraKey)
+	for k := range extra {
+		if strings.HasPrefix(k, "quota_notify_") ||
+			strings.HasPrefix(k, "auto_reset_credit_") ||
+			strings.HasPrefix(k, "openai_auto_reset_credit") {
+			delete(extra, k)
+		}
+	}
+}
+
 func stripSelfOperatedManagedExtraKeys(extra map[string]any) {
 	if len(extra) == 0 {
 		return
@@ -2378,23 +2555,72 @@ func stripSelfOperatedManagedExtraKeys(extra map[string]any) {
 	delete(extra, OllamaCloudUsageAutoRefreshExtraKey)
 	delete(extra, OllamaCloudUsageSnapshotExtraKey)
 	delete(extra, CustomUsageExtraKey)
-	delete(extra, OpenAIAutoResetCreditStateExtraKey)
 	delete(extra, ModelWhitelistAutoSyncExtraKey)
 	delete(extra, ModelWhitelistAutoSyncStateExtraKey)
 	delete(extra, UpstreamBalanceAlertStateExtraKey)
+	stripSelfOperatedAdminOnlyExtraKeys(extra)
+}
+
+func (s *SubsiteConsoleService) subsiteSecurityReader() SubsiteSecurityReader {
+	if s == nil {
+		return nil
+	}
+	if s.securityService != nil {
+		return s.securityService
+	}
+	if s.emailService != nil && s.emailService.subsiteSecurityReader != nil {
+		return s.emailService.subsiteSecurityReader
+	}
+	if s.settingService != nil && s.settingService.subsiteSecurityReader != nil {
+		return s.settingService.subsiteSecurityReader
+	}
+	return nil
+}
+
+func (s *SubsiteConsoleService) validateSubsiteUpstreamBalanceAlertCustomEmails(
+	ctx context.Context,
+	subsiteID int64,
+	existingExtra map[string]any,
+	nextExtra map[string]any,
+) error {
+	if nextExtra == nil {
+		return nil
+	}
+	if _, exists := nextExtra[UpstreamBalanceAlertExtraKey]; !exists {
+		return nil
+	}
+	cfg, ok := UpstreamBalanceAlertConfigFromExtra(nextExtra)
+	if !ok || len(cfg.CustomEmails) == 0 {
+		return nil
+	}
+	// After a subsite revokes custom SMTP, allow saving unrelated account edits when
+	// custom_emails is completely unchanged; adding or modifying any custom email still
+	// fails closed with 400, and delivery-time still enforces fail-closed dropping.
+	if existingExtra != nil {
+		if prevCfg, prevOK := UpstreamBalanceAlertConfigFromExtra(existingExtra); prevOK &&
+			reflect.DeepEqual(prevCfg.CustomEmails, cfg.CustomEmails) {
+			return nil
+		}
+	}
+	if !subsiteHasActiveCustomSMTP(ctx, s.subsiteSecurityReader(), subsiteID) {
+		return ErrUpstreamBalanceAlertCustomEmailsRequireCustomSMTP
+	}
+	return nil
 }
 
 // --- R4: Self-Operated Account Test, Model Sync & Safe Billing Probe ---
 
 type SubsiteUpstreamModelPreviewInput struct {
-	Platform     string
-	Type         string
-	BaseURL      string
-	AccountID    string
-	APIKey       string
-	APIProtocol  string
-	APIBaseURLs  map[string]string
-	ModelMapping map[string]string
+	Platform                  string
+	Type                      string
+	BaseURL                   string
+	AccountID                 string
+	APIKey                    string
+	APIProtocol               string
+	APIBaseURLs               map[string]string
+	AccountMode               string
+	AnthropicAPIKeyAuthScheme string
+	ModelMapping              map[string]string
 }
 
 func (s *SubsiteConsoleService) TestOwnerSelfOperatedAccount(
@@ -2515,6 +2741,92 @@ func (s *SubsiteConsoleService) PreviewOwnerSelfOperatedAccountUpstreamModels(
 		SubsiteID:   &subID,
 	}
 	return s.accountTestSvc.SyncUpstreamModelCatalog(ctx, tempAccount)
+}
+
+func (s *SubsiteConsoleService) DetectOwnerSelfOperatedAccountUpstreamRequestIDHeader(
+	ctx context.Context,
+	subsite *Subsite,
+	accountID int64,
+) (*UpstreamRequestIDHeaderDetectResult, error) {
+	if s == nil || subsite == nil || s.accountTestSvc == nil {
+		return nil, ErrServiceUnavailable
+	}
+	acc, err := s.getOwnedSelfOperatedAccount(ctx, subsite.ID, accountID)
+	if err != nil {
+		return nil, err
+	}
+	return s.accountTestSvc.DetectUpstreamRequestIDHeader(ctx, acc)
+}
+
+func (s *SubsiteConsoleService) PreviewOwnerSelfOperatedAccountUpstreamRequestIDHeader(
+	ctx context.Context,
+	subsite *Subsite,
+	input SubsiteUpstreamModelPreviewInput,
+) (*UpstreamRequestIDHeaderDetectResult, error) {
+	if s == nil || subsite == nil || s.accountTestSvc == nil {
+		return nil, ErrServiceUnavailable
+	}
+	platform := strings.TrimSpace(input.Platform)
+	accountType := strings.TrimSpace(input.Type)
+	if !isValidSelfOperatedPlatform(platform) {
+		return nil, infraerrors.BadRequest("INVALID_PLATFORM", "unsupported self-operated platform")
+	}
+	if !isValidSelfOperatedAccountType(accountType) {
+		return nil, infraerrors.BadRequest("INVALID_ACCOUNT_TYPE", "unsupported self-operated account type")
+	}
+
+	credentials := make(map[string]any, 5)
+	if apiKey := strings.TrimSpace(input.APIKey); apiKey != "" {
+		credentials["api_key"] = apiKey
+	}
+	if rawBase := strings.TrimSpace(input.BaseURL); rawBase != "" {
+		normalizedBase, err := validateAdminHTTPSOutboundTarget(ctx, rawBase)
+		if err != nil {
+			return nil, infraerrors.BadRequest("SUBSITE_ACCOUNT_SSRF_REJECTED", err.Error())
+		}
+		credentials["base_url"] = normalizedBase
+	}
+	if len(input.APIBaseURLs) > 0 {
+		apiBaseURLs := make(map[string]any, len(input.APIBaseURLs))
+		for protocol, rawURL := range input.APIBaseURLs {
+			trimmed := strings.TrimSpace(rawURL)
+			if trimmed == "" {
+				continue
+			}
+			normalized, err := validateAdminHTTPSOutboundTarget(ctx, trimmed)
+			if err != nil {
+				return nil, infraerrors.BadRequest("SUBSITE_ACCOUNT_SSRF_REJECTED", err.Error())
+			}
+			apiBaseURLs[strings.TrimSpace(protocol)] = normalized
+		}
+		if len(apiBaseURLs) > 0 {
+			credentials["api_base_urls"] = apiBaseURLs
+		}
+	}
+	if accountID := strings.TrimSpace(input.AccountID); accountID != "" {
+		credentials["account_id"] = accountID
+	}
+	if protocol := strings.TrimSpace(input.APIProtocol); protocol != "" {
+		credentials["api_protocol"] = protocol
+	}
+	if mode := strings.TrimSpace(input.AccountMode); mode != "" {
+		credentials["account_mode"] = mode
+	}
+
+	var extra map[string]any
+	if scheme := strings.TrimSpace(input.AnthropicAPIKeyAuthScheme); scheme == "authorization_bearer" || scheme == "x_api_key" {
+		extra = map[string]any{"anthropic_apikey_auth_scheme": scheme}
+	}
+
+	subID := subsite.ID
+	tempAccount := &Account{
+		Platform:    platform,
+		Type:        accountType,
+		Credentials: credentials,
+		Extra:       extra,
+		SubsiteID:   &subID,
+	}
+	return s.accountTestSvc.DetectUpstreamRequestIDHeader(ctx, tempAccount)
 }
 
 func (s *SubsiteConsoleService) ProbeOwnerSelfOperatedAccountBilling(
@@ -2681,7 +2993,21 @@ func (s *SubsiteConsoleService) ListOwnerSelfOperatedAccountBillingRates(
 	params pagination.PaginationParams,
 	platform, accountType, status, search string,
 ) ([]UpstreamBillingRateSnapshotItem, int64, error) {
-	items, pageRes, err := s.ListOwnerSelfOperatedAccounts(ctx, subsite, params, platform, accountType, status, search)
+	return s.ListOwnerSelfOperatedAccountBillingRatesWithFilters(ctx, subsite, params, SubsiteAccountListFilter{
+		Platform:    platform,
+		AccountType: accountType,
+		Status:      status,
+		Search:      search,
+	})
+}
+
+func (s *SubsiteConsoleService) ListOwnerSelfOperatedAccountBillingRatesWithFilters(
+	ctx context.Context,
+	subsite *Subsite,
+	params pagination.PaginationParams,
+	filter SubsiteAccountListFilter,
+) ([]UpstreamBillingRateSnapshotItem, int64, error) {
+	items, pageRes, err := s.ListOwnerSelfOperatedAccountsWithFilters(ctx, subsite, params, filter)
 	if err != nil {
 		return nil, 0, err
 	}

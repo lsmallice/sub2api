@@ -85,9 +85,10 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	s.recacheReasoningItemsFromInput(responsesReq.Input)
 
 	chatReq, err := apicompat.ResponsesToChatCompletionsRequestWithOptions(&responsesReq, &apicompat.ResponsesToChatOptions{
-		ReasoningContentByID:   s.reasoningContentByID,
-		PreserveThinkingSwitch: account.Platform == PlatformDeepseek,
-		PreserveSafetyCheck:    account.Platform == PlatformDeepseek,
+		ReasoningContentByID:       s.reasoningContentByID,
+		PreserveThinkingSwitch:     account.Platform == PlatformDeepseek,
+		PreserveSafetyCheck:        account.Platform == PlatformDeepseek,
+		PreservePromptCacheOptions: account.Platform == PlatformKimi,
 	})
 	if err != nil {
 		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -148,8 +149,8 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 			if errors.Is(err, errOpenAIRequestNotSent) {
 				return nil, clientErr
 			}
-			return newClientGoneOpenAIForwardResult(
-				c, account, body, originalModel, billingModel, upstreamModel, reasoningEffort, clientStream, startTime,
+			return newClientGoneOpenAIForwardResultForProtocol(
+				c, account, body, originalModel, billingModel, upstreamModel, reasoningEffort, clientStream, startTime, incompleteProtocolOpenAIResponses,
 			), clientErr
 		}
 		return nil, err
@@ -185,8 +186,9 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	}
 
 	// Keep the client's Responses body: a request that ends without a usage report is
-	// billed for the input it really sent (see applyCompatIncompleteUsage).
-	stashCompatUpstreamRequestBody(c, account, body)
+	// billed for the input it really sent (see applyCompatIncompleteUsage). Pass
+	// upstreamModel/billingModel ahead of the client alias for 2M cap-hit lookups.
+	stashCompatUpstreamRequestBodyForProtocol(c, account, body, incompleteProtocolOpenAIResponses, upstreamModel, billingModel)
 	if clientStream {
 		ctx, releaseFallback := PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 			body = nil
@@ -245,7 +247,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 				return result, nil
 			}
 		}
-		return nil, err
+		return nil, normalizeNonClientCancelError(err)
 	}
 	if err == nil {
 		responsesResp := apicompat.ChatCompletionsResponseToResponsesWithLocalShell(ccResp, originalModel, customTools, functionTools, toolSearch, namespaceTools, localShellTools)
@@ -354,7 +356,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	}
 
 	// The stream ended without [DONE] and the client is gone: nothing more will come.
-	if gone := clientDisconnected || watch.Gone(); upstreamErr != nil || scan.Err != nil || (gone && !scan.SawDone) {
+	if gone := isGinClientStreamDisconnect(c, clientDisconnected, watch.Gone()); upstreamErr != nil || scan.Err != nil || (gone && !scan.SawDone) {
 		nonBillable := scan.NonBillableUpstreamError
 		if isBalanceHoldTopUpError(scan.Err) {
 			nonBillable = false
@@ -375,6 +377,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 			Duration:                    time.Since(startTime),
 			FirstTokenMs:                scan.FirstTokenMs,
 			ClientDisconnect:            gone,
+			IncompleteStream:            upstreamErr == nil && !nonBillable,
 		}
 		if upstreamErr != nil {
 			return result, upstreamErr
@@ -382,6 +385,8 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 		cause := scan.Err
 		if cause == nil {
 			cause = errors.New("missing done sentinel")
+		} else if !gone {
+			cause = normalizeNonClientCancelError(cause)
 		}
 		replaceUpTo := 0
 		if !scan.SawFinalOutput {

@@ -69,6 +69,61 @@ func toSubsiteSelfOperatedGroupDTO(g *service.Group, includeBound bool) subsiteS
 	return out
 }
 
+type subsiteSelfOperatedAccountDTO struct {
+	*dto.Account
+	CurrentConcurrency *int `json:"current_concurrency,omitempty"`
+}
+
+func toSubsiteSelfOperatedAccountDTO(acc *service.Account, concurrencyMap map[int64]int, hasConcurrency bool) subsiteSelfOperatedAccountDTO {
+	out := subsiteSelfOperatedAccountDTO{
+		Account: dto.AccountFromService(acc),
+	}
+	if hasConcurrency && acc != nil {
+		v := concurrencyMap[acc.ID]
+		out.CurrentConcurrency = &v
+	}
+	return out
+}
+
+func parseSelfOperatedAccountListFilter(c *gin.Context) (pagination.PaginationParams, service.SubsiteAccountListFilter, error) {
+	page, pageSize := response.ParsePagination(c)
+	search := strings.TrimSpace(c.Query("search"))
+	if runes := []rune(search); len(runes) > 100 {
+		search = strings.TrimSpace(string(runes[:100]))
+	}
+	var groupID int64
+	groupRaw := strings.TrimSpace(c.Query("group_id"))
+	if groupRaw == "" {
+		groupRaw = strings.TrimSpace(c.Query("group"))
+	}
+	if groupRaw != "" {
+		if strings.EqualFold(groupRaw, "ungrouped") {
+			groupID = service.AccountListGroupUngrouped
+		} else {
+			parsedGroupID, parseErr := strconv.ParseInt(groupRaw, 10, 64)
+			if parseErr != nil || parsedGroupID < 0 {
+				return pagination.PaginationParams{}, service.SubsiteAccountListFilter{}, infraerrors.BadRequest("INVALID_GROUP_FILTER", "invalid group_id filter")
+			}
+			groupID = parsedGroupID
+		}
+	}
+	params := pagination.PaginationParams{
+		Page:      page,
+		PageSize:  pageSize,
+		SortBy:    strings.TrimSpace(c.Query("sort_by")),
+		SortOrder: strings.TrimSpace(c.Query("sort_order")),
+	}
+	filter := service.SubsiteAccountListFilter{
+		Platform:     strings.TrimSpace(c.Query("platform")),
+		AccountType:  strings.TrimSpace(c.Query("type")),
+		Status:       strings.TrimSpace(c.Query("status")),
+		Search:       search,
+		GroupID:      groupID,
+		UpstreamHost: service.NormalizeAccountUpstreamHostFilter(c.Query("upstream_host")),
+	}
+	return params, filter, nil
+}
+
 // --- Self-Operated Accounts CRUD ---
 
 // ListSelfOperatedAccounts GET /api/v1/subsite-admin/self-operated/accounts
@@ -77,29 +132,31 @@ func (h *SubsiteAdminHandler) ListSelfOperatedAccounts(c *gin.Context) {
 	if !ok {
 		return
 	}
-	page, pageSize := response.ParsePagination(c)
-	items, pageRes, err := h.consoleSvc.ListOwnerSelfOperatedAccounts(
+	params, filter, err := parseSelfOperatedAccountListFilter(c)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	items, pageRes, err := h.consoleSvc.ListOwnerSelfOperatedAccountsWithFilters(
 		c.Request.Context(),
 		subsite,
-		pagination.PaginationParams{Page: page, PageSize: pageSize},
-		strings.TrimSpace(c.Query("platform")),
-		strings.TrimSpace(c.Query("type")),
-		strings.TrimSpace(c.Query("status")),
-		strings.TrimSpace(c.Query("search")),
+		params,
+		filter,
 	)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
-	out := make([]*dto.Account, 0, len(items))
+	concurrencyMap, hasConcurrency := h.consoleSvc.LoadOwnerSelfOperatedAccountsConcurrency(c.Request.Context(), items)
+	out := make([]subsiteSelfOperatedAccountDTO, 0, len(items))
 	for i := range items {
-		out = append(out, dto.AccountFromService(&items[i]))
+		out = append(out, toSubsiteSelfOperatedAccountDTO(&items[i], concurrencyMap, hasConcurrency))
 	}
 	var total int64
 	if pageRes != nil {
 		total = pageRes.Total
 	}
-	response.Paginated(c, out, total, page, pageSize)
+	response.Paginated(c, out, total, params.Page, params.PageSize)
 }
 
 // GetSelfOperatedAccount GET /api/v1/subsite-admin/self-operated/accounts/:id
@@ -117,7 +174,8 @@ func (h *SubsiteAdminHandler) GetSelfOperatedAccount(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	response.Success(c, dto.AccountFromService(acc))
+	concurrencyMap, hasConcurrency := h.consoleSvc.LoadOwnerSelfOperatedAccountsConcurrency(c.Request.Context(), []service.Account{*acc})
+	response.Success(c, toSubsiteSelfOperatedAccountDTO(acc, concurrencyMap, hasConcurrency))
 }
 
 // CreateSelfOperatedAccount POST /api/v1/subsite-admin/self-operated/accounts
@@ -346,25 +404,29 @@ func (h *SubsiteAdminHandler) CreateSelfOperatedGroup(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Name                    string                        `json:"name" binding:"required"`
-		Description             string                        `json:"description"`
-		Platform                string                        `json:"platform" binding:"required"`
-		RateMultiplier          float64                       `json:"rate_multiplier"`
-		IsExclusive             bool                          `json:"is_exclusive"`
-		SelfOperatedFundingMode string                        `json:"self_operated_funding_mode"`
-		FundingMode             string                        `json:"funding_mode"`
-		DailyLimitUSD           *float64                      `json:"daily_limit_usd"`
-		WeeklyLimitUSD          *float64                      `json:"weekly_limit_usd"`
-		MonthlyLimitUSD         *float64                      `json:"monthly_limit_usd"`
-		ImagePrice1K            *float64                      `json:"image_price_1k"`
-		ImagePrice2K            *float64                      `json:"image_price_2k"`
-		ImagePrice4K            *float64                      `json:"image_price_4k"`
-		VideoPrice480P          *float64                      `json:"video_price_480p"`
-		VideoPrice720P          *float64                      `json:"video_price_720p"`
-		VideoPrice1080P         *float64                      `json:"video_price_1080p"`
-		VideoModelPrices        map[string]map[string]float64 `json:"video_model_prices"`
-		SupportedModelScopes    []string                      `json:"supported_model_scopes"`
-		AccountIDs              []int64                       `json:"account_ids"`
+		Name                      string                        `json:"name" binding:"required"`
+		Description               string                        `json:"description"`
+		Platform                  string                        `json:"platform" binding:"required"`
+		RateMultiplier            float64                       `json:"rate_multiplier"`
+		IsExclusive               bool                          `json:"is_exclusive"`
+		SelfOperatedFundingMode   string                        `json:"self_operated_funding_mode"`
+		FundingMode               string                        `json:"funding_mode"`
+		DailyLimitUSD             *float64                      `json:"daily_limit_usd"`
+		WeeklyLimitUSD            *float64                      `json:"weekly_limit_usd"`
+		MonthlyLimitUSD           *float64                      `json:"monthly_limit_usd"`
+		AllowImageGeneration      *bool                         `json:"allow_image_generation"`
+		AllowBatchImageGeneration bool                          `json:"allow_batch_image_generation"`
+		ImageRateIndependent      bool                          `json:"image_rate_independent"`
+		ImageRateMultiplier       *float64                      `json:"image_rate_multiplier"`
+		ImagePrice1K              *float64                      `json:"image_price_1k"`
+		ImagePrice2K              *float64                      `json:"image_price_2k"`
+		ImagePrice4K              *float64                      `json:"image_price_4k"`
+		VideoPrice480P            *float64                      `json:"video_price_480p"`
+		VideoPrice720P            *float64                      `json:"video_price_720p"`
+		VideoPrice1080P           *float64                      `json:"video_price_1080p"`
+		VideoModelPrices          map[string]map[string]float64 `json:"video_model_prices"`
+		SupportedModelScopes      []string                      `json:"supported_model_scopes"`
+		AccountIDs                []int64                       `json:"account_ids"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid request parameters", "INVALID_REQUEST", nil)
@@ -375,24 +437,28 @@ func (h *SubsiteAdminHandler) CreateSelfOperatedGroup(c *gin.Context) {
 		mode = strings.TrimSpace(req.FundingMode)
 	}
 	grp, err := h.consoleSvc.CreateOwnerSelfOperatedGroup(c.Request.Context(), subsite, service.SubsiteSelfOperatedGroupCreateInput{
-		Name:                    req.Name,
-		Description:             req.Description,
-		Platform:                req.Platform,
-		RateMultiplier:          req.RateMultiplier,
-		IsExclusive:             req.IsExclusive,
-		SelfOperatedFundingMode: mode,
-		DailyLimitUSD:           req.DailyLimitUSD,
-		WeeklyLimitUSD:          req.WeeklyLimitUSD,
-		MonthlyLimitUSD:         req.MonthlyLimitUSD,
-		ImagePrice1K:            req.ImagePrice1K,
-		ImagePrice2K:            req.ImagePrice2K,
-		ImagePrice4K:            req.ImagePrice4K,
-		VideoPrice480P:          req.VideoPrice480P,
-		VideoPrice720P:          req.VideoPrice720P,
-		VideoPrice1080P:         req.VideoPrice1080P,
-		VideoModelPrices:        req.VideoModelPrices,
-		SupportedModelScopes:    req.SupportedModelScopes,
-		AccountIDs:              req.AccountIDs,
+		Name:                      req.Name,
+		Description:               req.Description,
+		Platform:                  req.Platform,
+		RateMultiplier:            req.RateMultiplier,
+		IsExclusive:               req.IsExclusive,
+		SelfOperatedFundingMode:   mode,
+		DailyLimitUSD:             req.DailyLimitUSD,
+		WeeklyLimitUSD:            req.WeeklyLimitUSD,
+		MonthlyLimitUSD:           req.MonthlyLimitUSD,
+		AllowImageGeneration:      req.AllowImageGeneration,
+		AllowBatchImageGeneration: req.AllowBatchImageGeneration,
+		ImageRateIndependent:      req.ImageRateIndependent,
+		ImageRateMultiplier:       req.ImageRateMultiplier,
+		ImagePrice1K:              req.ImagePrice1K,
+		ImagePrice2K:              req.ImagePrice2K,
+		ImagePrice4K:              req.ImagePrice4K,
+		VideoPrice480P:            req.VideoPrice480P,
+		VideoPrice720P:            req.VideoPrice720P,
+		VideoPrice1080P:           req.VideoPrice1080P,
+		VideoModelPrices:          req.VideoModelPrices,
+		SupportedModelScopes:      req.SupportedModelScopes,
+		AccountIDs:                req.AccountIDs,
 	})
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -418,7 +484,7 @@ func (h *SubsiteAdminHandler) UpdateSelfOperatedGroup(c *gin.Context) {
 	}
 	var req struct {
 		Name                        *string                       `json:"name"`
-		Description                 *string                       `json:"description"`
+		Description                 optionalNullableString        `json:"description"`
 		Platform                    *string                       `json:"platform"`
 		RateMultiplier              *float64                      `json:"rate_multiplier"`
 		IsExclusive                 *bool                         `json:"is_exclusive"`
@@ -428,6 +494,10 @@ func (h *SubsiteAdminHandler) UpdateSelfOperatedGroup(c *gin.Context) {
 		DailyLimitUSD               *float64                      `json:"daily_limit_usd"`
 		WeeklyLimitUSD              *float64                      `json:"weekly_limit_usd"`
 		MonthlyLimitUSD             *float64                      `json:"monthly_limit_usd"`
+		AllowImageGeneration        *bool                         `json:"allow_image_generation"`
+		AllowBatchImageGeneration   *bool                         `json:"allow_batch_image_generation"`
+		ImageRateIndependent        *bool                         `json:"image_rate_independent"`
+		ImageRateMultiplier         *float64                      `json:"image_rate_multiplier"`
 		ImagePrice1K                optionalNullableFloat64       `json:"image_price_1k"`
 		ImagePrice2K                optionalNullableFloat64       `json:"image_price_2k"`
 		ImagePrice4K                optionalNullableFloat64       `json:"image_price_4k"`
@@ -450,9 +520,14 @@ func (h *SubsiteAdminHandler) UpdateSelfOperatedGroup(c *gin.Context) {
 	if mode == nil {
 		mode = req.FundingMode
 	}
+	var descriptionPtr *string
+	if req.Description.Set {
+		desc := req.Description.Value
+		descriptionPtr = &desc
+	}
 	grp, err := h.consoleSvc.UpdateOwnerSelfOperatedGroup(c.Request.Context(), subsite, groupID, service.SubsiteSelfOperatedGroupUpdateInput{
 		Name:                        req.Name,
-		Description:                 req.Description,
+		Description:                 descriptionPtr,
 		Platform:                    req.Platform,
 		RateMultiplier:              req.RateMultiplier,
 		IsExclusive:                 req.IsExclusive,
@@ -461,6 +536,10 @@ func (h *SubsiteAdminHandler) UpdateSelfOperatedGroup(c *gin.Context) {
 		DailyLimitUSD:               req.DailyLimitUSD,
 		WeeklyLimitUSD:              req.WeeklyLimitUSD,
 		MonthlyLimitUSD:             req.MonthlyLimitUSD,
+		AllowImageGeneration:        req.AllowImageGeneration,
+		AllowBatchImageGeneration:   req.AllowBatchImageGeneration,
+		ImageRateIndependent:        req.ImageRateIndependent,
+		ImageRateMultiplier:         req.ImageRateMultiplier,
 		ImagePrice1K:                req.ImagePrice1K.Value,
 		ImagePrice1KSet:             req.ImagePrice1K.Set,
 		ImagePrice2K:                req.ImagePrice2K.Value,
@@ -1036,6 +1115,65 @@ func (h *SubsiteAdminHandler) SyncSelfOperatedAccountUpstreamModelsPreview(c *gi
 	response.Success(c, catalog)
 }
 
+// DetectSelfOperatedAccountUpstreamRequestIDHeader POST /api/v1/subsite-admin/self-operated/accounts/:id/upstream-request-id-header/detect
+func (h *SubsiteAdminHandler) DetectSelfOperatedAccountUpstreamRequestIDHeader(c *gin.Context) {
+	middleware2.SkipAudit(c)
+	subsite, _, ok := h.requireSubsite(c)
+	if !ok {
+		return
+	}
+	accountID, valid := parsePositiveInt64Param(c, "id")
+	if !valid {
+		return
+	}
+	result, err := h.consoleSvc.DetectOwnerSelfOperatedAccountUpstreamRequestIDHeader(c.Request.Context(), subsite, accountID)
+	if err != nil {
+		respondSubsiteUpstreamModelSyncError(c, "subsite_detect_upstream_request_id_header_failed", subsite.ID, accountID, "", err)
+		return
+	}
+	response.Success(c, result)
+}
+
+// DetectSelfOperatedAccountUpstreamRequestIDHeaderPreview POST /api/v1/subsite-admin/self-operated/accounts/upstream-request-id-header/detect-preview
+func (h *SubsiteAdminHandler) DetectSelfOperatedAccountUpstreamRequestIDHeaderPreview(c *gin.Context) {
+	middleware2.SkipAudit(c)
+	subsite, _, ok := h.requireSubsite(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		Platform                  string            `json:"platform" binding:"required"`
+		Type                      string            `json:"type" binding:"required"`
+		BaseURL                   string            `json:"base_url"`
+		AccountID                 string            `json:"account_id"`
+		APIKey                    string            `json:"api_key"`
+		APIProtocol               string            `json:"api_protocol"`
+		APIBaseURLs               map[string]string `json:"api_base_urls"`
+		AccountMode               string            `json:"account_mode"`
+		AnthropicAPIKeyAuthScheme string            `json:"anthropic_apikey_auth_scheme"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid request parameters", "INVALID_REQUEST", nil)
+		return
+	}
+	result, err := h.consoleSvc.PreviewOwnerSelfOperatedAccountUpstreamRequestIDHeader(c.Request.Context(), subsite, service.SubsiteUpstreamModelPreviewInput{
+		Platform:                  req.Platform,
+		Type:                      req.Type,
+		BaseURL:                   req.BaseURL,
+		AccountID:                 req.AccountID,
+		APIKey:                    req.APIKey,
+		APIProtocol:               req.APIProtocol,
+		APIBaseURLs:               req.APIBaseURLs,
+		AccountMode:               req.AccountMode,
+		AnthropicAPIKeyAuthScheme: req.AnthropicAPIKeyAuthScheme,
+	})
+	if err != nil {
+		respondSubsiteUpstreamModelSyncError(c, "subsite_detect_upstream_request_id_header_preview_failed", subsite.ID, 0, req.Platform, err)
+		return
+	}
+	response.Success(c, result)
+}
+
 // ProbeSelfOperatedAccountUpstreamBilling POST /api/v1/subsite-admin/self-operated/accounts/:id/upstream-billing-probe
 func (h *SubsiteAdminHandler) ProbeSelfOperatedAccountUpstreamBilling(c *gin.Context) {
 	subsite, actorID, ok := h.requireSubsite(c)
@@ -1150,19 +1288,16 @@ func (h *SubsiteAdminHandler) GetSelfOperatedAccountUpstreamBillingRates(c *gin.
 	if !ok {
 		return
 	}
-	page, pageSize := response.ParsePagination(c)
-	search := strings.TrimSpace(c.Query("search"))
-	if runes := []rune(search); len(runes) > 100 {
-		search = strings.TrimSpace(string(runes[:100]))
+	params, filter, err := parseSelfOperatedAccountListFilter(c)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
 	}
-	items, total, err := h.consoleSvc.ListOwnerSelfOperatedAccountBillingRates(
+	items, total, err := h.consoleSvc.ListOwnerSelfOperatedAccountBillingRatesWithFilters(
 		c.Request.Context(),
 		subsite,
-		pagination.PaginationParams{Page: page, PageSize: pageSize},
-		strings.TrimSpace(c.Query("platform")),
-		strings.TrimSpace(c.Query("type")),
-		strings.TrimSpace(c.Query("status")),
-		search,
+		params,
+		filter,
 	)
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -1171,8 +1306,8 @@ func (h *SubsiteAdminHandler) GetSelfOperatedAccountUpstreamBillingRates(c *gin.
 	payload := admin.UpstreamBillingRatesResponse{
 		Items:    items,
 		Total:    total,
-		Page:     page,
-		PageSize: pageSize,
+		Page:     params.Page,
+		PageSize: params.PageSize,
 	}
 	c.Header("Cache-Control", "private, no-cache")
 	etag := admin.BuildUpstreamBillingRatesETag(payload)

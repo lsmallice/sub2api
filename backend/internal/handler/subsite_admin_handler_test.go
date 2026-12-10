@@ -39,6 +39,17 @@ type fakeConsoleSubsiteRepo struct {
 	dailyTrend   []service.SubsiteUsageDaily
 	openTickets  int64
 	nextDomainID int64
+	ownerRates   map[int64]map[int64]float64
+}
+
+func (r *fakeConsoleSubsiteRepo) GetUserGroupRateMultipliers(_ context.Context, userID int64) (map[int64]float64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make(map[int64]float64)
+	for gid, rate := range r.ownerRates[userID] {
+		out[gid] = rate
+	}
+	return out, nil
 }
 
 func (r *fakeConsoleSubsiteRepo) GetSubsiteByID(_ context.Context, id int64) (*service.Subsite, error) {
@@ -202,7 +213,7 @@ func (r *fakeConsoleSubsiteRepo) GetGroupConfig(_ context.Context, _, groupID in
 	return nil, service.ErrSubsiteNotFound
 }
 
-func (r *fakeConsoleSubsiteRepo) UpsertGroupDisplayName(_ context.Context, subsiteID, groupID int64, displayName string, defaultRateMultiplier float64) (*service.SubsiteGroupConfig, error) {
+func (r *fakeConsoleSubsiteRepo) UpsertGroupDisplay(_ context.Context, subsiteID, groupID int64, patch service.SubsiteGroupDisplayPatch, defaultRateMultiplier float64) (*service.SubsiteGroupConfig, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.groupConfigs == nil {
@@ -210,7 +221,15 @@ func (r *fakeConsoleSubsiteRepo) UpsertGroupDisplayName(_ context.Context, subsi
 	}
 	now := time.Now().UTC()
 	if existing, ok := r.groupConfigs[groupID]; ok {
-		existing.DisplayName = displayName
+		if patch.DisplayName != nil {
+			existing.DisplayName = *patch.DisplayName
+		}
+		if patch.Description != nil {
+			existing.Description = *patch.Description
+		}
+		if patch.HideDescription != nil {
+			existing.HideDescription = *patch.HideDescription
+		}
 		existing.UpdatedAt = now
 		r.groupConfigs[groupID] = existing
 		cp := existing
@@ -220,12 +239,19 @@ func (r *fakeConsoleSubsiteRepo) UpsertGroupDisplayName(_ context.Context, subsi
 		SubsiteID:      subsiteID,
 		GroupID:        groupID,
 		Enabled:        false,
-		DisplayName:    displayName,
-		Description:    "",
 		RateMultiplier: defaultRateMultiplier,
 		SortOrder:      0,
 		CreatedAt:      now,
 		UpdatedAt:      now,
+	}
+	if patch.DisplayName != nil {
+		created.DisplayName = *patch.DisplayName
+	}
+	if patch.Description != nil {
+		created.Description = *patch.Description
+	}
+	if patch.HideDescription != nil {
+		created.HideDescription = *patch.HideDescription
 	}
 	r.groupConfigs[groupID] = created
 	cp := created
@@ -968,6 +994,9 @@ func TestSubsiteAdminHandler_ListGroupsReportsConfiguredState(t *testing.T) {
 	require.False(t, byID[11].Enabled)
 	require.True(t, byID[12].Configured)
 	require.False(t, byID[12].Enabled)
+	require.InDelta(t, 1.0, byID[10].FloorRateMultiplier, 1e-9)
+	require.InDelta(t, 1.0, byID[10].BaseFloorRateMultiplier, 1e-9)
+	require.Nil(t, byID[10].OwnerDiscountRateMultiplier)
 
 	// Saving pricing on the new group marks configured=true in both PUT and subsequent GET responses.
 	w = httptest.NewRecorder()
@@ -992,4 +1021,260 @@ func TestSubsiteAdminHandler_ListGroupsReportsConfiguredState(t *testing.T) {
 	}
 	require.True(t, byID[11].Configured)
 	require.True(t, byID[11].Enabled)
+}
+
+func TestSubsiteAdminHandler_GroupDescriptionPartialHideAndBatchPreservation(t *testing.T) {
+	subID := int64(25)
+	sub := &service.Subsite{
+		ID:                   subID,
+		OwnerUserID:          205,
+		Status:               service.SubsiteStatusActive,
+		SiteName:             "Delta Relay",
+		RebateMode:           service.SubsiteRebateModeSpreadOnly,
+		MaxMarkupRatio:       3.0,
+		CommissionFreezeDays: 7,
+		DailyTransferLimit:   1000,
+	}
+	repo := &fakeConsoleSubsiteRepo{
+		subsites: map[int64]*service.Subsite{subID: sub},
+		distGroups: []service.SubsiteDistributableGroup{
+			{ID: 10, Name: "Claude Core", Description: "Platform default Claude desc", Platform: "anthropic", RateMultiplier: 1.0, SubsiteDistributable: true},
+			{ID: 11, Name: "OpenAI Fast", Description: "Platform default OpenAI desc", Platform: "openai", RateMultiplier: 1.2, SubsiteDistributable: true},
+		},
+		groupConfigs: map[int64]service.SubsiteGroupConfig{
+			10: {
+				SubsiteID:      subID,
+				GroupID:        10,
+				Enabled:        true,
+				DisplayName:    "Delta Claude",
+				Description:    "",
+				RateMultiplier: 1.6,
+				SortOrder:      2,
+			},
+		},
+		wallets: map[int64]*service.SubsiteWallet{subID: {SubsiteID: subID}},
+	}
+	subsiteSvc := service.NewSubsiteService(repo, &config.Config{}, nil, nil, nil, nil)
+	consoleSvc := service.NewSubsiteConsoleService(subsiteSvc, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := NewSubsiteAdminHandler(consoleSvc)
+	r := mountSubsiteAdminTestRouter(h, sub)
+
+	// 1. ListGroups exposes platform group_description and hide_description.
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/subsite-admin/groups", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	var listResp struct {
+		Data struct {
+			Items []subsiteGroupConfigDTO `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &listResp))
+	byID := make(map[int64]subsiteGroupConfigDTO, len(listResp.Data.Items))
+	for _, it := range listResp.Data.Items {
+		byID[it.GroupID] = it
+	}
+	require.Equal(t, "Platform default Claude desc", byID[10].GroupDescription)
+	require.False(t, byID[10].HideDescription)
+	require.Equal(t, "Platform default OpenAI desc", byID[11].GroupDescription)
+
+	// 2. Description-only PUT sanitizes HTML, preserves display_name/rate/enabled/sort_order.
+	w = httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/groups/10", bytes.NewBufferString(`{"description":"  <b>Custom fast route</b>\nLine 2  "}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	var env struct {
+		Data subsiteGroupConfigDTO `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &env))
+	require.Equal(t, "Delta Claude", env.Data.DisplayName)
+	require.Equal(t, "Custom fast route\nLine 2", env.Data.Description)
+	require.Equal(t, "Platform default Claude desc", env.Data.GroupDescription)
+	require.False(t, env.Data.HideDescription)
+	require.True(t, env.Data.Enabled)
+	require.InDelta(t, 1.6, env.Data.RateMultiplier, 1e-9)
+	require.Equal(t, 2, env.Data.SortOrder)
+
+	// 3. Hide-only PUT suppresses platform description without touching custom rate/display_name.
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/groups/10", bytes.NewBufferString(`{"hide_description":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &env))
+	require.True(t, env.Data.HideDescription)
+	require.Equal(t, "Delta Claude", env.Data.DisplayName)
+	require.InDelta(t, 1.6, env.Data.RateMultiplier, 1e-9)
+
+	// 4. Setting a non-empty description without hide_description implicitly un-hides.
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/groups/10", bytes.NewBufferString(`{"description":"Back visible"}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &env))
+	require.Equal(t, "Back visible", env.Data.Description)
+	require.False(t, env.Data.HideDescription)
+
+	// 5. Description-only PUT on an unconfigured group inserts default hidden + floor rate.
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/groups/11", bytes.NewBufferString(`{"description":"Draft custom desc","hide_description":false}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &env))
+	require.False(t, env.Data.Enabled)
+	require.InDelta(t, 1.2, env.Data.RateMultiplier, 1e-9)
+	require.Equal(t, "Draft custom desc", env.Data.Description)
+
+	// 6. BatchUpdateGroups omitting description & hide_description preserves stored values.
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/groups/batch", bytes.NewBufferString(`{"items":[{"group_id":10,"enabled":true,"display_name":"Delta Claude","rate_multiplier":1.9,"sort_order":2}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, "Back visible", repo.groupConfigs[10].Description)
+	require.False(t, repo.groupConfigs[10].HideDescription)
+	require.InDelta(t, 1.9, repo.groupConfigs[10].RateMultiplier, 1e-9)
+
+	// 7. Full PUT omitting description preserves stored description, while explicit "" clears it.
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/groups/10", bytes.NewBufferString(`{"enabled":true,"display_name":"Delta Claude","rate_multiplier":2.0,"sort_order":2}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, "Back visible", repo.groupConfigs[10].Description)
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/groups/10", bytes.NewBufferString(`{"enabled":true,"display_name":"Delta Claude","description":"","hide_description":false,"rate_multiplier":2.0,"sort_order":2}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, "", repo.groupConfigs[10].Description)
+	require.False(t, repo.groupConfigs[10].HideDescription)
+
+	// 8. 500-rune truncation works on custom description.
+	longDesc := strings.Repeat("中", 600)
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/groups/10", bytes.NewBufferString(`{"description":"`+longDesc+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &env))
+	require.Len(t, []rune(env.Data.Description), 500)
+}
+
+func TestOptionalNullableString_SelfOperatedClearDescription(t *testing.T) {
+	var body struct {
+		Description optionalNullableString `json:"description"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(`{}`), &body))
+	require.False(t, body.Description.Set)
+
+	body = struct {
+		Description optionalNullableString `json:"description"`
+	}{}
+	require.NoError(t, json.Unmarshal([]byte(`{"description":""}`), &body))
+	require.True(t, body.Description.Set)
+	require.Equal(t, "", body.Description.Value)
+
+	body = struct {
+		Description optionalNullableString `json:"description"`
+	}{}
+	require.NoError(t, json.Unmarshal([]byte(`{"description":null}`), &body))
+	require.True(t, body.Description.Set)
+	require.Equal(t, "", body.Description.Value)
+
+	body = struct {
+		Description optionalNullableString `json:"description"`
+	}{}
+	require.NoError(t, json.Unmarshal([]byte(`{"description":"Self desc"}`), &body))
+	require.True(t, body.Description.Set)
+	require.Equal(t, "Self desc", body.Description.Value)
+}
+
+func TestSubsiteAdminHandler_OwnerWholesaleDiscountDTOAndValidation(t *testing.T) {
+	subID := int64(25)
+	ownerID := int64(250)
+	sub := &service.Subsite{
+		ID:                   subID,
+		OwnerUserID:          ownerID,
+		Status:               service.SubsiteStatusActive,
+		SiteName:             "Wholesale Site",
+		RebateMode:           service.SubsiteRebateModeSpreadOnly,
+		MaxMarkupRatio:       3.0,
+		CommissionFreezeDays: 7,
+		DailyTransferLimit:   1000,
+	}
+	repo := &fakeConsoleSubsiteRepo{
+		subsites: map[int64]*service.Subsite{subID: sub},
+		distGroups: []service.SubsiteDistributableGroup{
+			{ID: 10, Name: "Claude Discounted", Platform: "anthropic", RateMultiplier: 0.80, SubsiteDistributable: true},
+			{ID: 11, Name: "OpenAI Surcharged", Platform: "openai", RateMultiplier: 0.80, SubsiteDistributable: true},
+		},
+		groupConfigs: map[int64]service.SubsiteGroupConfig{
+			10: {SubsiteID: subID, GroupID: 10, Enabled: true, DisplayName: "Claude Discounted", RateMultiplier: 0.80},
+		},
+		ownerRates: map[int64]map[int64]float64{
+			ownerID: {
+				10: 0.75, // active discount < 0.80
+				11: 0.95, // surcharge >= 0.80 -> must NOT raise floor or expose owner_discount_rate_multiplier
+			},
+		},
+		wallets: map[int64]*service.SubsiteWallet{subID: {SubsiteID: subID}},
+	}
+	subsiteSvc := service.NewSubsiteService(repo, &config.Config{}, nil, nil, nil, nil)
+	consoleSvc := service.NewSubsiteConsoleService(subsiteSvc, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := NewSubsiteAdminHandler(consoleSvc)
+	r := mountSubsiteAdminTestRouter(h, sub)
+
+	// GET /groups exposes floor_rate_multiplier, base_floor_rate_multiplier, and owner_discount_rate_multiplier
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/subsite-admin/groups", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+	require.Equal(t, "Authorization, Cookie", w.Header().Get("Vary"))
+
+	var listResp struct {
+		Data struct {
+			Items []subsiteGroupConfigDTO `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &listResp))
+	require.Len(t, listResp.Data.Items, 2)
+	byID := make(map[int64]subsiteGroupConfigDTO, 2)
+	for _, it := range listResp.Data.Items {
+		byID[it.GroupID] = it
+	}
+	require.InDelta(t, 0.75, byID[10].FloorRateMultiplier, 1e-9)
+	require.InDelta(t, 0.80, byID[10].BaseFloorRateMultiplier, 1e-9)
+	require.NotNil(t, byID[10].OwnerDiscountRateMultiplier)
+	require.InDelta(t, 0.75, *byID[10].OwnerDiscountRateMultiplier, 1e-9)
+	require.InDelta(t, 0.80, byID[10].RateMultiplier, 1e-9)
+
+	require.InDelta(t, 0.80, byID[11].FloorRateMultiplier, 1e-9)
+	require.InDelta(t, 0.80, byID[11].BaseFloorRateMultiplier, 1e-9)
+	require.Nil(t, byID[11].OwnerDiscountRateMultiplier)
+
+	// PUT /groups/10 accepts 0.76 (>= 0.75 wholesale floor, < 0.80 base floor)
+	w = httptest.NewRecorder()
+	putOK := httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/groups/10", bytes.NewBufferString(`{"enabled":true,"display_name":"Claude Discounted","description":"","rate_multiplier":0.76,"sort_order":1}`))
+	putOK.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, putOK)
+	require.Equal(t, http.StatusOK, w.Code)
+	var putResp struct {
+		Data subsiteGroupConfigDTO `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &putResp))
+	require.InDelta(t, 0.75, putResp.Data.FloorRateMultiplier, 1e-9)
+	require.InDelta(t, 0.80, putResp.Data.BaseFloorRateMultiplier, 1e-9)
+	require.NotNil(t, putResp.Data.OwnerDiscountRateMultiplier)
+	require.InDelta(t, 0.76, putResp.Data.RateMultiplier, 1e-9)
+
+	// PUT /groups/10 rejects 0.74 (< 0.75 wholesale floor)
+	w = httptest.NewRecorder()
+	putLow := httptest.NewRequest(http.MethodPut, "/api/v1/subsite-admin/groups/10", bytes.NewBufferString(`{"enabled":true,"display_name":"Claude Discounted","description":"","rate_multiplier":0.74,"sort_order":1}`))
+	putLow.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, putLow)
+	require.Equal(t, http.StatusBadRequest, w.Code)
 }

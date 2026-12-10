@@ -120,9 +120,10 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 		attemptCtx, attemptTrace := trackGeminiAttempt(ctx)
 		upstreamReq, idHeader, err := buildReq(attemptCtx)
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if isClientContextErrorMatch(ctx, c, err) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
 			}
+			err = normalizeNonClientCancelError(err)
 			return nil, s.writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", err.Error())
 		}
 		requestIDHeader = idHeader
@@ -137,8 +138,8 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 					clientErr = c.Request.Context().Err()
 				}
 				if geminiClientCancelDispatched(ctx, c, err, attemptTrace) {
-					return geminiClientGoneForwardResult(
-						"gemini_usage.client_gone_estimated", account, originalChatBody, originalModel, mappedModel, clientStream, startTime,
+					return geminiClientGoneForwardResultForProtocol(
+						"gemini_usage.client_gone_estimated", account, originalChatBody, originalModel, mappedModel, clientStream, startTime, incompleteProtocolOpenAIChat,
 					), clientErr
 				}
 				return nil, clientErr
@@ -282,6 +283,8 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 	var firstTokenMs *int
 	var responseErr error
 	clientGone := false
+	incompleteStream := false
+	policyRefusalBilled := false
 	balanceAborted := false
 	goneOutputTokens := 0
 	var estimatedInputTokens int
@@ -292,8 +295,8 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 		var popRelease func()
 		ctx, popRelease = PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 			if len(originalChatBody) > 0 {
-				estimatedInputTokens = estimateRequestInputTokens(originalChatBody)
-				requestedMaxOutputTokens = extractRequestedMaxOutputTokens(originalChatBody)
+				estimatedInputTokens = estimateRequestInputTokensForProtocol(originalChatBody, incompleteProtocolOpenAIChat, mappedModel, originalModel)
+				requestedMaxOutputTokens = extractRequestedMaxOutputTokensForProtocol(originalChatBody, incompleteProtocolOpenAIChat)
 				hasEstimatedInputTokens = true
 			}
 			originalChatBody = nil
@@ -315,12 +318,24 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 			usage = streamRes.usage
 			firstTokenMs = streamRes.firstTokenMs
 			clientGone = streamRes.clientDisconnect
+			incompleteStream = streamRes.incompleteStream
+			policyRefusalBilled = streamRes.policyRefusalBilled
 			goneOutputTokens = streamRes.outputTokens
 			hasFinalOutput = streamRes.hasFinalOutput
 		}
 	} else if useUpstreamStream {
 		collectCtx, _ := balancePreauthorizationGuardForRequest(ctx, c)
-		collected, usageObj, stats, err := collectGeminiSSEObservedWithLimit(collectCtx, resp.Body, account.Type == AccountTypeOAuth, resolveGeminiSSELineLimit(s.cfg), nil)
+		collected, usageObj, stats, err := collectGeminiSSEObservedWithLimits(collectCtx, resp.Body, account.Type == AccountTypeOAuth, resolveGeminiSSELineLimit(s.cfg), resolveUpstreamResponseReadLimit(s.cfg), nil)
+		if stats.dataEvents == 0 && !stats.fallback.Truncated() {
+			fallbackBytes := stats.fallback.Bytes()
+			fallbackSig, _ := detectGeminiResponseSignalInBody(fallbackBytes)
+			if fallbackSig.Kind == geminiSignalPromptBlocked {
+				stats.policyRefusalBilled = true
+				stats.sawUpstreamTerminal = true
+			} else if unwrapped := unwrapIfNeeded(account.Type == AccountTypeOAuth, fallbackBytes); len(bytes.TrimSpace(unwrapped)) > 0 && !isGeminiEmptyResponseBody(unwrapped) && geminiChunkHasUpstreamTerminal(unwrapped, geminiChunkHasFinishReason(unwrapped)) {
+				stats.sawUpstreamTerminal = true
+			}
+		}
 		if err != nil {
 			if isBalanceHoldTopUpError(err) {
 				_ = resp.Body.Close()
@@ -335,8 +350,11 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 				return nil, s.writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", "Failed to read upstream stream")
 			} else {
 				clientGone, usage, goneOutputTokens, hasFinalOutput = true, usageObj, stats.meter.tokens(), stats.hasFinalOutput
+				policyRefusalBilled = stats.policyRefusalBilled
 			}
 		} else {
+			incompleteStream = !stats.sawUpstreamTerminal
+			policyRefusalBilled = stats.policyRefusalBilled
 			collectedBytes, _ := json.Marshal(collected)
 			chatResp, usageObj2, err := geminiResponseToChatCompletions(collected, originalModel, collectedBytes, usageObj)
 			if err != nil {
@@ -346,10 +364,11 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 			usage = usageObj2
 		}
 	} else {
-		usageResp, err := s.handleChatCompletionsNonStreamingResponseFromGemini(c, resp, originalModel, account.Type == AccountTypeOAuth)
+		usageResp, blocked, err := s.handleChatCompletionsNonStreamingResponseFromGemini(c, resp, originalModel, account.Type == AccountTypeOAuth)
+		policyRefusalBilled = blocked
 		if err != nil {
 			if !geminiClientGoneCtx(ctx, c) {
-				return nil, err
+				return nil, normalizeNonClientCancelError(err)
 			}
 			clientGone, usage = true, nil
 		} else {
@@ -365,7 +384,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 		if balanceAborted {
 			event = "gemini_usage.balance_abort_estimated"
 		}
-		applyIncompleteGeminiUsageWithCap(event, account, mappedModel, usage, goneOutputTokens, originalChatBody, estimatedInputTokens, hasEstimatedInputTokens, requestedMaxOutputTokens, hasFinalOutput, originalModel)
+		applyIncompleteGeminiUsageWithCapForProtocol(event, account, mappedModel, usage, goneOutputTokens, originalChatBody, estimatedInputTokens, hasEstimatedInputTokens, requestedMaxOutputTokens, hasFinalOutput, incompleteProtocolOpenAIChat, originalModel)
 	}
 
 	imageCount := 0
@@ -373,19 +392,21 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 		imageCount = 1
 	}
 	return &ForwardResult{
-		RequestID:        requestID,
-		UpstreamHeaders:  resp.Header,
-		Usage:            *usage,
-		Model:            originalModel,
-		UpstreamModel:    mappedModel,
-		Stream:           clientStream,
-		Duration:         time.Since(startTime),
-		FirstTokenMs:     firstTokenMs,
-		ReasoningEffort:  reasoningEffort,
-		ImageCount:       imageCount,
-		ImageSize:        imageSize,
-		ImageInputSize:   imageInputSize,
-		ClientDisconnect: clientGone,
+		RequestID:           requestID,
+		UpstreamHeaders:     resp.Header,
+		Usage:               *usage,
+		Model:               originalModel,
+		UpstreamModel:       mappedModel,
+		Stream:              clientStream,
+		Duration:            time.Since(startTime),
+		FirstTokenMs:        firstTokenMs,
+		ReasoningEffort:     reasoningEffort,
+		ImageCount:          imageCount,
+		ImageSize:           imageSize,
+		ImageInputSize:      imageInputSize,
+		ClientDisconnect:    clientGone,
+		IncompleteStream:    incompleteStream,
+		PolicyRefusalBilled: policyRefusalBilled,
 	}, responseErr
 }
 
@@ -537,30 +558,31 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsNonStreamingResponseF
 	resp *http.Response,
 	originalModel string,
 	isOAuth bool,
-) (*ClaudeUsage, error) {
+) (*ClaudeUsage, bool, error) {
 	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if isOAuth {
 		if unwrappedBody, uwErr := unwrapGeminiResponse(respBody); uwErr == nil {
 			respBody = unwrappedBody
 		}
 	}
+	policyBlocked := geminiChunkHasPromptBlockReason(respBody)
 
 	var geminiResp map[string]any
 	if err := json.Unmarshal(respBody, &geminiResp); err != nil {
-		return nil, s.writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
+		return nil, policyBlocked, s.writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
 	}
 
 	chatResp, usage, err := geminiResponseToChatCompletions(geminiResp, originalModel, respBody, nil)
 	if err != nil {
-		return nil, s.writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
+		return nil, policyBlocked, s.writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
 	}
 
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	c.JSON(http.StatusOK, chatResp)
-	return usage, nil
+	return usage, policyBlocked, nil
 }
 
 func geminiResponseToChatCompletions(
@@ -650,14 +672,18 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 
 	var meter geminiOutputMeter
 	finishReason := ""
+	sawUpstreamTerminal := false
+	policyRefusalBilled := false
 	streamCtx, streamBalanceGuard := balancePreauthorizationGuardForRequest(context.Background(), c)
 	disconnectedResult := func() *geminiStreamResult {
 		return &geminiStreamResult{
-			usage:            &usage,
-			firstTokenMs:     firstTokenMs,
-			clientDisconnect: true,
-			outputTokens:     meter.tokens(),
-			hasFinalOutput:   finishReason != "" && usage.OutputTokens > 0,
+			usage:               &usage,
+			firstTokenMs:        firstTokenMs,
+			clientDisconnect:    true,
+			outputTokens:        meter.tokens(),
+			hasFinalOutput:      finishReason != "" && usage.OutputTokens > 0,
+			incompleteStream:    !sawUpstreamTerminal,
+			policyRefusalBilled: policyRefusalBilled,
 		}
 	}
 	balanceAbortResult := func(topUpErr error) (*geminiStreamResult, error) {
@@ -743,8 +769,16 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 							ms := int(time.Since(startTime).Milliseconds())
 							firstTokenMs = &ms
 						}
-						if fr := extractGeminiFinishReason(geminiResp); fr != "" {
+						hasFinish := geminiChunkHasFinishReason(rawBytes)
+						if fr := strings.TrimSpace(extractGeminiFinishReason(geminiResp)); fr != "" {
 							finishReason = fr
+							hasFinish = true
+						}
+						if geminiChunkHasPromptBlockReason(rawBytes) {
+							policyRefusalBilled = true
+							sawUpstreamTerminal = true
+						} else if hasFinish {
+							sawUpstreamTerminal = true
 						}
 						if u := extractGeminiUsage(rawBytes); u != nil {
 							usage = *u
@@ -901,7 +935,7 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 			if geminiClientGone(c) {
 				return disconnectedResult(), nil
 			}
-			return nil, fmt.Errorf("stream read error: %w", err)
+			return nil, fmt.Errorf("stream read error: %w", normalizeNonClientCancelError(err))
 		}
 	}
 
@@ -953,7 +987,12 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 	_, _ = io.WriteString(c.Writer, "data: [DONE]\n\n")
 	flusher.Flush()
 
-	return &geminiStreamResult{usage: &usage, firstTokenMs: firstTokenMs}, nil
+	return &geminiStreamResult{
+		usage:               &usage,
+		firstTokenMs:        firstTokenMs,
+		incompleteStream:    !sawUpstreamTerminal,
+		policyRefusalBilled: policyRefusalBilled,
+	}, nil
 }
 
 func (s *GeminiMessagesCompatService) writeGeminiChatCompletionsMappedError(

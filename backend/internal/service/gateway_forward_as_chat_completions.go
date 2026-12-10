@@ -247,7 +247,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	estimate := anthropicEstimateSource{
 		account:   account,
 		body:      wireBody,
-		outputCap: resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokens(wireBody), resolveModelMaxOutputTokens(s.billingService, account, mappedModel, originalModel)),
+		outputCap: resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokensForProtocol(wireBody, incompleteProtocolAnthropic), resolveModelMaxOutputTokens(s.billingService, account, mappedModel, originalModel)),
 		model:     originalModel,
 	}
 	var result *ForwardResult
@@ -256,7 +256,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		var popRelease func()
 		ctx, popRelease = PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 			if len(estimate.body) > 0 {
-				estimate.precomputedInputToks = estimateRequestInputTokens(estimate.body)
+				estimate.precomputedInputToks = estimateRequestInputTokensForProtocol(estimate.body, incompleteProtocolAnthropic, mappedModel, originalModel)
 				estimate.hasPrecomputed = true
 			}
 			estimate.body = nil
@@ -417,16 +417,17 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 					responseMsgID = normalizeUsageTraceID(finalResp.ID)
 				}
 				return &ForwardResult{
-					RequestID:       requestID,
-					ResponseMsgID:   responseMsgID,
-					UpstreamHeaders: resp.Header,
-					Usage:           usage,
-					Model:           originalModel,
-					UpstreamModel:   mappedModel,
-					ReasoningEffort: reasoningEffort,
-					Stream:          false,
-					Duration:        time.Since(startTime),
-					SearchCount:     usage.WebSearchRequests,
+					RequestID:        requestID,
+					ResponseMsgID:    responseMsgID,
+					UpstreamHeaders:  resp.Header,
+					Usage:            usage,
+					Model:            originalModel,
+					UpstreamModel:    mappedModel,
+					ReasoningEffort:  reasoningEffort,
+					Stream:           false,
+					Duration:         time.Since(startTime),
+					IncompleteStream: !sawStop,
+					SearchCount:      usage.WebSearchRequests,
 				}, wrapStreamOutputHoldTopUpFailure(topUpErr)
 			}
 		}
@@ -435,7 +436,7 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 	scanErr := scanner.Err()
 	// The client left before the answer was complete: the upstream was closed, there
 	// is nobody to write to, and no usage will ever arrive. Bill what was produced.
-	if !sawStop && clientWatch.isGone() {
+	if !sawStop && isGinClientStreamDisconnect(c, false, clientWatch.isGone()) {
 		clientWatch.markGone()
 		estimate.fill(&usage, progress, requestID, true, scanErr)
 		responseMsgID := ""
@@ -453,11 +454,13 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 			Stream:                   false,
 			Duration:                 time.Since(startTime),
 			ClientDisconnect:         true,
+			IncompleteStream:         !sawStop && !sawError,
 			NonBillableUpstreamError: sawError && !sawStop,
 			// Anthropic 上游已完成的检索在客户端断开时仍要收费（issue #491）。
 			SearchCount: usage.WebSearchRequests,
 		}, newAnthropicClientGoneError(anthropicGoneStream, scanErr)
 	}
+	scanErr = normalizeNonClientCancelError(scanErr)
 	if scanErr != nil {
 		if !errors.Is(scanErr, context.Canceled) && !errors.Is(scanErr, context.DeadlineExceeded) {
 			logger.L().Warn("forward_as_cc buffered: read error",
@@ -526,6 +529,7 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 		ReasoningEffort:          reasoningEffort,
 		Stream:                   false,
 		Duration:                 time.Since(startTime),
+		IncompleteStream:         !sawStop && !sawError,
 		SearchCount:              billedUsage.WebSearchRequests,
 	}, nil
 }
@@ -613,6 +617,7 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 			Duration:                 time.Since(startTime),
 			FirstTokenMs:             firstTokenMs,
 			ClientDisconnect:         clientDisconnected,
+			IncompleteStream:         !sawStop && !sawError,
 			NonBillableUpstreamError: sawError && !sawStop,
 			SearchCount:              usage.WebSearchRequests,
 		}
@@ -761,11 +766,12 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 	// A departed client is billed for the dispatched request; an attached client
 	// only for the output that was really produced.
 	if !sawStop {
-		if clientDisconnected || clientWatch.isGone() {
+		if isGinClientStreamDisconnect(c, clientDisconnected, clientWatch.isGone()) {
 			markClientGone("request context ended")
 			estimate.fill(&usage, progress, requestID, true, readErr)
 			return resultWithUsage(), newAnthropicClientGoneError(anthropicGoneStream, readErr)
 		}
+		readErr = normalizeNonClientCancelError(readErr)
 		estimate.fill(&usage, progress, requestID, false, readErr)
 	}
 

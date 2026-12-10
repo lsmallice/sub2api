@@ -90,7 +90,7 @@ type bindPendingOAuthLoginRequest struct {
 type createPendingOAuthAccountRequest struct {
 	Email                 string `json:"email" binding:"required,email"`
 	VerifyCode            string `json:"verify_code,omitempty"`
-	Password              string `json:"password" binding:"required,min=6"`
+	Password              string `json:"password" binding:"required,min=8"`
 	TurnstileToken        string `json:"turnstile_token,omitempty"`
 	TencentCaptchaTicket  string `json:"tencent_captcha_ticket,omitempty"`
 	TencentCaptchaRandstr string `json:"tencent_captcha_randstr,omitempty"`
@@ -2823,6 +2823,12 @@ func (h *AuthHandler) ExchangePendingOAuthCompletion(c *gin.Context) {
 			}
 			next := factors[0]
 			if next == service.FactorPasskey {
+				if tenant, ok := service.SubsiteTenantFromContext(c.Request.Context()); ok && tenant != nil && tenant.IsActive() {
+					_ = h.totpService.DeleteLoginSession(c.Request.Context(), tempToken)
+					clearCookies()
+					response.ErrorFrom(c, service.ErrTwoFactorPasskeyUnavailable)
+					return
+				}
 				if h.passkeys == nil {
 					_ = h.totpService.DeleteLoginSession(c.Request.Context(), tempToken)
 					clearCookies()

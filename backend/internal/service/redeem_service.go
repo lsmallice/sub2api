@@ -23,7 +23,8 @@ var (
 	ErrInsufficientBalance       = infraerrors.BadRequest("INSUFFICIENT_BALANCE", "insufficient balance")
 	ErrRedeemRateLimited         = infraerrors.TooManyRequests("REDEEM_RATE_LIMITED", "too many failed attempts, please try again later")
 	ErrRedeemCodeLocked          = infraerrors.Conflict("REDEEM_CODE_LOCKED", "redeem code is being processed, please try again")
-	ErrRedeemCodeSubsiteMismatch = infraerrors.Forbidden("REDEEM_CODE_SUBSITE_MISMATCH", "this redeem code is restricted to its issuing site")
+	ErrRedeemCodeDeleteUsed      = infraerrors.Conflict("REDEEM_CODE_DELETE_USED", "cannot delete used redeem code")
+	ErrRedeemCodeSubsiteMismatch = infraerrors.Forbidden("REDEEM_CODE_SITE_MISMATCH", "this redeem code is restricted to its issuing site")
 )
 
 const (
@@ -813,7 +814,7 @@ func (s *RedeemService) Delete(ctx context.Context, id int64) error {
 
 	// 不允许删除已使用的兑换码
 	if code.IsUsed() {
-		return infraerrors.Conflict("REDEEM_CODE_DELETE_USED", "cannot delete used redeem code")
+		return ErrRedeemCodeDeleteUsed
 	}
 
 	if err := s.redeemRepo.Delete(ctx, id); err != nil {

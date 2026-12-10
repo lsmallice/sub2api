@@ -13,6 +13,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
 	"github.com/Wei-Shaw/sub2api/internal/util/clientprivacy"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
@@ -23,6 +24,26 @@ import (
 type openAIWSRejectedFieldRetryError struct {
 	body   []byte
 	reason string
+}
+
+// validateOpenAIWSFrameConflicts verifies that a Responses WebSocket JSON frame
+// is syntactically valid and does not redeclare framing, model, tool, session,
+// or billing-tier keys (which would split first-key-wins gjson checks from
+// last-key-wins JSON unmarshal / upstream parsers).
+func validateOpenAIWSFrameConflicts(frame []byte) error {
+	if !gjson.ValidBytes(frame) {
+		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", errors.New("invalid json"))
+	}
+	if field, conflict := requestmodel.ConflictingWSBillingField(frame); conflict {
+		reason := fmt.Sprintf("request payload declares field %.64q more than once", field)
+		var wrapped error
+		if field == "model" {
+			reason = ErrDuplicateModelField.Error()
+			wrapped = ErrDuplicateModelField
+		}
+		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, reason, wrapped)
+	}
+	return nil
 }
 
 func (e *openAIWSRejectedFieldRetryError) Error() string {
@@ -241,8 +262,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		if len(trimmed) == 0 {
 			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "empty websocket request payload", nil)
 		}
-		if !gjson.ValidBytes(trimmed) {
-			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", errors.New("invalid json"))
+		if conflictErr := validateOpenAIWSFrameConflicts(trimmed); conflictErr != nil {
+			return openAIWSClientPayload{}, conflictErr
 		}
 
 		values := gjson.GetManyBytes(trimmed, "type", "model", "prompt_cache_key", "previous_response_id")
@@ -473,6 +494,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			)
 		}
 		normalized = policyApplied
+		normalized = s.prepareDeepSeekNativeReasoningReplay(c, account, normalized)
 		ingressSessionOriginalModel = originalModel
 
 		return openAIWSClientPayload{
@@ -1102,7 +1124,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				// is not a fault of the account.
 				return nil, wrapOpenAIWSIngressTurnError(
 					"write_client",
-					fmt.Errorf("client left after an upstream error event: %w", context.Canceled),
+					fmt.Errorf("client left after an upstream error event: %w", errors.Join(ErrOpenAIWSClientDisconnected, context.Canceled)),
 					wroteDownstream,
 				)
 			}
@@ -1111,6 +1133,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if atEvent != "error" || turnOutput.HasOutput() {
 				result.NonBillableUpstreamError = false
 			}
+			result.IncompleteStream = !result.NonBillableUpstreamError
 			applyIncompleteOpenAIWSTurnUsage(account, &result.Usage, turnOutput.Tokens(), payload, incompleteOpenAIWSTurn{
 				mode:       "ctx_pool",
 				model:      mappedModel,
@@ -1372,6 +1395,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 						s.reportOpenAIStreamOutputHoldTopUpFailure(c, account, "OpenAI WS ingress", topUpErr)
 						nonBillableUpstreamError = false
 						result := buildTurnResult("")
+						result.IncompleteStream = true
 						applyIncompleteOpenAIWSTurnUsage(account, &result.Usage, turnOutput.Tokens(), payload, incompleteOpenAIWSTurn{
 							mode:       "ctx_pool",
 							model:      mappedModel,
@@ -1623,7 +1647,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		return true
 	}
 	retryIngressTurn := func(relayErr error, turn int, connID string) bool {
-		if !isOpenAIWSIngressTurnRetryable(relayErr) {
+		if !isOpenAIWSIngressTurnRetryable(ctx, relayErr) {
 			return false
 		}
 		return retryIngressFailure(openAIWSIngressTurnRetryReason(relayErr), turn, connID)

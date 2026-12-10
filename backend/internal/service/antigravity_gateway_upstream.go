@@ -137,14 +137,14 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 				clientErr = c.Request.Context().Err()
 			}
 			if geminiClientCancelDispatched(ctx, c, err, attemptTrace) {
-				return geminiClientGoneForwardResult(
-					"antigravity_usage.client_gone_estimated", account, body, originalModel, originalModel, claudeReq.Stream, startTime,
+				return geminiClientGoneForwardResultForProtocol(
+					"antigravity_usage.client_gone_estimated", account, body, originalModel, originalModel, claudeReq.Stream, startTime, incompleteProtocolAnthropic,
 				), clientErr
 			}
 			return nil, clientErr
 		}
 		logger.LegacyPrintf("service.antigravity_gateway", "%s upstream request failed: %v", prefix, err)
-		return nil, fmt.Errorf("upstream request failed: %w", err)
+		return nil, fmt.Errorf("upstream request failed: %w", normalizeNonClientCancelError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -178,6 +178,7 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 	var hasEstimatedInputTokens bool
 	var requestedMaxOutputTokens int
 	hasFinalOutput := false
+	nonClientInterrupted := false
 
 	if claudeReq.Stream {
 		// 流式响应：透传
@@ -191,8 +192,8 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 		var popRelease func()
 		ctx, popRelease = PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 			if len(body) > 0 {
-				estimatedInputTokens = estimateRequestInputTokens(body)
-				requestedMaxOutputTokens = extractRequestedMaxOutputTokens(body)
+				estimatedInputTokens = estimateRequestInputTokensForProtocol(body, incompleteProtocolAnthropic, originalModel)
+				requestedMaxOutputTokens = extractRequestedMaxOutputTokensForProtocol(body, incompleteProtocolAnthropic)
 				hasEstimatedInputTokens = true
 			}
 			body = nil
@@ -205,6 +206,7 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 		clientDisconnect = streamRes.clientDisconnect
 		goneOutputTokens = streamRes.outputTokens
 		hasFinalOutput = streamRes.hasFinalOutput
+		nonClientInterrupted = streamRes.nonClientInterrupted
 		balanceAborted = streamRes.balanceAborted
 		responseErr = streamRes.balanceAbortErr
 	} else {
@@ -215,7 +217,7 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 				return nil, err
 			}
 			if !geminiClientGoneCtx(ctx, c) {
-				return nil, fmt.Errorf("read upstream response: %w", err)
+				return nil, fmt.Errorf("read upstream response: %w", normalizeNonClientCancelError(err))
 			}
 			// The client left while the body was being read: the upstream is closed by the
 			// deferred close above and the accepted request is billed from the estimate.
@@ -241,7 +243,12 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 		if balanceAborted {
 			event = "antigravity_usage.balance_abort_estimated"
 		}
-		applyIncompleteGeminiUsageWithCap(event, account, originalModel, usage, goneOutputTokens, body, estimatedInputTokens, hasEstimatedInputTokens, requestedMaxOutputTokens, hasFinalOutput)
+		applyIncompleteGeminiUsageWithCapForProtocol(event, account, originalModel, usage, goneOutputTokens, body, estimatedInputTokens, hasEstimatedInputTokens, requestedMaxOutputTokens, hasFinalOutput, incompleteProtocolAnthropic)
+	} else if nonClientInterrupted && goneOutputTokens > 0 {
+		// Upstream context.Canceled interrupted text output while the client stayed
+		// connected: bill only the delivered metered output under the same cap without
+		// applying any input estimate. Zero-output interruptions stay unbilled.
+		applyIncompleteGeminiOutputOnlyWithCapForProtocol("antigravity_usage.upstream_canceled_output_estimated", account, originalModel, usage, goneOutputTokens, body, requestedMaxOutputTokens, hasFinalOutput, incompleteProtocolAnthropic)
 	}
 
 	// 构建计费结果
@@ -369,11 +376,17 @@ func (s *AntigravityGatewayService) streamUpstreamResponse(c *gin.Context, resp 
 				}
 			}
 			if ev.err != nil {
-				if disconnect, handled := handleStreamReadError(ev.err, cw.Disconnected() || geminiClientGone(c), "antigravity upstream"); handled {
+				if disconnect, handled := handleStreamReadError(ev.err, isGinClientStreamDisconnect(c, cw.Disconnected(), geminiClientGone(c)), "antigravity upstream"); handled {
 					return &antigravityStreamResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: disconnect, outputTokens: meter.tokens(), hasFinalOutput: hasFinalOutput && usage.OutputTokens > 0}
 				}
-				logger.LegacyPrintf("service.antigravity_gateway", "Stream read error (antigravity upstream): %v", ev.err)
-				return &antigravityStreamResult{usage: usage, firstTokenMs: firstTokenMs, outputTokens: meter.tokens(), hasFinalOutput: hasFinalOutput && usage.OutputTokens > 0}
+				logger.LegacyPrintf("service.antigravity_gateway", "Stream read error (antigravity upstream): %v", normalizeNonClientCancelError(ev.err))
+				return &antigravityStreamResult{
+					usage:                usage,
+					firstTokenMs:         firstTokenMs,
+					nonClientInterrupted: errors.Is(ev.err, context.Canceled),
+					outputTokens:         meter.tokens(),
+					hasFinalOutput:       hasFinalOutput && usage.OutputTokens > 0,
+				}
 			}
 
 			lastDataAt = time.Now()

@@ -193,6 +193,7 @@ func (r *usageLogRepository) runDiagnosticRetentionCycle(ctx context.Context) {
 
 	r.pruneDiagnosticTable(ctx, lockConn, "request_connection_traces", connectionTracePruneSQL(), connectionTracePruneBatch, connectionTracePrunePasses)
 	r.pruneDiagnosticTable(ctx, lockConn, "user_traffic_events", userTrafficEventPruneSQL(), userTrafficEventPruneBatch, userTrafficEventPrunePasses)
+	r.pruneDiagnosticTable(ctx, lockConn, "usage_zero_output_diagnostics", zeroOutputDiagPruneSQL(), zeroOutputDiagPruneBatch, zeroOutputDiagPrunePasses)
 }
 
 func (r *usageLogRepository) pruneDiagnosticTable(parent context.Context, conn *sql.Conn, tableName, query string, batchSize, maxPasses int) {
@@ -619,6 +620,7 @@ func (r *usageLogRepository) ImportEdgeConnections(ctx context.Context, records 
 // StopConnectionDiagnostics stops the writer and gives it a bounded moment to
 // persist what is already queued; the process closes the database right after.
 func (r *usageLogRepository) StopConnectionDiagnostics() {
+	r.stopZeroOutputDiagWriter()
 	r.startConnectionWriter()
 	r.connectionStop.Do(func() { close(r.connectionDone) })
 	timer := time.NewTimer(connectionTraceShutdownBudget + time.Second)
@@ -640,7 +642,7 @@ const (
 	diagnosticRetentionLockKey     int64 = 0x5355423244524554 // "SUB2DRET"
 	connectionRetentionLockTimeout       = 5 * time.Second
 
-	connectionTraceRetentionDays = 3
+	connectionTraceRetentionDays = service.DefaultConnectionTraceRetentionDays
 	connectionTracePruneBatch    = 10000
 	connectionTracePrunePasses   = 400
 

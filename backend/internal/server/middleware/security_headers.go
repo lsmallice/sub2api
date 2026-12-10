@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
@@ -229,10 +230,31 @@ func GetNonceFromContext(c *gin.Context) string {
 	return ""
 }
 
+// SecurityHeadersOption configures optional runtime guards for SecurityHeaders.
+type SecurityHeadersOption func(*securityHeadersOptions)
+
+type securityHeadersOptions struct {
+	isAIToolsEnabled func(context.Context) bool
+}
+
+// WithAIToolsEnabledCheck gates same-origin iframe relaxation for /canvas on the
+// AI Tools feature flag.
+func WithAIToolsEnabledCheck(check func(context.Context) bool) SecurityHeadersOption {
+	return func(o *securityHeadersOptions) {
+		o.isAIToolsEnabled = check
+	}
+}
+
 // SecurityHeaders sets baseline security headers for all responses.
 // getFrameSrcOrigins is an optional function that returns extra origins to inject into frame-src;
 // pass nil to disable dynamic frame-src injection.
-func SecurityHeaders(cfg config.CSPConfig, getFrameSrcOrigins func() []string) gin.HandlerFunc {
+func SecurityHeaders(cfg config.CSPConfig, getFrameSrcOrigins func() []string, opts ...SecurityHeadersOption) gin.HandlerFunc {
+	var options securityHeadersOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&options)
+		}
+	}
 	policy := strings.TrimSpace(cfg.Policy)
 	if policy == "" {
 		policy = config.DefaultCSPPolicy
@@ -258,6 +280,9 @@ func SecurityHeaders(cfg config.CSPConfig, getFrameSrcOrigins func() []string) g
 		}
 
 		sameOrigin := isSameOriginEmbedPath(c)
+		if sameOrigin && options.isAIToolsEnabled != nil && !options.isAIToolsEnabled(c.Request.Context()) {
+			sameOrigin = false
+		}
 		if sameOrigin {
 			// 无限画布页用同源 iframe 嵌 /canvas；XFO/CSP 必须在被嵌目标上放开。
 			hdr["X-Frame-Options"] = securityHeaderFrameSameOrigin
@@ -298,6 +323,10 @@ func isSameOriginEmbedPath(c *gin.Context) bool {
 	if c == nil || c.Request == nil || c.Request.URL == nil {
 		return false
 	}
+	// Active subsite domains never expose main-site /canvas framing relaxation.
+	if tenant, isSubsite := GetSubsiteTenantFromContext(c); isSubsite && tenant != nil && tenant.IsActive() {
+		return false
+	}
 	path := c.Request.URL.Path
 	return path == "/canvas" || strings.HasPrefix(path, "/canvas/")
 }
@@ -324,12 +353,35 @@ func isAPIRoutePath(c *gin.Context) bool {
 		return false
 	}
 	path := c.Request.URL.Path
-	return strings.HasPrefix(path, "/api/") ||
+	if strings.HasPrefix(path, "/api/") ||
 		strings.HasPrefix(path, "/v1/") ||
 		strings.HasPrefix(path, "/v1beta/") ||
 		strings.HasPrefix(path, "/antigravity/") ||
-		strings.HasPrefix(path, "/responses") ||
-		strings.HasPrefix(path, "/images")
+		strings.HasPrefix(path, "/anthropic/") ||
+		strings.HasPrefix(path, "/backend-api/") {
+		return true
+	}
+	for _, prefix := range []string{
+		"/responses",
+		"/images",
+		"/videos",
+		"/messages",
+		"/chat/completions",
+		"/models",
+		"/custom-voices",
+		"/tts",
+		"/stt",
+		"/embeddings",
+		"/alpha/search",
+		"/web_search",
+		"/x_search",
+		"/realtime",
+	} {
+		if path == prefix || strings.HasPrefix(path, prefix+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // enhanceCSPPolicy 确保 CSP 策略包含 nonce 支持和运行时组件必需域名。

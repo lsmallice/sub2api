@@ -30,6 +30,7 @@ const {
     subsiteId: 0,
     cachedPublicSettings: {
       model_plaza_enabled: true,
+      subsite_enabled: true,
       subsite_self_apply_enabled: true,
       custom_menu_items: [],
     } as Record<string, unknown>,
@@ -147,6 +148,14 @@ vi.mock('@/composables/useTodaySpendSummary', () => ({
     todayCostUserId: ref<number | null>(900001),
     refreshTodaySpend: vi.fn().mockResolvedValue(0),
   }),
+}))
+
+vi.mock('@/components/common/VersionBadge.vue', () => ({
+  default: {
+    name: 'VersionBadge',
+    props: ['version'],
+    template: '<span data-testid="sidebar-version-badge" />',
+  },
 }))
 
 import AppSidebar from '@/components/layout/AppSidebar.vue'
@@ -381,8 +390,10 @@ describe('AppSidebar secondary subsite application entry', () => {
     sidebarAppState.docUrl = ''
     sidebarAppState.siteName = 'AI API Gateway'
     sidebarAppState.backendModeEnabled = false
+    sidebarAppState.publicSettingsLoaded = true
     sidebarAppState.cachedPublicSettings = {
       model_plaza_enabled: true,
+      subsite_enabled: true,
       subsite_self_apply_enabled: true,
       infinite_canvas_menu_enabled: true,
       custom_menu_items: [],
@@ -485,6 +496,7 @@ describe('AppSidebar secondary subsite application entry', () => {
     sidebarAuthState.isSimpleMode = false
     sidebarAppState.cachedPublicSettings = {
       model_plaza_enabled: true,
+      subsite_enabled: true,
       subsite_self_apply_enabled: false,
       custom_menu_items: [],
     }
@@ -515,6 +527,19 @@ describe('AppSidebar secondary subsite application entry', () => {
     expect(subWrapper.get('[data-label="nav.docs"]').attributes('data-to')).toBe('/docs?page=quick-start')
     expect(subWrapper.get('.sidebar-brand-title').text()).not.toBe('Sub2API')
     subWrapper.unmount()
+
+    // Cold boot before publicSettingsLoaded must hide VersionBadge and skip subsite probes
+    sidebarAppState.subsiteId = 0
+    sidebarAppState.publicSettingsLoaded = false
+    sidebarOwnerState.refreshSubsiteOwnerAccess.mockClear()
+    refreshSubsiteApplicationAccessMock.mockClear()
+    const { wrapper: coldWrapper } = mountSidebar()
+    await flushPromises()
+    expect(coldWrapper.find('[data-testid="sidebar-version-badge"]').exists()).toBe(false)
+    expect(sidebarOwnerState.refreshSubsiteOwnerAccess).not.toHaveBeenCalled()
+    expect(refreshSubsiteApplicationAccessMock).not.toHaveBeenCalled()
+    coldWrapper.unmount()
+    sidebarAppState.publicSettingsLoaded = true
   })
 
   it('adds rel="noopener noreferrer" to external target="_blank" docs links and renders streamlined rounded-xl balance card', async () => {
@@ -723,8 +748,10 @@ describe('AppSidebar in-place collapsible admin navigation', () => {
     sidebarAppState.subsiteId = 0
     sidebarAppState.docUrl = ''
     sidebarAppState.backendModeEnabled = false
+    sidebarAppState.publicSettingsLoaded = true
     sidebarAppState.cachedPublicSettings = {
       model_plaza_enabled: true,
+      subsite_enabled: true,
       subsite_self_apply_enabled: false,
       plugin_management_enabled: true,
       affiliate_enabled: true,
@@ -910,6 +937,7 @@ describe('AppSidebar in-place collapsible admin navigation', () => {
   it('respects feature flags inside Admin collapsible modules (plugins, payment, affiliate, riskControl)', async () => {
     sidebarAppState.cachedPublicSettings = {
       model_plaza_enabled: true,
+      subsite_enabled: true,
       subsite_self_apply_enabled: false,
       plugin_management_enabled: false,
       affiliate_enabled: false,
@@ -1037,5 +1065,39 @@ describe('AppSidebar in-place collapsible admin navigation', () => {
     expect(adminMenu.find('[data-to="/admin/subsites"]').exists()).toBe(false)
     expect(adminMenu.find('[data-to="/admin/teams"]').exists()).toBe(true)
     adminWrapper.unmount()
+  })
+
+  it('hides AI tool entries when ai_tools_enabled is false while keeping teams controlled by teams_enabled', async () => {
+    sidebarAuthState.isAdmin = false
+    sidebarAuthState.isAdminObserver = false
+    sidebarAuthState.isSimpleMode = false
+    sidebarAuthState.user = { id: 900201, role: 'user', email: 'u@example.test', username: 'u' }
+    sidebarAppState.cachedPublicSettings = {
+      model_plaza_enabled: true,
+      ai_tools_enabled: false,
+      teams_enabled: true,
+      custom_menu_items: [],
+    }
+
+    const { wrapper: withTeams } = mountSidebar('/dashboard')
+    await flushPromises()
+    expect(withTeams.find('[data-to="/infinite-canvas"]').exists()).toBe(false)
+    expect(withTeams.find('[data-to="/batch-image"]').exists()).toBe(false)
+    expect(withTeams.find('[data-to="/teams"]').exists()).toBe(true)
+    withTeams.unmount()
+
+    sidebarAppState.cachedPublicSettings = {
+      model_plaza_enabled: true,
+      ai_tools_enabled: false,
+      teams_enabled: false,
+      custom_menu_items: [],
+    }
+    const { wrapper: withoutTeams } = mountSidebar('/dashboard')
+    await flushPromises()
+    expect(withoutTeams.find('[data-to="/infinite-canvas"]').exists()).toBe(false)
+    expect(withoutTeams.find('[data-to="/batch-image"]').exists()).toBe(false)
+    expect(withoutTeams.find('[data-to="/teams"]').exists()).toBe(false)
+    expect(withoutTeams.find('[data-value="#section-tools"]').exists()).toBe(false)
+    withoutTeams.unmount()
   })
 })

@@ -24,10 +24,13 @@ func RegisterAdminRoutes(
 	panelRateLimiter *middleware.PanelRateLimiter,
 	adminAuthProbes ...*service.AdminAuthProbeMonitor,
 ) {
-	// 插件 UI 使用短时能力 URL，仅提供经过安装校验的静态资源。
-	v1.GET("/plugin-ui/:token/*path", h.Admin.Plugin.ServeUIAsset)
+	// 插件 UI 使用短时能力 URL，仅提供经过安装校验的静态资源；仅主站可访问，分站域名一律中性 404。
+	v1.GET("/plugin-ui/:token/*path", middleware.NewMainSiteOnlyMiddleware(), h.Admin.Plugin.ServeUIAsset)
 
 	admin := v1.Group("/admin")
+	// 主站门禁必须挂在探测监视器与 adminAuth 之前：分站域名经 Caddy Edge 绕过主站 WAF，
+	// 严禁在分站 Host 上暴露管理面或因扫描污染 AdminAuthProbeMonitor 告警。
+	admin.Use(middleware.NewMainSiteOnlyMiddleware())
 	var adminAuthProbe *service.AdminAuthProbeMonitor
 	if len(adminAuthProbes) > 0 {
 		adminAuthProbe = adminAuthProbes[0]
@@ -157,7 +160,7 @@ func RegisterAdminRoutes(
 		registerGroupRoutes(admin, h, stepUpAuth)
 
 		// 账号管理
-		registerAccountRoutes(admin, h, stepUpAuth)
+		registerAccountRoutes(admin, h, stepUpAuth, panelRateLimiter)
 
 		// 公告管理
 		registerAnnouncementRoutes(admin, h)
@@ -476,6 +479,8 @@ func registerUserManagementRoutes(admin *gin.RouterGroup, h *handler.Handlers, s
 		// 窗口）。限流挂在 step-up 之后、处理器之前：每个管理员每分钟 3 次、每小时 20 次
 		// （被自重置/新鲜度检查拒绝的请求也计数，那也是一次对这个高危接口的尝试）。
 		users.POST("/:id/reset-2fa", gin.HandlerFunc(stepUpAuth), panelRateLimiter.Admin2FAReset(), h.Admin.User.ResetUser2FA)
+		// 解除账号登录失败锁定：清除该用户邮箱在 Redis 中的连续登录失败计数。
+		users.POST("/:id/unlock-login", gin.HandlerFunc(stepUpAuth), h.Admin.User.UnlockUserLogin)
 
 		// User attribute values
 		users.GET("/:id/attributes", h.Admin.UserAttribute.GetUserAttributes)
@@ -517,7 +522,7 @@ func registerGroupRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth
 	}
 }
 
-func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
+func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware, panelRateLimiter *middleware.PanelRateLimiter) {
 	accounts := admin.Group("/accounts")
 	accounts.POST("/schedulable-timers/batch-summary", h.Admin.Account.BatchSchedulableTimerSummaries)
 	accounts.GET("/:id/schedulable-timers", h.Admin.Account.ListSchedulableTimers)
@@ -598,9 +603,11 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 		accounts.GET("/:id/temp-unschedulable", h.Admin.Account.GetTempUnschedulable)
 		accounts.DELETE("/:id/temp-unschedulable", h.Admin.Account.ClearTempUnschedulable)
 		accounts.POST("/:id/schedulable", h.Admin.Account.SetSchedulable)
-		accounts.POST("/models/sync-upstream-preview", h.Admin.Account.SyncUpstreamModelsPreview)
+		accounts.POST("/models/sync-upstream-preview", panelRateLimiter.Heavy(), h.Admin.Account.SyncUpstreamModelsPreview)
 		accounts.GET("/:id/models", h.Admin.Account.GetAvailableModels)
-		accounts.POST("/:id/models/sync-upstream", h.Admin.Account.SyncUpstreamModels)
+		accounts.POST("/:id/models/sync-upstream", panelRateLimiter.Heavy(), h.Admin.Account.SyncUpstreamModels)
+		accounts.POST("/upstream-request-id-header/detect-preview", panelRateLimiter.Heavy(), h.Admin.Account.DetectUpstreamRequestIDHeaderPreview)
+		accounts.POST("/:id/upstream-request-id-header/detect", panelRateLimiter.Heavy(), h.Admin.Account.DetectUpstreamRequestIDHeader)
 		accounts.POST("/batch", h.Admin.Account.BatchCreate)
 		// 账号导出泄露上游凭证原文——要求 step-up 2FA
 		accounts.GET("/data", gin.HandlerFunc(stepUpAuth), h.Admin.Account.ExportData)
@@ -951,6 +958,7 @@ func registerUsageRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 
 	{
 		usage.GET("", h.Admin.Usage.List)
+		usage.GET("/:id/zero-output-diagnostic", h.Admin.Usage.GetZeroOutputDiagnostic)
 		usage.GET("/stats", h.Admin.Usage.Stats)
 		usage.GET("/search-users", h.Admin.Usage.SearchUsers)
 		usage.GET("/search-api-keys", h.Admin.Usage.SearchAPIKeys)
@@ -1026,7 +1034,8 @@ func registerPluginRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAut
 		plugins.POST("/:id/enable", gin.HandlerFunc(stepUpAuth), h.Admin.Plugin.Enable)
 		plugins.POST("/:id/disable", gin.HandlerFunc(stepUpAuth), h.Admin.Plugin.Disable)
 		plugins.DELETE("/:id", gin.HandlerFunc(stepUpAuth), h.Admin.Plugin.Delete)
-		plugins.GET("/:id/config", h.Admin.Plugin.GetConfig)
+		// 解密后的插件配置 JSON 可能包含上游密钥等敏感配置，与 S3 配置读取同级要求 step-up 2FA。
+		plugins.GET("/:id/config", gin.HandlerFunc(stepUpAuth), h.Admin.Plugin.GetConfig)
 		plugins.PUT("/:id/config", gin.HandlerFunc(stepUpAuth), h.Admin.Plugin.SaveConfig)
 		plugins.POST("/:id/test", gin.HandlerFunc(stepUpAuth), h.Admin.Plugin.Test)
 		plugins.POST("/:id/ui-session", h.Admin.Plugin.CreateUISession)
@@ -1126,6 +1135,11 @@ func registerAdminSubsiteRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		subsites.PATCH("/self-operated/accounts/:id/status", h.Admin.Subsite.UpdateSelfOperatedAccountStatus)
 		subsites.GET("/ledger", h.Admin.Subsite.ListLedger)
 		subsites.GET("/audit-logs", h.Admin.Subsite.ListAuditLogs)
+		subsites.GET("/withdrawals", h.Admin.Subsite.ListWithdrawals)
+		subsites.GET("/withdrawals/:id/alipay-qr", h.Admin.Subsite.GetWithdrawalAlipayQR)
+		subsites.POST("/withdrawals/:id/approve", h.Admin.Subsite.ApproveWithdrawal)
+		subsites.POST("/withdrawals/:id/mark-paid", h.Admin.Subsite.MarkWithdrawalPaid)
+		subsites.POST("/withdrawals/:id/reject", h.Admin.Subsite.RejectWithdrawal)
 		subsites.GET("/:id", h.Admin.Subsite.Get)
 		subsites.POST("/:id/approve", h.Admin.Subsite.Approve)
 		subsites.POST("/:id/suspend", h.Admin.Subsite.Suspend)
