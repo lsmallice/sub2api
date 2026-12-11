@@ -53,6 +53,15 @@ func TestPromptAuditURLsAreIdempotentForVersionedBases(t *testing.T) {
 		{base: "https://guard.example.com/v1/", wantBase: "https://guard.example.com/v1"},
 		{base: "https://guard.example.com/api/openai/v1", wantBase: "https://guard.example.com/api/openai/v1"},
 		{base: "https://guard.example.com/prefix", wantBase: "https://guard.example.com/prefix/v1"},
+		{base: "https://guard.example.com/v1/chat/completions", wantBase: "https://guard.example.com/v1"},
+		{base: "https://guard.example.com/api/openai/v1/chat/completions/", wantBase: "https://guard.example.com/api/openai/v1"},
+		{base: "https://guard.example.com/v3/compat/chat/completions", wantBase: "https://guard.example.com/v3/compat"},
+		{base: "https://guard.example.com/v3/compat/chat/completions/", wantBase: "https://guard.example.com/v3/compat"},
+		{base: "https://guard.example.com/v3/compat/models", wantBase: "https://guard.example.com/v3/compat"},
+		{base: "https://guard.example.com/chat/completions", wantBase: "https://guard.example.com"},
+		{base: "https://guard.example.com/models", wantBase: "https://guard.example.com"},
+		{base: "https://models", wantBase: "https://models/v1"},
+		{base: "https://guard.example.com/prefix/models-extra", wantBase: "https://guard.example.com/prefix/models-extra/v1"},
 	}
 	for _, tt := range tests {
 		tt := tt
@@ -66,6 +75,48 @@ func TestPromptAuditURLsAreIdempotentForVersionedBases(t *testing.T) {
 			chatURL, err := ChatCompletionsURL(tt.base)
 			require.NoError(t, err)
 			require.Equal(t, tt.wantBase+"/chat/completions", chatURL)
+		})
+	}
+}
+
+func TestPromptAuditProbeFullChatEndpointSkipsCatalog(t *testing.T) {
+	t.Parallel()
+
+	for _, prefix := range []string{"", "/v1", "/api/openai/v1", "/v3/compat"} {
+		t.Run(prefix, func(t *testing.T) {
+			t.Parallel()
+
+			var modelCalls, chatCalls, unexpectedCalls atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer temporary-token" {
+					unexpectedCalls.Add(1)
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == prefix+"/models":
+					modelCalls.Add(1)
+					_, _ = w.Write([]byte(strings.Repeat("x", int(maxGuardResponseBytes)+1)))
+				case r.Method == http.MethodPost && r.URL.Path == prefix+"/chat/completions":
+					chatCalls.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"Safety: Safe\nCategories: None"}}]}`))
+				default:
+					unexpectedCalls.Add(1)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+
+			result := newProbeTestServiceWithAllowPrivate(true).Probe(context.Background(), ProbeRequest{
+				Endpoint: probeEndpoint(server.URL+prefix+"/chat/completions", "temporary-token"),
+			})
+			require.True(t, result.OK)
+			require.True(t, result.TokenApplied)
+			require.Equal(t, http.StatusOK, result.HTTPStatus)
+			require.Zero(t, modelCalls.Load())
+			require.Equal(t, int64(1), chatCalls.Load())
+			require.Zero(t, unexpectedCalls.Load())
 		})
 	}
 }

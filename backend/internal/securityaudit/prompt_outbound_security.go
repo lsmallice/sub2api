@@ -40,19 +40,30 @@ func NormalizeBaseURL(raw string) (string, error) {
 }
 
 func ChatCompletionsURL(base string) (string, error) {
-	normalized, err := NormalizeBaseURL(base)
-	if err != nil {
-		return "", err
-	}
-	return urljoin.APIPath(normalized, "/v1/chat/completions"), nil
+	return promptEndpointURL(base, "/chat/completions")
 }
 
 func ModelsURL(base string) (string, error) {
+	return promptEndpointURL(base, "/models")
+}
+
+func promptEndpointURL(base, endpoint string) (string, error) {
 	normalized, err := NormalizeBaseURL(base)
 	if err != nil {
 		return "", err
 	}
-	return urljoin.APIPath(normalized, "/v1/models"), nil
+
+	// A complete endpoint fixes the API prefix, including providers that omit v1.
+	// The model probe must use its sibling path, not append to chat/completions.
+	parsed, _ := url.Parse(normalized)
+	for _, suffix := range []string{"/chat/completions", "/models"} {
+		if strings.HasSuffix(parsed.Path, suffix) {
+			parsed.Path = strings.TrimSuffix(parsed.Path, suffix) + endpoint
+			parsed.RawPath = ""
+			return parsed.String(), nil
+		}
+	}
+	return urljoin.APIPath(normalized, "/v1"+endpoint), nil
 }
 
 func NewSecureHTTPClient(endpoint ActiveEndpoint) (*http.Client, error) {

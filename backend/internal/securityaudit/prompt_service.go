@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -246,6 +247,12 @@ func (s *PromptService) Probe(ctx context.Context, request ProbeRequest) ProbeRe
 	if err != nil {
 		return s.finishProbe(endpoint.ID, started, ProbeResult{Status: "failed", ErrorCode: "endpoint_unsafe", Message: "审计节点地址不在允许范围", TokenApplied: tokenApplied})
 	}
+	parsed, _ := url.Parse(endpoint.BaseURL)
+	if strings.HasSuffix(parsed.Path, "/chat/completions") {
+		// Probe the explicit model endpoint directly; a provider-wide catalog can
+		// exceed the bounded Guard response size without making this model unusable.
+		return s.finishProbe(endpoint.ID, started, s.probeModel(ctx, endpoint, tokenApplied))
+	}
 	modelsURL, _ := ModelsURL(endpoint.BaseURL)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil)
 	if err != nil {
@@ -278,25 +285,29 @@ func (s *PromptService) Probe(ctx context.Context, request ProbeRequest) ProbeRe
 		return s.finishProbe(endpoint.ID, started, ProbeResult{OK: true, Status: "healthy", Message: "审计节点连接正常", HTTPStatus: resp.StatusCode, TokenApplied: tokenApplied})
 	}
 	if (resp.StatusCode >= 200 && resp.StatusCode < 300) || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
-		result, scanErr := s.scanner.Scan(ctx, endpoint, "Hello", AllScannerIDs)
-		if scanErr == nil && result != nil {
-			return s.finishProbe(endpoint.ID, started, ProbeResult{OK: true, Status: "healthy", Message: "审计节点模型调用正常", HTTPStatus: http.StatusOK, TokenApplied: tokenApplied})
-		}
-		code, status, retryable := guardErrorCode(scanErr), 0, false
-		var guardErr *GuardError
-		if errors.As(scanErr, &guardErr) {
-			status, retryable = guardErr.HTTPStatus, guardErr.Retryable
-		}
-		if code == "" {
-			code = ErrorCodeInvalidResponse
-		}
-		return s.finishProbe(endpoint.ID, started, ProbeResult{Status: "failed", ErrorCode: code, Message: "审计节点模型调用失败", HTTPStatus: status, Retryable: retryable, TokenApplied: tokenApplied})
+		return s.finishProbe(endpoint.ID, started, s.probeModel(ctx, endpoint, tokenApplied))
 	}
 	code, retryable := "probe_http_error", resp.StatusCode == 429 || resp.StatusCode >= 500
 	if resp.StatusCode == 401 || resp.StatusCode == 403 {
 		code = "authentication_failed"
 	}
 	return s.finishProbe(endpoint.ID, started, ProbeResult{Status: "failed", ErrorCode: code, Message: "审计节点探测失败", HTTPStatus: resp.StatusCode, Retryable: retryable, TokenApplied: tokenApplied})
+}
+
+func (s *PromptService) probeModel(ctx context.Context, endpoint ActiveEndpoint, tokenApplied bool) ProbeResult {
+	result, scanErr := s.scanner.Scan(ctx, endpoint, "Hello", AllScannerIDs)
+	if scanErr == nil && result != nil {
+		return ProbeResult{OK: true, Status: "healthy", Message: "审计节点模型调用正常", HTTPStatus: http.StatusOK, TokenApplied: tokenApplied}
+	}
+	code, status, retryable := guardErrorCode(scanErr), 0, false
+	var guardErr *GuardError
+	if errors.As(scanErr, &guardErr) {
+		status, retryable = guardErr.HTTPStatus, guardErr.Retryable
+	}
+	if code == "" {
+		code = ErrorCodeInvalidResponse
+	}
+	return ProbeResult{Status: "failed", ErrorCode: code, Message: "审计节点模型调用失败", HTTPStatus: status, Retryable: retryable, TokenApplied: tokenApplied}
 }
 
 func modelsResponseReady(body []byte, model string) bool {
