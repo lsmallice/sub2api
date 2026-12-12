@@ -1091,6 +1091,7 @@ type PublicSettingsInjectionPayload struct {
 	InvoiceEnabled                      bool                     `json:"invoice_enabled"`
 	CryptoEnabled                       bool                     `json:"crypto_enabled"`
 	Version                             string                   `json:"version,omitempty"`
+	CodexClientVersion                  string                   `json:"codex_client_version"`
 	// 服务器全局时区（IANA 名称与当前 UTC 偏移），高峰时段等服务端本地时间窗口的展示标注用
 	ServerTimezone              string  `json:"server_timezone"`
 	ServerUTCOffset             string  `json:"server_utc_offset"`
@@ -1228,6 +1229,7 @@ func (s *SettingService) GetPublicSettingsForInjection(ctx context.Context) (any
 		InvoiceEnabled:                      settings.InvoiceEnabled,
 		CryptoEnabled:                       settings.CryptoEnabled,
 		Version:                             version,
+		CodexClientVersion:                  CodexCanonicalClientVersion(),
 		ServerTimezone:                      timezone.Name(),
 		ServerUTCOffset:                     timezone.UTCOffset(),
 		BalanceLowNotifyEnabled:             settings.BalanceLowNotifyEnabled,

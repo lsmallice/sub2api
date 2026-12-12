@@ -19,7 +19,7 @@ const openAIRequestErrorReason GatewayFailureReason = "openai_invalid_request"
 // Only provider error fields are evidence. Output, tools and echoed input may
 // contain the same words without describing the cause of a failed request.
 func isOpenAIDeterministicRequestError(status int, payload []byte) bool {
-	if status >= 400 && status != http.StatusBadRequest || !gjson.ValidBytes(payload) {
+	if status >= 400 && status != http.StatusBadRequest || !gjson.ValidBytes(payload) || IsUpstreamFinancialError(status, payload) {
 		return false
 	}
 	root := gjson.ParseBytes(payload)
@@ -34,6 +34,10 @@ func isOpenAIDeterministicRequestError(status int, payload []byte) bool {
 		return false
 	}
 	if hit, _, _ := detectOpenAICyberPolicy(payload); hit {
+		return false
+	}
+	if openAIStructuredUpstreamErrorCodeMatches(payload, "subscription_sharing_unsupported_capability") ||
+		openAIStructuredUpstreamErrorCodeMatches(payload, "siwc_search_incomplete") {
 		return false
 	}
 	for _, path := range []string{"response.error.status_code", "response.error.status", "error.status_code", "error.status", "status_code", "status"} {

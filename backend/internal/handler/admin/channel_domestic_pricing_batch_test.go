@@ -35,6 +35,10 @@ type stubDomesticBatchAccountRepo struct {
 	byGroup map[int64][]service.Account
 }
 
+func (r *stubDomesticBatchAccountRepo) ListByGroup(_ context.Context, groupID int64) ([]service.Account, error) {
+	return r.byGroup[groupID], nil
+}
+
 func (r *stubDomesticBatchAccountRepo) ListSchedulableByGroupID(_ context.Context, groupID int64) ([]service.Account, error) {
 	return r.byGroup[groupID], nil
 }
@@ -58,6 +62,7 @@ func TestChannelDomesticPricingBatch_AdminAndSubsiteIsolation(t *testing.T) {
 				{
 					ID:       10,
 					Platform: service.PlatformDeepseek,
+					Status:   service.StatusActive,
 					Credentials: map[string]any{
 						"model_mapping": map[string]any{
 							"deepseek-chat":     "deepseek-chat",
@@ -70,6 +75,7 @@ func TestChannelDomesticPricingBatch_AdminAndSubsiteIsolation(t *testing.T) {
 				{
 					ID:       11,
 					Platform: service.PlatformOpenAI,
+					Status:   service.StatusActive,
 					Credentials: map[string]any{
 						"model_mapping": map[string]any{
 							"qwen3-max":     "qwen3-max",
@@ -82,6 +88,7 @@ func TestChannelDomesticPricingBatch_AdminAndSubsiteIsolation(t *testing.T) {
 				{
 					ID:        12,
 					Platform:  service.PlatformDeepseek,
+					Status:    service.StatusActive,
 					SubsiteID: &subA,
 					Credentials: map[string]any{
 						"model_mapping": map[string]any{
@@ -121,25 +128,32 @@ func TestChannelDomesticPricingBatch_AdminAndSubsiteIsolation(t *testing.T) {
 		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &envelope))
 		require.Equal(t, 0, envelope.Code)
 		require.InDelta(t, 7.2, envelope.Data.ExchangeRate, 1e-9)
-		require.Equal(t, 3, envelope.Data.MatchedCount)
-		require.Len(t, envelope.Data.Entries, 3)
+		require.Equal(t, 4, envelope.Data.MatchedCount)
+		require.Len(t, envelope.Data.Entries, 4)
 		require.NotEmpty(t, envelope.Data.UnmatchedModels)
 
-		byModel := make(map[string]domesticPricingBatchEntryResponse, len(envelope.Data.Entries))
+		byPlatformModel := make(map[string]domesticPricingBatchEntryResponse, len(envelope.Data.Entries))
 		for _, entry := range envelope.Data.Entries {
 			require.Equal(t, service.PricingCurrencyCNY, entry.PricingCurrency)
 			require.NotNil(t, entry.CNYExchangeRate)
 			require.InDelta(t, 7.2, *entry.CNYExchangeRate, 1e-9)
 			require.Equal(t, []string{entry.SourceModel}, entry.Models)
-			byModel[entry.SourceModel] = entry
+			byPlatformModel[entry.Platform+":"+entry.SourceModel] = entry
 		}
-		require.Equal(t, "deepseek", byModel["deepseek-chat"].MatchedProvider)
-		require.Equal(t, service.PlatformDeepseek, byModel["deepseek-chat"].Platform)
-		require.NotNil(t, byModel["deepseek-chat"].InputPrice)
-		require.InDelta(t, 2.0e-6, *byModel["deepseek-chat"].InputPrice, 1e-12)
-		require.NotNil(t, byModel["deepseek-chat"].TimePricing)
-		require.Equal(t, "qwen", byModel["qwen3-max"].MatchedProvider)
-		require.Equal(t, service.PlatformOpenAI, byModel["qwen3-max"].Platform)
+		dsChat := byPlatformModel[service.PlatformDeepseek+":deepseek-chat"]
+		require.Equal(t, "deepseek", dsChat.MatchedProvider)
+		require.Equal(t, service.PlatformDeepseek, dsChat.Platform)
+		require.NotNil(t, dsChat.InputPrice)
+		require.InDelta(t, 2.0e-6, *dsChat.InputPrice, 1e-12)
+		require.NotNil(t, dsChat.TimePricing)
+
+		openaiDSChat := byPlatformModel[service.PlatformOpenAI+":deepseek-chat"]
+		require.Equal(t, "deepseek", openaiDSChat.MatchedProvider)
+		require.Equal(t, service.PlatformOpenAI, openaiDSChat.Platform)
+
+		qwen := byPlatformModel[service.PlatformOpenAI+":qwen3-max"]
+		require.Equal(t, "qwen", qwen.MatchedProvider)
+		require.Equal(t, service.PlatformOpenAI, qwen.Platform)
 	})
 
 	t.Run("default_exchange_rate_and_invalid_rate_guard", func(t *testing.T) {
@@ -158,6 +172,11 @@ func TestChannelDomesticPricingBatch_AdminAndSubsiteIsolation(t *testing.T) {
 		}
 		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &envelope))
 		require.InDelta(t, service.DefaultDomesticCNYExchangeRate, envelope.Data.ExchangeRate, 1e-9)
+		for _, entry := range envelope.Data.Entries {
+			if entry.PricingCurrency == service.PricingCurrencyCNY {
+				require.Nil(t, entry.CNYExchangeRate, "omitted request rate must leave CNY entry rate nil to inherit channel rate")
+			}
+		}
 
 		badReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/channels/domestic-pricing-batch",
 			bytes.NewBufferString(`{"group_ids":[1],"cny_exchange_rate":-1}`))

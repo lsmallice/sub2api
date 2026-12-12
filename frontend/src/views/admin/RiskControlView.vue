@@ -84,7 +84,7 @@
             <div
               v-if="preBlockAPIKeyLoads.length > 0"
               data-test="pre-block-api-key-load-list"
-              class="max-h-[280px] divide-y divide-default overflow-y-auto pr-1"
+              class="divide-y divide-default"
             >
               <div v-for="item in preBlockAPIKeyLoads" :key="item.key_hash || item.index" class="py-3 first:pt-0 last:pb-0">
                 <div class="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">

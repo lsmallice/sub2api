@@ -261,7 +261,6 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				return nil, fmt.Errorf("set compact passthrough model: %w", setErr)
 			}
 			body = nextBody
-			upstreamPassthroughModel = compactMappedModel
 			attemptImageIntentInvalidated = true
 		}
 	}
@@ -547,7 +546,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	for {
 		actualModel := strings.TrimSpace(RequestBodyTop(c, body).Get("model").String())
 		if actualModel == "" {
-			actualModel = reqModel
+			actualModel = strings.TrimSpace(reqModel)
 		}
 		// Keep the model used for account-side effects in sync with the body
 		// actually sent upstream. This is normally reqModel, but can change on
@@ -555,6 +554,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		// transient failures update a broad account cooldown instead of the
 		// canonical model scope.
 		upstreamPassthroughModel = actualModel
+		markOpenAIPersistentContext(c, body, actualModel)
+		beginUpstreamResponseModelObservation(c)
 		SetOpsUpstreamModel(c, actualModel)
 		upstreamCtx, releaseUpstreamCtx := openAIPassthroughContext(ctx, account)
 		upstreamReq, buildErr := s.buildUpstreamRequestOpenAIPassthrough(upstreamCtx, c, account, body, token)
@@ -657,7 +658,6 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				s.appendOpenAICompactFallbackRetryOps(c, account, resp, probeBody, upstreamMsg, true)
 				fromModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 				body = retryBody
-				upstreamPassthroughModel = fallbackModel
 				compactModelFallbackRetried = true
 				SetOpsUpstreamModel(c, fallbackModel)
 				logger.LegacyPrintf(
@@ -722,11 +722,10 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				if account.IsCopilotSDKEnabled() && !isBalanceHoldTopUpError(handleErr) {
 					handleErr = fmt.Errorf("copilot turn failed: %v", handleErr)
 				}
-				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
+				if retryBody, _, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
 					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
 				); retry {
 					body = retryBody
-					upstreamPassthroughModel = fallbackModel
 					compactModelFallbackRetried = true
 					continue
 				}
@@ -831,11 +830,10 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				if account.IsCopilotSDKEnabled() && !isBalanceHoldTopUpError(handleErr) {
 					handleErr = fmt.Errorf("copilot turn failed: %v", handleErr)
 				}
-				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
+				if retryBody, _, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
 					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
 				); retry {
 					body = retryBody
-					upstreamPassthroughModel = fallbackModel
 					compactModelFallbackRetried = true
 					continue
 				}
@@ -1175,6 +1173,11 @@ func shouldFailoverOpenAIPassthroughResponse(account *Account, statusCode int, r
 	if isDeepSeekSafetyInputBlocked400(account, billingModel, upstreamModel, statusCode, responseBody) {
 		return false
 	}
+	if (account == nil || account.Platform != PlatformGrok) &&
+		(isOpenAISubscriptionSharingUnsupportedCapabilityError(statusCode, responseBody) ||
+			isOpenAISIWCSearchIncompleteError(statusCode, responseBody)) {
+		return true
+	}
 	if isOpenAIHTTPUpstreamAccessStateError(statusCode, "", responseBody) {
 		return true
 	}
@@ -1449,8 +1452,14 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 		writeOpenAIPassthroughErrorHeaders(c.Writer.Header(), resp.Header)
 		writeOpenAIUpstreamClientError(c, 400, openAIRequestErrorPublicBody(normalized, upstreamMsg), upstreamMsg)
 	} else if isOpenAIContextWindowError(upstreamMsg, body) && upstreamMsg != "" {
+		if resp.StatusCode == http.StatusBadRequest && !IsUpstreamFinancialError(resp.StatusCode, body) {
+			MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
+		}
 		writeOpenAIPassthroughErrorEnvelope(c, resp.StatusCode, resp.Header, upstreamMsg)
 	} else {
+		if resp.StatusCode == http.StatusBadRequest && !IsUpstreamFinancialError(resp.StatusCode, body) && isOpenAIInvalidEncryptedContentError(resp.StatusCode, upstreamMsg, body) {
+			MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
+		}
 		status, _, _, msg := WrapUpstreamErrorForClient(resp.StatusCode, body)
 		if isOpenAIResponsesCompactPath(c) {
 			msg = "Upstream request failed"
@@ -2323,6 +2332,9 @@ func openAIStreamFailedEventShouldFailover(payload []byte, message string) bool 
 	if isOpenAITransientProcessingError(http.StatusBadRequest, message, payload) {
 		return true
 	}
+	if isOpenAIStreamDeterministicClientError(payload, message) {
+		return false
+	}
 	code := strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "response.error.code").String()))
 	if code == "" {
 		code = strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "error.code").String()))
@@ -2385,6 +2397,9 @@ func openAIStreamErrorEventShouldFailover(payload []byte, message string) bool {
 	}
 	if isOpenAITransientProcessingError(http.StatusBadRequest, message, payload) {
 		return true
+	}
+	if isOpenAIStreamDeterministicClientError(payload, message) {
+		return false
 	}
 	for _, path := range []string{"error.code", "response.error.code", "code"} {
 		if code := strings.TrimSpace(gjson.GetBytes(payload, path).String()); code != "" {
@@ -2766,6 +2781,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	sawDone := false
 	sawTerminalEvent := false
 	sawFailedEvent := false
+	failedRequestScoped := false
 	sawBareError := false
 	sawResponseFailed := false
 	terminalEventType := ""
@@ -3071,6 +3087,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			if codexFailureTerminal && sawBareError && !sawResponseFailed && successAfterError {
 				sawBareError = false
 				sawFailedEvent = false
+				failedRequestScoped = false
 				responseFailedPending = false
 				suppressCurrentEvent = false
 				bareErrorPayload = nil
@@ -3185,6 +3202,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				}
 				forceFlushFailedEvent = true
 				sawFailedEvent = true
+				failedRequestScoped = isOpenAIStreamDeterministicClientError(dataBytes, failedMessage)
 			}
 			if trimmedData == "[DONE]" {
 				sawDone = true
@@ -3392,7 +3410,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			return resultWithUsage(), nil
 		}
 		if sawFailedEvent {
-			s.markOpenAIStreamFinalFailure(c, account, true, upstreamRequestID, true)
+			if failedRequestScoped {
+				MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
+			} else {
+				s.markOpenAIStreamFinalFailure(c, account, true, upstreamRequestID, true)
+			}
 			return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
 		}
 		// 客户端仍在线且尚未写出任何输出时，上游自身的 Canceled / DeadlineExceeded 应走下方 failover 换号。
@@ -3443,7 +3465,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		return resultWithUsage(), fmt.Errorf("stream read error: %w", err)
 	}
 	if sawFailedEvent {
-		s.markOpenAIStreamFinalFailure(c, account, true, upstreamRequestID, true)
+		if failedRequestScoped {
+			MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
+		} else {
+			s.markOpenAIStreamFinalFailure(c, account, true, upstreamRequestID, true)
+		}
 		return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
 	}
 	if !clientDisconnected && !sawDone && !sawTerminalEvent && ctx.Err() == nil {
@@ -3672,10 +3698,7 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 				OpenAIUsage: usage, usage: usage, nonBillableUpstreamError: true,
 			}
 		}
-		if isOpenAIDeterministicRequestError(0, terminalPayload) {
-			return result, s.writeOpenAINonStreamingRequestError(resp, c, account, terminalPayload, msg)
-		}
-		return result, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
+		return result, s.writeOpenAINonStreamingProtocolError(resp, c, account, terminalPayload, msg)
 	}
 	finalResponse, ok := extractCodexFinalResponse(bodyText)
 

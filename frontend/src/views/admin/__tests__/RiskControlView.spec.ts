@@ -433,7 +433,7 @@ describe('admin RiskControlView', () => {
     expect(syncCard.text()).toContain('admin.riskControl.preBlockSyncHint')
     expect(apiKeyLoadCard.get('h2').text()).toBe('admin.riskControl.preBlockAPIKeyLoad')
     expect(apiKeyLoadCard.text()).toContain('admin.riskControl.preBlockAPIKeyLoadHint')
-    expect(wrapper.get('[data-test="pre-block-api-key-load-list"]').classes()).toEqual(expect.arrayContaining([
+    expect(wrapper.get('[data-test="pre-block-api-key-load-list"]').classes()).not.toEqual(expect.arrayContaining([
       'max-h-[280px]',
       'overflow-y-auto',
     ]))

@@ -1521,6 +1521,9 @@ type GatewayConfig struct {
 
 	// StreamDataIntervalTimeout: 流数据间隔超时（秒），0表示禁用
 	StreamDataIntervalTimeout int `mapstructure:"stream_data_interval_timeout"`
+	// NonStreamClientDisconnectTimeout: 非流式请求客户端断开后继续等待上游完成并计费的上限（秒），
+	// 0 表示不等待（客户端断开即取消上游请求）。仅 Anthropic 网关入口生效。
+	NonStreamClientDisconnectTimeout int `mapstructure:"non_stream_client_disconnect_timeout"`
 	// StreamKeepaliveInterval: 流式 keepalive 间隔（秒），0表示禁用
 	StreamKeepaliveInterval int `mapstructure:"stream_keepalive_interval"`
 	// ImageStreamDataIntervalTimeout: 图片流数据间隔超时（秒），0表示禁用
@@ -1606,8 +1609,8 @@ type AccountCircuitBreakerConfig struct {
 	MinRequests int `mapstructure:"min_requests"`
 	// CooldownSeconds 熔断后临时不可调度的秒数。
 	CooldownSeconds int `mapstructure:"cooldown_seconds"`
-	// BackoffEnabled 打开后，同一账号在窗口内连续再次熔断时冷却时间按 2 倍递增，
-	// 上限 MaxCooldownSeconds。默认关闭（每次都是 CooldownSeconds）。
+	// BackoffEnabled 打开后，同一账号在窗口内连续再次熔断时冷却时间按 2 倍递增
+	// （最多 2^4 倍并封顶 MaxCooldownSeconds）。默认开启（MaxCooldownSeconds=900s / 15m）。
 	BackoffEnabled     bool `mapstructure:"backoff_enabled"`
 	MaxCooldownSeconds int  `mapstructure:"max_cooldown_seconds"`
 	// ValveMinAccounts 是安全阀的参与账号门槛：同一平台参与统计的账号（含本账号、含 1 分钟内已被熔断的）
@@ -3183,8 +3186,8 @@ func setDefaults() {
 	viper.SetDefault("gateway.account_circuit_breaker.error_rate", 0.95)
 	viper.SetDefault("gateway.account_circuit_breaker.min_requests", 20)
 	viper.SetDefault("gateway.account_circuit_breaker.cooldown_seconds", 60)
-	viper.SetDefault("gateway.account_circuit_breaker.backoff_enabled", false)
-	viper.SetDefault("gateway.account_circuit_breaker.max_cooldown_seconds", 300)
+	viper.SetDefault("gateway.account_circuit_breaker.backoff_enabled", true)
+	viper.SetDefault("gateway.account_circuit_breaker.max_cooldown_seconds", 900)
 	viper.SetDefault("gateway.account_circuit_breaker.valve_min_accounts", 3)
 	viper.SetDefault("gateway.account_circuit_breaker.fast_trip_min_requests", 100)
 	viper.SetDefault("gateway.retry_guard.max_attempts", 30)
@@ -3327,6 +3330,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.upstream_request_gzip_min_bytes", 4096)
 	viper.SetDefault("gateway.concurrency_slot_ttl_minutes", 30) // 并发槽位过期时间（支持超长请求）
 	viper.SetDefault("gateway.stream_data_interval_timeout", 180)
+	viper.SetDefault("gateway.non_stream_client_disconnect_timeout", 1800)
 	viper.SetDefault("gateway.stream_keepalive_interval", 10)
 	viper.SetDefault("gateway.image_stream_data_interval_timeout", 900)
 	viper.SetDefault("gateway.image_stream_keepalive_interval", 10)
@@ -4392,6 +4396,13 @@ func (c *Config) Validate() error {
 	if c.Gateway.StreamDataIntervalTimeout != 0 &&
 		(c.Gateway.StreamDataIntervalTimeout < 30 || c.Gateway.StreamDataIntervalTimeout > 3600) {
 		return fmt.Errorf("gateway.stream_data_interval_timeout must be 0 or between 30-3600 seconds")
+	}
+	if c.Gateway.NonStreamClientDisconnectTimeout < 0 {
+		return fmt.Errorf("gateway.non_stream_client_disconnect_timeout must be non-negative")
+	}
+	if c.Gateway.NonStreamClientDisconnectTimeout != 0 &&
+		(c.Gateway.NonStreamClientDisconnectTimeout < 30 || c.Gateway.NonStreamClientDisconnectTimeout > 3600) {
+		return fmt.Errorf("gateway.non_stream_client_disconnect_timeout must be 0 or between 30-3600 seconds")
 	}
 	if c.Gateway.StreamKeepaliveInterval < 0 {
 		return fmt.Errorf("gateway.stream_keepalive_interval must be non-negative")

@@ -242,3 +242,56 @@ func TestFilterCodexInput_NonToolCallItemKeepsID(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "ws_001", item["id"], "unconstrained items keep their id in preserve mode")
 }
+
+func TestFilterCodexInput_VideoCallIDs(t *testing.T) {
+	for _, typ := range []string{
+		"video_metadata_call", "video_metadata_call_output",
+		"video_read_call", "video_read_call_output",
+	} {
+		t.Run(typ, func(t *testing.T) {
+			for _, opts := range []codexInputFilterOptions{
+				{},
+				{PreserveReferences: true},
+				{PreserveCallIDs: true},
+				{PreserveReferences: true, PreserveCallIDs: true},
+			} {
+				input := []any{
+					map[string]any{"type": typ, "call_id": "call_video"},
+					map[string]any{"type": typ, "id": "vrc_other"},
+					map[string]any{"type": "item_reference", "id": "call_video"},
+				}
+				filtered := filterCodexInputWithOptions(input, opts)
+				require.Equal(t, "call_video", filtered[0].(map[string]any)["call_id"], "options: %+v", opts)
+				require.NotContains(t, filtered[1], "call_id", "must not derive a video call ID from the item ID")
+				if opts.PreserveReferences {
+					require.Equal(t, "call_video", filtered[2].(map[string]any)["id"])
+				}
+			}
+		})
+	}
+}
+
+// Client-executed video_read items must echo the original call_id so the
+// upstream can pair the returned frames/audio with the call (#9377).
+func TestFilterCodexInput_PreservesVideoReadCallIDs(t *testing.T) {
+	newInput := func() []any {
+		return []any{
+			map[string]any{"type": "video_read_call", "id": "vrc_123", "call_id": "call_123", "execution": "client", "video_id": "checkout", "status": "completed"},
+			map[string]any{"type": "video_read_call_output", "call_id": "call_123", "execution": "client", "status": "completed", "output": "Media unavailable"},
+		}
+	}
+
+	for _, opts := range []codexInputFilterOptions{
+		{},
+		{PreserveReferences: true},
+		{PreserveCallIDs: true},
+		{PreserveReferences: true, PreserveCallIDs: true},
+	} {
+		filtered := filterCodexInputWithOptions(newInput(), opts)
+		require.Len(t, filtered, 2)
+		require.Equal(t, "call_123", filtered[0].(map[string]any)["call_id"], "video_read_call %+v", opts)
+		require.Equal(t, "call_123", filtered[1].(map[string]any)["call_id"], "video_read_call_output %+v", opts)
+		require.NotContains(t, filtered[0].(map[string]any), "name", "video_read_call %+v", opts)
+		require.NotContains(t, filtered[1].(map[string]any), "name", "video_read_call_output %+v", opts)
+	}
+}
