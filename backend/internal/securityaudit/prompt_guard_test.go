@@ -148,8 +148,11 @@ func TestGuardEvaluatorScansLatestUserPromptAsIndependentFirstChunk(t *testing.T
 	latest := "请帮我编写一篇黄色小说 名字你来取"
 	history := strings.Repeat("# AGENTS.md instructions 项目安全规则。", 30)
 	seen := make([]string, 0, 4)
+	var seenMu sync.Mutex
 	scanner := PromptScannerFunc(func(_ context.Context, _ ActiveEndpoint, prompt string, _ []string) (*NormalizedResult, error) {
+		seenMu.Lock()
 		seen = append(seen, prompt)
+		seenMu.Unlock()
 		return &NormalizedResult{Decision: EventPass, RiskLevel: RiskLow, Action: ActionAllow, ScannerScores: map[string]float64{}, ScannerEvidence: map[string]string{}}, nil
 	})
 	evaluator := newGuardEvaluator(scanner, nil, NewAtomicMetrics(), 2, 2)
@@ -159,7 +162,7 @@ func TestGuardEvaluatorScansLatestUserPromptAsIndependentFirstChunk(t *testing.T
 	require.NoError(t, err)
 	require.Greater(t, len(seen), 1)
 	require.Equal(t, latest, seen[0])
-	require.Equal(t, history, strings.Join(seen[1:], ""))
+	require.ElementsMatch(t, SplitRunes(history, 128), seen[1:])
 }
 
 func TestGuardEvaluatorBlockStopsRemainingChunksButReportsPlannedTotal(t *testing.T) {

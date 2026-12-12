@@ -17,6 +17,7 @@ type GuardEvaluator struct {
 	perNodeLimit int
 	nodeMu       sync.Mutex
 	nodes        map[string]chan struct{}
+	nodeChanged  chan struct{}
 }
 
 func NewGuardEvaluator(scanner PromptScanner, repo JobRepository, metrics Metrics) *GuardEvaluator {
@@ -31,7 +32,7 @@ func newGuardEvaluator(scanner PromptScanner, repo JobRepository, metrics Metric
 		perNodeLimit = 16
 	}
 	return &GuardEvaluator{scanner: scanner, repo: repo, metrics: metrics, clock: realClock{},
-		global: make(chan struct{}, globalLimit), perNodeLimit: perNodeLimit, nodes: map[string]chan struct{}{}}
+		global: make(chan struct{}, globalLimit), perNodeLimit: perNodeLimit, nodes: map[string]chan struct{}{}, nodeChanged: make(chan struct{})}
 }
 
 func (g *GuardEvaluator) Evaluate(ctx context.Context, cfg ActiveConfig, snapshot PromptSnapshot) (*PromptDecision, error) {
@@ -79,47 +80,53 @@ func (g *GuardEvaluator) Evaluate(ctx context.Context, cfg ActiveConfig, snapsho
 		return &PromptDecision{Kind: DecisionAllow, AllowNextStage: true}, nil
 	}
 	LogInfo(EventEvaluationStarted, mergeLogFields(baseFields, map[string]any{"chunk_total": len(chunks), "status": "started"}))
-	results := make([]*NormalizedResult, 0, len(chunks))
-	for index, chunk := range chunks {
+	scan := func(ctx context.Context, index int, wait bool) (*NormalizedResult, error) {
+		chunk := chunks[index]
 		chunkStarted := g.clock.Now()
 		LogInfo(EventChunkStarted, mergeLogFields(baseFields, map[string]any{
 			"chunk_index": index + 1, "chunk_total": len(chunks),
 			"chunk_chars": len([]rune(chunk)), "input_chars": snapshot.PromptLength, "input_limit": inputLimit,
 			"status": "started",
 		}))
-		result, err := g.scanChunk(evalCtx, cfg, endpoints, chunk)
+		result, err := g.scanChunkWithCapacity(ctx, cfg, endpoints, chunk, wait)
 		if err != nil {
 			code := guardErrorCode(err)
-			LogWarn(EventChunkFailed, mergeLogFields(baseFields, map[string]any{
+			fields := mergeLogFields(baseFields, map[string]any{
 				"chunk_index": index + 1, "chunk_total": len(chunks),
 				"chunk_chars": len([]rune(chunk)), "input_chars": snapshot.PromptLength, "input_limit": inputLimit,
 				"latency_ms": g.clock.Now().Sub(chunkStarted).Milliseconds(), "error_code": code, "status": "failed",
-			}))
-			kind := DecisionUnavailable
-			if code == ErrorCodeInvalidResponse {
-				kind = DecisionInvalid
-			}
-			if g.metrics != nil {
-				g.metrics.Observe(kind, g.clock.Now().Sub(start))
-				var guardErr *GuardError
-				if errors.As(err, &guardErr) && guardErr.Timeout {
-					g.metrics.IncTimeout()
-				}
-			}
-			logGuardFailure(snapshot, cfg, kind, code, "", g.clock.Now().Sub(start))
+			})
+			LogWarn(EventChunkFailed, mergeLogFields(fields, guardFailureDetails(err)))
 			return nil, err
 		}
 		result.ChunkTotal = len(chunks)
-		results = append(results, result)
 		LogInfo(EventChunkCompleted, mergeLogFields(baseFields, map[string]any{
 			"chunk_index": index + 1, "chunk_total": len(chunks),
 			"chunk_chars": len([]rune(chunk)), "input_chars": snapshot.PromptLength, "input_limit": inputLimit,
 			"guard_endpoint_id": result.GuardEndpointID, "action": result.Action,
 			"latency_ms": g.clock.Now().Sub(chunkStarted).Milliseconds(), "status": "completed",
 		}))
-		if result.Action == ActionBlock {
-			break
+		return result, nil
+	}
+	results, scanErr := scanGuardChunks(evalCtx, len(chunks), scan)
+	if scanErr != nil {
+		code, endpoint := guardErrorCode(scanErr), ""
+		kind := DecisionUnavailable
+		if code == ErrorCodeInvalidResponse {
+			kind = DecisionInvalid
 		}
+		var guardErr *GuardError
+		if errors.As(scanErr, &guardErr) {
+			endpoint = guardErr.EndpointID
+		}
+		if g.metrics != nil {
+			g.metrics.Observe(kind, g.clock.Now().Sub(start))
+			if guardErr != nil && guardErr.Timeout {
+				g.metrics.IncTimeout()
+			}
+		}
+		logGuardFailure(snapshot, cfg, kind, code, endpoint, g.clock.Now().Sub(start))
+		return nil, scanErr
 	}
 	aggregated, err := AggregateResults(results, g.clock.Now().Sub(start))
 	if err != nil {
@@ -188,35 +195,79 @@ func logGuardFailure(snapshot PromptSnapshot, cfg ActiveConfig, kind DecisionKin
 }
 
 func (g *GuardEvaluator) scanChunk(ctx context.Context, cfg ActiveConfig, endpoints []ActiveEndpoint, chunk string) (*NormalizedResult, error) {
+	return g.scanChunkWithCapacity(ctx, cfg, endpoints, chunk, false)
+}
+
+func (g *GuardEvaluator) scanChunkWithCapacity(ctx context.Context, cfg ActiveConfig, endpoints []ActiveEndpoint, chunk string, wait bool) (*NormalizedResult, error) {
+	for {
+		g.nodeMu.Lock()
+		changed := g.nodeChanged
+		g.nodeMu.Unlock()
+		result, err, attempted := g.tryChunk(ctx, cfg, endpoints, chunk, !wait)
+		if result != nil || attempted || !wait || ctx.Err() != nil {
+			return result, err
+		}
+		// Fan-out must wait for the existing bounded node pool, not manufacture
+		// a capacity failure merely because another chunk holds the last slot.
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return nil, guardContextError(ctx)
+		}
+	}
+}
+
+func (g *GuardEvaluator) tryChunk(ctx context.Context, cfg ActiveConfig, endpoints []ActiveEndpoint, chunk string, countCapacity bool) (*NormalizedResult, error, bool) {
 	var lastErr error
+	attempted := false
 	for index, endpoint := range endpoints {
+		if ctx.Err() != nil {
+			return nil, guardContextError(ctx), attempted
+		}
 		semaphore := g.nodeSemaphore(endpoint.ID)
 		select {
 		case semaphore <- struct{}{}:
 		case <-ctx.Done():
-			return nil, &GuardError{Code: ErrorCodeUnavailable, Retryable: true, Timeout: errors.Is(ctx.Err(), context.DeadlineExceeded), Cause: ctx.Err()}
+			return nil, guardContextError(ctx), attempted
 		default:
-			if g.metrics != nil {
+			if countCapacity && g.metrics != nil {
 				g.metrics.IncBulkheadFull()
 			}
-			lastErr = &GuardError{Code: ErrorCodeUnavailable, Retryable: true}
-			if index < len(endpoints)-1 && g.metrics != nil {
+			lastErr = &GuardError{Code: ErrorCodeUnavailable, Retryable: true, Kind: "node_capacity", EndpointID: endpoint.ID}
+			if countCapacity && index < len(endpoints)-1 && g.metrics != nil {
 				g.metrics.IncFailover()
 			}
 			continue
 		}
-		result, err := callPromptScanner(ctx, g.scanner, endpoint, chunk, cfg.Scanners)
-		<-semaphore
+		attempted = true
+		attemptCtx, cancel := guardAttemptContext(ctx, endpoint, len(endpoints)-index)
+		result, err := callPromptScanner(attemptCtx, g.scanner, endpoint, chunk, cfg.Scanners)
+		if err == nil && attemptCtx.Err() != nil {
+			result, err = nil, guardContextError(attemptCtx)
+		}
+		cancel()
+		g.releaseNode(semaphore)
 		if err == nil && result != nil {
-			return result, nil
+			return result, nil, true
 		}
 		if err == nil {
 			err = &GuardError{Code: ErrorCodeInvalidResponse, Retryable: false}
 		}
 		lastErr = err
 		var guardErr *GuardError
+		if errors.As(err, &guardErr) {
+			annotated := *guardErr
+			annotated.EndpointID = endpoint.ID
+			if annotated.Timeout {
+				annotated.Kind = "node_timeout"
+				if ctx.Err() != nil {
+					annotated.Kind = "audit_timeout"
+				}
+			}
+			err, lastErr = &annotated, &annotated
+		}
 		if !errors.As(err, &guardErr) || !guardErr.Retryable {
-			return nil, err
+			return nil, err, true
 		}
 		if index < len(endpoints)-1 && g.metrics != nil {
 			g.metrics.IncFailover()
@@ -225,7 +276,52 @@ func (g *GuardEvaluator) scanChunk(ctx context.Context, cfg ActiveConfig, endpoi
 	if lastErr == nil {
 		lastErr = &GuardError{Code: ErrorCodeUnavailable}
 	}
-	return nil, lastErr
+	return nil, lastErr, attempted
+}
+
+func (g *GuardEvaluator) releaseNode(semaphore chan struct{}) {
+	<-semaphore
+	g.nodeMu.Lock()
+	close(g.nodeChanged)
+	g.nodeChanged = make(chan struct{})
+	g.nodeMu.Unlock()
+}
+
+func guardAttemptContext(ctx context.Context, endpoint ActiveEndpoint, remainingNodes int) (context.Context, context.CancelFunc) {
+	budget := time.Duration(endpoint.TimeoutMS) * time.Millisecond
+	if budget <= 0 {
+		budget = DefaultTimeoutMS * time.Millisecond
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remainingNodes > 1 {
+			remaining /= time.Duration(remainingNodes)
+		}
+		if remaining < budget {
+			budget = remaining
+		}
+	}
+	return context.WithTimeout(ctx, budget)
+}
+
+func guardContextError(ctx context.Context) *GuardError {
+	timeout := errors.Is(ctx.Err(), context.DeadlineExceeded)
+	kind := "request_cancelled"
+	if timeout {
+		kind = "audit_timeout"
+	}
+	return &GuardError{Code: ErrorCodeUnavailable, Retryable: true, Timeout: timeout, Kind: kind, Cause: ctx.Err()}
+}
+
+func guardFailureDetails(err error) map[string]any {
+	fields := map[string]any{}
+	var failure *GuardError
+	if errors.As(err, &failure) {
+		fields["guard_endpoint_id"] = failure.EndpointID
+		fields["http_status"] = failure.HTTPStatus
+		fields["error_kind"] = failure.Kind
+	}
+	return fields
 }
 
 func callPromptScanner(ctx context.Context, scanner PromptScanner, endpoint ActiveEndpoint, chunk string, scanners []string) (result *NormalizedResult, err error) {
