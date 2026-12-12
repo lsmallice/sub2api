@@ -237,6 +237,13 @@ func (s *PaymentService) createOrderInSingleTx(ctx context.Context, req CreateOr
 	if err := s.checkDailyLimit(ctx, tx, req.UserID, limitAmount, cfg.DailyLimit); err != nil {
 		return nil, 0, "", err
 	}
+	liveSubsiteID, err := loadLiveUserSubsiteIDForOrderTx(ctx, s.entClient, tx, req.UserID, user)
+	if err != nil {
+		return nil, 0, "", err
+	}
+	if req.OrderType == payment.OrderTypeSubscription && liveSubsiteID != nil && *liveSubsiteID > 0 {
+		return nil, 0, "", infraerrors.NotFound("PLAN_NOT_AVAILABLE", "plan not found or not for sale")
+	}
 	tm := cfg.OrderTimeoutMin
 	if tm <= 0 {
 		tm = defaultOrderTimeoutMin
@@ -279,8 +286,8 @@ func (s *PaymentService) createOrderInSingleTx(ctx context.Context, req CreateOr
 	if req.SrcURL != "" {
 		b.SetSrcURL(req.SrcURL)
 	}
-	if orderSubsiteID := resolvePaymentOrderSubsiteID(ctx, user); orderSubsiteID != nil {
-		b.SetSubsiteID(*orderSubsiteID)
+	if liveSubsiteID != nil && *liveSubsiteID > 0 {
+		b.SetSubsiteID(*liveSubsiteID)
 	}
 	if selectedInstanceID != "" {
 		b.SetProviderInstanceID(selectedInstanceID)
@@ -369,6 +376,53 @@ func lockPaymentOrderCreateForUser(ctx context.Context, client *dbent.Client, tx
 
 func paymentOrderCreateLockKey(userID int64) string {
 	return paymentOrderCreateLockNamespace + strconv.FormatInt(userID, 10)
+}
+
+// loadLiveUserSubsiteIDForOrderTx re-reads users.subsite_id inside the order-creation
+// or late-recovery transaction under FOR SHARE (on Postgres) so concurrent subsite user
+// migration or rollback (which locks users FOR UPDATE in ascending ID order) strictly
+// linearizes against order attribution with zero deadlock cycle.
+func loadLiveUserSubsiteIDForOrderTx(ctx context.Context, client *dbent.Client, tx *dbent.Tx, userID int64, fallbackUser *User) (*int64, error) {
+	return loadLiveUserSubsiteIDWithLockTx(ctx, client, tx, userID, fallbackUser, "FOR SHARE")
+}
+
+// loadLiveUserSubsiteIDForRedeemTx re-reads users.subsite_id inside a redeem transaction
+// under FOR NO KEY UPDATE (on Postgres) because the same transaction subsequently updates
+// users.balance; acquiring FOR NO KEY UPDATE upfront avoids a FOR SHARE -> FOR NO KEY UPDATE
+// lock-upgrade deadlock when two concurrent subsite balance redeems target the same user,
+// while still strictly serializing against migration/rollback's FOR UPDATE.
+func loadLiveUserSubsiteIDForRedeemTx(ctx context.Context, client *dbent.Client, tx *dbent.Tx, userID int64, fallbackUser *User) (*int64, error) {
+	return loadLiveUserSubsiteIDWithLockTx(ctx, client, tx, userID, fallbackUser, "FOR NO KEY UPDATE")
+}
+
+func loadLiveUserSubsiteIDWithLockTx(ctx context.Context, client *dbent.Client, tx *dbent.Tx, userID int64, fallbackUser *User, pgLockClause string) (*int64, error) {
+	if client == nil || tx == nil || userID <= 0 {
+		return resolvePaymentOrderSubsiteID(ctx, fallbackUser), nil
+	}
+	query := "SELECT subsite_id FROM users WHERE id = $1 AND deleted_at IS NULL"
+	if client.Driver().Dialect() == dialect.Postgres && pgLockClause != "" {
+		query += " " + pgLockClause
+	}
+	var rows entsql.Rows
+	if err := tx.Client().Driver().Query(ctx, query, []any{userID}, &rows); err != nil {
+		return nil, fmt.Errorf("load live user subsite_id for order: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, fmt.Errorf("read live user subsite_id for order: %w", err)
+		}
+		return resolvePaymentOrderSubsiteID(ctx, fallbackUser), nil
+	}
+	var subsiteID entsql.NullInt64
+	if err := rows.Scan(&subsiteID); err != nil {
+		return nil, fmt.Errorf("scan live user subsite_id for order: %w", err)
+	}
+	if subsiteID.Valid && subsiteID.Int64 > 0 {
+		id := subsiteID.Int64
+		return &id, nil
+	}
+	return nil, nil
 }
 
 func (s *PaymentService) checkPendingLimit(ctx context.Context, tx *dbent.Tx, userID int64, max int) error {
@@ -574,7 +628,7 @@ func resolvePaymentOrderSubsiteID(_ context.Context, user *User) *int64 {
 }
 
 func (s *PaymentService) canonicalizeOrderReturnURL(ctx context.Context, req CreateOrderRequest, user *User, sel *payment.InstanceSelection) (string, error) {
-	if subsiteReturnURL, matched, err := s.tryCanonicalizeActiveSubsiteReturnURL(ctx, req.ReturnURL, user); err != nil {
+	if subsiteReturnURL, matched, err := s.tryCanonicalizeActiveSubsiteReturnURLWithSrcHost(ctx, req.ReturnURL, req.SrcHost, user); err != nil {
 		return "", err
 	} else if matched {
 		return subsiteReturnURL, nil
@@ -584,18 +638,34 @@ func (s *PaymentService) canonicalizeOrderReturnURL(ctx context.Context, req Cre
 	if scheme := strings.ToLower(strings.TrimSpace(req.SrcScheme)); (scheme == "http" || scheme == "https") && requestOrigin != "" && !strings.Contains(requestOrigin, "://") {
 		requestOrigin = scheme + "://" + requestOrigin
 	}
-	return CanonicalizeReturnURLWithOrigin(req.ReturnURL, requestOrigin, authoritativeOrigin)
+	rawReturnURL := strings.TrimSpace(req.ReturnURL)
+	reqTenant, hasReqTenant := SubsiteTenantFromContext(ctx)
+	activeReqTenant := hasReqTenant && reqTenant != nil && reqTenant.IsActive()
+	if !activeReqTenant &&
+		(rawReturnURL == "" || rawReturnURL == paymentResultReturnPath) &&
+		strings.TrimSpace(req.SrcHost) != "" &&
+		user != nil && user.SubsiteID != nil && *user.SubsiteID > 0 && !user.IsAdmin() {
+		if authOrigin, ok := ip.ExtractHTTPOrigin(authoritativeOrigin); ok {
+			rawReturnURL = authOrigin + paymentResultReturnPath
+		} else if reqOrigin, ok := ip.ExtractHTTPOrigin(requestOrigin); ok {
+			rawReturnURL = reqOrigin + paymentResultReturnPath
+		}
+	}
+	return CanonicalizeReturnURLWithOrigin(rawReturnURL, requestOrigin, authoritativeOrigin)
 }
 
-// tryCanonicalizeActiveSubsiteReturnURL permits an HTTPS return URL pointing to
+// tryCanonicalizeActiveSubsiteReturnURLWithSrcHost permits an HTTPS return URL pointing to
 // /payment/result on a verified active subsite domain belonging to the current
 // verified subsite tenant or the paying user's attributed subsite.
-// When raw is empty or the relative default /payment/result on an active subsite,
-// it defaults to https://<verified-subsite-domain>/payment/result instead of leaking
-// the main site's frontend_url.
+// When raw is empty or the relative default /payment/result:
+//   - On an active subsite host (reqTenant != nil), defaults to https://<verified-subsite-domain>/payment/result.
+//   - On the main host (reqTenant == nil) with a non-empty main-host srcHost, returns matched=false
+//     so the caller preserves the main-site return_url origin and avoids losing localStorage session.
+//   - On the main host with no srcHost (e.g. non-browser API call), falls back to the user's active subsite domain.
+//
 // Rejects control chars, backslashes, credentials, queries, HTTP downgrade, and
 // unverified/inactive domains.
-func (s *PaymentService) tryCanonicalizeActiveSubsiteReturnURL(ctx context.Context, raw string, user *User) (string, bool, error) {
+func (s *PaymentService) tryCanonicalizeActiveSubsiteReturnURLWithSrcHost(ctx context.Context, raw string, srcHost string, user *User) (string, bool, error) {
 	if hasUnsafePaymentRedirectChars(raw) {
 		return "", false, infraerrors.BadRequest("INVALID_RETURN_URL", "return_url contains invalid characters")
 	}
@@ -604,7 +674,9 @@ func (s *PaymentService) tryCanonicalizeActiveSubsiteReturnURL(ctx context.Conte
 	}
 	raw = strings.TrimSpace(raw)
 	if raw == "" || raw == paymentResultReturnPath {
-		if reqTenant, ok := SubsiteTenantFromContext(ctx); ok && reqTenant != nil && reqTenant.IsActive() {
+		reqTenant, hasReqTenant := SubsiteTenantFromContext(ctx)
+		activeReqTenant := hasReqTenant && reqTenant != nil && reqTenant.IsActive()
+		if activeReqTenant {
 			userBelongsToOtherSubsite := user != nil && user.SubsiteID != nil && *user.SubsiteID > 0 && *user.SubsiteID != reqTenant.ID
 			if !userBelongsToOtherSubsite {
 				if normDomain, err := NormalizeSubsiteDomain(reqTenant.Domain); err == nil {
@@ -613,6 +685,13 @@ func (s *PaymentService) tryCanonicalizeActiveSubsiteReturnURL(ctx context.Conte
 					}
 				}
 			}
+		}
+		// Main-host request (no active subsite tenant in context) with a main-site SrcHost:
+		// keep main-site return_url origin so subsite users logged in on the main host do not
+		// lose their localStorage session. Never swallow fallback when an active subsite
+		// tenant is present in context.
+		if !activeReqTenant && strings.TrimSpace(srcHost) != "" {
+			return "", false, nil
 		}
 		if user != nil && user.SubsiteID != nil && *user.SubsiteID > 0 && !user.IsAdmin() {
 			if tenant, ok := s.subsiteService.GetActiveTenantByID(ctx, *user.SubsiteID); ok && tenant != nil && tenant.IsActive() {

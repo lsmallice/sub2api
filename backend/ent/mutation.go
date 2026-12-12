@@ -23466,6 +23466,7 @@ type GroupMutation struct {
 	profit_safety_buffer                    *float64
 	addprofit_safety_buffer                 *float64
 	subsite_distributable                   *bool
+	subsite_only                            *bool
 	subsite_min_rate_multiplier             *float64
 	addsubsite_min_rate_multiplier          *float64
 	subsite_id                              *int64
@@ -27613,6 +27614,42 @@ func (m *GroupMutation) ResetSubsiteDistributable() {
 	m.subsite_distributable = nil
 }
 
+// SetSubsiteOnly sets the "subsite_only" field.
+func (m *GroupMutation) SetSubsiteOnly(b bool) {
+	m.subsite_only = &b
+}
+
+// SubsiteOnly returns the value of the "subsite_only" field in the mutation.
+func (m *GroupMutation) SubsiteOnly() (r bool, exists bool) {
+	v := m.subsite_only
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldSubsiteOnly returns the old "subsite_only" field's value of the Group entity.
+// If the Group object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *GroupMutation) OldSubsiteOnly(ctx context.Context) (v bool, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldSubsiteOnly is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldSubsiteOnly requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldSubsiteOnly: %w", err)
+	}
+	return oldValue.SubsiteOnly, nil
+}
+
+// ResetSubsiteOnly resets all changes to the "subsite_only" field.
+func (m *GroupMutation) ResetSubsiteOnly() {
+	m.subsite_only = nil
+}
+
 // SetSubsiteMinRateMultiplier sets the "subsite_min_rate_multiplier" field.
 func (m *GroupMutation) SetSubsiteMinRateMultiplier(f float64) {
 	m.subsite_min_rate_multiplier = &f
@@ -28160,7 +28197,7 @@ func (m *GroupMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *GroupMutation) Fields() []string {
-	fields := make([]string, 0, 84)
+	fields := make([]string, 0, 85)
 	if m.created_at != nil {
 		fields = append(fields, group.FieldCreatedAt)
 	}
@@ -28404,6 +28441,9 @@ func (m *GroupMutation) Fields() []string {
 	if m.subsite_distributable != nil {
 		fields = append(fields, group.FieldSubsiteDistributable)
 	}
+	if m.subsite_only != nil {
+		fields = append(fields, group.FieldSubsiteOnly)
+	}
 	if m.subsite_min_rate_multiplier != nil {
 		fields = append(fields, group.FieldSubsiteMinRateMultiplier)
 	}
@@ -28583,6 +28623,8 @@ func (m *GroupMutation) Field(name string) (ent.Value, bool) {
 		return m.ProfitSafetyBuffer()
 	case group.FieldSubsiteDistributable:
 		return m.SubsiteDistributable()
+	case group.FieldSubsiteOnly:
+		return m.SubsiteOnly()
 	case group.FieldSubsiteMinRateMultiplier:
 		return m.SubsiteMinRateMultiplier()
 	case group.FieldSubsiteID:
@@ -28760,6 +28802,8 @@ func (m *GroupMutation) OldField(ctx context.Context, name string) (ent.Value, e
 		return m.OldProfitSafetyBuffer(ctx)
 	case group.FieldSubsiteDistributable:
 		return m.OldSubsiteDistributable(ctx)
+	case group.FieldSubsiteOnly:
+		return m.OldSubsiteOnly(ctx)
 	case group.FieldSubsiteMinRateMultiplier:
 		return m.OldSubsiteMinRateMultiplier(ctx)
 	case group.FieldSubsiteID:
@@ -29341,6 +29385,13 @@ func (m *GroupMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetSubsiteDistributable(v)
+		return nil
+	case group.FieldSubsiteOnly:
+		v, ok := value.(bool)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetSubsiteOnly(v)
 		return nil
 	case group.FieldSubsiteMinRateMultiplier:
 		v, ok := value.(float64)
@@ -30272,6 +30323,9 @@ func (m *GroupMutation) ResetField(name string) error {
 		return nil
 	case group.FieldSubsiteDistributable:
 		m.ResetSubsiteDistributable()
+		return nil
+	case group.FieldSubsiteOnly:
+		m.ResetSubsiteOnly()
 		return nil
 	case group.FieldSubsiteMinRateMultiplier:
 		m.ResetSubsiteMinRateMultiplier()
@@ -52615,6 +52669,9 @@ type UserMutation struct {
 	addrpm_limit                          *int
 	subsite_id                            *int64
 	addsubsite_id                         *int64
+	subsite_bound_at                      *time.Time
+	subsite_pre_migration_balance         *float64
+	addsubsite_pre_migration_balance      *float64
 	balance_disabled                      *bool
 	clearedFields                         map[string]struct{}
 	api_keys                              map[int64]struct{}
@@ -53964,6 +54021,111 @@ func (m *UserMutation) ResetSubsiteID() {
 	delete(m.clearedFields, user.FieldSubsiteID)
 }
 
+// SetSubsiteBoundAt sets the "subsite_bound_at" field.
+func (m *UserMutation) SetSubsiteBoundAt(t time.Time) {
+	m.subsite_bound_at = &t
+}
+
+// SubsiteBoundAt returns the value of the "subsite_bound_at" field in the mutation.
+func (m *UserMutation) SubsiteBoundAt() (r time.Time, exists bool) {
+	v := m.subsite_bound_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldSubsiteBoundAt returns the old "subsite_bound_at" field's value of the User entity.
+// If the User object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *UserMutation) OldSubsiteBoundAt(ctx context.Context) (v *time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldSubsiteBoundAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldSubsiteBoundAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldSubsiteBoundAt: %w", err)
+	}
+	return oldValue.SubsiteBoundAt, nil
+}
+
+// ClearSubsiteBoundAt clears the value of the "subsite_bound_at" field.
+func (m *UserMutation) ClearSubsiteBoundAt() {
+	m.subsite_bound_at = nil
+	m.clearedFields[user.FieldSubsiteBoundAt] = struct{}{}
+}
+
+// SubsiteBoundAtCleared returns if the "subsite_bound_at" field was cleared in this mutation.
+func (m *UserMutation) SubsiteBoundAtCleared() bool {
+	_, ok := m.clearedFields[user.FieldSubsiteBoundAt]
+	return ok
+}
+
+// ResetSubsiteBoundAt resets all changes to the "subsite_bound_at" field.
+func (m *UserMutation) ResetSubsiteBoundAt() {
+	m.subsite_bound_at = nil
+	delete(m.clearedFields, user.FieldSubsiteBoundAt)
+}
+
+// SetSubsitePreMigrationBalance sets the "subsite_pre_migration_balance" field.
+func (m *UserMutation) SetSubsitePreMigrationBalance(f float64) {
+	m.subsite_pre_migration_balance = &f
+	m.addsubsite_pre_migration_balance = nil
+}
+
+// SubsitePreMigrationBalance returns the value of the "subsite_pre_migration_balance" field in the mutation.
+func (m *UserMutation) SubsitePreMigrationBalance() (r float64, exists bool) {
+	v := m.subsite_pre_migration_balance
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldSubsitePreMigrationBalance returns the old "subsite_pre_migration_balance" field's value of the User entity.
+// If the User object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *UserMutation) OldSubsitePreMigrationBalance(ctx context.Context) (v float64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldSubsitePreMigrationBalance is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldSubsitePreMigrationBalance requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldSubsitePreMigrationBalance: %w", err)
+	}
+	return oldValue.SubsitePreMigrationBalance, nil
+}
+
+// AddSubsitePreMigrationBalance adds f to the "subsite_pre_migration_balance" field.
+func (m *UserMutation) AddSubsitePreMigrationBalance(f float64) {
+	if m.addsubsite_pre_migration_balance != nil {
+		*m.addsubsite_pre_migration_balance += f
+	} else {
+		m.addsubsite_pre_migration_balance = &f
+	}
+}
+
+// AddedSubsitePreMigrationBalance returns the value that was added to the "subsite_pre_migration_balance" field in this mutation.
+func (m *UserMutation) AddedSubsitePreMigrationBalance() (r float64, exists bool) {
+	v := m.addsubsite_pre_migration_balance
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetSubsitePreMigrationBalance resets all changes to the "subsite_pre_migration_balance" field.
+func (m *UserMutation) ResetSubsitePreMigrationBalance() {
+	m.subsite_pre_migration_balance = nil
+	m.addsubsite_pre_migration_balance = nil
+}
+
 // SetBalanceDisabled sets the "balance_disabled" field.
 func (m *UserMutation) SetBalanceDisabled(b bool) {
 	m.balance_disabled = &b
@@ -54736,7 +54898,7 @@ func (m *UserMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *UserMutation) Fields() []string {
-	fields := make([]string, 0, 28)
+	fields := make([]string, 0, 30)
 	if m.created_at != nil {
 		fields = append(fields, user.FieldCreatedAt)
 	}
@@ -54818,6 +54980,12 @@ func (m *UserMutation) Fields() []string {
 	if m.subsite_id != nil {
 		fields = append(fields, user.FieldSubsiteID)
 	}
+	if m.subsite_bound_at != nil {
+		fields = append(fields, user.FieldSubsiteBoundAt)
+	}
+	if m.subsite_pre_migration_balance != nil {
+		fields = append(fields, user.FieldSubsitePreMigrationBalance)
+	}
 	if m.balance_disabled != nil {
 		fields = append(fields, user.FieldBalanceDisabled)
 	}
@@ -54883,6 +55051,10 @@ func (m *UserMutation) Field(name string) (ent.Value, bool) {
 		return m.RpmLimit()
 	case user.FieldSubsiteID:
 		return m.SubsiteID()
+	case user.FieldSubsiteBoundAt:
+		return m.SubsiteBoundAt()
+	case user.FieldSubsitePreMigrationBalance:
+		return m.SubsitePreMigrationBalance()
 	case user.FieldBalanceDisabled:
 		return m.BalanceDisabled()
 	}
@@ -54948,6 +55120,10 @@ func (m *UserMutation) OldField(ctx context.Context, name string) (ent.Value, er
 		return m.OldRpmLimit(ctx)
 	case user.FieldSubsiteID:
 		return m.OldSubsiteID(ctx)
+	case user.FieldSubsiteBoundAt:
+		return m.OldSubsiteBoundAt(ctx)
+	case user.FieldSubsitePreMigrationBalance:
+		return m.OldSubsitePreMigrationBalance(ctx)
 	case user.FieldBalanceDisabled:
 		return m.OldBalanceDisabled(ctx)
 	}
@@ -55148,6 +55324,20 @@ func (m *UserMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetSubsiteID(v)
 		return nil
+	case user.FieldSubsiteBoundAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetSubsiteBoundAt(v)
+		return nil
+	case user.FieldSubsitePreMigrationBalance:
+		v, ok := value.(float64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetSubsitePreMigrationBalance(v)
+		return nil
 	case user.FieldBalanceDisabled:
 		v, ok := value.(bool)
 		if !ok {
@@ -55184,6 +55374,9 @@ func (m *UserMutation) AddedFields() []string {
 	if m.addsubsite_id != nil {
 		fields = append(fields, user.FieldSubsiteID)
 	}
+	if m.addsubsite_pre_migration_balance != nil {
+		fields = append(fields, user.FieldSubsitePreMigrationBalance)
+	}
 	return fields
 }
 
@@ -55206,6 +55399,8 @@ func (m *UserMutation) AddedField(name string) (ent.Value, bool) {
 		return m.AddedRpmLimit()
 	case user.FieldSubsiteID:
 		return m.AddedSubsiteID()
+	case user.FieldSubsitePreMigrationBalance:
+		return m.AddedSubsitePreMigrationBalance()
 	}
 	return nil, false
 }
@@ -55264,6 +55459,13 @@ func (m *UserMutation) AddField(name string, value ent.Value) error {
 		}
 		m.AddSubsiteID(v)
 		return nil
+	case user.FieldSubsitePreMigrationBalance:
+		v, ok := value.(float64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddSubsitePreMigrationBalance(v)
+		return nil
 	}
 	return fmt.Errorf("unknown User numeric field %s", name)
 }
@@ -55292,6 +55494,9 @@ func (m *UserMutation) ClearedFields() []string {
 	}
 	if m.FieldCleared(user.FieldSubsiteID) {
 		fields = append(fields, user.FieldSubsiteID)
+	}
+	if m.FieldCleared(user.FieldSubsiteBoundAt) {
+		fields = append(fields, user.FieldSubsiteBoundAt)
 	}
 	return fields
 }
@@ -55327,6 +55532,9 @@ func (m *UserMutation) ClearField(name string) error {
 		return nil
 	case user.FieldSubsiteID:
 		m.ClearSubsiteID()
+		return nil
+	case user.FieldSubsiteBoundAt:
+		m.ClearSubsiteBoundAt()
 		return nil
 	}
 	return fmt.Errorf("unknown User nullable field %s", name)
@@ -55416,6 +55624,12 @@ func (m *UserMutation) ResetField(name string) error {
 		return nil
 	case user.FieldSubsiteID:
 		m.ResetSubsiteID()
+		return nil
+	case user.FieldSubsiteBoundAt:
+		m.ResetSubsiteBoundAt()
+		return nil
+	case user.FieldSubsitePreMigrationBalance:
+		m.ResetSubsitePreMigrationBalance()
 		return nil
 	case user.FieldBalanceDisabled:
 		m.ResetBalanceDisabled()

@@ -74,7 +74,19 @@ export default {
         allScopeSummary: 'Grouped by upstream · {groups} upstreams · {total} accounts',
         filteredScopeSummary: 'Filtered by upstream {host} across all pages · {total} accounts',
         selectGroup: 'Select all accounts in this upstream group',
-        openUpstream: 'Open upstream site'
+        openUpstream: 'Open upstream site',
+        groupActions: 'Group actions',
+        enableAll: 'Enable all',
+        disableAll: 'Disable all',
+        enableSchedulableAll: 'Enable scheduling',
+        disableSchedulableAll: 'Pause scheduling',
+        confirmEnableMessage: 'Enable all {count} account(s) under upstream "{host}"?',
+        confirmDisableMessage: 'Disable all {count} account(s) under upstream "{host}"?',
+        confirmEnableSchedulableMessage: 'Enable scheduling for all {count} account(s) under upstream "{host}"?',
+        confirmDisableSchedulableMessage: 'Pause scheduling for all {count} account(s) under upstream "{host}"?',
+        bulkStatusEnabled: 'Enabled {count} account(s)',
+        bulkStatusDisabled: 'Disabled {count} account(s)',
+        bulkStatusPartial: 'Updated {success} account(s), {failed} failed'
       },
       accountDetail: { open: 'Account details', overview: 'Overview', usage: 'Usage', schedule: 'Schedule' },
       selectedCount: '{count} selected',
@@ -166,6 +178,7 @@ export default {
       schedulableRateGuardPauseHintCustom: 'Upstream rate {rate}x exceeded custom threshold {threshold}x; scheduling was automatically paused.',
       failedToToggleSchedulable: 'Failed to toggle scheduling status',
       groupCountTotal: '{count} groups total',
+      groupRateTooltip: '{name} · {rate}x',
       platforms: {
         anthropic: 'Anthropic',
         claude: 'Claude',
@@ -774,6 +787,75 @@ export default {
         notFoundNeedKey: 'Upstream responded (HTTP {status}), but no known request ID header was found. If the upstream requires auth, enter the API Key and retry.',
         failed: 'Auto-detect failed. Check the upstream URL, network, or proxy settings.'
       },
+      zeroOutputBilling: {
+        sectionTitle: 'Zero-Output Cancel Billing & Recognition',
+        policyLabel: 'Zero-output client cancel policy',
+        policyHelp: 'Controls whether client-canceled requests with 0 output tokens are waived or billed for sent input tokens.',
+        policyOptions: {
+          inherit: 'Inherit global default',
+          bill_after_accepted: 'Bill after accepted (bill_after_accepted)',
+          waive_always: 'Always waive (waive_always)',
+          bill_always: 'Bill always on cancel (bill_always)'
+        },
+        policyShort: {
+          bill_after_accepted: 'Bill accepted',
+          waive_always: 'Always waive',
+          bill_always: 'Bill always'
+        },
+        policyDescriptions: {
+          inherit: 'Follows the global default policy in System Settings (default: bill_after_accepted).',
+          bill_after_accepted: 'Waives pure keepalive/pre-accept cancels (clearing account cost); bills client cancels once upstream starts model lifecycle.',
+          waive_always: 'Always waives before content is delivered and clears account cost; ideal for relays that only bill when output tokens are produced (e.g. New-API).',
+          bill_always: 'Bills client cancel as soon as the request is written upstream and keeps account cost; for upstreams that charge immediately on receipt.'
+        },
+        keepaliveLabel: 'Custom relay keepalive SSE events',
+        keepaliveHelp: 'Press Enter or comma to add synthetic relay keepalive SSE event names (lowercase, deduplicated, max 20). Matching events keep progress at none.',
+        keepalivePlaceholder: 'Type event name & press Enter, e.g. response.relay_ready',
+        keepaliveQuickAdd: 'Quick add:',
+        keepaliveCount: '{count}/{max}',
+        keepaliveRemove: 'Remove {event}',
+        vendorFingerprintLabel: 'Upstream vendor fingerprint (optional)',
+        vendorFingerprintHelp: 'Optional tag to identify the upstream stack or override auto-detection (e.g. new-api, sub2api, openai-official, anthropic-official).',
+        vendorFingerprintPlaceholder: 'Leave empty to auto-detect, e.g. new-api / sub2api',
+        profile: {
+          title: 'Zero-Output Behavior Profile',
+          subtitle: 'Analyzes last {hours}h zero-output samples to classify upstream progress and recommend a policy',
+          analyzeButton: 'Analyze 24h Profile',
+          refreshButton: 'Refresh Profile',
+          loading: 'Analyzing last {hours}h diagnostic samples...',
+          loadFailed: 'Failed to load zero-output behavior profile',
+          hours24: 'Last 24h',
+          hours72: 'Last 72h',
+          detectedVendor: 'Detected vendor',
+          vendorUnknown: 'Unidentified',
+          effectivePolicy: 'Effective policy',
+          defaultPolicyHint: 'Global default: {policy}',
+          bucketsTitle: 'Last {hours}h Progress Breakdown',
+          emptyBuckets: 'No zero-output diagnostic samples in the last {hours}h.',
+          countUnit: '{count} reqs',
+          preWaiveCost: 'Pre-waive ${cost}',
+          sampleUpstreamIds: 'Sample upstream IDs',
+          idCopied: 'Upstream ID copied',
+          recommendationTitle: 'Recommended Policy',
+          applyRecommended: 'Apply Recommended Policy',
+          appliedFeedback: 'Applied to policy field — click Save to persist',
+          recommendationReasons: {
+            vendor_new_api: 'Detected New-API/One-API upstream headers (typically does not charge zero-output client cancellations); verify sample upstream IDs on upstream billing before applying.',
+            vendor_sub2api: 'Detected Sub2API relay upstream headers; bill_after_accepted waives pre-accepted keepalive cancels while charging post-accepted client cancellations.',
+            vendor_official: 'Detected official provider headers; bill_after_accepted waives pre-accepted disconnects and bills once model execution is accepted.',
+            no_samples: 'No zero-output diagnostic samples observed in the selected window; inherit the global default policy.',
+            observed_accepted_cancels: 'Observed post-accepted client-cancel samples; verify sample upstream IDs against upstream bills to confirm bill_after_accepted vs waive_always.',
+            observed_none_only: 'Observed pre-accepted (none) zero-output samples; verify one sample upstream ID on upstream to decide between bill_after_accepted (default) and bill_always.',
+            default_verify: 'Keep default bill_after_accepted policy and verify sample upstream IDs on upstream ledger if billing diverges.'
+          },
+          progress: {
+            none: 'Keepalive / None (none)',
+            accepted: 'Accepted (accepted)',
+            delivered: 'Delivered (delivered)',
+            unknown: 'Unknown'
+          }
+        }
+      },
       // OpenAI specific hints
       openai: {
         baseUrlHint: 'Leave default for official OpenAI API',
@@ -792,6 +874,11 @@ export default {
         longContextBilling: 'API long-context pricing',
         longContextBillingDesc:
           'Disabled by default. Enable only when this account\'s upstream charges OpenAI API long-context rates above the model threshold.',
+        ignoreDefaultServiceTierDowngrade: 'Ignore upstream default service tier downgrade',
+        ignoreDefaultServiceTierDowngradeDesc:
+          'Disabled by default. Enable for API-key accounts backed by a self-hosted or third-party Codex relay whose terminal response always echoes service_tier=default: preserves outbound Fast / Ultrafast billing instead of downgrading to default, while keeping explicit flex downgrades and no-promotion rules intact. Keep disabled for the official OpenAI API.',
+        ignoreDefaultServiceTierDowngradeCustomBaseUrlHint:
+          'Custom Base URL detected: if this upstream is backed by a self-hosted or third-party Codex pool, enable this option to prevent Fast / Ultrafast requests from being billed as Standard.',
         responsesWebsocketsV2: 'Responses WebSocket v2',
         responsesWebsocketsV2Desc:
           'Disabled by default. Enable to allow responses_websockets_v2 capability (still gated by global and account-type switches).',
@@ -1052,7 +1139,21 @@ export default {
         statusArmed: 'Threshold < {threshold} · Cooldown {cooldown}',
         statusAlerting: 'Low balance alerting',
         lastNotified: 'Last notified: {time}',
-        lastRecovered: 'Last recovered: {time}'
+        lastRecovered: 'Last recovered: {time}',
+        autoPauseTitle: 'Auto-pause scheduling on low balance',
+        autoPauseHint: 'Pauses scheduling only (never sets account status to disabled) after consecutive confirmed low-balance probes to prevent false positives.',
+        autoPauseThresholdLabel: 'Auto-pause threshold',
+        autoPauseThresholdPlaceholder: 'e.g. 5 (0 allowed)',
+        autoPauseThresholdHint: 'Counts low-balance probes at or below this value and pauses scheduling once confirmed.',
+        autoPauseThresholdRequired: 'Please enter a valid auto-pause threshold (0 - 10,000,000)',
+        autoPauseConfirmCountLabel: 'Confirmation probes',
+        autoPauseConfirmCountHint: 'Require N consecutive distinct low-balance probes before pausing scheduling (default 2).',
+        autoPauseConfirmCountOption: '{count} consecutive',
+        autoResumeLabel: 'Auto-resume scheduling after top-up',
+        autoResumeHint: 'Automatically restores scheduling once probed balance rises above the pause threshold without overriding manual off or other guards.',
+        autoPauseSummaryBadge: 'Auto-pause',
+        autoPausedBannerTitle: 'Scheduling auto-paused due to low upstream balance',
+        autoPausedBannerDesc: 'Balance stayed at or below {threshold}; scheduling was paused at {time} while keeping the account active for recovery probes.'
       },
       selectedModels: 'Selected {count} model(s)',
       hiddenMappingsHint: '{count} model mapping(s) are active in mapping mode; switch to Mapping to review them',

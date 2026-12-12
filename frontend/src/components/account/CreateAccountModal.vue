@@ -727,9 +727,10 @@
               
             </div>
             <Toggle
-              v-model="upstreamBillingAutoProbeEnabled"
+              :model-value="upstreamBillingAutoProbeEnabled"
               data-testid="upstream-billing-auto-probe-antigravity"
               :aria-label="t('admin.accounts.upstreamBilling.autoProbe')"
+              @update:model-value="handleUpstreamBillingAutoProbeChange"
             />
           </div>
         </div>
@@ -885,9 +886,10 @@
               
             </div>
             <Toggle
-              v-model="upstreamBillingAutoProbeEnabled"
+              :model-value="upstreamBillingAutoProbeEnabled"
               data-testid="upstream-billing-auto-probe"
               :aria-label="t('admin.accounts.upstreamBilling.autoProbe')"
+              @update:model-value="handleUpstreamBillingAutoProbeChange"
             />
           </div>
   
@@ -1439,10 +1441,12 @@
         <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
           <UFormField :label="t('admin.accounts.concurrency')">
             <UInput
+              ref="concurrencyInputEl"
               v-model.number="form.concurrency"
+              data-testid="account-concurrency-input"
               type="number"
               min="1"
-              @input="form.concurrency = Math.max(1, form.concurrency || 1)"
+              required
               class="w-full"
             />
           </UFormField>
@@ -1466,18 +1470,52 @@
               class="w-full"
             />
           </HintFormField>
-          <HintFormField :label="t('admin.accounts.billingRateMultiplier')" :hint="t('admin.accounts.billingRateMultiplierHint')">
+          <div>
+            <label class="mb-1.5 inline-flex items-center text-sm font-medium text-default">
+              {{ t('admin.accounts.billingRateMultiplier') }}
+              <HelpTooltip
+                trigger="auto"
+                :aria-label="t('admin.accounts.billingRateMultiplier')"
+                width-class="w-72"
+              >
+                <span class="block">{{
+                  upstreamBillingRateSyncEnabled
+                    ? t('admin.accounts.upstreamBilling.syncRateManagedHint')
+                    : t('admin.accounts.billingRateMultiplierHint')
+                }}</span>
+                <span v-if="accountCategory === 'apikey' && form.type !== 'cloudflare'" class="mt-1.5 block">{{
+                  t('admin.accounts.upstreamBilling.syncRateHint')
+                }}</span>
+              </HelpTooltip>
+            </label>
             <UInput
               v-model="rateMultiplierInput"
               type="text"
               inputmode="decimal"
               data-testid="create-account-rate-multiplier"
-              class="w-full"
+              :disabled="accountCategory === 'apikey' && form.type !== 'cloudflare' && upstreamBillingRateSyncEnabled"
+              class="w-full disabled:cursor-not-allowed disabled:opacity-60"
             />
             <p v-if="createAccountRateMultiplierError" class="mt-1 text-xs text-error" data-testid="create-account-rate-multiplier-error">
               {{ createAccountRateMultiplierError }}
             </p>
-          </HintFormField>
+            <div
+              v-if="accountCategory === 'apikey' && form.type !== 'cloudflare'"
+              class="mt-3 flex items-center justify-between gap-3"
+            >
+              <div class="min-w-0">
+                <p class="text-xs font-medium text-toned">
+                  {{ t('admin.accounts.upstreamBilling.syncRate') }}
+                </p>
+              </div>
+              <Toggle
+                :model-value="upstreamBillingRateSyncEnabled"
+                data-testid="create-upstream-billing-rate-sync"
+                :aria-label="t('admin.accounts.upstreamBilling.syncRate')"
+                @update:model-value="handleUpstreamBillingRateSyncChange"
+              />
+            </div>
+          </div>
         </div>
 
         <div class="pt-2">
@@ -1905,6 +1943,12 @@
           :detect-preview-fn="activeAdapter.detectUpstreamRequestIdHeaderPreview"
         />
 
+        <ZeroOutputBillingPolicySection
+          v-model:policy="zeroOutputClientCancelPolicy"
+          v-model:keepalive-events="relayKeepaliveEvents"
+          v-model:vendor-fingerprint="upstreamVendorFingerprint"
+        />
+
         <UCollapsible>
           <UButton type="button" color="neutral" variant="ghost" data-testid="create-advanced-options-toggle" :label="t('admin.accounts.advancedOptions')" trailing-icon="i-lucide-chevron-down" class="group -ms-2.5 font-semibold text-highlighted" :ui="{ trailingIcon: 'transition-transform duration-200 group-data-[state=open]:rotate-180' }" />
           <template #content>
@@ -2317,7 +2361,17 @@
               </div>
               </SettingGroup>
 
-              <SettingGroup v-if="(form.platform === 'openai' && !hideAccountLongContextBilling && (accountCategory === 'oauth-based' || accountCategory === 'apikey'))" :title="t('admin.accounts.formSections.billing')">
+              <SettingGroup
+                v-if="
+                  (accountCategory === 'apikey' && form.type !== 'cloudflare') ||
+                  (form.platform === 'openai' && !hideAccountLongContextBilling && (accountCategory === 'oauth-based' || accountCategory === 'apikey'))
+                "
+                :title="t('admin.accounts.formSections.billing')"
+              >
+              <UpstreamBalanceAlertCard
+                v-if="accountCategory === 'apikey' && form.type !== 'cloudflare'"
+                v-model:config="upstreamBalanceAlertConfig"
+              />
               <!-- OpenAI API 长上下文计费开关 -->
               <div v-if="form.platform === 'openai' && !hideAccountLongContextBilling && (accountCategory === 'oauth-based' || accountCategory === 'apikey')">
                 <SettingRow
@@ -2327,6 +2381,29 @@
                 >
                   <template #control>
                     <Toggle :model-value="openAILongContextBillingEnabled" @update:model-value="toggleOpenAILongContextBilling()" data-testid="openai-long-context-billing-toggle" />
+                  </template>
+                </SettingRow>
+              </div>
+              <!-- OpenAI API Key 忽略上游 default 档位降级 -->
+              <div v-if="form.platform === 'openai' && accountCategory === 'apikey'">
+                <SettingRow
+                  :label="t('admin.accounts.openai.ignoreDefaultServiceTierDowngrade')"
+                  :hint="t('admin.accounts.openai.ignoreDefaultServiceTierDowngradeDesc')"
+                  :on="openAIIgnoreDefaultServiceTierDowngradeEnabled"
+                >
+                  <template #control>
+                    <Toggle
+                      v-model="openAIIgnoreDefaultServiceTierDowngradeEnabled"
+                      data-testid="openai-ignore-default-service-tier-downgrade-toggle"
+                    />
+                  </template>
+                  <template v-if="showOpenAIIgnoreDefaultServiceTierDowngradeHint" #status>
+                    <p
+                      class="rounded-lg bg-warning/10 px-3 py-2 text-xs text-warning"
+                      data-testid="openai-ignore-default-service-tier-downgrade-hint"
+                    >
+                      {{ t('admin.accounts.openai.ignoreDefaultServiceTierDowngradeCustomBaseUrlHint') }}
+                    </p>
                   </template>
                 </SettingRow>
               </div>
@@ -2959,7 +3036,8 @@ import type {
   CodexSessionImportMessage,
   OpenAICompactMode,
   OpenAIResponsesMode,
-  OpenAIEndpointCapability
+  OpenAIEndpointCapability,
+  UpstreamBalanceAlertConfig
 } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
@@ -2970,6 +3048,14 @@ import SettingPanel from '@/components/common/SettingPanel.vue'
 import SettingGroup from '@/components/common/SettingGroup.vue'
 import SettingRow from '@/components/common/SettingRow.vue'
 import UpstreamRequestIdHeaderField from '@/components/account/UpstreamRequestIdHeaderField.vue'
+import UpstreamBalanceAlertCard from '@/components/account/UpstreamBalanceAlertCard.vue'
+import ZeroOutputBillingPolicySection from '@/components/account/ZeroOutputBillingPolicySection.vue'
+import {
+  normalizeRelayKeepaliveEvents,
+  normalizeVendorFingerprint,
+  normalizeZeroOutputClientCancelPolicy,
+} from '@/utils/zeroOutputBilling'
+import type { ZeroOutputClientCancelPolicy } from '@/types'
 import OpenAIImageSizeTiersField from '@/components/account/OpenAIImageSizeTiersField.vue'
 import {
   OPENAI_IMAGE_SIZE_TIERS,
@@ -2987,6 +3073,11 @@ import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
 import CnBaseUrlPresets from '@/components/account/CnBaseUrlPresets.vue'
 import HeaderOverrideEditor from '@/components/account/HeaderOverrideEditor.vue'
 import { allSelectedGroupsEnableLongContextPricing } from '@/components/account/longContextBilling'
+import { ensureSubmittableAccountConcurrency, type ConcurrencyInputLike } from '@/components/account/accountConcurrency'
+import {
+  OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY,
+  isCustomOpenAIBaseUrl
+} from '@/components/account/openaiServiceTierBilling'
 import {
   applyAntigravityProjectID,
   applyHeaderOverride,
@@ -3077,10 +3168,21 @@ const oauthStepTitle = computed(() => {
 // Platform-specific hints for API Key type
 // 上游ID：直接上游声明请求标识的响应头名，留空不记录。
 const upstreamRequestIdHeader = ref('')
+const zeroOutputClientCancelPolicy = ref<ZeroOutputClientCancelPolicy>('')
+const relayKeepaliveEvents = ref<string[]>([])
+const upstreamVendorFingerprint = ref('')
 const withUpstreamRequestIdHeader = <T extends Record<string, unknown> | undefined>(extra: T): T | Record<string, unknown> => {
   const name = upstreamRequestIdHeader.value.trim()
-  if (!name) return extra
-  return { ...(extra || {}), upstream_request_id_header: name }
+  const policy = normalizeZeroOutputClientCancelPolicy(zeroOutputClientCancelPolicy.value)
+  const keepalive = normalizeRelayKeepaliveEvents(relayKeepaliveEvents.value)
+  const vendor = normalizeVendorFingerprint(upstreamVendorFingerprint.value)
+  if (!name && !policy && keepalive.length === 0 && !vendor) return extra
+  const next: Record<string, unknown> = { ...(extra || {}) }
+  if (name) next.upstream_request_id_header = name
+  if (policy) next.zero_output_client_cancel_policy = policy
+  if (keepalive.length > 0) next.relay_keepalive_events = keepalive
+  if (vendor) next.upstream_vendor_fingerprint = vendor
+  return next
 }
 
 const baseUrlHint = computed(() => {
@@ -3239,6 +3341,35 @@ const apiKeyBaseUrl = ref('https://api.anthropic.com')
 const apiKeyValue = ref('')
 const cloudflareAccountID = ref('')
 const upstreamBillingAutoProbeEnabled = ref(true)
+const upstreamBillingRateSyncEnabled = ref(false)
+const defaultUpstreamBalanceAlertConfig = (): UpstreamBalanceAlertConfig => ({
+  enabled: false,
+  threshold: null,
+  cooldown_minutes: 60,
+  notify_email: true,
+  notify_bark: true,
+  custom_emails: [],
+  auto_pause_enabled: false,
+  auto_pause_threshold: null,
+  auto_pause_confirm_count: 2,
+  auto_resume_enabled: false
+})
+const upstreamBalanceAlertConfig = ref<UpstreamBalanceAlertConfig>(defaultUpstreamBalanceAlertConfig())
+const concurrencyInputEl = ref<ConcurrencyInputLike>(null)
+
+const handleUpstreamBillingRateSyncChange = (enabled: boolean) => {
+  upstreamBillingRateSyncEnabled.value = enabled
+  if (enabled) {
+    upstreamBillingAutoProbeEnabled.value = true
+  }
+}
+
+const handleUpstreamBillingAutoProbeChange = (enabled: boolean) => {
+  upstreamBillingAutoProbeEnabled.value = enabled
+  if (!enabled) {
+    upstreamBillingRateSyncEnabled.value = false
+  }
+}
 
 // ── 国产供应商（Kimi / Zhipu / DeepSeek）账号类型、API 协议与端点 ──
 const accountMode = ref<CnAccountMode>('payg')
@@ -3584,6 +3715,14 @@ const openaiPassthroughEnabled = ref(false)
 const openaiFlattenNamespacesEnabled = ref(false)
 const openAILongContextBillingEnabled = ref(false)
 const openAILongContextBillingTouched = ref(false)
+const openAIIgnoreDefaultServiceTierDowngradeEnabled = ref(false)
+const showOpenAIIgnoreDefaultServiceTierDowngradeHint = computed(
+  () =>
+    form.platform === 'openai' &&
+    accountCategory.value === 'apikey' &&
+    !openAIIgnoreDefaultServiceTierDowngradeEnabled.value &&
+    isCustomOpenAIBaseUrl(apiKeyBaseUrl.value)
+)
 const openAICompactMode = ref<OpenAICompactMode>('auto')
 const openAIResponsesMode = ref<OpenAIResponsesMode>('auto')
 // Images 非流式响应缺 b64_json 时由网关下载 url 回填（仅 OpenAI API Key）。
@@ -4513,7 +4652,26 @@ const submitCreateAccount = async (payload: CreateAccountRequest) => {
   const shouldOpenTest = pendingSaveAndTest.value
   try {
     const requestPayload = formCaps.value.allowProxy ? payload : { ...payload, proxy_id: undefined }
-    const account = await activeAdapter.value.createAccount(withAntigravityConfirmFlag(requestPayload))
+    let account = await activeAdapter.value.createAccount(withAntigravityConfirmFlag(requestPayload))
+    if (
+      account &&
+      payload.type === 'apikey' &&
+      upstreamBillingRateSyncEnabled.value &&
+      (account.extra as Record<string, unknown> | undefined)?.upstream_billing_rate_sync_enabled !== true &&
+      typeof activeAdapter.value.updateAccount === 'function'
+    ) {
+      try {
+        const synced = await activeAdapter.value.updateAccount(account.id, {
+          upstream_billing_probe_enabled: true,
+          upstream_billing_rate_sync_enabled: true
+        })
+        if (synced && typeof synced === 'object') {
+          account = synced
+        }
+      } catch {
+        appStore.showWarning(t('admin.accounts.upstreamBilling.probeFailed'))
+      }
+    }
     const modelMapping = payload.credentials.model_mapping
     const hasConcreteMappedTarget = payload.type === 'apikey' &&
       typeof modelMapping === 'object' &&
@@ -4609,6 +4767,9 @@ const resetForm = () => {
   apiKeyValue.value = ''
   cloudflareAccountID.value = ''
   upstreamRequestIdHeader.value = ''
+  zeroOutputClientCancelPolicy.value = ''
+  relayKeepaliveEvents.value = []
+  upstreamVendorFingerprint.value = ''
   upstreamBillingAutoProbeEnabled.value = true
   createSchedulingThresholdOverrideEnabled.value = false
   createSchedulingThresholdOverrideValue.value = 100
@@ -4647,6 +4808,10 @@ const resetForm = () => {
   openaiFlattenNamespacesEnabled.value = false
   openAILongContextBillingEnabled.value = false
   openAILongContextBillingTouched.value = false
+  openAIIgnoreDefaultServiceTierDowngradeEnabled.value = false
+  upstreamBillingAutoProbeEnabled.value = true
+  upstreamBillingRateSyncEnabled.value = false
+  upstreamBalanceAlertConfig.value = defaultUpstreamBalanceAlertConfig()
   openAICompactMode.value = 'auto'
   openAIResponsesMode.value = 'auto'
   openAIEndpointCapabilities.value = ['chat_completions', 'embeddings']
@@ -4782,6 +4947,11 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
     extra.images_url_to_b64_json = true
   } else {
     delete extra.images_url_to_b64_json
+  }
+  if (accountCategory.value === 'apikey' && openAIIgnoreDefaultServiceTierDowngradeEnabled.value) {
+    extra[OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY] = true
+  } else {
+    delete extra[OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY]
   }
   // 三档全选即不限，不写该键；受限档位写 extra.openai_image_size_tiers。
   applyOpenAIImageSizeTiersToExtra(extra, openAIImageSizeTiers.value)
@@ -4957,13 +5127,99 @@ const handleVertexServiceAccountDrop = async (event: DragEvent) => {
   applyVertexServiceAccountJson(await file.text())
 }
 
-const handleSubmit = async () => {
-  const parsedRate = parsedCreateAccountRateMultiplier.value
-  if (!isValidAccountRateMultiplier(parsedRate)) {
-    appStore.showError(t('admin.accounts.billingRateMultiplierInvalid'))
-    return
+const applyOptionalUpstreamBillingExtra = (
+  extra: Record<string, unknown> | undefined,
+  accountType: AccountType
+): { ok: true; extra: Record<string, unknown> | undefined } | { ok: false } => {
+  if (accountType !== 'apikey') {
+    return { ok: true, extra }
   }
-  form.rate_multiplier = parsedRate
+  const nextExtra: Record<string, unknown> = extra ? { ...extra } : {}
+  let mutated = false
+
+  if (upstreamBillingRateSyncEnabled.value) {
+    nextExtra.upstream_billing_rate_sync_enabled = true
+    mutated = true
+  }
+
+  if (upstreamBalanceAlertConfig.value.enabled) {
+    const alertCfg = upstreamBalanceAlertConfig.value
+    const notifyEmail = alertCfg.notify_email !== false
+    const notifyBark = alertCfg.notify_bark !== false
+    if (
+      alertCfg.threshold == null ||
+      !Number.isFinite(alertCfg.threshold) ||
+      alertCfg.threshold < 0 ||
+      alertCfg.threshold > 10000000
+    ) {
+      appStore.showError(t('admin.accounts.upstreamBalanceAlert.thresholdRequired'))
+      return { ok: false }
+    }
+    if (!notifyEmail && !notifyBark) {
+      appStore.showError(t('admin.accounts.upstreamBalanceAlert.channelRequired'))
+      return { ok: false }
+    }
+    const autoPauseEnabled = alertCfg.auto_pause_enabled === true
+    if (autoPauseEnabled) {
+      if (
+        alertCfg.auto_pause_threshold == null ||
+        !Number.isFinite(alertCfg.auto_pause_threshold) ||
+        alertCfg.auto_pause_threshold < 0 ||
+        alertCfg.auto_pause_threshold > 10000000
+      ) {
+        appStore.showError(t('admin.accounts.upstreamBalanceAlert.autoPauseThresholdRequired'))
+        return { ok: false }
+      }
+    }
+    const autoPauseConfirmCount =
+      typeof alertCfg.auto_pause_confirm_count === 'number' && Number.isFinite(alertCfg.auto_pause_confirm_count)
+        ? Math.max(1, Math.min(10, Math.round(alertCfg.auto_pause_confirm_count)))
+        : 2
+    const payloadAlert: Record<string, unknown> = {
+      enabled: true,
+      cooldown_minutes:
+        typeof alertCfg.cooldown_minutes === 'number' && Number.isFinite(alertCfg.cooldown_minutes)
+          ? Math.max(5, Math.min(10080, Math.round(alertCfg.cooldown_minutes)))
+          : 60,
+      notify_email: notifyEmail,
+      notify_bark: notifyBark,
+      threshold: alertCfg.threshold,
+      auto_pause_enabled: autoPauseEnabled,
+      auto_pause_confirm_count: autoPauseConfirmCount,
+      auto_resume_enabled: alertCfg.auto_resume_enabled === true
+    }
+    if (
+      alertCfg.auto_pause_threshold != null &&
+      Number.isFinite(alertCfg.auto_pause_threshold) &&
+      alertCfg.auto_pause_threshold >= 0
+    ) {
+      payloadAlert.auto_pause_threshold = alertCfg.auto_pause_threshold
+    }
+    if (Array.isArray(alertCfg.custom_emails) && alertCfg.custom_emails.length > 0) {
+      payloadAlert.custom_emails = alertCfg.custom_emails
+    }
+    nextExtra.upstream_balance_alert = payloadAlert
+    mutated = true
+  }
+
+  return { ok: true, extra: mutated ? nextExtra : extra }
+}
+
+const handleSubmit = async () => {
+  if (!ensureSubmittableAccountConcurrency(form.concurrency, concurrencyInputEl.value)) return
+
+  const skipRateMultiplierCheck =
+    accountCategory.value === 'apikey' &&
+    form.type !== 'cloudflare' &&
+    upstreamBillingRateSyncEnabled.value
+  if (!skipRateMultiplierCheck) {
+    const parsedRate = parsedCreateAccountRateMultiplier.value
+    if (!isValidAccountRateMultiplier(parsedRate)) {
+      appStore.showError(t('admin.accounts.billingRateMultiplierInvalid'))
+      return
+    }
+    form.rate_multiplier = parsedRate
+  }
 
   // For OAuth-based type, handle OAuth flow (goes to step 2)
   if (isOAuthFlow.value) {
@@ -5227,13 +5483,20 @@ const handleSubmit = async () => {
   applyGeminiCacheSettings(credentials, geminiCacheSettings.value, form.platform, !geminiUseCustomProtocol.value)
   form.credentials = credentials
   const extra = buildAnthropicExtra(buildOpenAIExtra())
+  const billingExtraResult = applyOptionalUpstreamBillingExtra(
+    applyAPIKeyQuotaExtra(withUpstreamRequestIdHeader(extra), form.type),
+    form.type
+  )
+  if (!billingExtraResult.ok) {
+    return
+  }
 
   await doCreateAccount({
     ...form,
     platform: form.platform,
     type: form.type,
     group_ids: form.group_ids,
-    extra: applyAPIKeyQuotaExtra(withUpstreamRequestIdHeader(extra), form.type),
+    extra: billingExtraResult.extra,
     upstream_billing_probe_enabled: form.type === 'cloudflare' ? false : upstreamBillingAutoProbeEnabled.value,
     auto_pause_on_expired: autoPauseOnExpired.value
   })
@@ -5300,6 +5563,11 @@ const createAccountAndFinish = async (
   // Inject quota limits for apikey/bedrock accounts
   let finalExtra = withUpstreamRequestIdHeader(extra)
   finalExtra = applyAPIKeyQuotaExtra(finalExtra, type)
+  const billingExtraResult = applyOptionalUpstreamBillingExtra(finalExtra, type)
+  if (!billingExtraResult.ok) {
+    return
+  }
+  finalExtra = billingExtraResult.extra
   if (platform === 'openai') {
     if (type === 'apikey') {
       applyOpenAIEndpointCapabilities(credentials)

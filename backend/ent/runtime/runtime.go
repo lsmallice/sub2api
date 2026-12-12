@@ -1295,8 +1295,12 @@ func init() {
 	groupDescSubsiteDistributable := groupFields[77].Descriptor()
 	// group.DefaultSubsiteDistributable holds the default value on creation for the subsite_distributable field.
 	group.DefaultSubsiteDistributable = groupDescSubsiteDistributable.Default.(bool)
+	// groupDescSubsiteOnly is the schema descriptor for subsite_only field.
+	groupDescSubsiteOnly := groupFields[78].Descriptor()
+	// group.DefaultSubsiteOnly holds the default value on creation for the subsite_only field.
+	group.DefaultSubsiteOnly = groupDescSubsiteOnly.Default.(bool)
 	// groupDescSelfOperatedFundingMode is the schema descriptor for self_operated_funding_mode field.
-	groupDescSelfOperatedFundingMode := groupFields[80].Descriptor()
+	groupDescSelfOperatedFundingMode := groupFields[81].Descriptor()
 	// group.SelfOperatedFundingModeValidator is a validator for the "self_operated_funding_mode" field. It is called by the builders before save.
 	group.SelfOperatedFundingModeValidator = groupDescSelfOperatedFundingMode.Validators[0].(func(string) error)
 	idempotencyrecordMixin := schema.IdempotencyRecord{}.Mixin()
@@ -2353,8 +2357,12 @@ func init() {
 	userDescRpmLimit := userFields[22].Descriptor()
 	// user.DefaultRpmLimit holds the default value on creation for the rpm_limit field.
 	user.DefaultRpmLimit = userDescRpmLimit.Default.(int)
+	// userDescSubsitePreMigrationBalance is the schema descriptor for subsite_pre_migration_balance field.
+	userDescSubsitePreMigrationBalance := userFields[25].Descriptor()
+	// user.DefaultSubsitePreMigrationBalance holds the default value on creation for the subsite_pre_migration_balance field.
+	user.DefaultSubsitePreMigrationBalance = userDescSubsitePreMigrationBalance.Default.(float64)
 	// userDescBalanceDisabled is the schema descriptor for balance_disabled field.
-	userDescBalanceDisabled := userFields[24].Descriptor()
+	userDescBalanceDisabled := userFields[26].Descriptor()
 	// user.DefaultBalanceDisabled holds the default value on creation for the balance_disabled field.
 	user.DefaultBalanceDisabled = userDescBalanceDisabled.Default.(bool)
 	userallowedgroupFields := schema.UserAllowedGroup{}.Fields()

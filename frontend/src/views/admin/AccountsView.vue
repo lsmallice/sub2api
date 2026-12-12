@@ -202,7 +202,7 @@
                 :privacy-mode="row.extra?.privacy_mode || row.parent_privacy_mode"
                 :subscription-expires-at="row.credentials?.subscription_expires_at || row.parent_subscription_expires_at" />
               <div
-                v-if="upstreamKindOf(row) || getAntigravityTierLabel(row)"
+                v-if="upstreamKindOf(row) || getAntigravityTierLabel(row) || getVendorFingerprintBadge(row) || getZeroOutputPolicyBadge(row)"
                 class="flex flex-wrap items-center gap-1"
               >
                 <UpstreamKindBadge v-if="upstreamKindOf(row)" :kind="upstreamKindOf(row)!" />
@@ -215,6 +215,22 @@
                 >
                   {{ getAntigravityTierLabel(row) }}
                 </UBadge>
+                <span
+                  v-if="getVendorFingerprintBadge(row)"
+                  data-testid="account-vendor-fingerprint-badge"
+                  class="inline-flex h-[22px] items-center whitespace-nowrap rounded-md bg-elevated px-1.5 py-0.5 font-mono text-[10px] font-medium leading-4 text-toned ring-1 ring-inset ring-default"
+                  :title="t('admin.accounts.zeroOutputBilling.vendorFingerprintLabel')"
+                >
+                  {{ getVendorFingerprintBadge(row) }}
+                </span>
+                <span
+                  v-if="getZeroOutputPolicyBadge(row)"
+                  data-testid="account-zero-output-policy-badge"
+                  :class="['inline-flex h-[22px] items-center whitespace-nowrap rounded-md px-1.5 py-0.5 text-[10px] font-medium leading-4 ring-1 ring-inset', getZeroOutputPolicyBadge(row)!.className]"
+                  :title="t('admin.accounts.zeroOutputBilling.policyLabel')"
+                >
+                  {{ getZeroOutputPolicyBadge(row)!.label }}
+                </span>
               </div>
               <div
                 v-if="getOpenAICompactMeta(row)"
@@ -600,11 +616,31 @@
                   <UBadge v-if="group.issueCount > 0" color="error" variant="subtle" size="sm" class="tabular-nums">
                     {{ t('admin.accounts.upstreamGrouping.issueCount', { count: group.issueCount }) }}
                   </UBadge>
+                  <UDropdownMenu
+                    v-if="authStore.isAdmin && !authStore.isAdminObserver && group.accounts.length > 0"
+                    :items="getUpstreamGroupActionItems(group)"
+                    :content="{ align: 'end' }"
+                    :ui="{ content: 'w-44' }"
+                    data-test="upstream-group-batch-dropdown"
+                  >
+                    <UButton
+                      size="xs"
+                      color="neutral"
+                      variant="outline"
+                      icon="i-lucide-sliders-horizontal"
+                      trailing-icon="i-lucide-chevron-down"
+                      class="rounded-xl"
+                      data-test="upstream-group-batch-trigger"
+                      :label="t('admin.accounts.upstreamGrouping.groupActions')"
+                      @click.stop
+                    />
+                  </UDropdownMenu>
                   <UButton
                     size="xs"
                     :color="activeUpstreamHostFilter === group.key ? 'primary' : 'neutral'"
                     :variant="activeUpstreamHostFilter === group.key ? 'soft' : 'outline'"
                     :icon="activeUpstreamHostFilter === group.key ? 'i-lucide-filter-x' : 'i-lucide-filter'"
+                    class="rounded-xl"
                     data-test="upstream-group-filter"
                     :label="activeUpstreamHostFilter === group.key ? t('admin.accounts.upstreamGrouping.clearFilter') : t('admin.accounts.upstreamGrouping.onlyThisUpstream')"
                     @click.stop="toggleUpstreamHostFilter(group.key)"
@@ -762,6 +798,7 @@ import AccountCapacityCell from '@/components/account/AccountCapacityCell.vue'
 import UpstreamBillingRateCell from '@/components/account/UpstreamBillingRateCell.vue'
 import UpstreamBalanceCell from '@/components/account/UpstreamBalanceCell.vue'
 import UpstreamKindBadge from '@/components/account/UpstreamKindBadge.vue'
+import { normalizeVendorFingerprint, normalizeZeroOutputClientCancelPolicy } from '@/utils/zeroOutputBilling'
 import { upstreamKindOf } from '@/components/account/upstreamBalance'
 import PlatformTypeBadge from '@/components/common/PlatformTypeBadge.vue'
 import AdminPageHeader from '@/components/admin/page/AdminPageHeader.vue'
@@ -2358,6 +2395,31 @@ function getAntigravityTierLabel(row: any): string | null {
   }
 }
 
+function getVendorFingerprintBadge(row: any): string {
+  return normalizeVendorFingerprint(row?.extra?.upstream_vendor_fingerprint)
+}
+
+function getZeroOutputPolicyBadge(row: any): { label: string; className: string } | null {
+  const policy = normalizeZeroOutputClientCancelPolicy(row?.extra?.zero_output_client_cancel_policy)
+  if (!policy) return null
+  if (policy === 'waive_always') {
+    return {
+      label: t('admin.accounts.zeroOutputBilling.policyShort.waive_always'),
+      className: 'bg-emerald-50 text-emerald-700 ring-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-emerald-500/30',
+    }
+  }
+  if (policy === 'bill_always') {
+    return {
+      label: t('admin.accounts.zeroOutputBilling.policyShort.bill_always'),
+      className: 'bg-rose-50 text-rose-700 ring-rose-200 dark:bg-rose-500/15 dark:text-rose-300 dark:ring-rose-500/30',
+    }
+  }
+  return {
+    label: t('admin.accounts.zeroOutputBilling.policyShort.bill_after_accepted'),
+    className: 'bg-sky-50 text-sky-700 ring-sky-200 dark:bg-sky-500/15 dark:text-sky-300 dark:ring-sky-500/30',
+  }
+}
+
 // 账号显示邮箱:优先账号自身(extra/credentials),影子账号回退母账号 parent_email。
 // 供名称单元格 v-if/标题/文本三处共用,避免同一回退链在模板里重复三次。
 function accountDisplayEmail(row: any): string {
@@ -2956,6 +3018,129 @@ const toggleCollapseAllUpstreamGroups = () => {
     collapsedUpstreamGroups.add(group.key)
   }
 }
+
+const updateStatusInList = (accountIds: number[], status: 'active' | 'inactive') => {
+  if (accountIds.length === 0) return
+  invalidateViewCache('admin:accounts')
+  invalidateViewCache('admin:dashboard:init')
+  bumpListMutationEpoch()
+  const idSet = new Set(accountIds)
+  accounts.value = accounts.value.map((account) =>
+    idSet.has(account.id) ? ({ ...account, status } as Account) : account
+  )
+}
+
+type UpstreamGroupBatchAction = 'enable' | 'disable' | 'enable_schedulable' | 'disable_schedulable'
+
+const handleUpstreamGroupBatchAction = async (
+  group: UpstreamAccountGroup<AccountListItem>,
+  action: UpstreamGroupBatchAction
+) => {
+  if (!authStore.isAdmin || authStore.isAdminObserver) return
+  const accountIds = group.accounts.map((acc) => acc.id)
+  if (!accountIds.length) return
+  const host = group.isDefault ? t('admin.accounts.upstreamGrouping.defaultHost') : group.host
+  const count = accountIds.length
+  const confirmKeyMap: Record<UpstreamGroupBatchAction, string> = {
+    enable: 'admin.accounts.upstreamGrouping.confirmEnableMessage',
+    disable: 'admin.accounts.upstreamGrouping.confirmDisableMessage',
+    enable_schedulable: 'admin.accounts.upstreamGrouping.confirmEnableSchedulableMessage',
+    disable_schedulable: 'admin.accounts.upstreamGrouping.confirmDisableSchedulableMessage'
+  }
+  const confirmed = await confirm(t(confirmKeyMap[action], { host, count }))
+  if (!confirmed) return
+
+  const isSchedulableAction = action === 'enable_schedulable' || action === 'disable_schedulable'
+  const updates: Record<string, unknown> = isSchedulableAction
+    ? { schedulable: action === 'enable_schedulable' }
+    : { status: action === 'enable' ? 'active' : 'inactive' }
+
+  try {
+    const result = await adminAPI.accounts.bulkUpdate(accountIds, updates)
+    invalidateViewCache('admin:accounts')
+    invalidateViewCache('admin:dashboard:init')
+    if (isSchedulableAction) {
+      timerRefreshKey.value++
+      void refreshTimerSummariesBatch()
+    }
+    const { successIds, successCount, failedCount, hasIds, hasCounts } =
+      normalizeBulkSchedulableResult(result, accountIds)
+    if (!hasIds && !hasCounts) {
+      appStore.showError(t('admin.accounts.bulkSchedulableResultUnknown'))
+      void load().catch((error) => {
+        console.error('Failed to refresh accounts:', error)
+      })
+      return
+    }
+    if (successIds.length > 0) {
+      if (isSchedulableAction) {
+        updateSchedulableInList(successIds, action === 'enable_schedulable')
+      } else {
+        updateStatusInList(successIds, action === 'enable' ? 'active' : 'inactive')
+      }
+    }
+    if (successCount > 0 && failedCount === 0) {
+      if (isSchedulableAction) {
+        appStore.showSuccess(
+          action === 'enable_schedulable'
+            ? t('admin.accounts.bulkSchedulableEnabled', { count: successCount })
+            : t('admin.accounts.bulkSchedulableDisabled', { count: successCount })
+        )
+      } else {
+        appStore.showSuccess(
+          action === 'enable'
+            ? t('admin.accounts.upstreamGrouping.bulkStatusEnabled', { count: successCount })
+            : t('admin.accounts.upstreamGrouping.bulkStatusDisabled', { count: successCount })
+        )
+      }
+    }
+    if (failedCount > 0) {
+      appStore.showError(
+        isSchedulableAction
+          ? t('admin.accounts.bulkSchedulablePartial', { success: successCount, failed: failedCount })
+          : t('admin.accounts.upstreamGrouping.bulkStatusPartial', { success: successCount, failed: failedCount })
+      )
+    }
+  } catch (error) {
+    console.error('Failed to run upstream group batch action:', error)
+    appStore.showError(t('common.error'))
+  }
+}
+
+const getUpstreamGroupActionItems = (group: UpstreamAccountGroup<AccountListItem>) => [
+  [
+    {
+      label: t('admin.accounts.upstreamGrouping.enableAll'),
+      icon: 'i-lucide-circle-check',
+      onSelect: () => {
+        void handleUpstreamGroupBatchAction(group, 'enable')
+      }
+    },
+    {
+      label: t('admin.accounts.upstreamGrouping.disableAll'),
+      icon: 'i-lucide-ban',
+      onSelect: () => {
+        void handleUpstreamGroupBatchAction(group, 'disable')
+      }
+    }
+  ],
+  [
+    {
+      label: t('admin.accounts.upstreamGrouping.enableSchedulableAll'),
+      icon: 'i-lucide-play',
+      onSelect: () => {
+        void handleUpstreamGroupBatchAction(group, 'enable_schedulable')
+      }
+    },
+    {
+      label: t('admin.accounts.upstreamGrouping.disableSchedulableAll'),
+      icon: 'i-lucide-pause',
+      onSelect: () => {
+        void handleUpstreamGroupBatchAction(group, 'disable_schedulable')
+      }
+    }
+  ]
+]
 
 const handleFiltersUpdate = (newFilters: Record<string, unknown>) => {
   Object.assign(params, newFilters)

@@ -733,6 +733,30 @@ export default {
     exportWaiting: '导出已限流，等待继续…',
     exportRateLimited: '导出仍被限流，请缩短日期范围或稍后重试。',
     exportRecordsChanged: '导出期间使用记录发生变化，请重试或选择已结束的日期范围。',
+    exportTasks: {
+      title: '导出任务',
+      menuLabel: '导出任务',
+      asyncNotice: '导出任务在服务端后台异步生成，刷新或离开页面不会中断；生成的文件保留 24 小时。',
+      submittedHint: '导出任务已提交，后台生成中，刷新页面不受影响',
+      completedReady: '导出完成（共 {count} 条），已开始下载',
+      completedTruncated: '导出完成（已截断至上限 {count} 条），已开始下载',
+      emptyTitle: '暂无导出任务',
+      emptyHint: '点击「导出 Excel」或「导出 CSV」后，任务将在此显示进度并支持随时下载。',
+      rowsLabel: '已处理 {count} 条',
+      expiresAt: '有效期至 {time}',
+      truncatedBadge: '已达单次上限',
+      download: '下载',
+      downloadFailed: '下载导出文件失败，请重试',
+      cancelFailed: '取消导出任务失败，请重试',
+      status: {
+        pending: '排队中',
+        running: '生成中',
+        completed: '已完成',
+        failed: '失败',
+        canceled: '已取消',
+        expired: '已过期'
+      }
+    },
     statsBusy: '统计繁忙，稍后自动重试',
     statsBusyGaveUp: '统计仍然繁忙，当前显示的是上一次的数据，请稍后点击刷新',
     model: '模型',
@@ -1115,6 +1139,10 @@ export default {
       noModels: '该分组暂未配置模型',
       noPricing: '未配置定价',
       peakNote: '高峰时段 {window} 计费倍率 ×{multiplier}',
+      independentRateItemImage: '生图 ×{multiplier}',
+      independentRateItemVideo: '视频 ×{multiplier}',
+      independentRateItemTool: '工具 ×{multiplier}',
+      independentRateNote: '独立计费倍率：{items}（按固定倍率计费，不随分组或个人倍率变动）',
       longContextDisabledNote: '该分组未启用长上下文阶梯计费，超阈值请求仍按基础档计费，官方阶梯仅供参考'
     },
     table: {

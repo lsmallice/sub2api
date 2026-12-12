@@ -67,7 +67,7 @@ func TestSubsiteRepository_InviteRebateConfigAndUserRates(t *testing.T) {
 			"id", "owner_user_id", "email", "username", "status",
 			"site_name", "site_subtitle", "logo_url", "contact_url", "footer_text",
 			"model_plaza_description", "show_main_announcements", "show_self_operated_monitor", "usage_ranking_public_enabled", "auto_approve_domains",
-			"rebate_mode", "invite_rebate_enabled", "invite_rebate_rate_percent",
+			"rebate_mode", "main_site_aff_policy", "invite_rebate_enabled", "invite_rebate_rate_percent",
 			"max_markup_ratio", "commission_freeze_days",
 			"daily_transfer_limit", "group_auto_sync_rule", "admin_note",
 			"approved_at", "approved_by", "suspended_at", "closed_at",
@@ -75,7 +75,7 @@ func TestSubsiteRepository_InviteRebateConfigAndUserRates(t *testing.T) {
 		}).AddRow(
 			int64(9), int64(42), "owner@example.test", "owner42", service.SubsiteStatusActive,
 			"Site", "", "", "", "", "", true, true, false, false,
-			service.SubsiteRebateModeHybrid, false, 12.5, 3.0, 7, 1000.0, []byte(`{}`), "",
+			service.SubsiteRebateModeHybrid, service.SubsiteMainSiteAffPolicyKeepMainSite, false, 12.5, 3.0, 7, 1000.0, []byte(`{}`), "",
 			nil, nil, nil, nil, now, now,
 		))
 
@@ -616,12 +616,12 @@ func TestUsageLogInsert_PreservesSubsiteSelfOperatedFields(t *testing.T) {
 	}
 	prepared := prepareUsageLogInsert(log)
 	require.Len(t, prepared.args, len(usageLogInsertArgTypes))
-	require.Equal(t, "bigint", usageLogInsertArgTypes[len(usageLogInsertArgTypes)-4])
-	require.Equal(t, "text", usageLogInsertArgTypes[len(usageLogInsertArgTypes)-3])
-	require.Equal(t, "numeric", usageLogInsertArgTypes[len(usageLogInsertArgTypes)-2])
-	require.Equal(t, &subsiteID, prepared.args[len(prepared.args)-4])
-	require.Equal(t, &fundingMode, prepared.args[len(prepared.args)-3])
-	require.Equal(t, 1.25, prepared.args[len(prepared.args)-2])
+	require.Equal(t, "bigint", usageLogInsertArgTypes[len(usageLogInsertArgTypes)-8])
+	require.Equal(t, "text", usageLogInsertArgTypes[len(usageLogInsertArgTypes)-7])
+	require.Equal(t, "numeric", usageLogInsertArgTypes[len(usageLogInsertArgTypes)-6])
+	require.Equal(t, &subsiteID, prepared.args[len(prepared.args)-8])
+	require.Equal(t, &fundingMode, prepared.args[len(prepared.args)-7])
+	require.Equal(t, 1.25, prepared.args[len(prepared.args)-6])
 
 	key := usageLogBatchKey(prepared.requestID, log.APIKeyID)
 	batchQuery, batchArgs := buildUsageLogBatchInsertQuery([]string{key}, map[string]usageLogInsertPrepared{key: prepared})

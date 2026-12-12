@@ -771,6 +771,10 @@ export default {
       publicGroupsRestricted: '公开分组（已限制）',
       defaultRate: '默认倍率',
       customRate: '专属倍率',
+      independentRateItemImage: '生图 ×{multiplier}',
+      independentRateItemVideo: '视频 ×{multiplier}',
+      independentRateItemTool: '工具 ×{multiplier}',
+      independentMediaRateHint: '含独立倍率（{items}），专属倍率不覆盖独立计费项',
       useDefaultRate: '使用默认',
       customRatePlaceholder: '留空使用默认',
       groupConfigUpdated: '分组配置更新成功',
@@ -805,6 +809,8 @@ export default {
       // 余额变动记录
       balanceHistory: '充值记录',
       balanceHistoryTip: '点击查看充值记录',
+      viewUsageTip: '点击查看该用户的用量明细',
+      viewOrdersTip: '点击查看该用户的订单记录',
       columnAlwaysVisible: '该列固定显示，不可隐藏',
       // 平台用量明细（悬浮显示）
       platformBreakdown: '按平台拆分',
@@ -995,6 +1001,10 @@ export default {
         rateMultiplier: '费率倍数',
         status: '状态',
         exclusive: '专属分组',
+        subsiteOnly: '仅限分站对接使用',
+        subsiteOnlyHint: '开启后，主站用户、匿名模型广场及主站 API Key 均不可见/不可用（效果等同已下架停用）；开启分站分销后，分站仍可正常对接使用。',
+        subsiteOnlyActive: '仅分站可用（主站隐藏停用）',
+        subsiteOnlyInactive: '主站与分站按常规权限可见',
         nameLabel: '分组名称',
         namePlaceholder: '请输入分组名称',
         descriptionLabel: '描述',
@@ -1051,6 +1061,7 @@ export default {
         no: '否'
       },
       exclusive: '专属',
+      subsiteOnly: '仅限分站',
       exclusiveHint: '专属分组，可以手动指定给特定用户',
       exclusiveTooltip: {
         title: '什么是专属分组？',

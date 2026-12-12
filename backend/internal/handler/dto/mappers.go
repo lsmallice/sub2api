@@ -270,6 +270,7 @@ func GroupFromServiceAdmin(g *service.Group) *AdminGroup {
 	}
 	out := &AdminGroup{
 		Group:                           groupFromServiceBase(g),
+		SubsiteOnly:                     g.SubsiteOnly,
 		FallbackGroupID:                 g.FallbackGroupID,
 		FallbackGroupIDOnInvalidRequest: g.FallbackGroupIDOnInvalidRequest,
 		RequireOAuthOnly:                g.RequireOAuthOnly,
@@ -1084,6 +1085,10 @@ func UsageLogFromServiceAdmin(l *service.UsageLog) *AdminUsageLog {
 		BillingTier:             l.BillingTier,
 		AccountRateMultiplier:   l.AccountRateMultiplier,
 		AccountStatsCost:        l.AccountStatsCost,
+		DiagFlags:               l.DiagFlags,
+		UpstreamStatusCode:      l.UpstreamStatusCode,
+		FailoverAttempts:        l.FailoverAttempts,
+		StopReason:              l.StopReason,
 		IPAddress:               l.IPAddress,
 		Account:                 AccountSummaryFromService(l.Account),
 	}

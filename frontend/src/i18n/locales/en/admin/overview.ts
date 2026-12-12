@@ -767,6 +767,10 @@ export default {
       publicGroupsRestricted: 'Public Groups (Restricted)',
       defaultRate: 'Default Rate',
       customRate: 'Custom Rate',
+      independentRateItemImage: 'Image ×{multiplier}',
+      independentRateItemVideo: 'Video ×{multiplier}',
+      independentRateItemTool: 'Tools ×{multiplier}',
+      independentMediaRateHint: 'Independent rate ({items}); custom rate does not override independent billing items',
       useDefaultRate: 'Use Default',
       customRatePlaceholder: 'Leave empty for default',
       groupConfigUpdated: 'Group configuration updated successfully',
@@ -804,6 +808,8 @@ export default {
       // Balance History
       balanceHistory: 'Recharge History',
       balanceHistoryTip: 'Click to open recharge history',
+      viewUsageTip: 'Click to view usage logs for this user',
+      viewOrdersTip: 'Click to view orders for this user',
       columnAlwaysVisible: 'This column is always visible',
       // Per-platform usage breakdown (hover tooltip)
       platformBreakdown: 'Per-platform breakdown',
@@ -960,6 +966,7 @@ export default {
       allGroups: 'All Groups',
       exclusiveFilter: 'Exclusive',
       exclusive: 'Exclusive',
+      subsiteOnly: 'Subsite Only',
       nonExclusive: 'Non-Exclusive',
       public: 'Public',
       columns: {
@@ -1035,6 +1042,10 @@ export default {
         rateMultiplier: 'Rate Multiplier',
         status: 'Status',
         exclusive: 'Exclusive Group',
+        subsiteOnly: 'Subsite Distribution Only',
+        subsiteOnlyHint: 'When enabled, this group is hidden and disabled for main-site users, anonymous Model Plaza, and main-site API keys (behaves as inactive). Active subsites can still distribute and use it when subsite distribution is enabled.',
+        subsiteOnlyActive: 'Subsite only (hidden on main site)',
+        subsiteOnlyInactive: 'Standard main-site visibility',
         nameLabel: 'Group Name',
         namePlaceholder: 'Enter group name',
         descriptionLabel: 'Description',

@@ -315,12 +315,19 @@ export function createMockApi(now = new Date()) {
     invoice_webhook_url: 'https://preview.example.com/api/v1/payment/webhook/invoice',
     invoice_webhook_secret_configured: true,
   }
+  const demoZeroOutputSettings = {
+    zero_output_client_cancel_default_policy: 'bill_after_accepted' as 'waive_always' | 'bill_after_accepted' | 'bill_always',
+    zero_output_cancel_guard_enabled: true,
+    zero_output_cancel_guard_hourly_threshold: 100,
+    zero_output_cancel_guard_ratio_threshold: 0.6,
+  }
   const adminSettings = () => ({
     ...settings, ops_monitoring_enabled: true, ops_realtime_monitoring_enabled: false,
     ops_query_mode_default: 'auto', custom_menu_items: [],
     payment_recharge_center_enabled: data.checkoutInfo.recharge_center_enabled === true,
     payment_enabled_types: data.paymentConfig.enabled_payment_types,
     ...demoInvoiceConfig,
+    ...demoZeroOutputSettings,
   })
   const demoInvoiceRates: Record<string, number> = { EXEMPT: 3, '6%': 10, '13%': 17 }
   const demoInvoiceTaxRates: Record<string, string[]> = {
@@ -1203,6 +1210,64 @@ export function createMockApi(now = new Date()) {
     },
   ]
   let nextCleanupTaskId = 402
+  let nextUsageExportJobId = 903
+  const demoUsageExportJobs: Array<Record<string, unknown>> = [
+    {
+      id: 902,
+      scope: 'user',
+      actor_user_id: data.user.id,
+      format: 'xlsx',
+      locale: 'zh',
+      status: 'running',
+      total_rows: 0,
+      processed_rows: 3420,
+      truncated: false,
+      file_name: 'usage_2026-12-04_to_2026-12-11.xlsx',
+      content_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      file_size_bytes: 0,
+      started_at: new Date(now.getTime() - 12_000).toISOString(),
+      created_at: new Date(now.getTime() - 15_000).toISOString(),
+      updated_at: new Date(now.getTime() - 2_000).toISOString(),
+    },
+    {
+      id: 901,
+      scope: 'user',
+      actor_user_id: data.user.id,
+      format: 'csv',
+      locale: 'zh',
+      status: 'completed',
+      total_rows: 12800,
+      processed_rows: 12800,
+      truncated: false,
+      file_name: 'usage_2026-12-01_to_2026-12-10.csv',
+      content_type: 'text/csv; charset=utf-8',
+      file_size_bytes: 2_384_120,
+      started_at: new Date(now.getTime() - 3600_000).toISOString(),
+      finished_at: new Date(now.getTime() - 3592_000).toISOString(),
+      expires_at: new Date(now.getTime() + 23 * 3600_000).toISOString(),
+      created_at: new Date(now.getTime() - 3600_000).toISOString(),
+      updated_at: new Date(now.getTime() - 3592_000).toISOString(),
+    },
+    {
+      id: 900,
+      scope: 'admin',
+      actor_user_id: 1,
+      format: 'xlsx',
+      locale: 'zh',
+      status: 'completed',
+      total_rows: 48620,
+      processed_rows: 48620,
+      truncated: false,
+      file_name: 'usage_2026-12-04_to_2026-12-11.xlsx',
+      content_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      file_size_bytes: 5_421_900,
+      started_at: new Date(now.getTime() - 1800_000).toISOString(),
+      finished_at: new Date(now.getTime() - 1785_000).toISOString(),
+      expires_at: new Date(now.getTime() + 23.5 * 3600_000).toISOString(),
+      created_at: new Date(now.getTime() - 1800_000).toISOString(),
+      updated_at: new Date(now.getTime() - 1785_000).toISOString(),
+    },
+  ]
   const demoTicketAttachmentMeta = new Map<number, Record<string, unknown>>([
     [501, {
       id: 501,
@@ -1238,7 +1303,7 @@ export function createMockApi(now = new Date()) {
         created_at: new Date(now.getTime() - 45 * 60_000).toISOString(),
         updated_at: new Date(now.getTime() - 18 * 60_000).toISOString(),
         last_message_at: new Date(now.getTime() - 18 * 60_000).toISOString(),
-        last_message_preview: '已核对这笔 TRC20 交易并附上对账截图，请查收。',
+        last_message_preview: '已核查日志并定位到 **503 限流** 原因，建议切换分组立即恢复。',
         last_message_id: 2002,
         unread_count: 1,
       },
@@ -1249,7 +1314,7 @@ export function createMockApi(now = new Date()) {
           author_id: data.user.id,
           author_role: 'user',
           author_name: data.user.username,
-          content: '你好，刚才转了一笔 50 USDT，麻烦帮忙确认一下入账状态。',
+          content: '你好，刚才用手机客户端调 Claude 模型连续报 503，并且有一笔 50 USDT 充值麻烦帮忙一起核对一下。',
           kind: 'reply',
           attachments: [],
           created_at: new Date(now.getTime() - 45 * 60_000).toISOString(),
@@ -1260,7 +1325,19 @@ export function createMockApi(now = new Date()) {
           author_id: 1,
           author_role: 'admin',
           author_name: '本地预览管理员',
-          content: '已核对这笔 TRC20 交易并附上对账截图，请查收。',
+          content: [
+            '您好，已核查您提供的截图与近两天日志，客户端配置没有问题，具体排查结果如下：',
+            '',
+            '1. **连续 503 (`No available accounts`) 原因**：当前密钥绑定在**「Claude 混合号池」**分组，该分组上游触及 5 小时限流冷却（`429`），暂时无可用通道。',
+            '2. **充值核对**：该笔 `50 USDT` 链上记录已确认入账，**无需重复提交**。',
+            '',
+            '**立即可用解决方法**（改完即生效，无需重配客户端）：',
+            '- 在控制台「API 密钥」页编辑当前密钥，将分组切换为高可用分组：',
+            '  - **Claude「特价」**（0.8x）— 当前号池充裕稳定',
+            '  - **Claude「特价蒸馏」**（0.8x）— 0 报错、低延迟',
+            '',
+            '> 注：上述 429/503 失败请求均为 **0 扣费**，如切换后仍有异常请随时回复。',
+          ].join('\n'),
           kind: 'reply',
           attachments: [demoTicketAttachmentMeta.get(501)!],
           created_at: new Date(now.getTime() - 18 * 60_000).toISOString(),
@@ -1379,6 +1456,27 @@ export function createMockApi(now = new Date()) {
     },
     exportSubsiteUsageCsv(query: URLSearchParams) {
       return subsiteMock.exportUsageCsv(query)
+    },
+    downloadUsageExport(id: number, admin = false) {
+      const scope = admin ? 'admin' : 'user'
+      const found = demoUsageExportJobs.find(item => Number(item.id) === id && item.scope === scope)
+      if (!found) {
+        throw new PreviewError(404, '演示导出任务不存在', 'USAGE_EXPORT_NOT_FOUND')
+      }
+      if (found.status !== 'completed') {
+        throw new PreviewError(409, '导出文件尚未生成', 'USAGE_EXPORT_NOT_READY')
+      }
+      const filename = String(found.file_name || `usage_export_${id}.csv`).replace(/[^A-Za-z0-9._-]/g, '_')
+      const contentType = String(found.content_type || 'text/csv; charset=utf-8')
+      const isXlsx = filename.toLowerCase().endsWith('.xlsx') || contentType.includes('spreadsheetml')
+      if (isXlsx) {
+        // Minimal valid OOXML XLSX workbook (1 sheet "Usage", 1 header row + 1 demo row).
+        const demoXlsxBase64 =
+          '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'
+        return { filename, contentType, data: Buffer.from(demoXlsxBase64, 'base64') }
+      }
+      const body = '\uFEFFTime,Model,Input Tokens,Output Tokens,Billed Cost\n2026-12-11T09:00:00Z,gpt-6.2-sol,1200,450,0.01230000\n'
+      return { filename, contentType, data: Buffer.from(body, 'utf8') }
     },
     uploadSubsitePayoutAlipayQR(input: {
       mime: string
@@ -1681,7 +1779,19 @@ export function createMockApi(now = new Date()) {
             messages: entry.messages,
             has_more: false,
             requester: path.startsWith('/api/v1/admin/')
-              ? { id: data.user.id, username: data.user.username, email: data.user.email, balance: data.user.balance, status: 'active', created_at: data.user.created_at }
+              ? {
+                  id: data.user.id,
+                  username: data.user.username,
+                  email: data.user.email,
+                  balance: data.user.balance,
+                  status: 'active',
+                  created_at: data.user.created_at,
+                  usage_stats_available: true,
+                  recharge_stats_available: true,
+                  today_tokens: 1820000,
+                  today_cost: 0.77,
+                  recharged_14d: 23.0,
+                }
               : undefined,
           })
         }
@@ -2453,6 +2563,68 @@ export function createMockApi(now = new Date()) {
           return result
         }
         if (path === '/api/v1/admin/accounts/upstream-billing-probe/settings') return { enabled: false, interval_minutes: 60 }
+        const accountZeroOutputProfile = path.match(/^\/api\/v1\/admin\/accounts\/(\d+)\/zero-output-profile$/)
+        if (accountZeroOutputProfile) {
+          const accountId = Number(accountZeroOutputProfile[1])
+          const account = data.adminAccounts.find(item => item.id === accountId)
+          if (!account) throw new PreviewError(404, '本地演示账号不存在')
+          const extra = (account.extra || {}) as Record<string, unknown>
+          const configuredRaw = typeof extra.zero_output_client_cancel_policy === 'string'
+            ? extra.zero_output_client_cancel_policy
+            : ''
+          const configuredPolicy = (
+            configuredRaw === 'waive_always' || configuredRaw === 'bill_after_accepted' || configuredRaw === 'bill_always'
+              ? configuredRaw
+              : ''
+          ) as '' | 'waive_always' | 'bill_after_accepted' | 'bill_always'
+          const defaultPolicy = demoZeroOutputSettings.zero_output_client_cancel_default_policy
+          const effectivePolicy = configuredPolicy || defaultPolicy
+          const vendorFingerprint = typeof extra.upstream_vendor_fingerprint === 'string' && extra.upstream_vendor_fingerprint.trim()
+            ? extra.upstream_vendor_fingerprint.trim()
+            : accountId % 2 === 0 ? 'new-api' : 'sub2api'
+          const relayKeepaliveEvents = Array.isArray(extra.relay_keepalive_events)
+            ? extra.relay_keepalive_events.filter((item): item is string => typeof item === 'string')
+            : ['response.relay_ready']
+          const recommendation = vendorFingerprint === 'new-api' ? 'waive_always' : 'bill_after_accepted'
+          return {
+            account_id: accountId,
+            effective_policy: effectivePolicy,
+            configured_policy: configuredPolicy,
+            default_policy: defaultPolicy,
+            vendor_fingerprint: vendorFingerprint,
+            relay_keepalive_events: relayKeepaliveEvents,
+            buckets: [
+              {
+                progress: 'none',
+                phase: 'pre_header_client_cancel',
+                count: 14,
+                total_pre_waive_cost: 0.084215,
+                sample_upstream_request_ids: ['demo-upstream-alpha-001', 'demo-upstream-alpha-002'],
+              },
+              {
+                progress: 'accepted',
+                phase: 'post_header_client_cancel',
+                count: 5,
+                total_pre_waive_cost: 0.06194,
+                sample_upstream_request_ids: ['demo-upstream-beta-003', 'demo-upstream-beta-004'],
+              },
+              {
+                progress: 'delivered',
+                phase: 'stream_truncated',
+                count: 1,
+                total_pre_waive_cost: 0.0195,
+                sample_upstream_request_ids: ['demo-upstream-beta-005'],
+              },
+            ],
+            recommendation,
+            recommendation_reason: recommendation === 'waive_always'
+              ? 'Demo profile: upstream fingerprint new-api returned 0-output responses without upstream billing on pre-delivery cancels.'
+              : 'Demo profile: upstream accepted lifecycle events before client cancel; recommend bill_after_accepted to protect margin.',
+            recommendation_reason_code: recommendation === 'waive_always'
+              ? 'vendor_new_api'
+              : 'observed_accepted_cancels',
+          }
+        }
         const adminAccount = path.match(/^\/api\/v1\/admin\/accounts\/(\d+)$/)
         if (adminAccount) {
           const account = data.adminAccounts.find(item => item.id === Number(adminAccount[1]))
@@ -2613,6 +2785,59 @@ export function createMockApi(now = new Date()) {
             (!query.get('user_id') || key.user_id === Number(query.get('user_id'))) &&
             (!query.get('group_id') || key.group_ids?.includes(Number(query.get('group_id'))))), query)
         }
+        const usageZeroOutputDiag = path.match(/^\/api\/v1\/admin\/usage\/(\d+)\/zero-output-diagnostic$/)
+        if (usageZeroOutputDiag) {
+          const usageId = Number(usageZeroOutputDiag[1])
+          const matchedRow = data.adminUsage.find(row => row.id === usageId)
+          if (!matchedRow) return { found: false, diagnostic: null }
+          const waived = (matchedRow.actual_cost ?? 0) === 0
+          return {
+            found: true,
+            diagnostic: {
+              id: 70000 + (usageId % 1000),
+              usage_log_id: matchedRow.id,
+              request_id: matchedRow.request_id,
+              client_request_id: matchedRow.client_request_id || 'cli_20261204_session_8801_alpha',
+              account_id: matchedRow.account_id ?? 920001,
+              group_id: matchedRow.group_id ?? 1,
+              model: matchedRow.model,
+              platform: 'openai',
+              phase: waived ? 'pre_header_client_cancel' : 'post_header_client_cancel',
+              request_written: true,
+              upstream_status: 200,
+              upstream_request_id: matchedRow.upstream_request_id || 'demo-upstream-alpha-req-01',
+              upstream_headers: {
+                'x-request-id': matchedRow.upstream_request_id || 'demo-upstream-alpha-req-01',
+                'content-type': 'text/event-stream',
+                authorization: '[redacted]',
+              },
+              upstream_body_snippet: waived
+                ? ': keepalive\nevent: response.relay_ready\ndata: {"type":"response.relay_ready"}\n'
+                : 'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_demo_001"}}\n',
+              body_bytes_total: waived ? 78 : 112,
+              body_truncated: false,
+              sse_event_count: waived ? 1 : 2,
+              last_sse_event_type: waived ? 'response.relay_ready' : 'response.created',
+              response_bytes: waived ? 78 : 112,
+              downstream_bytes: 64,
+              duration_ms: 4280,
+              error_summary: 'context canceled',
+              upstream_progress: waived ? 'none' : 'accepted',
+              vendor_fingerprint: waived ? 'new-api' : 'sub2api',
+              waive_reason: waived ? 'client_cancel_before_accepted' : '',
+              pre_waive_cost: waived ? 0.01482 : matchedRow.total_cost,
+              stop_reason: matchedRow.stop_reason || 'client_disconnect',
+              delivered_content_bytes: 0,
+              raw_usage_json: {
+                input_tokens: matchedRow.input_tokens,
+                output_tokens: 0,
+                cache_read_input_tokens: matchedRow.cache_read_tokens,
+                upstream_relay: waived ? 'demo-upstream-alpha' : 'demo-upstream-beta',
+              },
+              created_at: matchedRow.created_at,
+            },
+          }
+        }
         if (path === '/api/v1/admin/usage') return page(sort(filteredAdminUsage(query), query,
           ['id', 'created_at', 'model', 'input_tokens', 'output_tokens', 'actual_cost', 'total_cost', 'duration_ms', 'first_token_ms'], 'created_at'), query)
         if (path === '/api/v1/admin/usage/stats') {
@@ -2645,6 +2870,9 @@ export function createMockApi(now = new Date()) {
             .map(key => ({ id: key.id, name: key.name, user_id: key.user_id }))
         }
         if (path === '/api/v1/admin/usage/cleanup-tasks') return page(copy(demoCleanupTasks), query)
+        if (path === '/api/v1/admin/usage/exports') {
+          return { items: copy(demoUsageExportJobs.filter(item => item.scope === 'admin')) }
+        }
         if (path === '/api/v1/admin/usage/traffic/health') {
           const health: TrafficDeliveryHealth = {
             status: 'ok',
@@ -2780,6 +3008,9 @@ export function createMockApi(now = new Date()) {
             client_request_id: 'cli_20261204_session_8801_alpha',
             request_id: 'req_550e8400e29b41d4a716446655448801',
             upstream_request_id: '202612040343110636313488268d9d6hBPJEqUy',
+            duration_ms: 1840,
+            provider_error_code: 'overloaded_error',
+            network_error_type: null,
             message: 'Upstream provider returned 529 overloaded_error',
             error_body: JSON.stringify({ error: { type: 'overloaded_error', message: 'Overloaded' } }),
             upstream_error_message: 'Overloaded',
@@ -2823,7 +3054,10 @@ export function createMockApi(now = new Date()) {
             resolved: false,
             client_request_id: '',
             request_id: 'req_demo_429_8802',
-            upstream_request_id: 'req_019a2f8c7b6d5e4f3a2b1c0d',
+            upstream_request_id: 'demo-upstream-beta-8802',
+            duration_ms: 465,
+            provider_error_code: 'rate_limit_exceeded',
+            network_error_type: null,
             message: 'Rate limit reached for gpt-5 on tokens per min',
             error_body: JSON.stringify({ error: { type: 'rate_limit_error', message: 'Rate limit reached' } }),
             upstream_error_message: 'Rate limit reached for gpt-5',
@@ -2857,6 +3091,9 @@ export function createMockApi(now = new Date()) {
             severity: 'P3',
             status_code: 499,
             upstream_status_code: null,
+            duration_ms: 14250,
+            provider_error_code: null,
+            network_error_type: 'client_canceled',
             platform: 'gemini',
             model: 'gemini-2.5-pro',
             requested_model: 'gemini-2.5-pro',
@@ -3087,12 +3324,21 @@ export function createMockApi(now = new Date()) {
         if (path === '/api/v1/admin/ops/errors' || path === '/api/v1/admin/ops/request-errors' || path === '/api/v1/admin/ops/upstream-errors') {
           const allErrors = buildDemoOpsErrors()
           const qText = (query.get('q') || '').trim().toLowerCase()
-          const filtered = qText
-            ? allErrors.filter((row) =>
-                [row.request_id, row.client_request_id, row.upstream_request_id, row.message, row.model]
-                  .some((field) => String(field || '').toLowerCase().includes(qText))
-              )
-            : allErrors
+          const clientReqFilter = (query.get('client_request_id') || '').trim().toLowerCase()
+          const upstreamReqFilter = (query.get('upstream_request_id') || '').trim().toLowerCase()
+          const filtered = allErrors.filter((row) => {
+            if (clientReqFilter && !String(row.client_request_id || '').toLowerCase().includes(clientReqFilter)) {
+              return false
+            }
+            if (upstreamReqFilter && !String(row.upstream_request_id || '').toLowerCase().includes(upstreamReqFilter)) {
+              return false
+            }
+            if (qText) {
+              return [row.request_id, row.client_request_id, row.upstream_request_id, row.message, row.model]
+                .some((field) => String(field || '').toLowerCase().includes(qText))
+            }
+            return true
+          })
           return page(filtered, query)
         }
         const opsErrorUpstreamMatch = path.match(/^\/api\/v1\/admin\/ops\/request-errors\/(\d+)\/upstream-errors$/)
@@ -3497,6 +3743,9 @@ export function createMockApi(now = new Date()) {
           return key
         }
         if (path === '/api/v1/usage/errors') return page([], query)
+        if (path === '/api/v1/usage/exports') {
+          return { items: copy(demoUsageExportJobs.filter(item => item.scope === 'user')) }
+        }
         if (path === '/api/v1/usage') {
           const sorted = sort(filteredUsage(query), query,
             ['id', 'created_at', 'model', 'input_tokens', 'output_tokens', 'actual_cost', 'total_cost', 'duration_ms', 'first_token_ms'], 'created_at')
@@ -4206,6 +4455,45 @@ export function createMockApi(now = new Date()) {
         task.status = 'canceled'
         return { id: Number(task.id), status: 'canceled' }
       }
+      if (method === 'POST' && (path === '/api/v1/usage/exports' || path === '/api/v1/admin/usage/exports')) {
+        const isAdminRoute = path.startsWith('/api/v1/admin/')
+        const format = body.format === 'xlsx' ? 'xlsx' : 'csv'
+        const start = typeof body.start_date === 'string' && body.start_date ? body.start_date : '2026-12-04'
+        const end = typeof body.end_date === 'string' && body.end_date ? body.end_date : '2026-12-11'
+        const ts = new Date().toISOString()
+        const job = {
+          id: nextUsageExportJobId++,
+          scope: isAdminRoute ? 'admin' : 'user',
+          actor_user_id: isAdminRoute ? 1 : data.user.id,
+          format,
+          locale: typeof body.locale === 'string' ? body.locale : 'zh',
+          status: 'completed',
+          total_rows: isAdminRoute ? 1240 : 128,
+          processed_rows: isAdminRoute ? 1240 : 128,
+          truncated: false,
+          file_name: `usage_${start}_to_${end}.${format}`.replace(/:/g, '-'),
+          content_type: format === 'xlsx'
+            ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+            : 'text/csv; charset=utf-8',
+          file_size_bytes: isAdminRoute ? 184_320 : 24_576,
+          started_at: ts,
+          finished_at: ts,
+          expires_at: new Date(Date.now() + 24 * 3600_000).toISOString(),
+          created_at: ts,
+          updated_at: ts,
+        }
+        demoUsageExportJobs.unshift(job)
+        return copy(job)
+      }
+      const cancelExportPath = path.match(/^\/api\/v1\/(admin\/)?usage\/exports\/(\d+)\/cancel$/)
+      if (method === 'POST' && cancelExportPath) {
+        const scope = cancelExportPath[1] ? 'admin' : 'user'
+        const job = demoUsageExportJobs.find(item => Number(item.id) === Number(cancelExportPath[2]) && item.scope === scope)
+        if (!job) throw new PreviewError(404, '演示导出任务不存在', 'USAGE_EXPORT_NOT_FOUND')
+        job.status = 'canceled'
+        job.updated_at = new Date().toISOString()
+        return copy(job)
+      }
       if (method === 'POST' && (path === '/api/v1/tickets' || path === '/api/v1/admin/tickets')) {
         const isAdminRoute = path.startsWith('/api/v1/admin/')
         if (!isAdminRoute && data.user.role !== 'admin') {
@@ -4318,7 +4606,23 @@ export function createMockApi(now = new Date()) {
           'wecom_notify_enabled',
         ] as const
         const hasFeatureTogglePatch = featureToggleKeys.some(k => k in body)
-        if (!('payment_recharge_center_enabled' in body) && !hasInvoicePatch && !hasFeatureTogglePatch) throw new PreviewError(405, '演示不支持修改其他系统设置')
+        const hasZeroOutputPatch = Object.keys(body).some(k => k.startsWith('zero_output_'))
+        if (!('payment_recharge_center_enabled' in body) && !hasInvoicePatch && !hasFeatureTogglePatch && !hasZeroOutputPatch) throw new PreviewError(405, '演示不支持修改其他系统设置')
+        if (typeof body.zero_output_client_cancel_default_policy === 'string') {
+          const nextPolicy = body.zero_output_client_cancel_default_policy.trim().toLowerCase()
+          if (nextPolicy === 'waive_always' || nextPolicy === 'bill_after_accepted' || nextPolicy === 'bill_always') {
+            demoZeroOutputSettings.zero_output_client_cancel_default_policy = nextPolicy
+          }
+        }
+        if (typeof body.zero_output_cancel_guard_enabled === 'boolean') {
+          demoZeroOutputSettings.zero_output_cancel_guard_enabled = body.zero_output_cancel_guard_enabled
+        }
+        if (typeof body.zero_output_cancel_guard_hourly_threshold === 'number' && Number.isFinite(body.zero_output_cancel_guard_hourly_threshold)) {
+          demoZeroOutputSettings.zero_output_cancel_guard_hourly_threshold = Math.max(1, Math.trunc(body.zero_output_cancel_guard_hourly_threshold))
+        }
+        if (typeof body.zero_output_cancel_guard_ratio_threshold === 'number' && Number.isFinite(body.zero_output_cancel_guard_ratio_threshold)) {
+          demoZeroOutputSettings.zero_output_cancel_guard_ratio_threshold = Math.min(1, Math.max(0, body.zero_output_cancel_guard_ratio_threshold))
+        }
         if ('payment_recharge_center_enabled' in body) {
           if (typeof body.payment_recharge_center_enabled !== 'boolean') throw new PreviewError(422, '页面开关必须是布尔值')
           data.checkoutInfo.recharge_center_enabled = body.payment_recharge_center_enabled

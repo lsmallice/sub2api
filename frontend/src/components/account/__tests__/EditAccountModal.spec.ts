@@ -2216,11 +2216,21 @@ describe('EditAccountModal section nav', () => {
         last_balance: 5,
         unit: 'USD',
         last_notified_at: '2026-12-06T10:00:00Z'
+      },
+      upstream_balance_pause: {
+        at: '2026-12-06T10:05:00Z',
+        reason: 'low_balance',
+        threshold: 2,
+        balance: 1.5,
+        unit: 'USD',
+        consecutive_low_count: 2,
+        observed_at: '2026-12-06T10:04:00Z'
       }
     }
     const wrapper = mountModal(account)
     await flushPromises()
     expect(wrapper.find('[data-testid="upstream-balance-alert-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="upstream-balance-alert-auto-paused-banner"]').exists()).toBe(true)
 
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
     await flushPromises()
@@ -2232,9 +2242,92 @@ describe('EditAccountModal section nav', () => {
       cooldown_minutes: 120,
       notify_email: true,
       notify_bark: false,
-      custom_emails: ['ops@example.com']
+      custom_emails: ['ops@example.com'],
+      auto_pause_enabled: false,
+      auto_pause_confirm_count: 2,
+      auto_resume_enabled: false
     })
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.upstream_balance_alert_state).toBeUndefined()
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.upstream_balance_pause).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('hydrates and submits low-balance auto-pause fields when enabled', async () => {
+    updateAccountMock.mockReset().mockResolvedValue(buildAccount())
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+
+    const account = buildAccount()
+    account.extra = {
+      upstream_balance_alert: {
+        enabled: true,
+        threshold: 20,
+        cooldown_minutes: 60,
+        notify_email: true,
+        notify_bark: true,
+        auto_pause_enabled: true,
+        auto_pause_threshold: 2,
+        auto_pause_confirm_count: 3,
+        auto_resume_enabled: true
+      }
+    }
+    const wrapper = mountModal(account)
+    await flushPromises()
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.upstream_balance_alert).toEqual({
+      enabled: true,
+      threshold: 20,
+      cooldown_minutes: 60,
+      notify_email: true,
+      notify_bark: true,
+      auto_pause_enabled: true,
+      auto_pause_threshold: 2,
+      auto_pause_confirm_count: 3,
+      auto_resume_enabled: true
+    })
+    wrapper.unmount()
+  })
+
+  it('forces auto_pause_enabled=false on submit when top-level upstream_balance_alert is turned off', async () => {
+    updateAccountMock.mockReset().mockResolvedValue(buildAccount())
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+
+    const account = buildAccount()
+    account.extra = {
+      upstream_balance_alert: {
+        enabled: true,
+        threshold: 20,
+        cooldown_minutes: 60,
+        notify_email: true,
+        notify_bark: true,
+        auto_pause_enabled: true,
+        auto_pause_threshold: null,
+        auto_pause_confirm_count: 3,
+        auto_resume_enabled: true
+      }
+    }
+    const wrapper = mountModal(account)
+    await flushPromises()
+
+    await wrapper.get('[data-testid="upstream-balance-alert-enabled"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.upstream_balance_alert).toEqual({
+      enabled: false,
+      threshold: 20,
+      cooldown_minutes: 60,
+      notify_email: true,
+      notify_bark: true,
+      auto_pause_enabled: false,
+      auto_pause_confirm_count: 3,
+      auto_resume_enabled: true
+    })
     wrapper.unmount()
   })
 
@@ -2263,6 +2356,44 @@ describe('EditAccountModal section nav', () => {
     const wrapper = mountModal(account)
     await flushPromises()
     expect(wrapper.get('[data-testid="upstream-balance-alert-card"]').text()).toContain('< ¥25')
+    wrapper.unmount()
+  })
+
+  it('allows clearing concurrency (#9308) and toggles openai_ignore_default_service_tier_downgrade (#9367) for OpenAI API Key accounts', async () => {
+    const account = buildAccount()
+    account.platform = 'openai'
+    account.type = 'apikey'
+    account.concurrency = 10
+    account.credentials = {
+      ...(account.credentials as Record<string, unknown>),
+      base_url: 'https://codex-relay.example.test/v1'
+    }
+    account.extra = {}
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await flushPromises()
+
+    // Custom base URL shows the downgrade hint while toggle is off
+    expect(wrapper.find('[data-testid="openai-ignore-default-service-tier-downgrade-hint"]').exists()).toBe(true)
+
+    const concurrencyInput = wrapper.get<HTMLInputElement>('[data-testid="account-concurrency-input"]')
+    await concurrencyInput.setValue('')
+    expect(concurrencyInput.element.value).toBe('')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock).not.toHaveBeenCalled()
+
+    await concurrencyInput.setValue('25')
+    await wrapper.get('[data-testid="openai-ignore-default-service-tier-downgrade-toggle"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="openai-ignore-default-service-tier-downgrade-hint"]').exists()).toBe(false)
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.concurrency).toBe(25)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai_ignore_default_service_tier_downgrade).toBe(true)
     wrapper.unmount()
   })
 

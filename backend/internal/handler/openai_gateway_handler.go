@@ -537,8 +537,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		return
 	}
 
-	if deepSeekChatBodyTooLarge(apiKey, "", c.Request.ContentLength) {
-		h.errorResponse(c, http.StatusRequestEntityTooLarge, "invalid_request_error", buildBodyTooLargeMessage(deepSeekChatBodyLimit))
+	dsBodyLimit := deepSeekChatBodyLimitForConfig(h.cfg)
+	if deepSeekChatBodyTooLargeWithLimit(apiKey, "", c.Request.ContentLength, dsBodyLimit) {
+		h.errorResponse(c, http.StatusRequestEntityTooLarge, "invalid_request_error", buildBodyTooLargeMessage(dsBodyLimit))
 		return
 	}
 	// Read request body
@@ -559,8 +560,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 
 	setOpsRequestContext(c, "", false)
 	sessionHashBody := body
-	if int64(len(body)) > deepSeekChatBodyLimit && deepSeekChatBodyTooLarge(apiKey, gjson.GetBytes(body, "model").String(), int64(len(body))) {
-		h.errorResponse(c, http.StatusRequestEntityTooLarge, "invalid_request_error", buildBodyTooLargeMessage(deepSeekChatBodyLimit))
+	if dsBodyLimit > 0 && int64(len(body)) > dsBodyLimit && deepSeekChatBodyTooLargeWithLimit(apiKey, gjson.GetBytes(body, "model").String(), int64(len(body)), dsBodyLimit) {
+		h.errorResponse(c, http.StatusRequestEntityTooLarge, "invalid_request_error", buildBodyTooLargeMessage(dsBodyLimit))
 		return
 	}
 	body, ok = h.normalizeOpenAIResponsesCompactRequest(c, reqLog, body)
@@ -1528,8 +1529,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 
-	if deepSeekChatBodyTooLarge(apiKey, "", c.Request.ContentLength) {
-		h.anthropicErrorResponse(c, http.StatusRequestEntityTooLarge, "invalid_request_error", buildBodyTooLargeMessage(deepSeekChatBodyLimit))
+	dsBodyLimit := deepSeekChatBodyLimitForConfig(h.cfg)
+	if deepSeekChatBodyTooLargeWithLimit(apiKey, "", c.Request.ContentLength, dsBodyLimit) {
+		h.anthropicErrorResponse(c, http.StatusRequestEntityTooLarge, "invalid_request_error", buildBodyTooLargeMessage(dsBodyLimit))
 		return
 	}
 	body, err := readLenientJSONRequestBodyWithPrealloc(c.Request, h.cfg)
@@ -1545,8 +1547,8 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		h.anthropicErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "Request body is empty")
 		return
 	}
-	if int64(len(body)) > deepSeekChatBodyLimit && deepSeekChatBodyTooLarge(apiKey, gjson.GetBytes(body, "model").String(), int64(len(body))) {
-		h.anthropicErrorResponse(c, http.StatusRequestEntityTooLarge, "invalid_request_error", buildBodyTooLargeMessage(deepSeekChatBodyLimit))
+	if dsBodyLimit > 0 && int64(len(body)) > dsBodyLimit && deepSeekChatBodyTooLargeWithLimit(apiKey, gjson.GetBytes(body, "model").String(), int64(len(body)), dsBodyLimit) {
+		h.anthropicErrorResponse(c, http.StatusRequestEntityTooLarge, "invalid_request_error", buildBodyTooLargeMessage(dsBodyLimit))
 		return
 	}
 
@@ -2544,6 +2546,9 @@ func validateOpenAIWSTurnAPIKey(key *service.APIKey, requireExplicitActive bool)
 			return errOpenAIWSGroupUnauthorized
 		}
 	}
+	if key.Group != nil && key.Group.IsSubsiteOnly() && key.EffectiveSubsiteID() == nil {
+		return errOpenAIWSGroupDisabled
+	}
 	return nil
 }
 
@@ -2733,7 +2738,7 @@ func refreshOpenAIWSTurnBillingAPIKey(ctx context.Context, lookup openAIWSAPIKey
 			liveGroup = loadedGroup
 		}
 		if liveGroup != nil {
-			if liveGroup.Status != "" && !liveGroup.IsActive() {
+			if (liveGroup.Status != "" && !liveGroup.IsActive()) || (liveGroup.IsSubsiteOnly() && turnKey.EffectiveSubsiteID() == nil) {
 				return nil, errOpenAIWSGroupDisabled
 			}
 			if conn.Group != nil && (liveGroup.Platform != conn.Group.Platform || liveGroup.SubscriptionType != conn.Group.SubscriptionType) {
@@ -4762,10 +4767,10 @@ func (h *OpenAIGatewayHandler) submitUsageRecordTask(parent context.Context, tas
 }
 
 func (h *OpenAIGatewayHandler) submitOpenAIUsageRecordTask(parent context.Context, result *service.OpenAIForwardResult, task service.UsageRecordTask) {
-	// Release zero-output diagnostic capture immediately on normal output_tokens > 0
-	// requests so async usage queues retain zero bytes of upstream response buffers.
+	// Release large zero-output capture payload buffers immediately on normal
+	// output_tokens > 0 requests while retaining lightweight scalar diagnostics.
 	if result != nil && result.Usage.OutputTokens > 0 {
-		zerooutputdiag.Discard(parent)
+		zerooutputdiag.DiscardBuffers(parent)
 	}
 	// 结果里的模型名等字符串可能是请求体的零拷贝子串：任务在队列里排队期间会通过它们钉住整份请求体。
 	result.DetachRequestStrings()

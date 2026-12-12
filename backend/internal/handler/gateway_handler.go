@@ -210,6 +210,7 @@ func (h *GatewayHandler) UpstreamPlatformForModel(ctx context.Context, apiKey *s
 // Messages handles Claude API compatible messages endpoint
 // POST /v1/messages
 func (h *GatewayHandler) Messages(c *gin.Context) {
+	requestStart := time.Now()
 	c.Request = c.Request.WithContext(h.gatewayService.PrepareSchedulerRequestContext(c.Request.Context()))
 
 	// 从context获取apiKey和user（ApiKeyAuth中间件已设置）
@@ -352,6 +353,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 	// Track if we've started streaming (for error handling)
 	streamStarted := false
+	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 
 	// 绑定错误透传服务，允许 service 层在非 failover 错误场景复用规则。
 	if h.errorPassthroughService != nil {
@@ -534,6 +536,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		}
 
 		for {
+			routingStart := time.Now()
 			selection, routedKey, err := h.gatewayService.SelectAccountAlongKeyRoutes(c.Request.Context(), apiKey, sessionKey, reqModel, fs.FailedAccountIDs, "", int64(0), service.PlatformGemini) // Gemini 不使用会话限制
 			if err == nil && routedKey != nil {
 				if bindErr := h.bindSelectedKeyRoute(c, keyRouteBinding{
@@ -714,6 +717,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			accountReleaseFunc = wrapReleaseOnDone(c.Request.Context(), accountReleaseFunc)
 
 			// 转发请求 - 根据账号平台分流
+			service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
+			forwardStart := time.Now()
 			var result *service.ForwardResult
 			requestCtx := c.Request.Context()
 			if fs.SwitchCount > 0 {
@@ -751,6 +756,16 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
 			}
+			forwardDurationMs := time.Since(forwardStart).Milliseconds()
+			upstreamLatencyMs, _ := getContextInt64(c, service.OpsUpstreamLatencyMsKey)
+			responseLatencyMs := forwardDurationMs
+			if upstreamLatencyMs > 0 && forwardDurationMs > upstreamLatencyMs {
+				responseLatencyMs = forwardDurationMs - upstreamLatencyMs
+			}
+			service.SetOpsLatencyMs(c, service.OpsResponseLatencyMsKey, responseLatencyMs)
+			if result != nil && result.FirstTokenMs != nil {
+				service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(*result.FirstTokenMs))
+			}
 			submitGeminiUsage := func(partial *service.ForwardResult) {
 				if partial == nil {
 					return
@@ -780,7 +795,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				// 结果里的字符串可能是请求体的子串：复制后，排队的计费任务不再钉住请求体。
 				partial.DetachRequestStrings()
 				if partial.Usage.OutputTokens > 0 {
-					zerooutputdiag.Discard(c.Request.Context())
+					zerooutputdiag.DiscardBuffers(c.Request.Context())
 				}
 				h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 					if recordErr := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
@@ -944,6 +959,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			activeAttemptParsedReq = attemptParsedReq
 
 			// 选择支持该模型的账号
+			routingStart := time.Now()
 			reqLog.Debug("sticky.selecting_account",
 				zap.String("session_key", sessionKey),
 				zap.Int64("sticky_bound_account_id", sessionBoundAccountID),
@@ -1220,6 +1236,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			activeAttemptBody = attemptBody
 
 			// 转发请求 - 根据账号平台分流
+			service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
+			forwardStart := time.Now()
 			var result *service.ForwardResult
 			requestCtx := c.Request.Context()
 			if fs.SwitchCount > 0 {
@@ -1250,6 +1268,16 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
+			}
+			forwardDurationMs := time.Since(forwardStart).Milliseconds()
+			upstreamLatencyMs, _ := getContextInt64(c, service.OpsUpstreamLatencyMsKey)
+			responseLatencyMs := forwardDurationMs
+			if upstreamLatencyMs > 0 && forwardDurationMs > upstreamLatencyMs {
+				responseLatencyMs = forwardDurationMs - upstreamLatencyMs
+			}
+			service.SetOpsLatencyMs(c, service.OpsResponseLatencyMsKey, responseLatencyMs)
+			if result != nil && result.FirstTokenMs != nil {
+				service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(*result.FirstTokenMs))
 			}
 
 			// 提交 usage 记录。成功路径与"流中断但 Forward 已观测到 usage 的部分结果"
@@ -1295,7 +1323,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				// result 里的模型名等字符串可能是请求体的子串：复制后，排队的计费任务不再钉住请求体。
 				result.DetachRequestStrings()
 				if result.Usage.OutputTokens > 0 {
-					zerooutputdiag.Discard(c.Request.Context())
+					zerooutputdiag.DiscardBuffers(c.Request.Context())
 				}
 				h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 					if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
@@ -1377,7 +1405,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						}
 						if fallbackGroup.Platform != service.PlatformAnthropic ||
 							fallbackGroup.SubscriptionType == service.SubscriptionTypeSubscription ||
-							fallbackGroup.FallbackGroupIDOnInvalidRequest != nil {
+							fallbackGroup.FallbackGroupIDOnInvalidRequest != nil ||
+							(fallbackGroup.Status != "" && !fallbackGroup.IsActive()) ||
+							(fallbackGroup.IsSubsiteOnly() && currentAPIKey.EffectiveSubsiteID() == nil) {
 							reqLog.Warn("gateway.fallback_group_invalid",
 								zap.Int64("fallback_group_id", fallbackGroup.ID),
 								zap.String("fallback_platform", fallbackGroup.Platform),
@@ -1561,7 +1591,11 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		responsePlatform = apiKey.Group.Platform
 	}
 
-	availableModels := h.availableModelsForAPIKey(c.Request.Context(), apiKey, forcedPlatform)
+	availableModels, allGroupsUnavailable := h.availableModelsForAPIKeyChecked(c.Request.Context(), apiKey, forcedPlatform)
+	if allGroupsUnavailable {
+		h.writeModelsList(c, responsePlatform, []string{})
+		return
+	}
 
 	// Custom list on the primary group only changes the OpenAI/Claude wire
 	// shape. Filtering already happened per bound group so a later group's
@@ -1627,10 +1661,29 @@ func (h *GatewayHandler) groupForModelsList(ctx context.Context, apiKey *service
 	return nil
 }
 
-func (h *GatewayHandler) availableModelsForAPIKey(ctx context.Context, apiKey *service.APIKey, forcedPlatform string) []string {
+func (h *GatewayHandler) isCandidateGroupAuthorizedForListing(ctx context.Context, apiKey *service.APIKey, gid int64, group *service.Group) bool {
+	if group == nil {
+		// Fail closed on unresolved secondary-group policy when a policy source
+		// is wired, so a failed snapshot/repo lookup never authorizes a
+		// subsite_only secondary group.
+		if apiKey != nil && gid != derefGroupID(apiKey.GroupID) && h != nil && h.gatewayService != nil && h.gatewayService.HasGroupPolicySource() {
+			return false
+		}
+		return true
+	}
+	if !group.IsActiveForSubsiteID(apiKey.EffectiveSubsiteID()) && (group.Status != "" || group.SubsiteOnly) {
+		return false
+	}
+	if h != nil && h.apiKeyService != nil && !h.apiKeyService.IsGroupAllowedForSubsiteAPIKey(ctx, apiKey, group) {
+		return false
+	}
+	return true
+}
+
+func (h *GatewayHandler) availableModelsForAPIKeyChecked(ctx context.Context, apiKey *service.APIKey, forcedPlatform string) ([]string, bool) {
 	groupIDs := apiKeyModelsListGroupIDs(apiKey)
 	if len(groupIDs) == 0 {
-		return h.modelsForGroupID(ctx, nil, nil, forcedPlatform, false)
+		return h.modelsForGroupID(ctx, nil, nil, forcedPlatform, false), false
 	}
 	// 单分组也要回落到平台默认清单：账号侧若配了封闭 model_mapping，
 	// GetAvailableModels 只返回映射里的模型；映射为空时更可能直接返回空数组，
@@ -1638,12 +1691,17 @@ func (h *GatewayHandler) availableModelsForAPIKey(ctx context.Context, apiKey *s
 	// 不会覆盖真实映射结果。
 	injectDefaults := true
 	var models []string
+	usableCount := 0
 	for _, id := range groupIDs {
 		gid := id
 		group := h.groupForModelsList(ctx, apiKey, gid)
+		if !h.isCandidateGroupAuthorizedForListing(ctx, apiKey, gid, group) {
+			continue
+		}
+		usableCount++
 		models = mergeModelIDs(models, h.modelsForGroupID(ctx, &gid, group, forcedPlatform, injectDefaults))
 	}
-	return models
+	return models, usableCount == 0
 }
 
 func (h *GatewayHandler) modelsForGroupID(ctx context.Context, groupID *int64, group *service.Group, forcedPlatform string, injectDefaults bool) []string {

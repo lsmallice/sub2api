@@ -21,7 +21,7 @@
         :content="false"
         variant="link"
         size="sm"
-        class="sticky top-0 z-10 -mt-1 bg-default"
+        class="sticky -top-4 z-20 -mx-4 -mt-4 border-b border-default/60 bg-default px-4 pt-3 sm:-top-6 sm:-mx-6 sm:-mt-6 sm:px-6 sm:pt-4"
         data-testid="edit-section-nav"
         @update:model-value="onEditSectionSelect"
       />
@@ -959,15 +959,25 @@
           :detect-preview-fn="activeAdapter.detectUpstreamRequestIdHeaderPreview"
         />
 
+        <ZeroOutputBillingPolicySection
+          v-model:policy="zeroOutputClientCancelPolicy"
+          v-model:keepalive-events="relayKeepaliveEvents"
+          v-model:vendor-fingerprint="upstreamVendorFingerprint"
+          :account-id="account.id"
+          :load-profile-fn="activeAdapter.getZeroOutputProfile"
+        />
+
         <h4 class="pt-2 text-sm font-semibold text-highlighted">{{ t('admin.accounts.formSections.scheduling') }}</h4>
 
         <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
           <UFormField :label="t('admin.accounts.concurrency')">
             <UInput
+              ref="concurrencyInputEl"
               v-model.number="form.concurrency"
+              data-testid="account-concurrency-input"
               type="number"
               min="1"
-              @input="form.concurrency = Math.max(1, form.concurrency || 1)"
+              required
               class="w-full"
             />
           </UFormField>
@@ -2018,6 +2028,7 @@
                 v-if="account?.type === 'apikey'"
                 v-model:config="upstreamBalanceAlertConfig"
                 :state="upstreamBalanceAlertState"
+                :pause="upstreamBalancePause"
                 :unit="upstreamBalanceAlertUnit"
               />
 
@@ -2036,6 +2047,30 @@
                 >
                   <template #control>
                     <Toggle v-model="openAILongContextBillingEnabled" data-testid="openai-long-context-billing-toggle" />
+                  </template>
+                </SettingRow>
+              </div>
+
+              <!-- OpenAI API Key 忽略上游 default 档位降级 -->
+              <div v-if="account?.platform === 'openai' && account?.type === 'apikey' && !isSparkShadow">
+                <SettingRow
+                  :label="t('admin.accounts.openai.ignoreDefaultServiceTierDowngrade')"
+                  :hint="t('admin.accounts.openai.ignoreDefaultServiceTierDowngradeDesc')"
+                  :on="openAIIgnoreDefaultServiceTierDowngradeEnabled"
+                >
+                  <template #control>
+                    <Toggle
+                      v-model="openAIIgnoreDefaultServiceTierDowngradeEnabled"
+                      data-testid="openai-ignore-default-service-tier-downgrade-toggle"
+                    />
+                  </template>
+                  <template v-if="showOpenAIIgnoreDefaultServiceTierDowngradeHint" #status>
+                    <p
+                      class="rounded-lg bg-warning/10 px-3 py-2 text-xs text-warning"
+                      data-testid="openai-ignore-default-service-tier-downgrade-hint"
+                    >
+                      {{ t('admin.accounts.openai.ignoreDefaultServiceTierDowngradeCustomBaseUrlHint') }}
+                    </p>
                   </template>
                 </SettingRow>
               </div>
@@ -2509,7 +2544,8 @@ import type {
   UpstreamRateGuardConfig,
   UpstreamRateGuardPause,
   UpstreamBalanceAlertConfig,
-  UpstreamBalanceAlertState
+  UpstreamBalanceAlertState,
+  UpstreamBalancePause
 } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ApiKeyFieldActions from '@/components/account/ApiKeyFieldActions.vue'
@@ -2523,6 +2559,14 @@ import SettingPanel from '@/components/common/SettingPanel.vue'
 import SettingGroup from '@/components/common/SettingGroup.vue'
 import SettingRow from '@/components/common/SettingRow.vue'
 import UpstreamRequestIdHeaderField from '@/components/account/UpstreamRequestIdHeaderField.vue'
+import ZeroOutputBillingPolicySection from '@/components/account/ZeroOutputBillingPolicySection.vue'
+import {
+  normalizeRelayKeepaliveEvents,
+  normalizeVendorFingerprint,
+  normalizeZeroOutputClientCancelPolicy,
+  stringArraysEqual,
+} from '@/utils/zeroOutputBilling'
+import type { ZeroOutputClientCancelPolicy } from '@/types'
 import OpenAIImageSizeTiersField from '@/components/account/OpenAIImageSizeTiersField.vue'
 import {
   OPENAI_IMAGE_SIZE_TIERS,
@@ -2578,6 +2622,11 @@ import { createStableObjectKeyResolver } from '@/utils/stableObjectKey'
 import { supportsAccountQuota } from '@/utils/accountQuota'
 import { getAccountExpiryTimestamp } from '@/components/account/accountExpiry'
 import { allSelectedGroupsEnableLongContextPricing } from '@/components/account/longContextBilling'
+import { ensureSubmittableAccountConcurrency, type ConcurrencyInputLike } from '@/components/account/accountConcurrency'
+import {
+  OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY,
+  isCustomOpenAIBaseUrl
+} from '@/components/account/openaiServiceTierBilling'
 import { VERTEX_LOCATION_OPTIONS } from '@/constants/account'
 import {
   OPENAI_WS_MODE_CTX_POOL,
@@ -3004,13 +3053,21 @@ const defaultUpstreamBalanceAlertConfig = (): UpstreamBalanceAlertConfig => ({
   cooldown_minutes: 60,
   notify_email: true,
   notify_bark: true,
-  custom_emails: []
+  custom_emails: [],
+  auto_pause_enabled: false,
+  auto_pause_threshold: null,
+  auto_pause_confirm_count: 2,
+  auto_resume_enabled: false
 })
 const upstreamBalanceAlertConfig = ref<UpstreamBalanceAlertConfig>(defaultUpstreamBalanceAlertConfig())
 const initialHadUpstreamBalanceAlert = ref(false)
 const upstreamBalanceAlertState = computed<UpstreamBalanceAlertState | null>(() => {
   const raw = (props.account?.extra as Record<string, unknown> | undefined)?.upstream_balance_alert_state
   return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as UpstreamBalanceAlertState) : null
+})
+const upstreamBalancePause = computed<UpstreamBalancePause | null>(() => {
+  const raw = (props.account?.extra as Record<string, unknown> | undefined)?.upstream_balance_pause
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as UpstreamBalancePause) : null
 })
 const upstreamBalanceAlertUnit = computed<string | undefined>(() => {
   const probe = (props.account?.extra as Record<string, unknown> | undefined)?.upstream_billing_probe as
@@ -3232,6 +3289,15 @@ const readUpstreamRequestIdHeader = (extra: unknown): string => {
   const value = (extra as Record<string, unknown> | undefined)?.upstream_request_id_header
   return typeof value === 'string' ? value : ''
 }
+const zeroOutputClientCancelPolicy = ref<ZeroOutputClientCancelPolicy>('')
+const relayKeepaliveEvents = ref<string[]>([])
+const upstreamVendorFingerprint = ref('')
+const readZeroOutputClientCancelPolicy = (extra: unknown): ZeroOutputClientCancelPolicy =>
+  normalizeZeroOutputClientCancelPolicy((extra as Record<string, unknown> | undefined)?.zero_output_client_cancel_policy)
+const readRelayKeepaliveEvents = (extra: unknown): string[] =>
+  normalizeRelayKeepaliveEvents((extra as Record<string, unknown> | undefined)?.relay_keepalive_events)
+const readUpstreamVendorFingerprint = (extra: unknown): string =>
+  normalizeVendorFingerprint((extra as Record<string, unknown> | undefined)?.upstream_vendor_fingerprint)
 const allowOverages = ref(false) // For antigravity accounts: enable AI Credits overages
 const antigravityProjectId = ref('')
 const antigravityModelRestrictionMode = ref<'whitelist' | 'mapping'>('whitelist')
@@ -3295,6 +3361,15 @@ const openaiPassthroughEnabled = ref(false)
 // OpenAI Codex namespace 工具摊平兼容开关（仅 OAuth），缺省关闭即原样保留
 const openaiFlattenNamespacesEnabled = ref(false)
 const openAILongContextBillingEnabled = ref(false)
+const openAIIgnoreDefaultServiceTierDowngradeEnabled = ref(false)
+const showOpenAIIgnoreDefaultServiceTierDowngradeHint = computed(
+  () =>
+    props.account?.platform === 'openai' &&
+    props.account?.type === 'apikey' &&
+    !openAIIgnoreDefaultServiceTierDowngradeEnabled.value &&
+    isCustomOpenAIBaseUrl(editBaseUrl.value)
+)
+const concurrencyInputEl = ref<ConcurrencyInputLike>(null)
 // OpenAI 订阅档位（Plus / Pro 20x / Pro 5x / Business Standard / Business Premium / Free）手动覆盖值,
 // 存于 credentials.plan_type;'' 表示清空/自动识别
 const editPlanType = ref<string>('')
@@ -3878,6 +3953,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
 	mixedScheduling.value = extra?.mixed_scheduling === true
 	allowOverages.value = extra?.allow_overages === true
 	upstreamRequestIdHeader.value = readUpstreamRequestIdHeader(extra)
+	zeroOutputClientCancelPolicy.value = readZeroOutputClientCancelPolicy(extra)
+	relayKeepaliveEvents.value = readRelayKeepaliveEvents(extra)
+	upstreamVendorFingerprint.value = readUpstreamVendorFingerprint(extra)
 	openAIImagesUrlToB64JsonEnabled.value = extra?.images_url_to_b64_json === true
 	openAIImageSizeTiers.value = readOpenAIImageSizeTiers(extra)
 	autoPause5hThreshold.value = typeof extra?.auto_pause_5h_threshold === 'number' ? extra.auto_pause_5h_threshold * 100 : null
@@ -3915,6 +3993,11 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   const rawBalanceAlert = extra?.upstream_balance_alert as Record<string, unknown> | undefined
   initialHadUpstreamBalanceAlert.value = Boolean(rawBalanceAlert && typeof rawBalanceAlert === 'object')
   if (rawBalanceAlert && typeof rawBalanceAlert === 'object') {
+    const rawConfirmCount =
+      typeof rawBalanceAlert.auto_pause_confirm_count === 'number' &&
+      Number.isFinite(rawBalanceAlert.auto_pause_confirm_count)
+        ? Math.max(1, Math.min(10, Math.round(rawBalanceAlert.auto_pause_confirm_count)))
+        : 2
     upstreamBalanceAlertConfig.value = {
       enabled: rawBalanceAlert.enabled === true,
       threshold: typeof rawBalanceAlert.threshold === 'number' && Number.isFinite(rawBalanceAlert.threshold) ? rawBalanceAlert.threshold : null,
@@ -3923,7 +4006,16 @@ const syncFormFromAccount = (newAccount: Account | null) => {
       notify_bark: rawBalanceAlert.notify_bark !== false,
       custom_emails: Array.isArray(rawBalanceAlert.custom_emails)
         ? rawBalanceAlert.custom_emails.filter((item): item is string => typeof item === 'string' && item.trim() !== '')
-        : []
+        : [],
+      auto_pause_enabled: rawBalanceAlert.auto_pause_enabled === true,
+      auto_pause_threshold:
+        typeof rawBalanceAlert.auto_pause_threshold === 'number' &&
+        Number.isFinite(rawBalanceAlert.auto_pause_threshold) &&
+        rawBalanceAlert.auto_pause_threshold >= 0
+          ? rawBalanceAlert.auto_pause_threshold
+          : null,
+      auto_pause_confirm_count: rawConfirmCount,
+      auto_resume_enabled: rawBalanceAlert.auto_resume_enabled === true
     }
   } else {
     upstreamBalanceAlertConfig.value = defaultUpstreamBalanceAlertConfig()
@@ -3933,6 +4025,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   openaiPassthroughEnabled.value = false
   openaiFlattenNamespacesEnabled.value = false
   openAILongContextBillingEnabled.value = false
+  openAIIgnoreDefaultServiceTierDowngradeEnabled.value = false
   editPlanType.value = ''
   openAICompactMode.value = 'auto'
   openAIResponsesMode.value = 'auto'
@@ -3953,6 +4046,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
       newAccount.type === 'oauth' && extra?.openai_responses_flatten_namespaces === true
     const longContextBillingValue = extra?.openai_long_context_billing_enabled
     openAILongContextBillingEnabled.value = longContextBillingValue === true
+    openAIIgnoreDefaultServiceTierDowngradeEnabled.value =
+      newAccount.type === 'apikey' &&
+      extra?.[OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY] === true
     // plan_type 手动覆盖仅 OAuth 有实际调度语义(IsOpenAIChatGPTSubscription 要求 oauth),故只对 oauth 回填
     editPlanType.value = newAccount.type === 'oauth'
       ? readPlanType(newAccount.credentials as Record<string, unknown> | undefined)
@@ -4901,6 +4997,8 @@ const handleSubmit = async () => {
 		}
 	}
 
+  if (!ensureSubmittableAccountConcurrency(form.concurrency, concurrencyInputEl.value)) return
+
   const updatePayload: Record<string, unknown> = { ...form }
   try {
     // 后端期望 proxy_id: 0 表示清除代理，而不是 null
@@ -5492,6 +5590,11 @@ const handleSubmit = async () => {
         } else {
           delete newExtra.images_url_to_b64_json
         }
+        if (openAIIgnoreDefaultServiceTierDowngradeEnabled.value) {
+          newExtra[OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY] = true
+        } else {
+          delete newExtra[OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY]
+        }
 		}
 		if (autoPause5hThreshold.value != null && autoPause5hThreshold.value > 0) {
 			newExtra.auto_pause_5h_threshold = autoPause5hThreshold.value / 100
@@ -5639,15 +5742,33 @@ const handleSubmit = async () => {
       updatePayload.extra = extra
     }
 
-    // 上游ID头名只在改动时写回 extra，避免用弹窗打开时的快照覆盖运行态键。
+    // 上游ID头名与 0 输出识别/策略字段只在改动时写回 extra，避免用弹窗打开时的快照覆盖运行态键。
     const nextUpstreamRequestIdHeader = upstreamRequestIdHeader.value.trim()
-    if (nextUpstreamRequestIdHeader !== readUpstreamRequestIdHeader(props.account.extra)) {
+    const nextZeroOutputPolicy = normalizeZeroOutputClientCancelPolicy(zeroOutputClientCancelPolicy.value)
+    const nextRelayKeepaliveEvents = normalizeRelayKeepaliveEvents(relayKeepaliveEvents.value)
+    const nextVendorFingerprint = normalizeVendorFingerprint(upstreamVendorFingerprint.value)
+    const upstreamHeaderDirty = nextUpstreamRequestIdHeader !== readUpstreamRequestIdHeader(props.account.extra)
+    const zeroOutputPolicyDirty = nextZeroOutputPolicy !== readZeroOutputClientCancelPolicy(props.account.extra)
+    const relayKeepaliveDirty = !stringArraysEqual(nextRelayKeepaliveEvents, readRelayKeepaliveEvents(props.account.extra))
+    const vendorFingerprintDirty = nextVendorFingerprint !== readUpstreamVendorFingerprint(props.account.extra)
+    if (upstreamHeaderDirty || zeroOutputPolicyDirty || relayKeepaliveDirty || vendorFingerprintDirty) {
       const currentExtra = (updatePayload.extra as Record<string, unknown>) || (props.account.extra as Record<string, unknown>) || {}
       const newExtra: Record<string, unknown> = { ...currentExtra }
-      if (nextUpstreamRequestIdHeader) {
-        newExtra.upstream_request_id_header = nextUpstreamRequestIdHeader
-      } else {
-        delete newExtra.upstream_request_id_header
+      if (upstreamHeaderDirty) {
+        if (nextUpstreamRequestIdHeader) newExtra.upstream_request_id_header = nextUpstreamRequestIdHeader
+        else delete newExtra.upstream_request_id_header
+      }
+      if (zeroOutputPolicyDirty) {
+        if (nextZeroOutputPolicy) newExtra.zero_output_client_cancel_policy = nextZeroOutputPolicy
+        else delete newExtra.zero_output_client_cancel_policy
+      }
+      if (relayKeepaliveDirty) {
+        if (nextRelayKeepaliveEvents.length > 0) newExtra.relay_keepalive_events = nextRelayKeepaliveEvents
+        else delete newExtra.relay_keepalive_events
+      }
+      if (vendorFingerprintDirty) {
+        if (nextVendorFingerprint) newExtra.upstream_vendor_fingerprint = nextVendorFingerprint
+        else delete newExtra.upstream_vendor_fingerprint
       }
       updatePayload.extra = newExtra
     }
@@ -5705,6 +5826,7 @@ const handleSubmit = async () => {
       const alertCfg = upstreamBalanceAlertConfig.value
       const notifyEmail = alertCfg.notify_email !== false
       const notifyBark = alertCfg.notify_bark !== false
+      const autoPauseEnabled = alertCfg.enabled && alertCfg.auto_pause_enabled === true
       if (alertCfg.enabled) {
         if (alertCfg.threshold == null || !Number.isFinite(alertCfg.threshold) || alertCfg.threshold < 0 || alertCfg.threshold > 10000000) {
           appStore.showError(t('admin.accounts.upstreamBalanceAlert.thresholdRequired'))
@@ -5714,9 +5836,24 @@ const handleSubmit = async () => {
           appStore.showError(t('admin.accounts.upstreamBalanceAlert.channelRequired'))
           return
         }
+        if (
+          autoPauseEnabled &&
+          (alertCfg.auto_pause_threshold == null ||
+            !Number.isFinite(alertCfg.auto_pause_threshold) ||
+            alertCfg.auto_pause_threshold < 0 ||
+            alertCfg.auto_pause_threshold > 10000000)
+        ) {
+          appStore.showError(t('admin.accounts.upstreamBalanceAlert.autoPauseThresholdRequired'))
+          return
+        }
       }
       const currentExtra = { ...((updatePayload.extra as Record<string, unknown>) || (props.account.extra as Record<string, unknown>) || {}) }
       delete currentExtra.upstream_balance_alert_state
+      delete currentExtra.upstream_balance_pause
+      const autoPauseConfirmCount =
+        typeof alertCfg.auto_pause_confirm_count === 'number' && Number.isFinite(alertCfg.auto_pause_confirm_count)
+          ? Math.max(1, Math.min(10, Math.round(alertCfg.auto_pause_confirm_count)))
+          : 2
       const payloadAlert: Record<string, unknown> = {
         enabled: alertCfg.enabled,
         cooldown_minutes: typeof alertCfg.cooldown_minutes === 'number' && Number.isFinite(alertCfg.cooldown_minutes)
@@ -5724,9 +5861,19 @@ const handleSubmit = async () => {
           : 60,
         notify_email: notifyEmail,
         notify_bark: notifyBark,
+        auto_pause_enabled: autoPauseEnabled,
+        auto_pause_confirm_count: autoPauseConfirmCount,
+        auto_resume_enabled: alertCfg.auto_resume_enabled === true
       }
       if (alertCfg.threshold != null && Number.isFinite(alertCfg.threshold) && alertCfg.threshold >= 0) {
         payloadAlert.threshold = alertCfg.threshold
+      }
+      if (
+        alertCfg.auto_pause_threshold != null &&
+        Number.isFinite(alertCfg.auto_pause_threshold) &&
+        alertCfg.auto_pause_threshold >= 0
+      ) {
+        payloadAlert.auto_pause_threshold = alertCfg.auto_pause_threshold
       }
       if (Array.isArray(alertCfg.custom_emails) && alertCfg.custom_emails.length > 0) {
         payloadAlert.custom_emails = alertCfg.custom_emails

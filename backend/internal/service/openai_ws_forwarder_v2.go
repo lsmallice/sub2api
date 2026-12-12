@@ -13,6 +13,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/zerooutputdiag"
 	"github.com/Wei-Shaw/sub2api/internal/util/clientprivacy"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
@@ -40,6 +41,13 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 ) (*OpenAIForwardResult, error) {
 	if s == nil || account == nil {
 		return nil, wrapOpenAIWSFallback("invalid_state", errors.New("service or account is nil"))
+	}
+	// Reset any stale HTTP upstream capture from a prior failover attempt before
+	// forwarding over WebSocket V2 so HTTP >= 400 status/body cannot leak into WS billing.
+	if zerooutputdiag.CaptureFrom(ctx) != nil {
+		zerooutputdiag.ResetNonHTTPAttempt(ctx, account.ID)
+	} else if c != nil && c.Request != nil {
+		zerooutputdiag.ResetNonHTTPAttempt(c.Request.Context(), account.ID)
 	}
 	responseModelObserver := &upstreamResponseModelObserver{}
 
@@ -469,6 +477,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			OpenAIWSMode:                  true,
 			UpstreamTerminalEvent:         upstreamTerminalEvent,
 			NonBillableUpstreamError:      nonBillableUpstreamError,
+			UpstreamHeaders:               buildWSUpstreamHeaders(lease.HandshakeHeaders(), responseID),
 			ResponseHeaders:               lease.HandshakeHeaders(),
 			Duration:                      time.Since(startTime),
 			FirstTokenMs:                  firstTokenMs,
@@ -675,7 +684,7 @@ readLoop:
 			responseID = eventResponseID
 		}
 
-		isTokenEvent := isOpenAIWSTokenEvent(eventType)
+		isTokenEvent := isOpenAIWSTokenEventWithPayload(eventType, message)
 		if isTokenEvent {
 			tokenEventCount++
 		}

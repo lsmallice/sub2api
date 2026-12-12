@@ -262,16 +262,88 @@ func applySubsiteAttributionOnNewUser(ctx context.Context, user *User) {
 // bindSubsitePostRegistration finalizes subsite user attribution (daily counter + affiliate inviter)
 // without ever overwriting existing user attribution. Returns true if subsite attribution took precedence.
 func (s *AuthService) bindSubsitePostRegistration(ctx context.Context, user *User) bool {
-	return s.bindSubsitePostRegistrationWithCode(ctx, user, "")
+	return s.bindSubsitePostRegistrationWithAutoBound(ctx, user, "", nil)
 }
 
-func (s *AuthService) bindSubsitePostRegistrationWithCode(ctx context.Context, user *User, affiliateCode string) bool {
+// resolveAutoBindSubsiteByAffiliateCode checks whether a main-host registration carrying
+// affiliateCode should be attributed to the inviter's active subsite (when that subsite
+// opts into main_site_aff_policy == "auto_bind_subsite").
+func (s *AuthService) resolveAutoBindSubsiteByAffiliateCode(ctx context.Context, affiliateCode string) (*Subsite, bool) {
+	if s == nil || s.affiliateService == nil || s.subsiteService == nil {
+		return nil, false
+	}
+	if !s.affiliateService.IsEnabled(ctx) {
+		return nil, false
+	}
+	if tenant, ok := SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.IsActive() {
+		return nil, false
+	}
+	code := strings.TrimSpace(affiliateCode)
+	if code == "" {
+		return nil, false
+	}
+	inviterID, err := s.affiliateService.ResolveAffiliateInviterIDByCode(ctx, code)
+	if err != nil || inviterID <= 0 {
+		return nil, false
+	}
+	ownedSubsiteID, err := s.subsiteService.GetOwnedSubsiteIDCached(ctx, inviterID)
+	if err != nil || ownedSubsiteID == nil || *ownedSubsiteID <= 0 {
+		return nil, false
+	}
+	sub, _, ok := s.subsiteService.GetSubsiteForUserProfile(ctx, *ownedSubsiteID)
+	if !ok || sub == nil || sub.Status != SubsiteStatusActive {
+		return nil, false
+	}
+	if sub.EffectiveMainSiteAffPolicy() != SubsiteMainSiteAffPolicyAutoBindSubsite {
+		return nil, false
+	}
+	return sub, true
+}
+
+// applySubsiteAttributionForRegistration sets user.SubsiteID (and SubsiteBoundAt for
+// main-host affiliate auto-bind) before persisting a brand-new user and before
+// granting any main-site default subscriptions.
+func (s *AuthService) applySubsiteAttributionForRegistration(ctx context.Context, user *User, affiliateCode string) *Subsite {
+	applySubsiteAttributionOnNewUser(ctx, user)
+	if user == nil || user.SubsiteID != nil {
+		return nil
+	}
+	sub, ok := s.resolveAutoBindSubsiteByAffiliateCode(ctx, affiliateCode)
+	if !ok || sub == nil {
+		return nil
+	}
+	id := sub.ID
+	now := time.Now().UTC()
+	user.SubsiteID = &id
+	user.SubsiteBoundAt = &now
+	return sub
+}
+
+func (s *AuthService) bindSubsitePostRegistrationWithAutoBound(ctx context.Context, user *User, affiliateCode string, autoBoundSubsite *Subsite) bool {
 	if s == nil || user == nil || user.ID <= 0 {
 		return false
 	}
 	tenant, ok := SubsiteTenantFromContext(ctx)
 	if !ok || tenant == nil || !tenant.IsActive() {
-		return false
+		// On main host, honor ONLY the single pre-registration auto-bind decision resolved
+		// before main-site default subscriptions were granted; never re-resolve or trigger a
+		// second auto-bind after assignSubscriptions has already run.
+		if autoBoundSubsite == nil || autoBoundSubsite.OwnerUserID == user.ID {
+			return false
+		}
+		if user.SubsiteID == nil || *user.SubsiteID != autoBoundSubsite.ID {
+			return false
+		}
+		if s.subsiteService != nil {
+			s.subsiteService.InvalidateUserSubsiteCache(user.ID)
+			if repo := s.subsiteService.Repository(); repo != nil {
+				_ = repo.IncrementDailyNewUsers(ctx, autoBoundSubsite.ID, time.Now().UTC(), 1)
+			}
+			s.subsiteService.BindAffiliateInviterForSubsite(ctx, user.ID, autoBoundSubsite.OwnerUserID)
+		} else if s.affiliateService != nil {
+			_, _ = s.affiliateService.BindInviterIfEmpty(ctx, user.ID, autoBoundSubsite.OwnerUserID)
+		}
+		return true
 	}
 	if tenant.OwnerUserID == user.ID {
 		return false
@@ -453,6 +525,7 @@ func (s *AuthService) RegisterWithVerification(ctx context.Context, email, passw
 		RPMLimit:     defaultRPMLimit,
 		Status:       StatusActive,
 	}
+	autoBoundSubsite := s.applySubsiteAttributionForRegistration(ctx, user, affiliateCode)
 
 	if err := s.createUserAndClaimInvitation(ctx, user, invitationRedeemCode); err != nil {
 		// 优先检查邮箱冲突错误（竞态条件下可能发生）
@@ -469,7 +542,9 @@ func (s *AuthService) RegisterWithVerification(ctx context.Context, email, passw
 		}
 	}
 	s.postAuthUserBootstrap(ctx, user, "email", true)
-	s.assignSubscriptions(ctx, user.ID, grantPlan.Subscriptions, "auto assigned by signup defaults")
+	if autoBoundSubsite == nil {
+		s.assignSubscriptions(ctx, user.ID, grantPlan.Subscriptions, "auto assigned by signup defaults")
+	}
 	// snapshot user × platform quota（fail-open）
 	_ = s.snapshotPlatformQuotaDefaults(ctx, user.ID, &grantPlan)
 	if s.affiliateService != nil {
@@ -477,7 +552,7 @@ func (s *AuthService) RegisterWithVerification(ctx context.Context, email, passw
 			logger.LegacyPrintf("service.auth", "[Auth] Failed to initialize affiliate profile for user %d: %v", user.ID, err)
 		}
 	}
-	if !s.bindSubsitePostRegistrationWithCode(ctx, user, affiliateCode) && s.affiliateService != nil {
+	if !s.bindSubsitePostRegistrationWithAutoBound(ctx, user, affiliateCode, autoBoundSubsite) && s.affiliateService != nil {
 		if code := strings.TrimSpace(affiliateCode); code != "" {
 			if err := s.affiliateService.BindInviterByCode(ctx, user.ID, code); err != nil {
 				// 邀请返利码绑定失败不影响注册，只记录日志
@@ -574,6 +649,17 @@ func (s *AuthService) SendVerifyCodeAsync(ctx context.Context, email string, loc
 	}
 	if err := ValidateRegistrationEmailFormat(email); err != nil {
 		return nil, err
+	}
+	// Fail fast before per-email checks when email delivery is explicitly
+	// unconfigured/disabled for this tenant (tenant-level gate -> zero enumeration).
+	if s.emailService != nil && s.emailService.settingRepo != nil {
+		if _, cfgErr := s.emailService.GetSMTPConfig(ctx); cfgErr != nil {
+			if errors.Is(cfgErr, ErrEmailNotConfigured) {
+				return nil, ErrEmailNotConfigured
+			}
+			logger.LegacyPrintf("service.auth", "[Auth] Failed to check email delivery configuration: %v", cfgErr)
+			return nil, ErrServiceUnavailable
+		}
 	}
 	// 检查邮箱是否已存在（含 +别名 / Gmail 点号变体归一化；在发信前拦截，避免批量脚本消耗发信配额）
 	existsEmail, err := s.existsByEmailOrAlias(ctx, email)
@@ -1044,6 +1130,7 @@ func (s *AuthService) loginOrRegisterOAuthWithTokenPair(ctx context.Context, ema
 				Status:       StatusActive,
 				SignupSource: signupSource,
 			}
+			autoBoundSubsite := s.applySubsiteAttributionForRegistration(ctx, newUser, affiliateCode)
 
 			if s.entClient != nil && invitationRedeemCode != nil {
 				tx, err := s.entClient.Tx(ctx)
@@ -1076,10 +1163,12 @@ func (s *AuthService) loginOrRegisterOAuthWithTokenPair(ctx context.Context, ema
 					user = newUser
 					created = true
 					s.postAuthUserBootstrap(ctx, user, signupSource, false)
-					s.assignSubscriptions(ctx, user.ID, grantPlan.Subscriptions, "auto assigned by signup defaults")
+					if autoBoundSubsite == nil {
+						s.assignSubscriptions(ctx, user.ID, grantPlan.Subscriptions, "auto assigned by signup defaults")
+					}
 					// snapshot user × platform quota（fail-open）
 					_ = s.snapshotPlatformQuotaDefaults(ctx, user.ID, &grantPlan)
-					s.bindOAuthAffiliate(ctx, user, affiliateCode)
+					s.bindOAuthAffiliate(ctx, user, affiliateCode, autoBoundSubsite)
 				}
 			} else {
 				if err := s.createOAuthRegisteredUser(ctx, newUser); err != nil {
@@ -1097,10 +1186,12 @@ func (s *AuthService) loginOrRegisterOAuthWithTokenPair(ctx context.Context, ema
 					user = newUser
 					created = true
 					s.postAuthUserBootstrap(ctx, user, signupSource, false)
-					s.assignSubscriptions(ctx, user.ID, grantPlan.Subscriptions, "auto assigned by signup defaults")
+					if autoBoundSubsite == nil {
+						s.assignSubscriptions(ctx, user.ID, grantPlan.Subscriptions, "auto assigned by signup defaults")
+					}
 					// snapshot user × platform quota（fail-open）
 					_ = s.snapshotPlatformQuotaDefaults(ctx, user.ID, &grantPlan)
-					s.bindOAuthAffiliate(ctx, user, affiliateCode)
+					s.bindOAuthAffiliate(ctx, user, affiliateCode, autoBoundSubsite)
 					if invitationRedeemCode != nil {
 						if err := s.redeemRepo.Use(ctx, invitationRedeemCode.ID, user.ID); err != nil {
 							return nil, nil, false, ErrInvitationCodeInvalid
@@ -1261,7 +1352,7 @@ func authSourceSignupSettings(defaults *AuthSourceDefaultSettings, signupSource 
 
 // bindOAuthAffiliate initializes the affiliate profile and binds subsite attribution /
 // inviter for an OAuth-registered user. Failures are logged but never block registration.
-func (s *AuthService) bindOAuthAffiliate(ctx context.Context, user *User, affiliateCode string) {
+func (s *AuthService) bindOAuthAffiliate(ctx context.Context, user *User, affiliateCode string, autoBoundSubsite *Subsite) {
 	if user == nil || user.ID <= 0 {
 		return
 	}
@@ -1270,7 +1361,7 @@ func (s *AuthService) bindOAuthAffiliate(ctx context.Context, user *User, affili
 			logger.LegacyPrintf("service.auth", "[Auth] Failed to initialize affiliate profile for user %d: %v", user.ID, err)
 		}
 	}
-	if s.bindSubsitePostRegistrationWithCode(ctx, user, affiliateCode) {
+	if s.bindSubsitePostRegistrationWithAutoBound(ctx, user, affiliateCode, autoBoundSubsite) {
 		return
 	}
 	if s.affiliateService == nil {
@@ -1475,8 +1566,9 @@ func (s *AuthService) validateRegistrationEmailSuffixPolicy(ctx context.Context,
 }
 
 // validateRegistrationEmailQuota 精确黑名单命中直接拒绝；保留白名单为空时的全放行行为；
-// 配置白名单后，非白名单域名默认直接拒绝（严格白名单模式）；仅当域名限量注册开关开启时，
-// 非白名单域名每个最多允许一个账户。
+// 配置白名单后，非白名单域名默认直接拒绝（严格白名单模式）；仅当域名限量注册开关开启
+// 且当前租户有效开启了注册邮箱验证时，非白名单域名才允许每域名最多注册一个账户
+// （关闭邮箱验证时跳过限量豁免，严格执行白名单，防止随机未验证域名绕过注册）。
 func (s *AuthService) validateRegistrationEmailQuota(ctx context.Context, email string) error {
 	if err := s.validateRegistrationEmailAlias(ctx, email); err != nil {
 		return err
@@ -1491,7 +1583,7 @@ func (s *AuthService) validateRegistrationEmailQuota(ctx context.Context, email 
 	if !IsRegistrationEmailSuffixLimited(email, whitelist) {
 		return nil
 	}
-	if !s.settingService.IsRegistrationEmailDomainQuotaEnabled(ctx) {
+	if !s.settingService.IsRegistrationEmailDomainQuotaEnabled(ctx) || !s.settingService.IsEmailVerifyEnabled(ctx) {
 		return buildEmailSuffixNotAllowedError(whitelist)
 	}
 
@@ -1546,8 +1638,8 @@ func (s *AuthService) createUserWithRegistrationEmailGuard(ctx context.Context, 
 	if !IsRegistrationEmailSuffixLimited(user.Email, whitelist) {
 		return s.userRepo.CreateWithEmailAliasGuard(ctx, user)
 	}
-	// 开关关闭时非白名单域名在校验阶段已被拒绝；此处兜底防御设置竞态变更。
-	if s.settingService == nil || !s.settingService.IsRegistrationEmailDomainQuotaEnabled(ctx) {
+	// 开关关闭或邮箱验证关闭时非白名单域名在校验阶段已被拒绝；此处兜底防御设置竞态变更。
+	if s.settingService == nil || !s.settingService.IsRegistrationEmailDomainQuotaEnabled(ctx) || !s.settingService.IsEmailVerifyEnabled(ctx) {
 		return buildEmailSuffixNotAllowedError(whitelist)
 	}
 	if domain == "" {
@@ -1978,15 +2070,24 @@ func (s *AuthService) preparePasswordResetWithSubsite(ctx context.Context, email
 					subsiteTenant = &tenantCopy
 				}
 			}
-			if effectiveDomain == "" {
-				logger.LegacyPrintf("service.auth", "[Auth] Password reset suppressed for subsite user %d: active subsite %d has no active domain", user.ID, subsiteTenant.ID)
-				return "", "", nil, false
-			}
 			siteName := subsiteTenant.DisplayName()
 			if siteName == "" {
 				siteName = defaultSiteName
 			}
-			resetURL := fmt.Sprintf("https://%s/reset-password", effectiveDomain)
+			var resetURL string
+			if effectiveDomain != "" {
+				resetURL = fmt.Sprintf("https://%s/reset-password", effectiveDomain)
+			} else {
+				// Active subsite has no custom domain configured yet: fall back to the
+				// main frontendBaseURL so users are never stranded, while keeping the
+				// subsite's brand name and subsite email delivery context.
+				effectiveBaseURL := strings.TrimSuffix(strings.TrimSpace(frontendBaseURL), "/")
+				if effectiveBaseURL == "" {
+					logger.LegacyPrintf("service.auth", "[Auth] Password reset suppressed for subsite user %d: active subsite %d has no active domain or fallback URL", user.ID, subsiteTenant.ID)
+					return "", "", nil, false
+				}
+				resetURL = fmt.Sprintf("%s/reset-password", effectiveBaseURL)
+			}
 			return siteName, resetURL, subsiteTenant, true
 		}
 	}
