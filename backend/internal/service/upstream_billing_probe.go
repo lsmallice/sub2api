@@ -1284,6 +1284,7 @@ func (s *UpstreamBillingProbeService) probeLoadedAccountWithIntervals(ctx contex
 	if snapshot.UpstreamKind == UpstreamKindNewAPI && account.SubsiteID == nil && upstreamBillingProbeEnabled(account) && s.rateChannels.Load() != nil {
 		syncRate = s.probeNewAPIRate(ctx, account, target, normalizedBaseURL, now, previous, snapshot, skipBalanceFresh)
 	}
+	s.identifyUpstreamAsset(ctx, account, target, normalizedBaseURL, previous, snapshot)
 
 	if err := s.updateSnapshot(ctx, account, snapshot, syncRate); err != nil {
 		return nil, err

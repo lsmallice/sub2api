@@ -4,12 +4,144 @@ package repository
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
+
+func TestUpstreamMonitorWalletRollups(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	repo := NewUpstreamMonitorRepository(integrationDB)
+	monitor := service.NewUpstreamMonitorService(repo)
+	unit := "ASSET_TEST"
+	t.Cleanup(func() {
+		_, err := integrationDB.ExecContext(ctx, `DELETE FROM upstream_monitor_asset_daily WHERE unit=$1`, unit)
+		require.NoError(t, err)
+	})
+	create := func(key, wallet string, amount float64, minutes int) int64 {
+		t.Helper()
+		account := mustCreateAccount(t, integrationEntClient, &service.Account{
+			Name: "asset-" + key,
+			Extra: map[string]any{"upstream_billing_probe": map[string]any{
+				"upstream_kind": "newapi", "status": "ok",
+				"balance": map[string]any{"status": "ok", "asset_key": key, "asset_wallet": wallet,
+					"received_at": now.Add(time.Duration(minutes) * time.Minute).Format(time.RFC3339Nano),
+					"data":        map[string]any{"unit": unit, "wallet_balance": amount, "wallet_status": "available", "remaining": 2.0}},
+			}},
+		})
+		t.Cleanup(func() { require.NoError(t, integrationEntClient.Account.DeleteOneID(account.ID).Exec(ctx)) })
+		return account.ID
+	}
+	update := func(id int64, amount float64, minutes int) {
+		t.Helper()
+		_, err := integrationDB.ExecContext(ctx, `UPDATE accounts SET extra=jsonb_set(jsonb_set(extra,
+			'{upstream_billing_probe,balance,data,wallet_balance}',to_jsonb($2::numeric)),
+			'{upstream_billing_probe,balance,received_at}',to_jsonb($3::text)) WHERE id=$1`, id, amount,
+			now.Add(time.Duration(minutes)*time.Minute).Format(time.RFC3339Nano))
+		require.NoError(t, err)
+	}
+	a := create("A", "shared", 120, 1)
+	b := create("B", "shared", 100, 3)
+	create("C", "independent", 100, 2)
+	create("D", "", 100, 1)
+	create("D", "", 100, 2) // exact key, unlinked: count the finite quota once
+	check := func(total, spend float64) {
+		t.Helper()
+		overview, err := monitor.Overview(ctx)
+		require.NoError(t, err)
+		require.Contains(t, overview.Currencies, service.UpstreamCurrencyTotal{Unit: unit, Total: total, Accounts: 5, Sources: 3, Unlinked: 1})
+		require.Contains(t, overview.Spend, service.UpstreamSpendTotal{Unit: unit, Today: spend, Last7Days: spend, Last30Days: spend, WalletSince: service.UpstreamBeijingDay(time.Now())})
+		trend, err := monitor.Trend(ctx, 7)
+		require.NoError(t, err)
+		for _, point := range trend {
+			if point.Unit == unit {
+				require.Equal(t, total, *point.BalanceClose)
+				require.Equal(t, spend, point.Spend)
+				require.EqualValues(t, 3, point.Accounts)
+				return
+			}
+		}
+		t.Fatal("missing asset trend")
+	}
+	sample := func() {
+		t.Helper()
+		_, err := monitor.SampleNow(ctx)
+		require.NoError(t, err)
+	}
+	sample()
+	check(202, 0)
+	update(a, 95, 4)
+	sample()
+	check(197, 5)
+	update(b, 97, 3) // delayed sibling must not reverse the previous drop
+	sample()
+	check(197, 5)
+	update(b, 110, 5) // top-up
+	sample()
+	update(a, 105, 6)
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			_, err := service.NewUpstreamMonitorService(repo).SampleNow(ctx)
+			errs <- err
+		}()
+	}
+	for i := 0; i < 2; i++ {
+		require.NoError(t, <-errs, fmt.Sprintf("sampler %d", i))
+	}
+	check(207, 10)
+	for _, id := range []int64{a, b} {
+		points, err := monitor.History(ctx, id, now)
+		require.NoError(t, err)
+		require.Len(t, points, 1)
+		require.Equal(t, 2.0, points[0].Balance, "account detail retains its key quota")
+	}
+}
+
+func TestUpstreamMonitorWalletCutover(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	day := service.UpstreamBeijingDay(now)
+	a := mustCreateAccount(t, integrationEntClient, &service.Account{
+		Name: "wallet-cutover", Extra: map[string]any{"upstream_billing_probe": map[string]any{
+			"upstream_kind": "sub2api", "status": "ok",
+			"balance": map[string]any{"status": "ok", "received_at": now.UTC().Format(time.RFC3339Nano), "asset_wallet": "first",
+				"data": map[string]any{"unit": "CUTOVER", "remaining": 100}},
+		}},
+	})
+	t.Cleanup(func() {
+		require.NoError(t, integrationEntClient.Account.DeleteOneID(a.ID).Exec(ctx))
+		_, err := integrationDB.ExecContext(ctx, `DELETE FROM upstream_monitor_asset_daily WHERE unit='CUTOVER'`)
+		require.NoError(t, err)
+	})
+	_, err := integrationDB.ExecContext(ctx, `INSERT INTO upstream_monitor_daily(day, account_id, unit, spend, balance_close)
+		VALUES ($1::date - 1, $2, 'CUTOVER', 7, 150), ($1::date, $2, 'CUTOVER', 13, 113)`, day, a.ID)
+	require.NoError(t, err)
+	monitor := service.NewUpstreamMonitorService(NewUpstreamMonitorRepository(integrationDB))
+	_, err = monitor.SampleNow(ctx)
+	require.NoError(t, err)
+	_, err = integrationDB.ExecContext(ctx, `UPDATE upstream_monitor_daily SET spend=99 WHERE day=$1::date AND account_id=$2`, day, a.ID)
+	require.NoError(t, err)
+	_, err = monitor.SampleNow(ctx)
+	require.NoError(t, err)
+	overview, err := monitor.Overview(ctx)
+	require.NoError(t, err)
+	require.Contains(t, overview.Spend, service.UpstreamSpendTotal{Unit: "CUTOVER", Today: 13, Last7Days: 20, Last30Days: 20, WalletSince: day})
+	trend, err := monitor.Trend(ctx, 7)
+	require.NoError(t, err)
+	for _, p := range trend {
+		if p.Unit == "CUTOVER" && p.Day == day {
+			require.Equal(t, 100.0, *p.BalanceClose)
+			require.EqualValues(t, 1, p.Accounts)
+			return
+		}
+	}
+	t.Fatal("missing cutover trend")
+}
 
 func TestUpstreamMonitorOverviewExecutesAllQueries(t *testing.T) {
 	ctx := context.Background()
@@ -131,6 +263,32 @@ func TestUpstreamMonitorNewAPIRateHistory(t *testing.T) {
 	require.Equal(t, 0.2, *rows[0].Rate)
 }
 
+func TestUpstreamMonitorConcurrentRateChange(t *testing.T) {
+	ctx := context.Background()
+	a := mustCreateAccount(t, integrationEntClient, &service.Account{Name: "asset-rate-race"})
+	t.Cleanup(func() { require.NoError(t, integrationEntClient.Account.DeleteOneID(a.ID).Exec(ctx)) })
+	repo := NewUpstreamMonitorRepository(integrationDB)
+	old := 0.1
+	batch := []service.UpstreamSampleWrite{{AccountID: a.ID, Rate: old, HasRate: true, RateScope: "scope", RateSource: "newapi_channel"}}
+	apply := func() error {
+		cutoff := time.Now().AddDate(-1, 0, 0)
+		return repo.ApplySamples(ctx, batch, cutoff, cutoff, cutoff)
+	}
+	require.NoError(t, apply())
+	batch[0].PreviousRate, batch[0].Rate, batch[0].RateChanged = &old, 0.15, true
+	results := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() { results <- apply() }()
+	}
+	require.NoError(t, <-results)
+	require.NoError(t, <-results)
+	changes, total, err := service.NewUpstreamMonitorService(repo).RateChanges(ctx, service.UpstreamRateFilter{AccountID: a.ID})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, total)
+	require.Equal(t, old, changes[0].OldRate)
+	require.Equal(t, 0.15, changes[0].NewRate)
+}
+
 func TestUpstreamMonitorRateChangesFractionalPercentage(t *testing.T) {
 	ctx := context.Background()
 	account := mustCreateAccount(t, integrationEntClient, &service.Account{Name: "upstream-fractional-rate"})
@@ -189,7 +347,7 @@ func TestUpstreamMonitorRecordAlertsCooldown(t *testing.T) {
 				alert.CreatedAt = now.Add(step.after)
 				recorded, err := repo.RecordAlerts(ctx, []service.UpstreamAlert{alert}, alert.CreatedAt.Add(-6*time.Hour))
 				require.NoError(t, err)
-				require.Equal(t, step.recorded, recorded)
+				require.Len(t, recorded, step.recorded)
 
 				items, total, err := repo.Alerts(ctx, service.UpstreamAlertFilter{
 					AccountID: account.ID, Kind: kind, From: now.Add(-time.Second), Page: 1, PageSize: 10,

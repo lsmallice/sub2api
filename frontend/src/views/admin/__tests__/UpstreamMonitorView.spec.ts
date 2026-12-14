@@ -168,6 +168,32 @@ beforeEach(() => {
 })
 
 describe('upstream monitor view', () => {
+  it('shows deduplicated coverage separately from key quotas and account alerts', async () => {
+    vi.mocked(api.getOverview).mockResolvedValue({
+      ...overview(),
+      currencies: [{ unit: 'USD', total: 97, accounts: 2, sources: 1, unlinked: 0 }],
+      spend: [{ unit: 'USD', today: 3, last_7_days: 5, last_30_days: 7, wallet_since: '2026-11-04' }],
+    })
+    vi.mocked(api.listAccounts).mockResolvedValue({
+      items: [account({ upstream_kind: 'newapi', wallet_linked: true, balance: 2, wallet_balance: 97, notify_increase: true, account_balance_alert: true })],
+      page: 1, page_size: 20, pages: 1, total: 1,
+    })
+    const wrapper = mount(UpstreamMonitorView, { global: { plugins: [router] } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('已去重 1 条')
+    expect(wrapper.text()).toContain('2 / 2 个账号有余额')
+    expect(wrapper.text()).toContain('已关联钱包')
+    expect(wrapper.text()).toContain('自 2026-11-04 起按钱包采样')
+    await wrapper.get('button[aria-label="详情"]').trigger('click')
+    await flushPromises()
+    const detail = wrapper.get('[data-test="dialog"]').text()
+    expect(detail).toContain('Key 剩余额度阈值')
+    expect(detail).toContain('倍率下降幅度')
+    expect(detail).toContain('账号已单独开启低余额提醒')
+    expect(accountsApi.probeUpstreamBilling).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('renders the stored balance summary and account rows', async () => {
     const wrapper = mount(UpstreamMonitorView, { global: { plugins: [router] } })
     await flushPromises()

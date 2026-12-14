@@ -30,12 +30,13 @@ func TestUpstreamMonitorQueriesHaveDefinedUniqueColumns(t *testing.T) {
 			"balance_text", "wallet_balance_text", "wallet_status", "unit_assumed_text", "unit", "unlimited_text", "balance_status", "balance_received_at", "balance_fresh_until", "balance_error",
 			"rate_text", "rate_status", "rate_received_at", "rate_error", "rate_synced_text", "rate_sync_text",
 			"last_sample_at", "threshold", "enabled", "balance_json", "rate_source", "rate_group", "rate_fresh_until",
+			"wallet_linked", "notify_increase", "account_balance_alert",
 		}).AddRow(7, "monitor", "notes", "openai", "apikey", "active", "newapi",
 			"7.25", "19.6", "available", "true", "USD", "false", "failed", now.Format(time.RFC3339), now.Format(time.RFC3339), "unavailable",
-			"0.75", "ok", now.Format(time.RFC3339), "", "0.7", "true", now, 10.0, true, `{"status":"failed","data":{"plan_name":"my-key"}}`, "newapi_channel", "vip", now.Add(time.Hour).Format(time.RFC3339))
+			"0.75", "ok", now.Format(time.RFC3339), "", "0.7", "true", now, 10.0, true, `{"status":"failed","data":{"plan_name":"my-key"}}`, "newapi_channel", "vip", now.Add(time.Hour).Format(time.RFC3339), true, true, false)
 	}
 	mock.ExpectQuery("overview").WillReturnRows(sqlmock.NewRows([]string{"total", "balance", "healthy", "pending", "failed", "unsupported", "stale", "rate"}).AddRow(1, 0, 0, 0, 1, 0, 0, 1))
-	mock.ExpectQuery("currencies").WillReturnRows(sqlmock.NewRows([]string{"unit", "total", "accounts"}))
+	mock.ExpectQuery("currencies").WillReturnRows(sqlmock.NewRows([]string{"unit", "total", "accounts", "sources", "unlinked"}).AddRow("USD", 8.5, 3, 2, 1))
 	mock.ExpectQuery("attention").WillReturnRows(accountRow())
 	mock.ExpectQuery("rate count").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
 	mock.ExpectQuery("last sample").WillReturnRows(sqlmock.NewRows([]string{"sampled_at"}).AddRow(now))
@@ -70,23 +71,26 @@ func TestUpstreamMonitorQueriesHaveDefinedUniqueColumns(t *testing.T) {
 	require.Equal(t, now.Add(time.Hour), *items[0].RateFreshTo)
 	require.Equal(t, 0.7, *items[0].RateSynced)
 	require.True(t, items[0].RateSyncEnabled)
+	require.True(t, items[0].WalletLinked)
+	require.True(t, items[0].NotifyIncrease)
+	require.False(t, items[0].AccountBalanceAlert)
 	require.Equal(t, now, *items[0].LastSampledAt)
 	require.Equal(t, 10.0, *items[0].AlertThreshold)
 	require.True(t, items[0].AlertEnabled)
 
-	// Verify overview & currencies queries exclude failed/unsupported/pending snapshots and use effective_balance_num.
+	require.Equal(t, []service.UpstreamCurrencyTotal{{Unit: "USD", Total: 8.5, Accounts: 3, Sources: 2, Unlinked: 1}}, overview.Currencies)
 	require.Contains(t, queries[0], "NOT IN ('', 'failed', 'unsupported', 'pending')")
-	require.Contains(t, queries[1], "SUM(v.effective_balance_num)::float8")
-	require.Contains(t, queries[1], "NOT IN ('', 'failed', 'unsupported', 'pending')")
-	require.Contains(t, queries[1], "COALESCE(")
+	require.Contains(t, queries[1], "DISTINCT ON (asset_id, unit)")
+	require.Contains(t, queries[1], "b->>'status' IN ('ok','stale')")
+	require.NotContains(t, queries[1], "credentials")
 
 	shaped := regexp.MustCompile(`(?s)shaped AS \(\s*SELECT (.*?)\s+FROM (src|accounts)\b`)
 	alias := regexp.MustCompile(`\bAS ([a-z_]+)$`)
 	bare := regexp.MustCompile(`^[a-z_]+$`)
-	expected := strings.Fields(`id name notes platform type status rate_sync_text upstream_kind balance_text wallet_balance_text wallet_status unit_assumed_text unit unlimited_text balance_status balance_received_at balance_fresh_until balance_error rate_text rate_status rate_received_at rate_error rate_synced_text balance_json rate_source rate_group rate_fresh_until`)
+	expected := strings.Fields(`id name notes platform type status rate_sync_text upstream_kind balance_text wallet_balance_text wallet_status unit_assumed_text unit unlimited_text balance_status balance_received_at balance_fresh_until balance_error rate_text rate_status rate_received_at rate_error rate_synced_text balance_json rate_source rate_group rate_fresh_until notify_increase account_balance_alert`)
 	checked := 0
 	for _, query := range queries {
-		if !strings.HasPrefix(strings.TrimSpace(query), "WITH") {
+		if !strings.Contains(query, "shaped AS (") {
 			continue
 		}
 		checked++
@@ -105,7 +109,7 @@ func TestUpstreamMonitorQueriesHaveDefinedUniqueColumns(t *testing.T) {
 				if match[2] == "accounts" {
 					require.Contains(t, strings.Fields("id name platform type status"), name, "accounts has no bare column %s", name)
 				} else {
-					require.Contains(t, strings.Fields("id name notes platform type status rate_sync_text"), name)
+					require.Contains(t, strings.Fields("id name notes platform type status rate_sync_text notify_increase account_balance_alert"), name)
 				}
 			} else {
 				continue
@@ -121,7 +125,7 @@ func TestUpstreamMonitorQueriesHaveDefinedUniqueColumns(t *testing.T) {
 			require.True(t, seen[ref[1]] || ref[1] == "balance_num" || ref[1] == "wallet_balance_num" || ref[1] == "effective_balance_num", "undefined projected column %s", ref[1])
 		}
 	}
-	require.Equal(t, 6, checked, "overview, currencies, attention, list count, list and export must be checked")
+	require.Equal(t, 5, checked, "overview, attention, list count, list and export must be checked")
 }
 
 func TestUpstreamMonitorListProbeSnapshotsExcludesFailedAndUsesWalletFallback(t *testing.T) {
@@ -190,6 +194,7 @@ func TestUpstreamMonitorRecordAlertsUsesExplicitParameterTypes(t *testing.T) {
 	}
 	cooldownSince := now.Add(-6 * time.Hour)
 	mock.ExpectBegin()
+	mock.ExpectExec(upstreamAlertLockSQL).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(`
 INSERT INTO upstream_monitor_alerts(account_id, kind, level, balance, threshold, unit, old_rate, new_rate, message, created_at)
 SELECT $1::bigint, $2::varchar, $3, $4, $5, $6, $7, $8, $9, $10
@@ -203,6 +208,6 @@ WHERE NOT EXISTS (
 
 	recorded, err := NewUpstreamMonitorRepository(db).RecordAlerts(context.Background(), []service.UpstreamAlert{alert}, cooldownSince)
 	require.NoError(t, err)
-	require.Equal(t, 1, recorded)
+	require.Equal(t, []service.UpstreamAlert{alert}, recorded)
 	require.NoError(t, mock.ExpectationsWereMet())
 }

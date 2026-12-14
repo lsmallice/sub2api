@@ -308,6 +308,9 @@ func TestUpstreamBalanceSharedWalletSingleReadPreservesPerKeyStats(t *testing.T)
 
 	// keyB MUST keep its own wallet_route_identity proof so future checks still pass!
 	require.NotEqual(t, snapA.Balance.Data["wallet_route_identity"], snapB.Balance.Data["wallet_route_identity"])
+	require.NotEmpty(t, snapA.Balance.AssetWallet)
+	require.Equal(t, snapA.Balance.AssetWallet, snapB.Balance.AssetWallet)
+	require.NotEqual(t, snapA.Balance.AssetKey, snapB.Balance.AssetKey)
 	require.Equal(t, opsBalanceWalletIdentity(repo.accounts[keyA.ID]), opsBalanceWalletIdentity(repo.accounts[keyB.ID]))
 }
 

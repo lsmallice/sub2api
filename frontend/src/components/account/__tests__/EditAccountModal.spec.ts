@@ -1111,6 +1111,21 @@ describe('EditAccountModal', () => {
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai_responses_supported).toBe(false)
   })
 
+  it('preserves Sub2API wallet attribution without enabling rate synchronization', async () => {
+    const account = buildAccount()
+    account.extra = { upstream_wallet_channel_id: 3, upstream_billing_probe_enabled: true }
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const request = updateAccountMock.mock.calls[0]?.[1]
+    expect(request.extra?.upstream_wallet_channel_id).toBe(3)
+    expect(request.upstream_billing_rate_sync_enabled).toBe(false)
+    wrapper.unmount()
+  })
+
   it('keeps a public New API group and rate alerts on an unrelated edit', async () => {
     const binding = { source: 'public' as const, group: 'Pro', notify_increase: true, notify_email: true }
     const account = buildAccount()

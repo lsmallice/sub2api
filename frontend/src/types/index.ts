@@ -1747,6 +1747,7 @@ export interface Account {
     upstream_billing_rate_sync_enabled?: boolean
     upstream_billing_probe?: UpstreamBillingProbeSnapshot
     newapi_rate_binding?: NewAPIRateBinding
+    upstream_wallet_channel_id?: number
     upstream_rate_guard?: UpstreamRateGuardConfig
     upstream_rate_guard_pause?: UpstreamRateGuardPause
     upstream_balance_alert?: UpstreamBalanceAlertConfig

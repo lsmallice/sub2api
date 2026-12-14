@@ -16,6 +16,9 @@ export interface UpstreamMonitorAccount {
   upstream_kind?: UpstreamSiteKind | string
   balance: number | null
   wallet_balance?: number | null
+  wallet_linked?: boolean
+  notify_increase?: boolean
+  account_balance_alert?: boolean
   wallet_status?: 'available' | 'forbidden' | 'unlimited' | string
   unit_assumed?: boolean
   unlimited: boolean
@@ -68,6 +71,8 @@ export interface UpstreamCurrencyTotal {
   unit: string
   total: number
   accounts: number
+  sources?: number
+  unlinked?: number
 }
 
 export interface UpstreamSpendTotal {
@@ -75,6 +80,7 @@ export interface UpstreamSpendTotal {
   today: number
   last_7_days: number
   last_30_days: number
+  wallet_since?: string
 }
 
 export interface UpstreamMonitorOverview {

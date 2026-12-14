@@ -32,12 +32,12 @@ func (r *upstreamMonitorSampleRepo) LoadAlertRules(context.Context) (map[int64]U
 	return r.rules, nil
 }
 
-func (r *upstreamMonitorSampleRepo) RecordAlerts(_ context.Context, alerts []UpstreamAlert, since time.Time) (int, error) {
+func (r *upstreamMonitorSampleRepo) RecordAlerts(_ context.Context, alerts []UpstreamAlert, since time.Time) ([]UpstreamAlert, error) {
 	r.recordCalls = append(r.recordCalls, append([]UpstreamAlert(nil), alerts...))
 	if r.recordErr != nil {
-		return len(alerts), r.recordErr // A failed transaction can report affected rows before rollback.
+		return alerts, r.recordErr // A failed transaction can report affected rows before rollback.
 	}
-	return len(alerts), nil
+	return alerts, nil
 }
 
 func (r *upstreamMonitorSampleRepo) ApplySamples(_ context.Context, writes []UpstreamSampleWrite, _, _, _ time.Time) error {
@@ -373,6 +373,12 @@ func TestBuildUpstreamAlertsRateJumpThreshold(t *testing.T) {
 		1: {AccountID: 1, RateMinPct: 60, Enabled: true},
 	})
 	require.Empty(t, strict, "a move below the configured percentage stays quiet")
+	require.Empty(t, buildUpstreamAlerts(writes, nil), "no asset rule must not generate a threshold notification")
+	require.Empty(t, buildUpstreamAlerts(writes, map[int64]UpstreamAlertRule{1: {Enabled: false, RateMinPct: 10}}))
+	writes[0].RateSource, writes[0].NotifyIncrease = newAPIChannelRate, true
+	alert := buildUpstreamAlerts(writes, map[int64]UpstreamAlertRule{1: {Enabled: true, RateMinPct: 10}})
+	require.Len(t, alert, 1)
+	require.True(t, alert[0].pushOnProbe, "an immediate price alert is recorded without another push")
 }
 
 func TestUpstreamBeijingDayUsesFixedOffset(t *testing.T) {

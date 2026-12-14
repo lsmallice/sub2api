@@ -1,8 +1,9 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import NewAPIRateSettings from '../NewAPIRateSettings.vue'
+import UpstreamWalletSelect from '../UpstreamWalletSelect.vue'
 import { validNewAPIRateBinding } from '../newAPIRate'
-import { listUpstreamAPIKeys } from '@/api/admin/upstreamChannel'
+import { listChannels, listUpstreamAPIKeys } from '@/api/admin/upstreamChannel'
 import type { NewAPIRateBinding } from '@/types'
 
 vi.mock('vue-i18n', async original => ({
@@ -21,6 +22,30 @@ vi.mock('@/api/admin/upstreamChannel', () => ({
 }))
 
 describe('New API rate source', () => {
+  it('offers only active Sub2API wallets on the same origin and path without reading keys', async () => {
+    vi.mocked(listUpstreamAPIKeys).mockClear()
+    vi.mocked(listChannels).mockResolvedValueOnce({ items: [
+      { id: 1, name: 'A', site_kind: 'sub2api', status: 'active', site_url: 'https://example.com' },
+      { id: 2, name: 'B', site_kind: 'sub2api', status: 'active', site_url: 'https://example.com/tenant' },
+      { id: 3, name: 'C', site_kind: 'newapi', status: 'active', site_url: 'https://example.com' },
+      { id: 4, name: 'D', site_kind: 'sub2api', status: 'disabled', site_url: 'https://example.com' },
+    ], pages: 1 } as never)
+    const wrapper = mount(UpstreamWalletSelect, {
+      props: { baseUrl: 'https://example.com:443/v1', modelValue: 0 },
+      global: { stubs: {
+        Select: { name: 'WalletStub', props: ['items', 'modelValue'], emits: ['update:modelValue'], template: '<div />' },
+        FormField: { template: '<div><slot /></div>' },
+      } },
+    })
+    await flushPromises()
+    const select = wrapper.findComponent({ name: 'WalletStub' })
+    expect(select.props('items')).toEqual([{ label: '自动识别', value: 0 }, { label: 'A #1', value: 1 }])
+    select.vm.$emit('update:modelValue', 1)
+    expect(wrapper.emitted('update:modelValue')).toEqual([[1]])
+    expect(listUpstreamAPIKeys).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('lists only the matching channel, binds by token ID and resets the selection when changing source', async () => {
     const wrapper = mount(NewAPIRateSettings, {
       props: {

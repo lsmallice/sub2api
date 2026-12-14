@@ -22,6 +22,8 @@ const upstreamMonitorListCTE = `
 WITH src AS (
   SELECT a.id, a.name, COALESCE(a.notes,'') AS notes, a.platform, a.type, a.status,
          a.extra->'upstream_billing_probe' AS probe,
+         a.extra #>> '{newapi_rate_binding,notify_increase}' AS notify_increase,
+         a.extra #>> '{upstream_balance_alert,enabled}' AS account_balance_alert,
          a.extra->>'upstream_billing_rate_sync_enabled' AS rate_sync_text
   FROM accounts a
   WHERE a.deleted_at IS NULL
@@ -30,7 +32,7 @@ WITH src AS (
     AND ($3 = '' OR a.status = $3)
     AND ($4 = '' OR a.name ILIKE '%' || $4 || '%' OR COALESCE(a.notes,'') ILIKE '%' || $4 || '%' OR ($6::bigint > 0 AND a.id = $6::bigint))
 ), shaped AS (
-  SELECT id, name, notes, platform, type, status, rate_sync_text,
+  SELECT id, name, notes, platform, type, status, rate_sync_text, notify_increase, account_balance_alert,
     NULLIF(probe->>'upstream_kind','') AS upstream_kind,
     NULLIF(probe->'balance'->'data'->>'remaining','') AS balance_text,
     NULLIF(probe->'balance'->'data'->>'wallet_balance','') AS wallet_balance_text,
@@ -66,6 +68,8 @@ WITH src AS (
 const upstreamMonitorOverviewCTE = `
 WITH shaped AS (
   SELECT id, name, COALESCE(notes, '') AS notes, platform, type, status,
+    extra #>> '{newapi_rate_binding,notify_increase}' AS notify_increase,
+    extra #>> '{upstream_balance_alert,enabled}' AS account_balance_alert,
     NULLIF(extra->'upstream_billing_probe'->>'upstream_kind','') AS upstream_kind,
     NULLIF(extra->'upstream_billing_probe'->'balance'->'data'->>'remaining','') AS balance_text,
     NULLIF(extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_balance','') AS wallet_balance_text,
@@ -105,7 +109,10 @@ const upstreamMonitorSelectColumns = `
   v.balance_text, v.wallet_balance_text, v.wallet_status, v.unit_assumed_text, v.unit, v.unlimited_text, v.balance_status, v.balance_received_at, v.balance_fresh_until, v.balance_error,
   v.rate_text, v.rate_status, v.rate_received_at, v.rate_error, v.rate_synced_text, v.rate_sync_text,
   st.last_sample_at, ar.threshold::float8, COALESCE(ar.enabled, false),
-  v.balance_json::text, COALESCE(v.rate_source,''), COALESCE(v.rate_group,''), v.rate_fresh_until`
+  v.balance_json::text, COALESCE(v.rate_source,''), COALESCE(v.rate_group,''), v.rate_fresh_until,
+  COALESCE(v.balance_json->>'asset_wallet', '') <> '',
+  COALESCE(v.upstream_kind = 'newapi' AND v.notify_increase = 'true', false),
+  COALESCE(v.account_balance_alert = 'true', false)`
 
 // The status filter treats a fresh-window expiry as stale even though the
 // stored status is still "ok", matching the value the UI displays.
@@ -185,6 +192,7 @@ func scanUpstreamMonitorAccount(row scannable) (service.UpstreamMonitorAccount, 
 		&balanceText, &walletBalanceText, &walletStatus, &unitAssumedText, &unit, &unlimitedText, &balanceStatus, &balanceRead, &balanceFresh, &balanceErr,
 		&rateText, &rateStatus, &rateRead, &rateErr, &rateSynced, &rateSync, &lastSample,
 		&alertThreshold, &alertEnabled, &balanceJSON, &item.RateSource, &item.RateGroup, &rateFresh,
+		&item.WalletLinked, &item.NotifyIncrease, &item.AccountBalanceAlert,
 	)
 	if err != nil {
 		return item, err
@@ -257,13 +265,9 @@ FROM valued v`).Scan(
 		return overview, err
 	}
 
-	currencyRows, err := r.db.QueryContext(ctx, upstreamMonitorOverviewCTE+`
-SELECT COALESCE(v.unit,''), SUM(v.effective_balance_num)::float8, COUNT(*)
-FROM valued v
-WHERE v.effective_balance_num IS NOT NULL
-  AND COALESCE(v.balance_status, '') NOT IN ('', 'failed', 'unsupported', 'pending')
-GROUP BY COALESCE(v.unit,'')
-ORDER BY SUM(v.effective_balance_num) DESC`)
+	currencyRows, err := r.db.QueryContext(ctx, upstreamMonitorAssetsCTE+`
+SELECT unit, SUM(amount)::float8, SUM(accounts), COUNT(*), COUNT(*) FILTER (WHERE owner IS NULL)
+FROM assets WHERE amount IS NOT NULL GROUP BY unit ORDER BY SUM(amount) DESC, unit`)
 	if err != nil {
 		return overview, err
 	}
@@ -271,7 +275,7 @@ ORDER BY SUM(v.effective_balance_num) DESC`)
 	overview.Currencies = make([]service.UpstreamCurrencyTotal, 0, 4)
 	for currencyRows.Next() {
 		var total service.UpstreamCurrencyTotal
-		if err := currencyRows.Scan(&total.Unit, &total.Total, &total.Accounts); err != nil {
+		if err := currencyRows.Scan(&total.Unit, &total.Total, &total.Accounts, &total.Sources, &total.Unlinked); err != nil {
 			return overview, err
 		}
 		overview.Currencies = append(overview.Currencies, total)
@@ -471,16 +475,40 @@ FROM upstream_monitor_state`)
 }
 
 func (r *upstreamMonitorRepository) ApplySamples(ctx context.Context, writes []service.UpstreamSampleWrite, pruneSamplesBefore, pruneRatesBefore, pruneDailyBefore time.Time) error {
-	if len(writes) == 0 {
-		return nil
-	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := sampleUpstreamAssets(ctx, tx); err != nil {
+		return err
+	}
+	if len(writes) == 0 {
+		return tx.Commit()
+	}
 
 	for _, write := range writes {
+		if write.RateChanged && write.PreviousRate != nil {
+			// The sampler read its baseline before taking the rollup lock. A
+			// second slot can have already recorded this transition meanwhile.
+			result, err := tx.ExecContext(ctx, `
+INSERT INTO upstream_rate_changes(account_id, old_rate, new_rate, source, changed_at)
+SELECT account_id, last_rate, $3::numeric(20,6), COALESCE(NULLIF($4::text,''),'probe'), NOW()
+FROM upstream_monitor_state
+WHERE account_id = $1 AND last_rate = $2::numeric(20,6) AND last_rate <> $3::numeric(20,6)
+  AND COALESCE(last_rate_scope,'') = $5`, write.AccountID, *write.PreviousRate, write.Rate, write.RateSource, write.RateScope)
+			if err != nil {
+				return err
+			}
+			if changed, err := result.RowsAffected(); err != nil {
+				return err
+			} else if changed == 0 {
+				write.HasRate = false
+				if write.SampledAt == nil {
+					continue
+				}
+			}
+		}
 		if write.SampledAt != nil {
 			if _, err := tx.ExecContext(ctx, `
 INSERT INTO upstream_balance_samples(account_id, balance, unit, spend, sampled_at)
@@ -533,13 +561,6 @@ ON CONFLICT (account_id) DO UPDATE SET
 		); err != nil {
 			return err
 		}
-		if write.RateChanged && write.PreviousRate != nil {
-			if _, err := tx.ExecContext(ctx, `
-INSERT INTO upstream_rate_changes(account_id, old_rate, new_rate, source, changed_at)
-VALUES ($1, $2, $3, COALESCE(NULLIF($5::text,''),'probe'), $4)`, write.AccountID, *write.PreviousRate, write.Rate, time.Now().UTC(), write.RateSource); err != nil {
-				return err
-			}
-		}
 	}
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM upstream_balance_samples WHERE sampled_at < $1`, pruneSamplesBefore); err != nil {
@@ -549,6 +570,9 @@ VALUES ($1, $2, $3, COALESCE(NULLIF($5::text,''),'probe'), $4)`, write.AccountID
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM upstream_monitor_daily WHERE day < $1::date`, pruneDailyBefore); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM upstream_monitor_asset_daily WHERE day < $1::date`, pruneDailyBefore); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM upstream_monitor_alerts WHERE created_at < $1`, pruneRatesBefore); err != nil {
@@ -566,12 +590,13 @@ func nullableUpstreamFloat(ok bool, value float64) any {
 
 func (r *upstreamMonitorRepository) SpendTotals(ctx context.Context, today time.Time) ([]service.UpstreamSpendTotal, error) {
 	day := service.UpstreamBeijingDay(today)
-	rows, err := r.db.QueryContext(ctx, `
+	rows, err := r.db.QueryContext(ctx, upstreamMonitorDailyCTE+`
 SELECT unit,
   COALESCE(SUM(spend) FILTER (WHERE day = $1::date), 0)::float8,
   COALESCE(SUM(spend) FILTER (WHERE day >= $1::date - 6), 0)::float8,
-  COALESCE(SUM(spend) FILTER (WHERE day >= $1::date - 29), 0)::float8
-FROM upstream_monitor_daily
+  COALESCE(SUM(spend) FILTER (WHERE day >= $1::date - 29), 0)::float8,
+  COALESCE(to_char(MIN(day) FILTER (WHERE wallet_sample), 'YYYY-MM-DD'), '')
+FROM daily
 WHERE day >= $1::date - 29
 GROUP BY unit
 ORDER BY unit ASC`, day)
@@ -582,7 +607,7 @@ ORDER BY unit ASC`, day)
 	items := make([]service.UpstreamSpendTotal, 0, 4)
 	for rows.Next() {
 		var item service.UpstreamSpendTotal
-		if err := rows.Scan(&item.Unit, &item.Today, &item.Last7Days, &item.Last30Days); err != nil {
+		if err := rows.Scan(&item.Unit, &item.Today, &item.Last7Days, &item.Last30Days, &item.WalletSince); err != nil {
 			return nil, err
 		}
 		items = append(items, item)
@@ -599,12 +624,12 @@ WHERE acked_at IS NULL AND created_at >= $1`, since).Scan(&total)
 }
 
 func (r *upstreamMonitorRepository) Trend(ctx context.Context, from time.Time) ([]service.UpstreamTrendPoint, error) {
-	rows, err := r.db.QueryContext(ctx, `
+	rows, err := r.db.QueryContext(ctx, upstreamMonitorDailyCTE+`
 SELECT to_char(day, 'YYYY-MM-DD'), unit,
   COALESCE(SUM(spend), 0)::float8,
   SUM(balance_close)::float8,
   COUNT(*) FILTER (WHERE balance_close IS NOT NULL)
-FROM upstream_monitor_daily
+FROM daily
 WHERE day >= $1::date
 GROUP BY day, unit
 ORDER BY day ASC, unit ASC`, service.UpstreamBeijingDay(from))
@@ -674,16 +699,23 @@ func (r *upstreamMonitorRepository) DeleteAlertRule(ctx context.Context, account
 	return err
 }
 
-func (r *upstreamMonitorRepository) RecordAlerts(ctx context.Context, alerts []service.UpstreamAlert, cooldownSince time.Time) (int, error) {
+const upstreamAlertLockSQL = `SELECT pg_advisory_xact_lock(hashtext('upstream_monitor_alerts'))`
+
+func (r *upstreamMonitorRepository) RecordAlerts(ctx context.Context, alerts []service.UpstreamAlert, cooldownSince time.Time) ([]service.UpstreamAlert, error) {
 	if len(alerts) == 0 {
-		return 0, nil
+		return nil, nil
 	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	recorded := 0
+	// Manual sampling can race the periodic leader or another blue/green slot.
+	// Serialize the cooldown check and return only rows committed by this batch.
+	if _, err := tx.ExecContext(ctx, upstreamAlertLockSQL); err != nil {
+		return nil, err
+	}
+	recorded := make([]service.UpstreamAlert, 0, len(alerts))
 	for _, alert := range alerts {
 		result, err := tx.ExecContext(ctx, `
 INSERT INTO upstream_monitor_alerts(account_id, kind, level, balance, threshold, unit, old_rate, new_rate, message, created_at)
@@ -701,15 +733,20 @@ WHERE NOT EXISTS (
 			alert.Message, alert.CreatedAt, cooldownSince,
 		)
 		if err != nil {
-			return recorded, err
+			return nil, err
 		}
 		affected, err := result.RowsAffected()
 		if err != nil {
-			return recorded, err
+			return nil, err
 		}
-		recorded += int(affected)
+		if affected > 0 {
+			recorded = append(recorded, alert)
+		}
 	}
-	return recorded, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return recorded, nil
 }
 
 func (r *upstreamMonitorRepository) Alerts(ctx context.Context, filter service.UpstreamAlertFilter) ([]service.UpstreamAlert, int64, error) {

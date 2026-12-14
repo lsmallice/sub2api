@@ -3,10 +3,6 @@
     <div class="flex flex-col gap-4">
       <AdminPageHeader
         :title="t('nav.upstreamMonitor')"
-        :description="text(
-          '余额、消费、套餐额度、告警、上游倍率与变动记录集中在一页。数据只来自已有的上游探测快照和本地汇总表，页面不会额外请求上游，也不扫 usage_logs。',
-          'Balances, spend, plan quotas, alerts and upstream rates in one place. Everything reads the existing probe snapshots plus local rollups; the page adds no upstream calls and never scans usage_logs.'
-        )"
       >
         <template #actions>
           <UButton v-if="activeTab === 'overview'" icon="i-lucide-download" color="neutral" variant="outline" :label="text('导出 CSV', 'Export CSV')" :loading="exporting" @click="exportCsv" />
@@ -39,8 +35,12 @@
             </p>
             <p v-if="!overview?.currencies?.length" class="text-2xl font-semibold text-muted">—</p>
           </div>
-          <p class="mt-2 text-xs tabular-nums text-muted">{{ overview?.with_balance ?? 0 }} / {{ overview?.total_accounts ?? 0 }} {{ text('个账号有余额', 'accounts with a balance') }}</p>
-          <p class="mt-1 text-[11px] leading-snug text-muted">{{ tr('admin.upstreamMonitor.balanceNote', '仅统计有效余额快照（已排除读取失败/待重试账号）；New API 优先取 Key 剩余额度（Key 不限额时取账户钱包余额），同钱包多 Key 按账号分别统计', 'Includes valid balance snapshots only (failed and pending reads excluded); New API counts key remaining quota first and falls back to the account wallet balance when the key is unlimited, counted per account when keys share a wallet') }}</p>
+          <div class="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs tabular-nums text-muted">
+            <span>{{ overview?.with_balance ?? 0 }} / {{ overview?.total_accounts ?? 0 }} {{ text('个账号有余额', 'accounts reporting') }}</span>
+            <span v-if="assetCounts.merged" class="font-medium text-primary">{{ text(`已去重 ${assetCounts.merged} 条`, `${assetCounts.merged} duplicates removed`) }}</span>
+            <span v-if="assetCounts.unlinked">{{ text(`${assetCounts.unlinked} 个未关联`, `${assetCounts.unlinked} unlinked`) }}</span>
+          </div>
+          <p v-if="assetCounts.available" class="mt-1 text-xs leading-snug text-muted">{{ tr('admin.upstreamMonitor.balanceNote', '同钱包取最新余额，未关联按 Key 统计。', 'Latest valid balance per wallet. Unlinked keys are counted separately.') }}</p>
         </article>
 
         <article class="card p-4">
@@ -56,6 +56,9 @@
               <span v-if="index > 0"> · </span>{{ text('近 7 天', 'Last 7 days') }} {{ formatMoney(item.last_7_days, item.unit) }}
             </template>
             <span v-if="!overview?.spend?.length">{{ text('按余额下降推算，不含充值', 'Derived from balance drops, top-ups excluded') }}</span>
+          </p>
+          <p v-for="entry in recentWalletStarts" :key="entry.unit" class="mt-1 text-xs text-muted">
+            {{ entry.unit }} {{ text(`自 ${entry.wallet_since} 起按钱包采样，此前按账号。`, `Wallet samples since ${entry.wallet_since}. Earlier days use account totals.`) }}
           </p>
         </article>
 
@@ -282,6 +285,7 @@
               {{ tr('admin.upstreamMonitor.wallet.accountWallet', '账户余额', 'Account balance') }} {{ formatMoney(row.original.wallet_balance, row.original.unit) }}
             </p>
           </template>
+          <p v-if="row.original.wallet_linked" class="text-xs text-primary">{{ text('已关联钱包', 'Wallet linked') }}</p>
           <p class="text-xs tabular-nums text-muted">{{ row.original.balance_read_at ? new Date(row.original.balance_read_at).toLocaleString() : text('尚未采集', 'Not sampled yet') }}</p>
         </template>
         <template #status-cell="{ row }">
@@ -469,12 +473,12 @@
 
         <section ref="ruleSection" class="rounded-lg border border-default p-3">
           <div class="flex items-center justify-between">
-            <h4 class="text-sm font-semibold">{{ text('余额 / 倍率告警', 'Balance and rate alerts') }}</h4>
+            <h4 class="text-sm font-semibold">{{ text('资产告警', 'Asset alerts') }}</h4>
             <UBadge v-if="selected.alert_enabled" color="warning" variant="subtle" size="sm">{{ text('已开启', 'Enabled') }}</UBadge>
           </div>
           <div class="mt-3 grid gap-3 sm:grid-cols-3">
             <label class="text-xs text-muted">
-              {{ text('余额阈值', 'Balance threshold') }}
+              {{ selected.upstream_kind === 'newapi' && selected.balance != null ? text('Key 剩余额度阈值', 'Key quota threshold') : text('余额阈值', 'Balance threshold') }}
               <UInput v-model.number="ruleForm.threshold" type="number" min="0" step="0.01" class="mt-1 w-full" />
             </label>
             <label class="text-xs text-muted">
@@ -482,7 +486,7 @@
               <UInput v-model="ruleForm.unit" class="mt-1 w-full" :placeholder="selected.unit || 'USD'" />
             </label>
             <label class="text-xs text-muted">
-              {{ text('倍率提醒幅度 %', 'Rate alert move %') }}
+              {{ selected.notify_increase ? text('倍率下降幅度 %', 'Rate decrease %') : text('倍率涨跌幅度 %', 'Rate change %') }}
               <UInput v-model.number="ruleForm.rate_min_pct" type="number" min="0" max="100" step="1" class="mt-1 w-full" />
             </label>
             <label class="text-xs text-muted">
@@ -511,7 +515,11 @@
               <UButton size="sm" :loading="savingRule" :label="text('保存规则', 'Save rule')" @click="saveRule" />
             </div>
           </div>
-          <p class="mt-2 text-xs text-muted">{{ text('阈值为 0 且启用时只提醒余额归零；留空币种表示不限制币种。额度与到期提醒读的是上游 /v1/usage 已返回的套餐窗口；填 0 表示沿用默认值（额度 20%、到期提前 7 天）。', 'With a zero threshold only a depleted balance alerts; an empty currency matches any unit. Quota and expiry alerts read the plan windows the upstream already returned from /v1/usage; 0 keeps the default (20% quota, 7-day expiry lead).') }}</p>
+          <div class="mt-2 space-y-1 text-xs text-muted">
+            <p v-if="selected.notify_increase">{{ text('账号已开启任意涨价提醒，同一次涨价仅推送一次。', 'Immediate price increase alerts are enabled on this account. Each rise is sent once.') }}</p>
+            <p v-if="selected.account_balance_alert">{{ text('账号已单独开启低余额提醒。', 'Account-level low balance alerts are also enabled.') }}</p>
+            <p>{{ text('余额阈值 0 仅提醒归零。其他项填 0 沿用默认值，倍率 10%、额度 20%、到期提前 7 天。', 'A zero balance threshold alerts only on depletion. Other zero values use the defaults of 10% for rates, 20% for quota and 7 days for expiry.') }}</p>
+          </div>
         </section>
 
         <div>
@@ -624,6 +632,18 @@ const tabOptions = computed(() => [
 ])
 
 const overview = ref<UpstreamMonitorOverview | null>(null)
+const recentWalletStarts = computed(() => {
+  const generated = Date.parse(overview.value?.generated_at ?? '')
+  return overview.value?.spend.filter(item => item.wallet_since && generated - Date.parse(`${item.wallet_since}T00:00:00+08:00`) < 7 * 86400000) ?? []
+})
+const assetCounts = computed(() => {
+  const totals = overview.value?.currencies ?? []
+  return {
+    available: totals.some(c => c.sources != null),
+    merged: totals.reduce((n, c) => n + Math.max(0, c.accounts - (c.sources ?? c.accounts)), 0),
+    unlinked: totals.reduce((n, c) => n + (c.unlinked ?? 0), 0),
+  }
+})
 const rows = ref<UpstreamMonitorAccount[]>([])
 const total = ref(0)
 const page = ref(1)

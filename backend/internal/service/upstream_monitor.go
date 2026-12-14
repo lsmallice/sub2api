@@ -79,35 +79,38 @@ type UpstreamMonitorFilter struct {
 // captured by the billing probe. All optional fields are nil until the probe
 // has produced a value, so the UI does not have to guess a zero balance.
 type UpstreamMonitorAccount struct {
-	AccountID       int64      `json:"account_id"`
-	Name            string     `json:"name"`
-	Notes           string     `json:"notes,omitempty"`
-	Platform        string     `json:"platform"`
-	Type            string     `json:"type"`
-	Status          string     `json:"status"`
-	UpstreamKind    string     `json:"upstream_kind,omitempty"`
-	Balance         *float64   `json:"balance"`
-	WalletBalance   *float64   `json:"wallet_balance,omitempty"`
-	WalletStatus    string     `json:"wallet_status,omitempty"`
-	UnitAssumed     bool       `json:"unit_assumed,omitempty"`
-	Unlimited       bool       `json:"unlimited"`
-	Unit            string     `json:"unit"`
-	BalanceStatus   string     `json:"balance_status"`
-	BalanceReadAt   *time.Time `json:"balance_read_at"`
-	BalanceFreshTo  *time.Time `json:"balance_fresh_until"`
-	BalanceError    string     `json:"balance_error,omitempty"`
-	Rate            *float64   `json:"rate"`
-	RateStatus      string     `json:"rate_status,omitempty"`
-	RateSynced      *float64   `json:"rate_synced,omitempty"`
-	RateReadAt      *time.Time `json:"rate_read_at"`
-	RateError       string     `json:"rate_error,omitempty"`
-	RateSource      string     `json:"rate_source,omitempty"`
-	RateGroup       string     `json:"rate_group,omitempty"`
-	RateFreshTo     *time.Time `json:"rate_fresh_until,omitempty"`
-	RateSyncEnabled bool       `json:"rate_sync_enabled"`
-	LastSampledAt   *time.Time `json:"last_sampled_at,omitempty"`
-	AlertThreshold  *float64   `json:"alert_threshold,omitempty"`
-	AlertEnabled    bool       `json:"alert_enabled"`
+	AccountID           int64      `json:"account_id"`
+	Name                string     `json:"name"`
+	Notes               string     `json:"notes,omitempty"`
+	Platform            string     `json:"platform"`
+	Type                string     `json:"type"`
+	Status              string     `json:"status"`
+	UpstreamKind        string     `json:"upstream_kind,omitempty"`
+	Balance             *float64   `json:"balance"`
+	WalletBalance       *float64   `json:"wallet_balance,omitempty"`
+	WalletStatus        string     `json:"wallet_status,omitempty"`
+	WalletLinked        bool       `json:"wallet_linked"`
+	NotifyIncrease      bool       `json:"notify_increase,omitempty"`
+	AccountBalanceAlert bool       `json:"account_balance_alert,omitempty"`
+	UnitAssumed         bool       `json:"unit_assumed,omitempty"`
+	Unlimited           bool       `json:"unlimited"`
+	Unit                string     `json:"unit"`
+	BalanceStatus       string     `json:"balance_status"`
+	BalanceReadAt       *time.Time `json:"balance_read_at"`
+	BalanceFreshTo      *time.Time `json:"balance_fresh_until"`
+	BalanceError        string     `json:"balance_error,omitempty"`
+	Rate                *float64   `json:"rate"`
+	RateStatus          string     `json:"rate_status,omitempty"`
+	RateSynced          *float64   `json:"rate_synced,omitempty"`
+	RateReadAt          *time.Time `json:"rate_read_at"`
+	RateError           string     `json:"rate_error,omitempty"`
+	RateSource          string     `json:"rate_source,omitempty"`
+	RateGroup           string     `json:"rate_group,omitempty"`
+	RateFreshTo         *time.Time `json:"rate_fresh_until,omitempty"`
+	RateSyncEnabled     bool       `json:"rate_sync_enabled"`
+	LastSampledAt       *time.Time `json:"last_sampled_at,omitempty"`
+	AlertThreshold      *float64   `json:"alert_threshold,omitempty"`
+	AlertEnabled        bool       `json:"alert_enabled"`
 	// Usage is the plan, quota windows and expiry already present in the
 	// stored balance snapshot; it is nil for upstreams that report none.
 	Usage *UpstreamUsageSummary `json:"usage,omitempty"`
@@ -118,6 +121,8 @@ type UpstreamCurrencyTotal struct {
 	Unit     string  `json:"unit"`
 	Total    float64 `json:"total"`
 	Accounts int64   `json:"accounts"`
+	Sources  int64   `json:"sources"`
+	Unlinked int64   `json:"unlinked"`
 }
 
 // UpstreamMonitorOverview is the header payload of the page. It is intentionally
@@ -146,10 +151,11 @@ type UpstreamMonitorOverview struct {
 // counted, so the page labels the number as an estimate instead of pretending
 // it is an invoice.
 type UpstreamSpendTotal struct {
-	Unit       string  `json:"unit"`
-	Today      float64 `json:"today"`
-	Last7Days  float64 `json:"last_7_days"`
-	Last30Days float64 `json:"last_30_days"`
+	Unit        string  `json:"unit"`
+	Today       float64 `json:"today"`
+	Last7Days   float64 `json:"last_7_days"`
+	Last30Days  float64 `json:"last_30_days"`
+	WalletSince string  `json:"wallet_since,omitempty"`
 }
 
 // UpstreamTrendPoint is one day of the daily rollup for one currency.
@@ -351,7 +357,7 @@ type UpstreamMonitorRepository interface {
 	LoadAlertRules(ctx context.Context) (map[int64]UpstreamAlertRule, error)
 	UpsertAlertRule(ctx context.Context, rule UpstreamAlertRule) (UpstreamAlertRule, error)
 	DeleteAlertRule(ctx context.Context, accountID int64) error
-	RecordAlerts(ctx context.Context, alerts []UpstreamAlert, cooldownSince time.Time) (int, error)
+	RecordAlerts(ctx context.Context, alerts []UpstreamAlert, cooldownSince time.Time) ([]UpstreamAlert, error)
 	Alerts(ctx context.Context, filter UpstreamAlertFilter) ([]UpstreamAlert, int64, error)
 	AckAlert(ctx context.Context, id int64) error
 	ListAccountsForExport(ctx context.Context, filter UpstreamMonitorFilter, limit int) ([]UpstreamMonitorAccount, error)
@@ -536,8 +542,10 @@ func (s *UpstreamMonitorService) SampleNow(ctx context.Context) (UpstreamMonitor
 	}
 	now := time.Now().UTC()
 	writes := buildUpstreamSampleWrites(snapshots, states, now)
+	// A wallet can change while a capped key's remaining quota stays fixed.
+	// The aggregate sampler must run even when no per-account rows are due.
 	if len(writes) == 0 && len(s.pendingAlerts) == 0 {
-		return result, nil
+		return result, s.applySamples(ctx, nil, now)
 	}
 	for _, write := range writes {
 		if write.SampledAt != nil {
@@ -580,22 +588,25 @@ func (s *UpstreamMonitorService) SampleNow(ctx context.Context) (UpstreamMonitor
 	}
 	var recordErr error
 	if len(alerts) > 0 {
-		var recorded int
+		var recorded []UpstreamAlert
 		recorded, recordErr = s.repo.RecordAlerts(ctx, alerts, cooldownSince)
 		if recordErr == nil {
-			result.Alerts = recorded
+			result.Alerts = len(recorded)
 			s.pendingAlerts = nil
-			s.publishAlerts(ctx, alerts)
+			s.publishAlerts(ctx, recorded)
 		}
 	}
-	err = s.repo.ApplySamples(
+	return result, errors.Join(recordErr, s.applySamples(ctx, writes, now))
+}
+
+func (s *UpstreamMonitorService) applySamples(ctx context.Context, writes []UpstreamSampleWrite, now time.Time) error {
+	return s.repo.ApplySamples(
 		ctx,
 		writes,
 		now.Add(-upstreamMonitorSampleRetention),
 		now.Add(-upstreamMonitorRateRetention),
 		now.Add(-upstreamMonitorDailyRetention),
 	)
-	return result, errors.Join(recordErr, err)
 }
 
 // Start runs the sampler until ctx is cancelled. Leadership is re-contested on
@@ -989,7 +1000,7 @@ func buildUpstreamAlerts(writes []UpstreamSampleWrite, rules map[int64]UpstreamA
 			}
 			pct := UpstreamRateChangePct(*write.PreviousRate, write.Rate)
 			onRise := write.NotifyIncrease && write.RateSource != "" && write.Rate > *write.PreviousRate
-			if math.Abs(pct) >= minPct || onRise {
+			if (hasRule && rule.Enabled && math.Abs(pct) >= minPct) || onRise {
 				oldRate := *write.PreviousRate
 				newRate := write.Rate
 				label := "上游倍率"

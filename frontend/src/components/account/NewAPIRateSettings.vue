@@ -12,11 +12,15 @@
       </UFormField>
     </div>
     <UFormField v-if="binding.source === 'channel'" :label="text('上游 Key 与分组', 'Upstream key and group')">
-      <USelect class="w-full min-w-0" :model-value="binding.token_id" :items="tokens" :loading="loadingTokens" :disabled="!binding.channel_id || loadingTokens" :placeholder="text('选择上游 Key', 'Choose upstream key')" @update:model-value="binding = { ...binding, token_id: Number($event) }" />
+      <USelect class="w-full min-w-0" :model-value="binding.token_id" :items="tokens" :loading="loadingTokens" :disabled="!binding.channel_id || loadingTokens" :placeholder="text('选择上游 Key', 'Choose upstream key')" @update:model-value="selectToken" />
     </UFormField>
     <p v-if="error" class="break-words text-xs text-warning" role="status">{{ error }}</p>
     <p v-else-if="binding.source === 'public'" class="text-xs text-muted">{{ text('公开报价仅用于变价提醒，不更新成本或触发停调。', 'Public rates are for alerts only. Cost and scheduling stay unchanged.') }}</p>
     <p v-else-if="binding.source === 'channel'" class="text-xs text-muted">{{ text('上游隐藏 Key 时仅作参考，不更新成本或触发停调。', 'Masked keys provide reference rates only. Cost and scheduling stay unchanged.') }}</p>
+    <div v-if="binding.source === 'channel' && binding.channel_id && binding.token_id" class="flex items-center justify-between gap-3">
+      <span class="text-sm">{{ text('Key 被隐藏时也按此渠道合并余额', 'Group this balance by channel even if the key is masked') }}</span>
+      <USwitch :model-value="walletChannelId === binding.channel_id" :aria-label="text('确认共用钱包', 'Confirm shared wallet')" @update:model-value="walletChannelId = $event ? Number(binding.channel_id) : 0" />
+    </div>
     <div class="flex items-center justify-between gap-3">
       <span class="text-sm">{{ text('任意涨价提醒', 'Alert on every increase') }}</span>
       <USwitch :model-value="!!binding.notify_increase" :aria-label="text('任意涨价提醒', 'Alert on every increase')" @update:model-value="binding = { ...binding, notify_increase: $event, notify_email: $event && !!binding.notify_email }" />
@@ -35,6 +39,7 @@ import { listChannels, listUpstreamAPIKeys } from '@/api/admin/upstreamChannel'
 import type { NewAPIRateBinding } from '@/types'
 
 const binding = defineModel<NewAPIRateBinding>({ required: true })
+const walletChannelId = defineModel<number>('walletChannelId', { default: 0 })
 const props = defineProps<{ baseUrl: string }>()
 const { locale } = useI18n()
 const text = (zh: string, en: string) => locale.value.startsWith('zh') ? zh : en
@@ -51,10 +56,16 @@ const loadingTokens = ref(false)
 const error = ref('')
 
 function changeSource(source: NewAPIRateBinding['source']) {
+  walletChannelId.value = 0
   binding.value = { source, notify_increase: binding.value.notify_increase, notify_email: binding.value.notify_email }
 }
 function selectChannel(channel_id: number) {
+  walletChannelId.value = 0
   binding.value = { ...binding.value, channel_id, token_id: undefined }
+}
+function selectToken(token_id: number) {
+  if (binding.value.token_id !== token_id) walletChannelId.value = 0
+  binding.value = { ...binding.value, token_id }
 }
 function site(value: string) {
   try {

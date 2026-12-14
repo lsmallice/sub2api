@@ -113,6 +113,9 @@ func NewAPIRateRebindSnapshot(before map[string]any) *UpstreamBillingProbeSnapsh
 	if previous == nil || previous.UpstreamKind != UpstreamKindNewAPI {
 		return nil
 	}
+	if previous.Balance != nil {
+		previous.Balance.AssetWallet = ""
+	}
 	return &UpstreamBillingProbeSnapshot{
 		Status: UpstreamBillingProbeStatusPending, UpstreamKind: UpstreamKindNewAPI,
 		LastAttemptAt: previous.LastAttemptAt, Balance: previous.Balance,
@@ -139,6 +142,7 @@ type newAPIRateToken struct {
 type newAPIRateCatalog struct {
 	rates    map[string]float64
 	tokens   []newAPIRateToken
+	owner    string
 	observed time.Time
 	problem  string
 }
@@ -274,7 +278,7 @@ func (s *UpstreamChannelService) readNewAPIRates(ctx context.Context, channel *U
 	if err != nil || len(groups) > 2048 {
 		return failed
 	}
-	catalog := newAPIRateCatalog{rates: make(map[string]float64)}
+	catalog := newAPIRateCatalog{rates: make(map[string]float64), owner: upstreamAssetOwner(channel, session.UserID)}
 	for _, g := range groups {
 		if !validNewAPIRateGroup(g.Name) || g.RatioMissing || !validNewAPIRate(g.Ratio) {
 			continue
@@ -397,6 +401,15 @@ func (s *UpstreamBillingProbeService) probeNewAPIRate(ctx context.Context, accou
 		return nil
 	}
 	quote := catalog.quote(binding, target.apiKey)
+	if snapshot.Balance != nil {
+		// Explicit import or operator confirmation may link a masked key for
+		// reporting, but never makes its quote eligible for sync or guards.
+		if quote.Source == newAPIChannelRate || declaredNewAPIWallet(account, binding, quote) {
+			snapshot.Balance.AssetWallet = upstreamAssetWallet(account, target, base, snapshot, catalog.owner)
+		} else if quote.Error != "channel_unavailable" {
+			snapshot.Balance.AssetWallet = ""
+		}
+	}
 	snapshot.RateNextProbeAt = probeTimePtr(now.Add(newAPIRateInterval))
 	snapshot.Data = nil
 	if quote.Error != "" {

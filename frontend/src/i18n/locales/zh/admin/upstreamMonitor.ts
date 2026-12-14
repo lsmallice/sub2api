@@ -1,6 +1,6 @@
 export default {
   upstreamMonitor: {
-    balanceNote: '仅统计有效余额快照（已排除读取失败/待重试账号）；New API 优先取 Key 剩余额度（Key 不限额时取账户钱包余额），同钱包多 Key 按账号分别统计',
+    balanceNote: '同钱包取最新余额，未关联按 Key 统计。',
     pendingShort: '待重试',
     siteKind: {
       label: '站点类型',

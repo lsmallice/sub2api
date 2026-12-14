@@ -1290,6 +1290,21 @@ func lockAndMergeAccountProbeExtraDetailed(
 			if pending := service.NewAPIRateRebindSnapshot(currentExtra); pending != nil {
 				extra[service.UpstreamBillingProbeExtraKey] = pending
 			}
+		} else if !jsonSubvalueEqual(currentExtra[service.UpstreamWalletChannelKey], extra[service.UpstreamWalletChannelKey]) {
+			// Keep the account balance visible, but discard the previous wallet
+			// attribution and make the next probe due immediately.
+			if snapshot, ok, err := decodeAccountExtraJSON(currentSnapshot); err != nil {
+				return nil, false, err
+			} else if value, isMap := snapshot.(map[string]any); ok && isMap {
+				if balance, ok := value["balance"].(map[string]any); ok {
+					delete(balance, "asset_wallet")
+				}
+				delete(value, "next_probe_at")
+				if value["upstream_kind"] == service.UpstreamKindNewAPI {
+					delete(value, "rate_next_probe_at")
+				}
+				extra[service.UpstreamBillingProbeExtraKey] = value
+			}
 		} else if snapshot, ok, err := decodeAccountExtraJSON(currentSnapshot); err != nil {
 			return nil, false, err
 		} else if ok {
@@ -1317,6 +1332,7 @@ func lockAndMergeAccountProbeExtraDetailed(
 		}
 	}
 	if !identityUnchanged {
+		delete(extra, service.UpstreamWalletChannelKey)
 		// Clearing the probe snapshot on credential/identity changes must also
 		// drop any stale upstream_billing_user_id carried over from the old key
 		// so a re-probed replacement key cannot join the previous user's wallet.
@@ -1444,6 +1460,7 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 				THEN COALESCE(extra, '{}'::jsonb)
 					- 'upstream_billing_probe'
 					- 'upstream_billing_user_id'
+					- 'upstream_wallet_channel_id'
 					- 'ollama_cloud_usage_session'
 					- 'ollama_cloud_usage_auto_refresh'
 					- 'ollama_cloud_usage_snapshot'
@@ -1451,7 +1468,7 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 				-- 身份变化，丢弃 stale 快照与旧用户归属 ID。
 				WHEN type = 'apikey'
 					AND credentials IS DISTINCT FROM $1::jsonb
-				THEN COALESCE(extra, '{}'::jsonb) - 'upstream_billing_probe' - 'upstream_billing_user_id'
+				THEN COALESCE(extra, '{}'::jsonb) - 'upstream_billing_probe' - 'upstream_billing_user_id' - 'upstream_wallet_channel_id'
 				ELSE extra
 			END,
 			updated_at = NOW()
@@ -1572,6 +1589,7 @@ func (r *accountRepository) updateCredentialsAtRest(ctx context.Context, id int6
 				for _, key := range []string{
 					service.UpstreamBillingProbeExtraKey,
 					service.UpstreamBillingUserIDExtraKey,
+					service.UpstreamWalletChannelKey,
 					service.OllamaCloudUsageSessionExtraKey,
 					service.OllamaCloudUsageAutoRefreshExtraKey,
 					service.OllamaCloudUsageSnapshotExtraKey,
@@ -1583,6 +1601,7 @@ func (r *accountRepository) updateCredentialsAtRest(ctx context.Context, id int6
 			extraChanged = true
 			delete(extra, service.UpstreamBillingProbeExtraKey)
 			delete(extra, service.UpstreamBillingUserIDExtraKey)
+			delete(extra, service.UpstreamWalletChannelKey)
 		}
 	}
 
@@ -4029,6 +4048,10 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 	if err != nil {
 		return err
 	}
+	expectedWallet, err := json.Marshal(account.Extra[service.UpstreamWalletChannelKey])
+	if err != nil {
+		return err
+	}
 	client := clientFromContext(ctx, r.client)
 	proxyMatches, err := lockAndMatchProbeProxyIdentity(ctx, client, account)
 	if err != nil {
@@ -4064,8 +4087,9 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 			AND COALESCE(extra -> 'upstream_billing_rate_sync_enabled', 'null'::jsonb) = $9::jsonb
 			AND ($10::numeric IS NULL OR rate_multiplier = $11::numeric)
 			AND COALESCE(extra -> 'newapi_rate_binding', 'null'::jsonb) = $12::jsonb
+			AND COALESCE(extra -> 'upstream_wallet_channel_id', 'null'::jsonb) = $13::jsonb
 			AND deleted_at IS NULL
-	`, string(payload), account.ID, account.Platform, account.Type, string(credentials), proxyID, string(expectedSnapshotJSON), string(expectedEnabledJSON), string(expectedRateSyncEnabledJSON), rateMultiplier, expectedRateMultiplier, string(expectedBinding))
+	`, string(payload), account.ID, account.Platform, account.Type, string(credentials), proxyID, string(expectedSnapshotJSON), string(expectedEnabledJSON), string(expectedRateSyncEnabledJSON), rateMultiplier, expectedRateMultiplier, string(expectedBinding), string(expectedWallet))
 	if err != nil {
 		return err
 	}
@@ -4414,6 +4438,7 @@ func (r *accountRepository) bulkMergeCredentialsAtRest(
 					for _, key := range []string{
 						service.UpstreamBillingProbeExtraKey,
 						service.UpstreamBillingUserIDExtraKey,
+						service.UpstreamWalletChannelKey,
 						service.OllamaCloudUsageSessionExtraKey,
 						service.OllamaCloudUsageAutoRefreshExtraKey,
 						service.OllamaCloudUsageSnapshotExtraKey,
@@ -4425,6 +4450,7 @@ func (r *accountRepository) bulkMergeCredentialsAtRest(
 				extraChanged = true
 				delete(extra, service.UpstreamBillingProbeExtraKey)
 				delete(extra, service.UpstreamBillingUserIDExtraKey)
+				delete(extra, service.UpstreamWalletChannelKey)
 			}
 			if apiKeyIdentityChanged {
 				hadBalancePause := accounttimer.HasBalancePause(extra)
@@ -4711,7 +4737,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		}
 		if len(apiKeyCredentialIdentityChanges) > 0 {
 			cond := "(type = 'apikey' AND (" + joinClauses(apiKeyCredentialIdentityChanges, " OR ") + "))"
-			extraExpression = "CASE WHEN " + cond + " THEN (" + extraExpression + ") - 'upstream_billing_probe' - 'upstream_billing_user_id' - 'upstream_balance_alert_state' - '" + accounttimer.BalancePauseExtraKey + "' ELSE " + extraExpression + " END"
+			extraExpression = "CASE WHEN " + cond + " THEN (" + extraExpression + ") - 'upstream_billing_probe' - 'upstream_billing_user_id' - 'upstream_wallet_channel_id' - 'upstream_balance_alert_state' - '" + accounttimer.BalancePauseExtraKey + "' ELSE " + extraExpression + " END"
 		}
 		eligibleAccount := "platform IN (" + ollamaCloudUsagePlatformsSQL + ") AND type = 'apikey'"
 		groupIdentityChanged := ""

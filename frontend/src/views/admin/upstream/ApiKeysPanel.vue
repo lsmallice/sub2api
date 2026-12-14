@@ -1000,7 +1000,10 @@ async function confirmImport() {
         },
         concurrency: snapshot.concurrency,
         priority: snapshot.priority,
-        ...(bindNewAPI ? { extra: { newapi_rate_binding: { source: 'channel', channel_id: cid, token_id: target.id } } } : {}),
+        extra: {
+          upstream_wallet_channel_id: cid,
+          ...(bindNewAPI ? { newapi_rate_binding: { source: 'channel', channel_id: cid, token_id: target.id } } : {}),
+        },
         upstream_billing_probe_enabled: snapshot.upstream_billing_probe_enabled,
       })
     )

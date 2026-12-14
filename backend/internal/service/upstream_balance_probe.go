@@ -47,6 +47,10 @@ type UpstreamBalanceSnapshot struct {
 	// UpstreamBalanceSource* constants), so a reader knows how far to trust the
 	// unit: new-api amounts are converted with an assumed ratio.
 	Source string `json:"source,omitempty"`
+	// Reporting scopes are never used to share a probe, authorize a request or
+	// change a key's quota. Keep them outside Data, which may come from a donor.
+	AssetKey    string `json:"asset_key,omitempty"`
+	AssetWallet string `json:"asset_wallet,omitempty"`
 }
 
 func upstreamBalanceSnapshotNotDueYet(balance *UpstreamBalanceSnapshot, now time.Time) bool {

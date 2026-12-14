@@ -70,6 +70,7 @@ func TestNewAPIRateProbeChannelLifecycle(t *testing.T) {
 	first := probe()
 	require.Equal(t, "newapi", first.UpstreamKind)
 	require.NotNil(t, first.NewAPIRate)
+	require.NotEmpty(t, first.Balance.AssetWallet)
 	require.Equal(t, "6astra", first.NewAPIRate.Group)
 	require.Equal(t, 0.05, a.BillingRateMultiplier())
 	require.Equal(t, now.Add(5*time.Minute), first.NextProbeAt)
@@ -83,6 +84,7 @@ func TestNewAPIRateProbeChannelLifecycle(t *testing.T) {
 	second, err := svc.probeAutomatedAccount(context.Background(), 8)
 	require.NoError(t, err)
 	require.Equal(t, 0.1, *second.NewAPIRate.Rate)
+	require.Empty(t, second.Balance.AssetWallet, "a snapshot originally authenticated by another key is not a wallet proof")
 	require.Nil(t, second.SyncedRateMultiplier)
 	require.EqualValues(t, 1, groupCalls.Load())
 	require.EqualValues(t, 1, tokenCalls.Load())
@@ -98,6 +100,7 @@ func TestNewAPIRateProbeChannelLifecycle(t *testing.T) {
 	now = now.Add(5 * time.Minute)
 	failed := probe()
 	require.Equal(t, "channel_unavailable", failed.NewAPIRate.Error)
+	require.Equal(t, first.Balance.AssetWallet, failed.Balance.AssetWallet)
 	require.Equal(t, 0.08, *failed.NewAPIRate.Rate)
 	require.Equal(t, changed.ReceivedAt, failed.ReceivedAt)
 	require.Nil(t, failed.Data)
@@ -132,6 +135,47 @@ func TestNewAPIRateProbeChannelLifecycle(t *testing.T) {
 	probe()
 	evaluate()
 	require.Len(t, guard.clearCalls, 1)
+}
+
+func TestNewAPIRateSharedWalletAttribution(t *testing.T) {
+	server := upstreamTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/user/self/groups":
+			_, _ = io.WriteString(w, `{"success":true,"data":{"a":{"ratio":0.1},"b":{"ratio":0.2}}}`)
+		case "/api/token/":
+			_, _ = io.WriteString(w, `{"success":true,"data":{"total":3,"items":[{"id":1,"key":"demo-a","group":"a"},{"id":2,"key":"demo-b","group":"b"},{"id":3,"key":"demo-****","group":"b"}]}}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	})
+	channels := newMemoryUpstreamChannelRepo()
+	uid := int64(21)
+	channels.channels[7] = &UpstreamChannel{ID: 7, SiteURL: server.URL, SiteKind: "newapi", Status: "active", AuthUserID: &uid, AccessToken: "newapi-token:fake-admin"}
+	s := &UpstreamBillingProbeService{}
+	s.SetRateChannels(NewUpstreamChannelServiceWithClient(channels, nil, newLocalUpstreamChannelClient()))
+	observe := func(key string, extra map[string]any) *UpstreamBillingProbeSnapshot {
+		a := &Account{Type: AccountTypeAPIKey, Platform: PlatformOpenAI, Extra: extra, Credentials: map[string]any{"base_url": server.URL, "api_key": key}}
+		target := upstreamBillingProbeTarget{apiKey: key}
+		b := &UpstreamBalanceSnapshot{Status: "ok", Data: map[string]any{"wallet_route_identity": upstreamWalletRouteProof(a, target, server.URL)}}
+		snap := &UpstreamBillingProbeSnapshot{UpstreamKind: UpstreamKindNewAPI, Balance: b}
+		s.probeNewAPIRate(context.Background(), a, target, server.URL, time.Now(), nil, snap, true)
+		s.identifyUpstreamAsset(context.Background(), a, target, server.URL, nil, snap)
+		return snap
+	}
+	first := observe("sk-demo-a", nil)
+	second := observe("sk-demo-b", nil)
+	require.NotEmpty(t, first.Balance.AssetWallet)
+	require.Equal(t, first.Balance.AssetWallet, second.Balance.AssetWallet)
+	require.NotEqual(t, first.NewAPIRate.Group, second.NewAPIRate.Group)
+	require.NotEqual(t, first.Balance.AssetKey, second.Balance.AssetKey)
+	declared := map[string]any{NewAPIRateBindingKey: NewAPIRateBinding{Source: "channel", ChannelID: 7, TokenID: 3}}
+	require.Empty(t, observe("sk-demo-c", declared).Balance.AssetWallet)
+	declared[UpstreamWalletChannelKey] = 7
+	masked := observe("sk-demo-c", declared)
+	require.Equal(t, first.Balance.AssetWallet, masked.Balance.AssetWallet)
+	require.Nil(t, masked.Data, "wallet attribution must not promote a reference quote")
+	require.Equal(t, newAPIBoundRate, masked.NewAPIRate.Source)
 }
 
 func TestNewAPIRatePublicReferenceIsIsolated(t *testing.T) {

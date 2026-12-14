@@ -2021,6 +2021,13 @@
                   v-if="showNewAPIRates && upstreamBillingAutoProbeEnabled"
                   :key="account.id"
                   v-model="newAPIRateBinding"
+                  v-model:wallet-channel-id="walletChannelId"
+                  :base-url="editBaseUrl"
+                />
+                <UpstreamWalletSelect
+                  v-else-if="showWalletChannel && upstreamBillingAutoProbeEnabled && showEditSection('advanced')"
+                  :key="account.id"
+                  v-model="walletChannelId"
                   :base-url="editBaseUrl"
                 />
               </div>
@@ -2591,6 +2598,7 @@ import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.
 import ModelWhitelistAutoSyncPanel from '@/components/account/ModelWhitelistAutoSyncPanel.vue'
 import UpstreamRateGuardCard from '@/components/account/UpstreamRateGuardCard.vue'
 import NewAPIRateSettings from '@/components/account/NewAPIRateSettings.vue'
+import UpstreamWalletSelect from '@/components/account/UpstreamWalletSelect.vue'
 import { validNewAPIRateBinding } from '@/components/account/newAPIRate'
 import UpstreamBalanceAlertCard from '@/components/account/UpstreamBalanceAlertCard.vue'
 import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
@@ -3294,6 +3302,10 @@ const autoResetCreditSummary = computed(() => {
 })
 const upstreamBillingAutoProbeEnabled = ref(false)
 const newAPIRateBinding = ref<NewAPIRateBinding>({ source: 'auto' })
+const walletChannelId = ref(0)
+const showWalletChannel = computed(() => !props.adapter && props.account?.type === 'apikey' && (
+  props.account.extra?.upstream_billing_probe?.upstream_kind === 'sub2api' || !!props.account.extra?.upstream_wallet_channel_id
+))
 const showNewAPIRates = computed(() => !props.adapter && props.account?.type === 'apikey' && (
   props.account.extra?.upstream_billing_probe?.upstream_kind === 'newapi' || !!props.account.extra?.newapi_rate_binding
 ))
@@ -4001,6 +4013,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
 		typeof extra?.auto_reset_credit_7d_threshold === 'number' ? extra.auto_reset_credit_7d_threshold * 100 : 100
 	upstreamBillingAutoProbeEnabled.value = extra?.upstream_billing_probe_enabled === true
   newAPIRateBinding.value = { source: 'auto', ...(newAccount.extra?.newapi_rate_binding ?? {}) }
+  walletChannelId.value = newAccount.extra?.upstream_wallet_channel_id ?? 0
   upstreamBillingRateSyncEnabled.value =
     !publicNewAPIRate.value && upstreamBillingAutoProbeEnabled.value && extra?.upstream_billing_rate_sync_enabled === true
   const rawRateGuard = extra?.upstream_rate_guard as Record<string, unknown> | undefined
@@ -5911,6 +5924,12 @@ const handleSubmit = async () => {
       }
     }
 
+    if (showWalletChannel.value && !showNewAPIRates.value && upstreamBillingAutoProbeEnabled.value) {
+      updatePayload.extra = {
+        ...(updatePayload.extra ?? props.account.extra ?? {}),
+        upstream_wallet_channel_id: walletChannelId.value || null,
+      }
+    }
     if (showNewAPIRates.value && upstreamBillingAutoProbeEnabled.value) {
       const binding = newAPIRateBinding.value
       if (!validNewAPIRateBinding(binding)) {
@@ -5921,6 +5940,7 @@ const handleSubmit = async () => {
       updatePayload.extra = {
         ...(updatePayload.extra ?? props.account.extra ?? {}),
         newapi_rate_binding: clean.source === 'auto' && !clean.notify_increase ? null : clean,
+        upstream_wallet_channel_id: clean.source === 'channel' && walletChannelId.value === clean.channel_id ? walletChannelId.value : null,
       }
     }
     const canContinue = await ensureAntigravityMixedChannelConfirmed(async () => {

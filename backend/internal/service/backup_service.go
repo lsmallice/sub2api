@@ -253,6 +253,7 @@ var DefaultCriticalExcludeTableData = []string{
 	"public.upstream_balance_samples",
 	"public.upstream_monitor_alerts",
 	"public.upstream_monitor_daily",
+	"public.upstream_monitor_asset_daily",
 	"public.upstream_rate_changes",
 	"public.local_reasoning_results",
 	"public.group_quality_check_results",
