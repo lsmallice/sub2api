@@ -473,6 +473,47 @@ func TestUpstreamBillingProbeSyncsResolvedRateForAllAPIKeyPlatforms(t *testing.T
 	}
 }
 
+func TestUpstreamBillingProbeMainSiteFollowsLargeRateChanges(t *testing.T) {
+	ctx := context.Background()
+	initial := 1.0
+	account := &Account{
+		ID: 17, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, RateMultiplier: &initial,
+		Credentials: map[string]any{"api_key": "demo", "base_url": "https://upstream.example"},
+		Extra: map[string]any{
+			UpstreamBillingProbeEnabledExtraKey:    true,
+			UpstreamBillingRateSyncEnabledExtraKey: true,
+			UpstreamBillingProbeExtraKey: map[string]any{
+				"status": "ok", "upstream_kind": "sub2api", "rate_sync_rejected_reason": "drop_too_steep",
+				"rate_sync_rejected_value": 0.05, "rate_sync_rejected_at": "2026-07-13T00:00:00Z",
+			},
+		},
+	}
+	repo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{account.ID: account}}
+	price := 0.05
+	transport := &dedupProbeHTTPTransport{handler: func(req *http.Request) (int, http.Header, string) {
+		if req.URL.Path == upstreamBalanceProbePath {
+			return 200, nil, `{"isValid":true,"remaining":5,"unit":"USD"}`
+		}
+		return 200, nil, fmt.Sprintf(`{"object":"sub2api.key_billing","schema_version":1,"billing_scope":"token","group_rate_multiplier":1,"user_rate_multiplier":%[1]g,"resolved_rate_multiplier":%[1]g,"peak_rate_enabled":false,"effective_rate_multiplier":%[1]g,"observed_at":"2026-07-13T01:00:00Z"}`, price)
+	}}
+	svc := newUpstreamBillingProbeTestService(repo, transport, &upstreamBillingProbeSettingRepo{})
+	snap, err := svc.probeScheduledAccount(ctx, account.ID, 30)
+	require.NoError(t, err)
+	require.NotNil(t, snap)
+	require.Equal(t, 0.05, account.BillingRateMultiplier())
+	require.Equal(t, 0.05, *snap.SyncedRateMultiplier)
+	require.Empty(t, snap.RateSyncRejectedReason)
+	require.Nil(t, snap.RateSyncRejectedValue)
+	require.Nil(t, snap.RateSyncRejectedAt)
+
+	price = 0.8
+	snap, err = svc.ProbeAccount(ctx, account.ID)
+	require.NoError(t, err)
+	require.Equal(t, 0.8, *snap.SyncedRateMultiplier)
+	require.Equal(t, 0.8, account.BillingRateMultiplier())
+	require.Empty(t, snap.RateSyncRejectedReason)
+}
+
 func TestUpstreamBillingProbeOnlyDoesNotChangeAccountRate(t *testing.T) {
 	initialRate := 0.25
 	account := &Account{
@@ -1491,7 +1532,7 @@ func TestUpstreamBillingProbeRateSyncOverflowProducesMarshalableSnapshot(t *test
 	t.Run("negative_overflow_neg1e308_validator_finite", func(t *testing.T) {
 		_, reason, declared, valid := validateUpstreamBillingProbeSyncRate(
 			map[string]any{"resolved_rate_multiplier": -1e308},
-			1.0,
+			nil,
 			false,
 			nil,
 		)

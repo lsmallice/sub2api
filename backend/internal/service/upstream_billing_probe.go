@@ -2186,7 +2186,7 @@ func proposeUpstreamRateSync(account *Account, snapshot *UpstreamBillingProbeSna
 	// 指数退避——探测本身成功了，原始声明照常存进快照供展示。
 	var syncRate *float64
 	if upstreamBillingRateSyncEnabled(account) {
-		if value, rejectReason, declaredRounded, valid := validateUpstreamBillingProbeSyncRate(data, previousRate, allowAnomalyOverride, expectedRateMultiplier); valid {
+		if value, rejectReason, declaredRounded, valid := validateUpstreamBillingProbeSyncRate(data, account, allowAnomalyOverride, expectedRateMultiplier); valid {
 			syncRate = &value
 			snapshot.SyncedRateMultiplier = &value
 		} else {
@@ -2416,20 +2416,13 @@ func upstreamBillingRateAt(data map[string]any, now time.Time) (float64, bool) {
 // A rejected declaration leaves the current multiplier untouched; the probe
 // still records an OK snapshot carrying the raw declaration for display.
 func upstreamBillingProbeSyncRate(data map[string]any) (float64, bool) {
-	value, ok := resolveAccountExtraNumber(data, "resolved_rate_multiplier")
-	if !ok || math.IsNaN(value) || math.IsInf(value, 0) {
-		return 0, false
-	}
-	rounded := math.Round(value*upstreamBillingProbeAccountRateScale) / upstreamBillingProbeAccountRateScale
-	if math.IsNaN(rounded) || math.IsInf(rounded, 0) || rounded <= 0 || rounded > upstreamBillingRateSyncMaxMultiplier {
-		return 0, false
-	}
-	return rounded, true
+	value, _, _, ok := validateUpstreamBillingProbeSyncRate(data, nil, false, nil)
+	return value, ok
 }
 
 func validateUpstreamBillingProbeSyncRate(
 	data map[string]any,
-	previousRate float64,
+	account *Account,
 	allowAnomalyOverride bool,
 	expectedRateMultiplier *float64,
 ) (float64, string, *float64, bool) {
@@ -2456,7 +2449,12 @@ func validateUpstreamBillingProbeSyncRate(
 		}
 		return rounded, "", &declared, true
 	}
-	baseline := previousRate
+	// Main-site sync follows the validated base rate. Only self-operated
+	// subsites require confirmation for large changes relative to their rate.
+	if !account.IsSelfOperated() {
+		return rounded, "", &declared, true
+	}
+	baseline := account.BillingRateMultiplier()
 	if baseline <= 0 {
 		baseline = 1.0
 	}

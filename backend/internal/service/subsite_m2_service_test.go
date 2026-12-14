@@ -529,7 +529,8 @@ func TestSubsitePreviewUpstreamModels_EnforcesSSRFAndSubsiteScope(t *testing.T) 
 
 // --- R4 Rate Anomaly Validation & Safe Probe Tests ---
 
-func TestValidateUpstreamBillingProbeSyncRate_BoundsAndRelativeDelta(t *testing.T) {
+func TestValidateUpstreamBillingProbeSyncRate_SubsiteBoundsAndRelativeDelta(t *testing.T) {
+	subsiteID := int64(1)
 	ptrFloat := func(v float64) *float64 { return &v }
 	tests := []struct {
 		name                 string
@@ -632,7 +633,8 @@ func TestValidateUpstreamBillingProbeSyncRate_BoundsAndRelativeDelta(t *testing.
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			rate, reason, _, ok := validateUpstreamBillingProbeSyncRate(tc.data, tc.prevRate, tc.allowAnomalyOverride, tc.expectedRate)
+			account := &Account{SubsiteID: &subsiteID, RateMultiplier: &tc.prevRate}
+			rate, reason, _, ok := validateUpstreamBillingProbeSyncRate(tc.data, account, tc.allowAnomalyOverride, tc.expectedRate)
 			require.Equal(t, tc.wantOK, ok)
 			require.Equal(t, tc.wantReason, reason)
 			if tc.wantOK {
