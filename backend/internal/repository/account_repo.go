@@ -1286,7 +1286,11 @@ func lockAndMergeAccountProbeExtraDetailed(
 	probeExplicitlyDisabled := probeEnabledPresent && !probeEnabled
 	extraOriginsUnchanged := !service.UpstreamExtraOriginsChanged(currentExtra, extra)
 	if identityUnchanged && extraOriginsUnchanged && !probeExplicitlyDisabled {
-		if snapshot, ok, err := decodeAccountExtraJSON(currentSnapshot); err != nil {
+		if service.NewAPIRateTargetChanged(currentExtra, extra) {
+			if pending := service.NewAPIRateRebindSnapshot(currentExtra); pending != nil {
+				extra[service.UpstreamBillingProbeExtraKey] = pending
+			}
+		} else if snapshot, ok, err := decodeAccountExtraJSON(currentSnapshot); err != nil {
 			return nil, false, err
 		} else if ok {
 			extra[service.UpstreamBillingProbeExtraKey] = snapshot
@@ -4021,6 +4025,10 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 	if err != nil {
 		return err
 	}
+	expectedBinding, err := json.Marshal(account.Extra[service.NewAPIRateBindingKey])
+	if err != nil {
+		return err
+	}
 	client := clientFromContext(ctx, r.client)
 	proxyMatches, err := lockAndMatchProbeProxyIdentity(ctx, client, account)
 	if err != nil {
@@ -4055,8 +4063,9 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 			AND COALESCE(extra -> 'upstream_billing_probe_enabled', 'null'::jsonb) = $8::jsonb
 			AND COALESCE(extra -> 'upstream_billing_rate_sync_enabled', 'null'::jsonb) = $9::jsonb
 			AND ($10::numeric IS NULL OR rate_multiplier = $11::numeric)
+			AND COALESCE(extra -> 'newapi_rate_binding', 'null'::jsonb) = $12::jsonb
 			AND deleted_at IS NULL
-	`, string(payload), account.ID, account.Platform, account.Type, string(credentials), proxyID, string(expectedSnapshotJSON), string(expectedEnabledJSON), string(expectedRateSyncEnabledJSON), rateMultiplier, expectedRateMultiplier)
+	`, string(payload), account.ID, account.Platform, account.Type, string(credentials), proxyID, string(expectedSnapshotJSON), string(expectedEnabledJSON), string(expectedRateSyncEnabledJSON), rateMultiplier, expectedRateMultiplier, string(expectedBinding))
 	if err != nil {
 		return err
 	}

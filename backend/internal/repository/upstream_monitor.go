@@ -42,10 +42,13 @@ WITH src AS (
     NULLIF(probe->'balance'->>'received_at','') AS balance_received_at,
     NULLIF(probe->'balance'->>'fresh_until','') AS balance_fresh_until,
     NULLIF(probe->'balance'->>'last_error','') AS balance_error,
-    NULLIF(probe->'data'->>'effective_rate_multiplier','') AS rate_text,
+    COALESCE(probe->'newapi_rate'->>'rate', NULLIF(probe->'data'->>'effective_rate_multiplier','')) AS rate_text,
+    probe->'newapi_rate'->>'source' AS rate_source,
+    probe->'newapi_rate'->>'group' AS rate_group,
+    probe->>'fresh_until' AS rate_fresh_until,
     NULLIF(probe->>'status','') AS rate_status,
     NULLIF(probe->>'received_at','') AS rate_received_at,
-    NULLIF(probe->>'last_error','') AS rate_error,
+    COALESCE(probe->'newapi_rate'->>'error', NULLIF(probe->>'last_error','')) AS rate_error,
     NULLIF(probe->>'synced_rate_multiplier','') AS rate_synced_text,
     probe->'balance' AS balance_json
   FROM src
@@ -74,10 +77,13 @@ WITH shaped AS (
     NULLIF(extra->'upstream_billing_probe'->'balance'->>'received_at','') AS balance_received_at,
     NULLIF(extra->'upstream_billing_probe'->'balance'->>'fresh_until','') AS balance_fresh_until,
     NULLIF(extra->'upstream_billing_probe'->'balance'->>'last_error','') AS balance_error,
-    NULLIF(extra->'upstream_billing_probe'->'data'->>'effective_rate_multiplier','') AS rate_text,
+    COALESCE(extra->'upstream_billing_probe'->'newapi_rate'->>'rate', NULLIF(extra->'upstream_billing_probe'->'data'->>'effective_rate_multiplier','')) AS rate_text,
+    extra->'upstream_billing_probe'->'newapi_rate'->>'source' AS rate_source,
+    extra->'upstream_billing_probe'->'newapi_rate'->>'group' AS rate_group,
+    extra->'upstream_billing_probe'->>'fresh_until' AS rate_fresh_until,
     NULLIF(extra->'upstream_billing_probe'->>'status','') AS rate_status,
     NULLIF(extra->'upstream_billing_probe'->>'received_at','') AS rate_received_at,
-    NULLIF(extra->'upstream_billing_probe'->>'last_error','') AS rate_error,
+    COALESCE(extra->'upstream_billing_probe'->'newapi_rate'->>'error', NULLIF(extra->'upstream_billing_probe'->>'last_error','')) AS rate_error,
     NULLIF(extra->'upstream_billing_probe'->>'synced_rate_multiplier','') AS rate_synced_text,
     extra->>'upstream_billing_rate_sync_enabled' AS rate_sync_text,
     extra->'upstream_billing_probe'->'balance' AS balance_json
@@ -99,7 +105,7 @@ const upstreamMonitorSelectColumns = `
   v.balance_text, v.wallet_balance_text, v.wallet_status, v.unit_assumed_text, v.unit, v.unlimited_text, v.balance_status, v.balance_received_at, v.balance_fresh_until, v.balance_error,
   v.rate_text, v.rate_status, v.rate_received_at, v.rate_error, v.rate_synced_text, v.rate_sync_text,
   st.last_sample_at, ar.threshold::float8, COALESCE(ar.enabled, false),
-  v.balance_json::text`
+  v.balance_json::text, COALESCE(v.rate_source,''), COALESCE(v.rate_group,''), v.rate_fresh_until`
 
 // The status filter treats a fresh-window expiry as stale even though the
 // stored status is still "ok", matching the value the UI displays.
@@ -173,11 +179,12 @@ func scanUpstreamMonitorAccount(row scannable) (service.UpstreamMonitorAccount, 
 	var alertThreshold sql.NullFloat64
 	var alertEnabled bool
 	var balanceJSON sql.NullString
+	var rateFresh sql.NullString
 	err := row.Scan(
 		&item.AccountID, &item.Name, &notes, &item.Platform, &item.Type, &item.Status, &upstreamKind,
 		&balanceText, &walletBalanceText, &walletStatus, &unitAssumedText, &unit, &unlimitedText, &balanceStatus, &balanceRead, &balanceFresh, &balanceErr,
 		&rateText, &rateStatus, &rateRead, &rateErr, &rateSynced, &rateSync, &lastSample,
-		&alertThreshold, &alertEnabled, &balanceJSON,
+		&alertThreshold, &alertEnabled, &balanceJSON, &item.RateSource, &item.RateGroup, &rateFresh,
 	)
 	if err != nil {
 		return item, err
@@ -210,6 +217,7 @@ func scanUpstreamMonitorAccount(row scannable) (service.UpstreamMonitorAccount, 
 	}
 	item.RateSyncEnabled = rateSync.String == "true"
 	item.RateReadAt = service.ParseUpstreamSnapshotTime(rateRead.String)
+	item.RateFreshTo = service.ParseUpstreamSnapshotTime(rateFresh.String)
 	if lastSample.Valid {
 		value := lastSample.Time.UTC()
 		item.LastSampledAt = &value
@@ -354,7 +362,7 @@ WHERE changed_at >= $1 AND ($2 = 0 OR account_id = $2)
 		return []service.UpstreamRateChange{}, 0, nil
 	}
 	rows, err := r.db.QueryContext(ctx, `
-SELECT c.id, c.account_id, COALESCE(a.name,''), c.old_rate::float8, c.new_rate::float8, c.changed_at
+SELECT c.id, c.account_id, COALESCE(a.name,''), c.old_rate::float8, c.new_rate::float8, c.changed_at, c.source
 FROM upstream_rate_changes c
 LEFT JOIN accounts a ON a.id = c.account_id
 WHERE c.changed_at >= $1 AND ($2 = 0 OR c.account_id = $2)
@@ -369,7 +377,7 @@ LIMIT $4 OFFSET $5`,
 	items := make([]service.UpstreamRateChange, 0, filter.PageSize)
 	for rows.Next() {
 		var item service.UpstreamRateChange
-		if err := rows.Scan(&item.ID, &item.AccountID, &item.Name, &item.OldRate, &item.NewRate, &item.ChangedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.AccountID, &item.Name, &item.OldRate, &item.NewRate, &item.ChangedAt, &item.Source); err != nil {
 			return nil, 0, err
 		}
 		item.ChangePct = service.UpstreamRateChangePct(item.OldRate, item.NewRate)
@@ -398,8 +406,17 @@ SELECT a.id,
     ELSE ''
   END,
   COALESCE(NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'unit',''), NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_unit',''), ''),
-  COALESCE(NULLIF(a.extra->'upstream_billing_probe'->'data'->>'effective_rate_multiplier',''),''),
-  COALESCE((a.extra->'upstream_billing_probe'->'balance')::text,'')
+  CASE WHEN a.extra->'upstream_billing_probe' ? 'newapi_rate' THEN
+    CASE WHEN a.extra #>> '{upstream_billing_probe,newapi_rate,error}' IS NULL
+      THEN COALESCE(a.extra #>> '{upstream_billing_probe,newapi_rate,rate}', '') ELSE '' END
+    ELSE COALESCE(NULLIF(a.extra->'upstream_billing_probe'->'data'->>'effective_rate_multiplier',''),'') END,
+  COALESCE((a.extra->'upstream_billing_probe'->'balance')::text,''),
+  COALESCE(a.extra #>> '{upstream_billing_probe,newapi_rate,source}', ''),
+  CASE WHEN a.extra->'upstream_billing_probe' ? 'newapi_rate' THEN md5(jsonb_build_array(
+    a.extra #>> '{upstream_billing_probe,newapi_rate,source}', a.extra #>> '{upstream_billing_probe,newapi_rate,group}',
+    a.extra #>> '{newapi_rate_binding,channel_id}', a.extra #>> '{newapi_rate_binding,token_id}',
+    a.credentials->>'base_url')::text) ELSE '' END,
+  COALESCE(a.extra #>> '{newapi_rate_binding,notify_increase}' = 'true',false)
 FROM accounts a
 WHERE a.deleted_at IS NULL AND a.extra ? 'upstream_billing_probe'`)
 	if err != nil {
@@ -409,7 +426,7 @@ WHERE a.deleted_at IS NULL AND a.extra ? 'upstream_billing_probe'`)
 	items := make([]service.UpstreamProbeSnapshot, 0, 256)
 	for rows.Next() {
 		var item service.UpstreamProbeSnapshot
-		if err := rows.Scan(&item.AccountID, &item.BalanceStatus, &item.BalanceText, &item.BalanceScope, &item.Unit, &item.RateText, &item.BalanceJSON); err != nil {
+		if err := rows.Scan(&item.AccountID, &item.BalanceStatus, &item.BalanceText, &item.BalanceScope, &item.Unit, &item.RateText, &item.BalanceJSON, &item.RateSource, &item.RateScope, &item.NotifyIncrease); err != nil {
 			return nil, err
 		}
 		item.Usage = service.ParseUpstreamUsageSummary(item.BalanceJSON)
@@ -420,7 +437,7 @@ WHERE a.deleted_at IS NULL AND a.extra ? 'upstream_billing_probe'`)
 
 func (r *upstreamMonitorRepository) LoadSampleStates(ctx context.Context) (map[int64]service.UpstreamMonitorState, error) {
 	rows, err := r.db.QueryContext(ctx, `
-SELECT account_id, last_balance::float8, COALESCE(last_unit,''), last_rate::float8, last_sample_at
+SELECT account_id, last_balance::float8, COALESCE(last_unit,''), last_rate::float8, last_sample_at, COALESCE(last_rate_scope, '')
 FROM upstream_monitor_state`)
 	if err != nil {
 		return nil, err
@@ -430,12 +447,12 @@ FROM upstream_monitor_state`)
 	for rows.Next() {
 		var accountID int64
 		var balance, rate sql.NullFloat64
-		var unit string
+		var unit, rateScope string
 		var lastSample sql.NullTime
-		if err := rows.Scan(&accountID, &balance, &unit, &rate, &lastSample); err != nil {
+		if err := rows.Scan(&accountID, &balance, &unit, &rate, &lastSample, &rateScope); err != nil {
 			return nil, err
 		}
-		state := service.UpstreamMonitorState{LastUnit: unit}
+		state := service.UpstreamMonitorState{LastUnit: unit, LastRateScope: rateScope}
 		if balance.Valid {
 			value := balance.Float64
 			state.LastBalance = &value
@@ -496,12 +513,13 @@ ON CONFLICT (day, account_id) DO UPDATE SET
 			stateUnit = write.Unit
 		}
 		if _, err := tx.ExecContext(ctx, `
-INSERT INTO upstream_monitor_state(account_id, last_balance, last_unit, last_rate, last_sample_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, NOW())
+INSERT INTO upstream_monitor_state(account_id, last_balance, last_unit, last_rate, last_sample_at, last_rate_scope, updated_at)
+VALUES ($1, $2, $3, $4, $5, $8, NOW())
 ON CONFLICT (account_id) DO UPDATE SET
   last_balance = CASE WHEN $6 THEN EXCLUDED.last_balance ELSE upstream_monitor_state.last_balance END,
   last_unit = CASE WHEN $6 THEN EXCLUDED.last_unit ELSE upstream_monitor_state.last_unit END,
   last_rate = CASE WHEN $7 THEN EXCLUDED.last_rate ELSE upstream_monitor_state.last_rate END,
+  last_rate_scope = CASE WHEN $7 THEN EXCLUDED.last_rate_scope ELSE upstream_monitor_state.last_rate_scope END,
   last_sample_at = CASE WHEN $5 IS NOT NULL THEN EXCLUDED.last_sample_at ELSE upstream_monitor_state.last_sample_at END,
   updated_at = NOW()`,
 			write.AccountID,
@@ -511,13 +529,14 @@ ON CONFLICT (account_id) DO UPDATE SET
 			sampleArg,
 			write.HasBalance,
 			write.HasRate,
+			write.RateScope,
 		); err != nil {
 			return err
 		}
 		if write.RateChanged && write.PreviousRate != nil {
 			if _, err := tx.ExecContext(ctx, `
 INSERT INTO upstream_rate_changes(account_id, old_rate, new_rate, source, changed_at)
-VALUES ($1, $2, $3, 'probe', $4)`, write.AccountID, *write.PreviousRate, write.Rate, time.Now().UTC()); err != nil {
+VALUES ($1, $2, $3, COALESCE(NULLIF($5::text,''),'probe'), $4)`, write.AccountID, *write.PreviousRate, write.Rate, time.Now().UTC(), write.RateSource); err != nil {
 				return err
 			}
 		}

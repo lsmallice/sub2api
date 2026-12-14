@@ -1111,6 +1111,21 @@ describe('EditAccountModal', () => {
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai_responses_supported).toBe(false)
   })
 
+  it('keeps a public New API group and rate alerts on an unrelated edit', async () => {
+    const binding = { source: 'public' as const, group: 'Pro', notify_increase: true, notify_email: true }
+    const account = buildAccount()
+    account.extra = { newapi_rate_binding: binding, upstream_billing_probe_enabled: true }
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    expect(wrapper.find('[data-testid="newapi-rate-settings"]').exists()).toBe(true)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.newapi_rate_binding).toEqual(binding)
+    wrapper.unmount()
+  })
+
   it('submits the account upstream billing auto-probe setting', async () => {
     const account = buildAccount()
     updateAccountMock.mockReset()

@@ -525,8 +525,8 @@ func (c *UpstreamChannelClient) NewAPIAPIKeyGroups(
 	var groups []UpstreamAPIKeyGroup
 	// Shape 1: {"default": {"desc": "默认分组", "ratio": 1}, ...}
 	var objMap map[string]struct {
-		Desc  string  `json:"desc"`
-		Ratio float64 `json:"ratio"`
+		Desc  string   `json:"desc"`
+		Ratio *float64 `json:"ratio"`
 	}
 	if err := json.Unmarshal(raw, &objMap); err == nil && len(objMap) > 0 {
 		for name, meta := range objMap {
@@ -534,11 +534,15 @@ func (c *UpstreamChannelClient) NewAPIAPIKeyGroups(
 			if trimmed == "" {
 				continue
 			}
-			groups = append(groups, UpstreamAPIKeyGroup{
-				Name:        trimmed,
-				Description: strings.TrimSpace(meta.Desc),
-				Ratio:       meta.Ratio,
-			})
+			group := UpstreamAPIKeyGroup{
+				Name:         trimmed,
+				Description:  strings.TrimSpace(meta.Desc),
+				RatioMissing: meta.Ratio == nil,
+			}
+			if meta.Ratio != nil {
+				group.Ratio = *meta.Ratio
+			}
+			groups = append(groups, group)
 		}
 	} else {
 		// Shape 2: {"default": "默认分组", ...}
@@ -550,18 +554,19 @@ func (c *UpstreamChannelClient) NewAPIAPIKeyGroups(
 					continue
 				}
 				groups = append(groups, UpstreamAPIKeyGroup{
-					Name:        trimmed,
-					Description: strings.TrimSpace(desc),
-					Ratio:       1,
+					Name:         trimmed,
+					Description:  strings.TrimSpace(desc),
+					Ratio:        1,
+					RatioMissing: true,
 				})
 			}
 		} else {
 			// Shape 3: [{"name": "default", "desc": "...", "ratio": 1}]
 			var list []struct {
-				ID    int64   `json:"id"`
-				Name  string  `json:"name"`
-				Desc  string  `json:"desc"`
-				Ratio float64 `json:"ratio"`
+				ID    int64    `json:"id"`
+				Name  string   `json:"name"`
+				Desc  string   `json:"desc"`
+				Ratio *float64 `json:"ratio"`
 			}
 			if err := json.Unmarshal(raw, &list); err == nil {
 				for _, item := range list {
@@ -569,12 +574,16 @@ func (c *UpstreamChannelClient) NewAPIAPIKeyGroups(
 					if trimmed == "" {
 						continue
 					}
-					groups = append(groups, UpstreamAPIKeyGroup{
-						ID:          item.ID,
-						Name:        trimmed,
-						Description: strings.TrimSpace(item.Desc),
-						Ratio:       item.Ratio,
-					})
+					group := UpstreamAPIKeyGroup{
+						ID:           item.ID,
+						Name:         trimmed,
+						Description:  strings.TrimSpace(item.Desc),
+						RatioMissing: item.Ratio == nil,
+					}
+					if item.Ratio != nil {
+						group.Ratio = *item.Ratio
+					}
+					groups = append(groups, group)
 				}
 			}
 		}

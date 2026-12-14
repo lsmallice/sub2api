@@ -1408,7 +1408,7 @@ export interface TempUnschedulableStatus {
 }
 
 export interface UpstreamBillingData {
-  object: 'sub2api.key_billing'
+  object: 'sub2api.key_billing' | 'newapi.group_rate'
   schema_version: 1
   billing_scope: 'token'
   group_rate_multiplier: number
@@ -1426,8 +1426,26 @@ export interface UpstreamBillingData {
 
 export type UpstreamBillingProbeStatus = 'ok' | 'unsupported' | 'failed' | 'pending'
 
+export interface NewAPIRateBinding {
+  source: 'auto' | 'channel' | 'public'
+  channel_id?: number
+  token_id?: number
+  group?: string
+  notify_increase?: boolean
+  notify_email?: boolean
+}
+
+export interface NewAPIRateSnapshot {
+  source?: 'newapi_channel' | 'newapi_bound' | 'newapi_public'
+  group?: string
+  rate?: number
+  error?: string
+}
+
 export interface UpstreamBillingProbeSnapshot {
   status: UpstreamBillingProbeStatus
+  newapi_rate?: NewAPIRateSnapshot
+  rate_next_probe_at?: string
   data?: UpstreamBillingData
   received_at?: string
   fresh_until?: string
@@ -1728,6 +1746,7 @@ export interface Account {
     upstream_billing_probe_enabled?: boolean
     upstream_billing_rate_sync_enabled?: boolean
     upstream_billing_probe?: UpstreamBillingProbeSnapshot
+    newapi_rate_binding?: NewAPIRateBinding
     upstream_rate_guard?: UpstreamRateGuardConfig
     upstream_rate_guard_pause?: UpstreamRateGuardPause
     upstream_balance_alert?: UpstreamBalanceAlertConfig

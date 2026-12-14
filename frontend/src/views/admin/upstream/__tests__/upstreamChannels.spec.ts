@@ -414,6 +414,7 @@ describe('ApiKeysPanel New API tokens & pool import', () => {
         name: 'Star NewAPI - prod-token',
         platform: 'openai',
         type: 'apikey',
+        extra: { newapi_rate_binding: { source: 'channel', channel_id: 2, token_id: 10 } },
         credentials: {
           api_key: 'sk-demo1234',
           base_url: 'https://newapi.example.com',

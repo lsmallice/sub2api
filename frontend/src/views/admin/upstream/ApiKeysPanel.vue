@@ -610,7 +610,7 @@ const newAPIGroupOptions = computed(() => {
   for (const group of groups.value) {
     if (seen.has(group.name)) continue
     seen.add(group.name)
-    const ratioSuffix = group.ratio ? ` × ${group.ratio}` : ''
+    const ratioSuffix = !group.ratio_missing && Number.isFinite(group.ratio) ? ` × ${group.ratio}` : ''
     base.push({ label: `${group.name}${ratioSuffix}`, value: group.name })
   }
   if (form.group_name && !seen.has(form.group_name)) {
@@ -974,6 +974,7 @@ async function confirmImport() {
   const opId = ++importOpSeq
   const cid = channelId.value
   const target = importTarget.value
+  const bindNewAPI = isNewAPI.value && importForm.upstream_billing_probe_enabled
   const parsedPriority = String(importForm.priority ?? '').trim() === '' ? NaN : Number(importForm.priority)
   const snapshot = {
     name: importForm.name.trim(),
@@ -999,6 +1000,7 @@ async function confirmImport() {
         },
         concurrency: snapshot.concurrency,
         priority: snapshot.priority,
+        ...(bindNewAPI ? { extra: { newapi_rate_binding: { source: 'channel', channel_id: cid, token_id: target.id } } } : {}),
         upstream_billing_probe_enabled: snapshot.upstream_billing_probe_enabled,
       })
     )

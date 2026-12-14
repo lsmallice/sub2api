@@ -12,6 +12,41 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestNewAPIRateRebindingRetainsWalletAndRejectsLateProbe(t *testing.T) {
+	ctx := context.Background()
+	tx := testEntTx(t)
+	repo := newAccountRepositoryWithSQL(tx.Client(), tx, nil)
+	account := mustCreateAccount(t, tx.Client(), &service.Account{
+		Name: "test-rate-rebind", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+		Credentials: map[string]any{"api_key": "synthetic-local-only"},
+		Extra: map[string]any{
+			service.UpstreamBillingProbeEnabledExtraKey: true,
+			service.NewAPIRateBindingKey:                map[string]any{"source": "public", "group": "A"},
+			service.UpstreamBillingProbeExtraKey: map[string]any{
+				"status": "ok", "upstream_kind": "newapi",
+				"newapi_rate": map[string]any{"source": "newapi_public", "group": "A", "rate": 0.05},
+				"balance":     map[string]any{"status": "ok", "data": map[string]any{"wallet_balance": 18.0}},
+			},
+		},
+	})
+	edit, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	edit.Extra[service.NewAPIRateBindingKey] = map[string]any{"source": "public", "group": "B"}
+	require.NoError(t, repo.UpdateWithAccountBillingSettings(ctx, edit, nil, nil, nil))
+	got, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	snap := service.BuildUpstreamBillingRateSnapshotItems([]service.Account{*got})[0].Snapshot
+	require.NotNil(t, snap)
+	require.Equal(t, "newapi", snap.UpstreamKind)
+	require.Nil(t, snap.NewAPIRate)
+	require.NotNil(t, snap.Balance)
+	require.Equal(t, 18.0, snap.Balance.Data["wallet_balance"])
+	// Change only the binding so even an identical prior snapshot is fenced.
+	_, err = tx.ExecContext(ctx, `UPDATE accounts SET extra=jsonb_set(extra,'{newapi_rate_binding,group}','"C"') WHERE id=$1`, account.ID)
+	require.NoError(t, err)
+	require.ErrorIs(t, repo.UpdateUpstreamBillingProbeSnapshot(ctx, got, snap, nil), service.ErrUpstreamBillingProbeIdentityChanged)
+}
+
 func TestAccountUpdatePreservesConcurrentProbeSnapshot(t *testing.T) {
 	ctx := context.Background()
 	tx := testEntTx(t)

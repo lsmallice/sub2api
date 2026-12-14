@@ -367,6 +367,7 @@ func (h *UpstreamMonitorHandler) Export(c *gin.Context) {
 		"balance_status", "balance_read_at", "rate", "rate_synced", "rate_sync_enabled",
 		"alert_threshold", "alert_enabled", "last_sampled_at", "balance_error",
 		"plan_name", "usage_mode", "key_status", "min_remaining_pct", "expires_at",
+		"rate_source", "rate_group", "rate_status", "rate_error",
 	})
 	for _, item := range rows {
 		balance := ""
@@ -417,6 +418,7 @@ func (h *UpstreamMonitorHandler) Export(c *gin.Context) {
 			csvSafe(item.BalanceStatus), readAt, rate, synced, strconv.FormatBool(item.RateSyncEnabled),
 			threshold, strconv.FormatBool(item.AlertEnabled), sampledAt, csvSafe(item.BalanceError),
 			planName, usageMode, keyStatus, minPct, expiresAt,
+			csvSafe(item.RateSource), csvSafe(item.RateGroup), csvSafe(item.RateStatus), csvSafe(item.RateError),
 		})
 	}
 	writer.Flush()

@@ -173,6 +173,7 @@ func managedAccountExtraKeysPreservedOnUpdate() []string {
 		grokBillingExtraKey,
 		UpstreamBillingProbeEnabledExtraKey,
 		UpstreamBillingRateSyncEnabledExtraKey,
+		NewAPIRateBindingKey,
 		CustomUsageExtraKey,
 		UpstreamBillingProbeExtraKey,
 		OllamaCloudUsageSessionExtraKey,
@@ -201,7 +202,7 @@ func preserveManagedAccountExtra(account *Account, normalizedExtra map[string]an
 		// Explicitly supplied administrator configs are intentional updates.
 		// Preserve runtime snapshots and server-owned pause markers, while
 		// honoring explicit edits to opt-in policy keys.
-		if key == ModelWhitelistAutoSyncExtraKey || key == UpstreamRateGuardExtraKey || key == UpstreamBalanceAlertExtraKey {
+		if key == ModelWhitelistAutoSyncExtraKey || key == UpstreamRateGuardExtraKey || key == UpstreamBalanceAlertExtraKey || key == NewAPIRateBindingKey {
 			if _, provided := normalizedExtra[key]; provided {
 				continue
 			}

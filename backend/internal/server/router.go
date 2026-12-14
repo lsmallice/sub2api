@@ -264,6 +264,7 @@ func SetupRouter(
 			}
 			channelService.SetNotificationHub(service.DefaultNotificationHub())
 			channelService.SetOutboundURLPolicy(cfg)
+			handlers.Admin.Account.SetUpstreamRateChannels(channelService)
 			handlers.Admin.UpstreamChannel = adminhandler.NewUpstreamChannelHandler(channelService)
 			if gin.Mode() != gin.TestMode {
 				startRouterLoopWithShutdown(handlers, &upstreamChannelStarted, channelService.Start)

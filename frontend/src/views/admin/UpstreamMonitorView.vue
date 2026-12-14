@@ -290,9 +290,10 @@
           <p v-if="row.original.balance_error" class="mt-1 max-w-xs whitespace-normal text-xs text-amber-600 dark:text-amber-400">{{ row.original.balance_error }}</p>
         </template>
         <template #rate-cell="{ row }">
-          <p class="tabular-nums">{{ row.original.rate === null ? '—' : `× ${row.original.rate.toFixed(4)}` }}</p>
+          <p class="tabular-nums">{{ rateDisplay(row.original) }}</p>
+          <p v-if="rateDetail(row.original)" class="max-w-44 whitespace-normal break-words text-xs" :class="row.original.rate_error || row.original.rate_status === 'stale' ? 'text-warning' : 'text-muted'">{{ rateDetail(row.original) }}</p>
           <p class="text-xs tabular-nums text-muted">
-            {{ row.original.rate_sync_enabled ? text('同步已开启', 'Sync on') : text('仅观察', 'Observe only') }}
+            {{ rateCanSync(row.original) ? text('同步已开启', 'Sync on') : text('仅观察', 'Observe only') }}
             <span v-if="row.original.rate_synced != null"> · {{ text('已写回', 'Applied') }} × {{ row.original.rate_synced.toFixed(4) }}</span>
           </p>
         </template>
@@ -365,7 +366,7 @@
               </thead>
               <tbody>
                 <tr v-for="change in rateChanges" :key="change.id" class="border-t border-default">
-                  <td class="py-2 pr-4">{{ change.name || `#${change.account_id}` }} <span class="text-xs tabular-nums text-muted">#{{ change.account_id }}</span></td>
+                  <td class="py-2 pr-4">{{ change.name || `#${change.account_id}` }} <span class="text-xs tabular-nums text-muted">#{{ change.account_id }} {{ rateSourceLabel(change.source, locale.startsWith('zh')) }}</span></td>
                   <td class="py-2 pr-4 tabular-nums">× {{ change.old_rate.toFixed(4) }}</td>
                   <td class="py-2 pr-4 tabular-nums" :class="change.new_rate > change.old_rate ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'">× {{ change.new_rate.toFixed(4) }}</td>
                   <td class="py-2 pr-4 tabular-nums" :class="change.change_pct > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'">{{ formatPct(change.change_pct) }}</td>
@@ -411,8 +412,10 @@
           </div>
           <div class="rounded-lg border border-default p-3">
             <p class="text-xs text-muted">{{ text('上游倍率', 'Upstream rate') }}</p>
-            <p class="mt-1 text-xl font-semibold tabular-nums text-highlighted">{{ selected.rate === null ? '—' : `× ${selected.rate.toFixed(4)}` }}</p>
-            <p class="mt-2 text-xs text-muted">{{ selected.rate_sync_enabled ? text('已开启倍率同步', 'Rate sync enabled') : text('仅观察，不写回', 'Observe only') }}</p>
+            <p class="mt-1 text-xl font-semibold tabular-nums text-highlighted">{{ rateDisplay(selected) }}</p>
+            <p v-if="rateDetail(selected)" class="mt-1 break-words text-xs text-muted">{{ rateDetail(selected) }}</p>
+            <p v-if="selected.rate_read_at" class="mt-1 text-xs text-muted">{{ new Date(selected.rate_read_at).toLocaleString() }}</p>
+            <p class="mt-2 text-xs text-muted">{{ rateCanSync(selected) ? text('已开启倍率同步', 'Rate sync enabled') : text('仅观察，不写回', 'Observe only') }}</p>
           </div>
         </div>
 
@@ -562,6 +565,7 @@ import BillingPanel from './upstream/BillingPanel.vue'
 import PageToolbar from '@/components/layout/PageToolbar.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import { probeUpstreamBilling } from '@/api/admin/accounts'
+import { rateErrorLabel, rateSourceLabel } from '@/components/account/newAPIRate'
 import {
   ackAlert,
   deleteAlertRule,
@@ -589,6 +593,20 @@ import { CONCRETE_PLATFORM_OPTIONS } from '@/constants/platforms'
 
 const { t, locale } = useI18n()
 const text = (zh: string, en: string) => (locale.value.startsWith('zh') ? zh : en)
+function rateDisplay(row: UpstreamMonitorAccount) {
+  if (row.rate == null) return '—'
+  const last = row.rate_status === 'stale' || !!row.rate_error
+  return `${last ? text('上次 ', 'Last ') : ''}× ${row.rate.toFixed(4)}`
+}
+function rateDetail(row: UpstreamMonitorAccount) {
+  const zh = locale.value.startsWith('zh')
+  const status = row.rate_error ? rateErrorLabel(row.rate_error, zh) || text('读取失败', 'Read failed')
+    : row.rate_status === 'stale' ? text('已过期', 'Stale') : ''
+  return [rateSourceLabel(row.rate_source, zh), row.rate_group, status].filter(Boolean).join(' · ')
+}
+function rateCanSync(row: UpstreamMonitorAccount) {
+  return row.rate_sync_enabled && (row.upstream_kind !== 'newapi' || (row.rate_source === 'newapi_channel' && !row.rate_error))
+}
 const tr = (key: string, zh: string, en: string) => {
   const translated = t(key)
   return translated && translated !== key ? translated : text(zh, en)

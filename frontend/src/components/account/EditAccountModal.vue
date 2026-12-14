@@ -1035,6 +1035,7 @@
               </div>
               <Toggle
                 :model-value="upstreamBillingRateSyncEnabled"
+                :disabled="publicNewAPIRate"
                 data-testid="upstream-billing-rate-sync"
                 :aria-label="t('admin.accounts.upstreamBilling.syncRate')"
                 @update:model-value="handleUpstreamBillingRateSyncChange"
@@ -2016,6 +2017,12 @@
                     />
                   </template>
                 </SettingRow>
+                <NewAPIRateSettings
+                  v-if="showNewAPIRates && upstreamBillingAutoProbeEnabled"
+                  :key="account.id"
+                  v-model="newAPIRateBinding"
+                  :base-url="editBaseUrl"
+                />
               </div>
 
               <UpstreamRateGuardCard
@@ -2543,6 +2550,7 @@ import type {
   GrokMediaEligibilityState,
   ModelWhitelistAutoSyncRunResult,
   ModelWhitelistAutoSyncState,
+  NewAPIRateBinding,
   UpstreamRateGuardConfig,
   UpstreamRateGuardPause,
   UpstreamBalanceAlertConfig,
@@ -2582,6 +2590,8 @@ import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
 import ModelWhitelistAutoSyncPanel from '@/components/account/ModelWhitelistAutoSyncPanel.vue'
 import UpstreamRateGuardCard from '@/components/account/UpstreamRateGuardCard.vue'
+import NewAPIRateSettings from '@/components/account/NewAPIRateSettings.vue'
+import { validNewAPIRateBinding } from '@/components/account/newAPIRate'
 import UpstreamBalanceAlertCard from '@/components/account/UpstreamBalanceAlertCard.vue'
 import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
 import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
@@ -3283,7 +3293,15 @@ const autoResetCreditSummary = computed(() => {
   return parts.join(' · ')
 })
 const upstreamBillingAutoProbeEnabled = ref(false)
+const newAPIRateBinding = ref<NewAPIRateBinding>({ source: 'auto' })
+const showNewAPIRates = computed(() => !props.adapter && props.account?.type === 'apikey' && (
+  props.account.extra?.upstream_billing_probe?.upstream_kind === 'newapi' || !!props.account.extra?.newapi_rate_binding
+))
 const upstreamBillingRateSyncEnabled = ref(false)
+const publicNewAPIRate = computed(() => showNewAPIRates.value && newAPIRateBinding.value.source === 'public')
+watch(publicNewAPIRate, isPublic => {
+  if (isPublic) upstreamBillingRateSyncEnabled.value = false
+})
 const mixedScheduling = ref(false) // For antigravity accounts: enable mixed scheduling
 // 上游ID：直接上游声明请求标识的响应头名，留空不记录。
 const upstreamRequestIdHeader = ref('')
@@ -3982,8 +4000,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
 	autoResetCredit7dThreshold.value =
 		typeof extra?.auto_reset_credit_7d_threshold === 'number' ? extra.auto_reset_credit_7d_threshold * 100 : 100
 	upstreamBillingAutoProbeEnabled.value = extra?.upstream_billing_probe_enabled === true
+  newAPIRateBinding.value = { source: 'auto', ...(newAccount.extra?.newapi_rate_binding ?? {}) }
   upstreamBillingRateSyncEnabled.value =
-    upstreamBillingAutoProbeEnabled.value && extra?.upstream_billing_rate_sync_enabled === true
+    !publicNewAPIRate.value && upstreamBillingAutoProbeEnabled.value && extra?.upstream_billing_rate_sync_enabled === true
   const rawRateGuard = extra?.upstream_rate_guard as Record<string, unknown> | undefined
   initialHadUpstreamRateGuard.value = Boolean(rawRateGuard && typeof rawRateGuard === 'object')
   if (rawRateGuard && typeof rawRateGuard === 'object') {
@@ -5892,6 +5911,18 @@ const handleSubmit = async () => {
       }
     }
 
+    if (showNewAPIRates.value && upstreamBillingAutoProbeEnabled.value) {
+      const binding = newAPIRateBinding.value
+      if (!validNewAPIRateBinding(binding)) {
+        appStore.showError(t('admin.accounts.upstreamBilling.bindingRequired'))
+        return
+      }
+      const clean = { ...binding, group: binding.group?.trim() }
+      updatePayload.extra = {
+        ...(updatePayload.extra ?? props.account.extra ?? {}),
+        newapi_rate_binding: clean.source === 'auto' && !clean.notify_increase ? null : clean,
+      }
+    }
     const canContinue = await ensureAntigravityMixedChannelConfirmed(async () => {
       await submitUpdateAccount(accountID, updatePayload)
     })

@@ -11,6 +11,7 @@
         </span>
       </template>
       <div class="space-y-1">
+        <p v-if="quote?.source" class="max-w-72 break-words">{{ rateSourceLabel(quote.source, zh) }} · {{ quote.group }}</p>
         <template v-if="hasEffectiveRate && data">
           <p>{{ t('admin.accounts.upstreamBilling.groupRate', { value: data.group_rate_multiplier }) }}</p>
           <p v-if="data.user_rate_multiplier != null">
@@ -31,7 +32,10 @@
           <p>{{ t('admin.accounts.upstreamBilling.effectiveRate', { value: currentEffectiveRate ?? '-' }) }}</p>
           <p>{{ t('admin.accounts.upstreamBilling.updatedAt', { value: formatDate(snapshot?.received_at) }) }}</p>
         </template>
-        <template v-else-if="stale && lastDetectedRate != null">
+        <template v-else-if="hasEffectiveRate && quote">
+          <p>{{ t('admin.accounts.upstreamBilling.updatedAt', { value: formatDate(snapshot?.received_at) }) }}</p>
+        </template>
+        <template v-else-if="(stale || quote?.error) && lastDetectedRate != null">
           <p data-testid="upstream-billing-last-rate">
             {{ t('admin.accounts.upstreamBilling.lastDetectedRate', { value: lastDetectedRate }) }}
           </p>
@@ -65,6 +69,7 @@
         </p>
       </div>
     </HelpTooltip>
+    <span v-if="hasEffectiveRate && referenceOnly" class="whitespace-nowrap text-xs text-warning">{{ zh ? '参考' : 'Ref.' }}</span>
     <span v-if="hasEffectiveRate && statusLabel" :class="statusClass" class="whitespace-nowrap text-xs font-medium">
       {{ statusLabel }}
     </span>
@@ -92,6 +97,7 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import { formatMultiplier } from '@/utils/formatters'
+import { rateErrorLabel, rateSourceLabel } from './newAPIRate'
 import type { Account, UpstreamBillingProbeSnapshot } from '@/types'
 
 const props = withDefaults(defineProps<{
@@ -109,15 +115,18 @@ defineEmits<{
   (event: 'probe'): void
 }>()
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
+const zh = computed(() => locale?.value?.startsWith('zh') ?? true)
 const CLOCK_SKEW_TOLERANCE_MS = 5 * 60 * 1000
 // 探测资格已放宽到全部 API-key 平台（上游是 sub2api 即可应答）。
 const eligible = computed(() => props.account.type === 'apikey')
 const snapshot = computed<UpstreamBillingProbeSnapshot | undefined>(() => props.account.extra?.upstream_billing_probe)
 const data = computed(() => snapshot.value?.data)
+const quote = computed(() => snapshot.value?.newapi_rate)
+const referenceOnly = computed(() => quote.value?.source === 'newapi_public' || quote.value?.source === 'newapi_bound')
 const probeEnabled = computed(() => props.account.extra?.upstream_billing_probe_enabled === true)
 const nextProbeAt = computed(() => {
-  const value = snapshot.value?.next_probe_at
+  const value = snapshot.value?.rate_next_probe_at ?? snapshot.value?.next_probe_at
   return typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : ''
 })
 const receivedAt = computed(() => typeof snapshot.value?.received_at === 'string' ? Date.parse(snapshot.value.received_at) : Number.NaN)
@@ -164,6 +173,8 @@ const minuteInTimeZone = (timestamp: number, timeZone?: string) => {
   }
 }
 const currentEffectiveRate = computed(() => {
+  if (quote.value?.error) return null
+  if (referenceOnly.value) return lastDetectedRate.value
   const billing = data.value
   if (!billing) return null
   if (billing.billing_scope !== 'token') return null
@@ -180,7 +191,7 @@ const currentEffectiveRate = computed(() => {
   return Number.isFinite(value) ? value : null
 })
 const lastDetectedRate = computed(() => {
-  const value = data.value?.effective_rate_multiplier
+  const value = quote.value?.rate ?? data.value?.effective_rate_multiplier
   return typeof value === 'number' && Number.isFinite(value) && value >= 0
     ? Number(value.toPrecision(12))
     : null
@@ -201,6 +212,7 @@ const effectiveRate = computed(() => {
 })
 const statusLabel = computed(() => {
   if (!snapshot.value) return t('admin.accounts.upstreamBilling.notProbed')
+  if (quote.value?.error) return rateErrorLabel(quote.value.error, zh.value) || t('admin.accounts.upstreamBilling.failed')
   if (snapshot.value.status === 'unsupported') return t('admin.accounts.upstreamBilling.unsupported')
   if (stale.value) return t('admin.accounts.upstreamBilling.stale')
   if (snapshot.value.status === 'failed') return t('admin.accounts.upstreamBilling.failed')
@@ -208,6 +220,7 @@ const statusLabel = computed(() => {
 })
 const statusClass = computed(() => {
   if (!snapshot.value) return 'text-dimmed'
+  if (quote.value?.error) return 'text-warning'
   if (snapshot.value.status === 'unsupported') return 'text-muted'
   if (stale.value) return 'text-warning'
   if (snapshot.value.status === 'failed') return 'text-error'

@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -181,7 +182,8 @@ type UpstreamBillingProbeSnapshot struct {
 	// UpstreamKind is what the probe recognised the upstream as (see the
 	// UpstreamKind* constants). It is kept across failed probes, because a
 	// timeout says nothing about which software the upstream runs.
-	UpstreamKind string `json:"upstream_kind,omitempty"`
+	UpstreamKind string              `json:"upstream_kind,omitempty"`
+	NewAPIRate   *NewAPIRateSnapshot `json:"newapi_rate,omitempty"`
 }
 
 // UpstreamBillingProbeResult is returned by manual probe endpoints.
@@ -359,6 +361,8 @@ type UpstreamBillingProbeService struct {
 	probeGroup           singleflight.Group
 	balanceCache         boundedNewAPIBalanceCache
 	statusCache          boundedNewAPIStatusCache
+	newAPIRates          newAPIRateCache
+	rateChannels         atomic.Pointer[UpstreamChannelService]
 	sharedWalletCache    boundedSharedBalanceCache
 	sameKeyBalanceCache  boundedSharedBalanceCache
 	siteGates            boundedSiteGatePool
@@ -424,6 +428,10 @@ func (s *UpstreamBillingProbeService) SetGroupRepository(groupRepo GroupReposito
 		return
 	}
 	s.groupRepo = groupRepo
+}
+
+func (s *UpstreamBillingProbeService) SetRateChannels(channels *UpstreamChannelService) {
+	s.rateChannels.Store(channels)
 }
 
 // SetPushNotifier wires the optional Bark push channel for per-account upstream balance alerts.
@@ -1273,6 +1281,9 @@ func (s *UpstreamBillingProbeService) probeLoadedAccountWithIntervals(ctx contex
 		balanceLiveOK,
 		retryAfter(rateResult.header, now),
 	)
+	if snapshot.UpstreamKind == UpstreamKindNewAPI && account.SubsiteID == nil && upstreamBillingProbeEnabled(account) && s.rateChannels.Load() != nil {
+		syncRate = s.probeNewAPIRate(ctx, account, target, normalizedBaseURL, now, previous, snapshot, skipBalanceFresh)
+	}
 
 	if err := s.updateSnapshot(ctx, account, snapshot, syncRate); err != nil {
 		return nil, err
@@ -1295,6 +1306,7 @@ func (s *UpstreamBillingProbeService) probeLoadedAccountWithIntervals(ctx contex
 	}
 	evaluateAndApplyAccountUpstreamRateGuard(ctx, s.accountRepo, s.groupRepo, account.ID, now)
 	s.evaluateUpstreamBalanceAlert(ctx, account, snapshot, s.currentTime().UTC())
+	s.notifyNewAPIRateRise(ctx, account, previous, snapshot)
 	return snapshot, nil
 }
 
@@ -2163,6 +2175,11 @@ func upstreamBillingRateSnapshotFromResultWithOptions(
 	if previous := decodeUpstreamBillingProbeSnapshot(account.Extra); previous != nil {
 		snapshot.Balance = previous.Balance
 	}
+	return snapshot, proposeUpstreamRateSync(account, snapshot, previousRate, now, allowAnomalyOverride, expectedRateMultiplier)
+}
+
+func proposeUpstreamRateSync(account *Account, snapshot *UpstreamBillingProbeSnapshot, previousRate float64, now time.Time, allowAnomalyOverride bool, expectedRateMultiplier *float64) *float64 {
+	data := snapshot.Data
 	// 账号级值域与精度只在真要写回时才有影响：只观察上游声明、未开启同步的
 	// 账号不因声明值不适配 accounts.rate_multiplier 而被记成探测失败并进入
 	// 指数退避——探测本身成功了，原始声明照常存进快照供展示。
@@ -2196,7 +2213,7 @@ func upstreamBillingRateSnapshotFromResultWithOptions(
 			)
 		}
 	}
-	return snapshot, syncRate
+	return syncRate
 }
 
 func (s *UpstreamBillingProbeService) persistProbeFailure(
@@ -2251,6 +2268,7 @@ func upstreamBillingProbeFailureSnapshot(
 		}
 		snapshot.Balance = previous.Balance
 		snapshot.UpstreamKind = normalizeUpstreamKind(previous.UpstreamKind)
+		snapshot.NewAPIRate = previous.NewAPIRate
 	}
 	return snapshot
 }

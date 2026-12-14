@@ -68,6 +68,28 @@ describe('UpstreamBillingRateCell', () => {
     vi.useRealTimers()
   })
 
+  it('labels a public quote and distinguishes expired or missing rate data from the wallet status', async () => {
+    const now = Date.now()
+    const probe = {
+      status: 'ok' as const, upstream_kind: 'newapi' as const,
+      newapi_rate: { source: 'newapi_public' as const, group: 'Pro', rate: 0.079 },
+      received_at: new Date(now).toISOString(), fresh_until: new Date(now + 600000).toISOString(),
+      last_attempt_at: new Date(now).toISOString(), next_probe_at: new Date(now + 300000).toISOString(),
+    }
+    const account = makeAccount({ extra: { upstream_billing_probe: probe } })
+    const wrapper = mount(UpstreamBillingRateCell, { props: { account, now } })
+    expect(wrapper.text()).toContain('0.079x')
+    expect(wrapper.text()).toContain('参考')
+    await wrapper.setProps({ now: now + 610000 })
+    expect(wrapper.text()).not.toContain('0.079x')
+    await wrapper.setProps({ now, account: makeAccount({ extra: { upstream_billing_probe: {
+      ...probe, newapi_rate: { ...probe.newapi_rate, error: 'pricing_unavailable' }
+    } } }) })
+    expect(wrapper.text()).toContain('公开报价不可用')
+    expect(wrapper.text()).not.toContain('0.079x')
+    wrapper.unmount()
+  })
+
   it('recomputes the current effective rate and keeps the icon-only probe action', async () => {
     const wrapper = mount(UpstreamBillingRateCell, {
       props: {

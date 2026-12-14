@@ -16,6 +16,12 @@ type upstreamBillingProbeBatchRequest struct {
 	AccountIDs []int64 `json:"account_ids" binding:"required"`
 }
 
+func (h *AccountHandler) SetUpstreamRateChannels(channels *service.UpstreamChannelService) {
+	if h != nil && h.upstreamBillingProbe != nil {
+		h.upstreamBillingProbe.SetRateChannels(channels)
+	}
+}
+
 func (h *AccountHandler) GetUpstreamBillingProbeSettings(c *gin.Context) {
 	if h.upstreamBillingProbe == nil {
 		response.ErrorFrom(c, service.ErrUpstreamBillingProbeUnavailable)

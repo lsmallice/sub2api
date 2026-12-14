@@ -99,6 +99,38 @@ func TestUpstreamMonitorOverviewExecutesAllQueries(t *testing.T) {
 	require.True(t, found)
 }
 
+func TestUpstreamMonitorNewAPIRateHistory(t *testing.T) {
+	ctx := context.Background()
+	account := mustCreateAccount(t, integrationEntClient, &service.Account{Name: "newapi-rate-reference"})
+	t.Cleanup(func() { require.NoError(t, integrationEntClient.Account.DeleteOneID(account.ID).Exec(ctx)) })
+	repo := NewUpstreamMonitorRepository(integrationDB)
+	monitor := service.NewUpstreamMonitorService(repo)
+	observe := func(group string, rate float64, reason string) {
+		t.Helper()
+		_, err := integrationDB.ExecContext(ctx, `UPDATE accounts SET extra=jsonb_build_object('upstream_billing_probe',jsonb_build_object(
+			'upstream_kind','newapi','status','ok', 'newapi_rate', jsonb_strip_nulls(jsonb_build_object(
+			'source','newapi_public','group',$2::text,'rate',$3::numeric,'error',NULLIF($4::text,''))))) WHERE id=$1`, account.ID, group, rate, reason)
+		require.NoError(t, err)
+		_, err = monitor.SampleNow(ctx)
+		require.NoError(t, err)
+	}
+	observe("A", 0.05, "")
+	observe("A", 0.08, "")
+	observe("B", 0.2, "")
+	observe("B", 0.2, "pricing_unavailable")
+	changes, count, err := monitor.RateChanges(ctx, service.UpstreamRateFilter{AccountID: account.ID})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, count)
+	require.Equal(t, "newapi_public", changes[0].Source)
+	require.InDelta(t, 60.0, changes[0].ChangePct, 1e-6)
+	rows, _, err := monitor.List(ctx, service.UpstreamMonitorFilter{Search: account.Name})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, "B", rows[0].RateGroup)
+	require.Equal(t, "failed", rows[0].RateStatus)
+	require.Equal(t, 0.2, *rows[0].Rate)
+}
+
 func TestUpstreamMonitorRateChangesFractionalPercentage(t *testing.T) {
 	ctx := context.Background()
 	account := mustCreateAccount(t, integrationEntClient, &service.Account{Name: "upstream-fractional-rate"})

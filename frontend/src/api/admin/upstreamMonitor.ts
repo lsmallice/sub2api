@@ -29,6 +29,9 @@ export interface UpstreamMonitorAccount {
   rate_synced?: number | null
   rate_read_at: string | null
   rate_error?: string
+  rate_source?: string
+  rate_group?: string
+  rate_fresh_until?: string | null
   rate_sync_enabled: boolean
   last_sampled_at?: string | null
   alert_threshold?: number | null
@@ -107,6 +110,7 @@ export interface UpstreamTrendPoint {
 }
 
 export interface UpstreamRateChange {
+  source?: string
   id: number
   account_id: number
   name: string

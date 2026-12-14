@@ -108,6 +108,9 @@ type UpstreamAPIKeyGroup struct {
 	Name        string  `json:"name"`
 	Description string  `json:"description"`
 	Ratio       float64 `json:"ratio"`
+	// Older sites return descriptions only. The UI's compatibility default
+	// is not a declaration that may change an account's cost.
+	RatioMissing bool `json:"ratio_missing,omitempty"`
 }
 
 // UpstreamAPIKeyQuery filters the key list.

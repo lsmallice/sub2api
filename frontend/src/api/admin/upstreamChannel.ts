@@ -137,6 +137,7 @@ export interface UpstreamAPIKeyGroup {
   name: string
   description: string
   ratio: number
+  ratio_missing?: boolean
 }
 
 export interface UpstreamAPIKeyCreateInput {

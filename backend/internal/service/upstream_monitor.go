@@ -101,6 +101,9 @@ type UpstreamMonitorAccount struct {
 	RateSynced      *float64   `json:"rate_synced,omitempty"`
 	RateReadAt      *time.Time `json:"rate_read_at"`
 	RateError       string     `json:"rate_error,omitempty"`
+	RateSource      string     `json:"rate_source,omitempty"`
+	RateGroup       string     `json:"rate_group,omitempty"`
+	RateFreshTo     *time.Time `json:"rate_fresh_until,omitempty"`
 	RateSyncEnabled bool       `json:"rate_sync_enabled"`
 	LastSampledAt   *time.Time `json:"last_sampled_at,omitempty"`
 	AlertThreshold  *float64   `json:"alert_threshold,omitempty"`
@@ -177,19 +180,20 @@ type UpstreamAlertRule struct {
 
 // UpstreamAlert is one recorded alert.
 type UpstreamAlert struct {
-	ID        int64      `json:"id"`
-	AccountID int64      `json:"account_id"`
-	Name      string     `json:"name"`
-	Kind      string     `json:"kind"`
-	Level     string     `json:"level"`
-	Balance   *float64   `json:"balance,omitempty"`
-	Threshold *float64   `json:"threshold,omitempty"`
-	Unit      string     `json:"unit"`
-	OldRate   *float64   `json:"old_rate,omitempty"`
-	NewRate   *float64   `json:"new_rate,omitempty"`
-	Message   string     `json:"message"`
-	CreatedAt time.Time  `json:"created_at"`
-	AckedAt   *time.Time `json:"acked_at,omitempty"`
+	pushOnProbe bool
+	ID          int64      `json:"id"`
+	AccountID   int64      `json:"account_id"`
+	Name        string     `json:"name"`
+	Kind        string     `json:"kind"`
+	Level       string     `json:"level"`
+	Balance     *float64   `json:"balance,omitempty"`
+	Threshold   *float64   `json:"threshold,omitempty"`
+	Unit        string     `json:"unit"`
+	OldRate     *float64   `json:"old_rate,omitempty"`
+	NewRate     *float64   `json:"new_rate,omitempty"`
+	Message     string     `json:"message"`
+	CreatedAt   time.Time  `json:"created_at"`
+	AckedAt     *time.Time `json:"acked_at,omitempty"`
 }
 
 // UpstreamAlertFilter queries recorded alerts. Acked is "", "open" or "acked".
@@ -251,6 +255,7 @@ type UpstreamMonitorPoint struct {
 
 // UpstreamRateChange is one observed upstream billing-rate change.
 type UpstreamRateChange struct {
+	Source    string    `json:"source"`
 	ID        int64     `json:"id"`
 	AccountID int64     `json:"account_id"`
 	Name      string    `json:"name"`
@@ -278,9 +283,12 @@ type UpstreamProbeSnapshot struct {
 	// BalanceScope identifies which balance field BalanceText came from:
 	// "" / "remaining" for the key/account remaining quota, "wallet" when
 	// falling back to wallet_balance (for example an unlimited New API key).
-	BalanceScope string
-	Unit         string
-	RateText     string
+	BalanceScope   string
+	Unit           string
+	RateText       string
+	RateScope      string
+	RateSource     string
+	NotifyIncrease bool
 	// BalanceJSON is the raw upstream_billing_probe.balance object. The probe
 	// already parsed /v1/usage into it, so plan and quota state cost no extra
 	// request; ParseUpstreamUsageSummary only reshapes it for readers.
@@ -291,10 +299,11 @@ type UpstreamProbeSnapshot struct {
 // UpstreamMonitorState is the last value observed by the sampler. It keeps
 // change detection to one indexed row per account instead of a lateral scan.
 type UpstreamMonitorState struct {
-	LastBalance  *float64
-	LastUnit     string
-	LastRate     *float64
-	LastSampleAt *time.Time
+	LastBalance   *float64
+	LastUnit      string
+	LastRate      *float64
+	LastRateScope string
+	LastSampleAt  *time.Time
 }
 
 // UpstreamSampleWrite is one change the sampler applies in a transaction.
@@ -309,6 +318,9 @@ type UpstreamSampleWrite struct {
 	Rate             float64
 	PreviousRate     *float64
 	RateChanged      bool
+	RateScope        string
+	RateSource       string
+	NotifyIncrease   bool
 	// Spend is the balance drop since the previous sample, in the sample unit.
 	// A top-up or a currency change leaves it at zero.
 	Spend float64
@@ -381,6 +393,9 @@ func (s *UpstreamMonitorService) publishAlerts(ctx context.Context, alerts []Ups
 		return
 	}
 	for _, alert := range alerts {
+		if alert.pushOnProbe {
+			continue
+		}
 		level := NotificationLevelWarning
 		if alert.Level == "critical" {
 			level = NotificationLevelCritical
@@ -762,6 +777,11 @@ func normalizeUpstreamMonitorFilter(filter UpstreamMonitorFilter) UpstreamMonito
 // finalize converts the stored "ok" into "stale" once its freshness window has
 // elapsed, so the page shows the same status the account list shows.
 func (a *UpstreamMonitorAccount) finalize(now time.Time) {
+	if a.RateError != "" && a.UpstreamKind == UpstreamKindNewAPI {
+		a.RateStatus = UpstreamBillingProbeStatusFailed
+	} else if a.RateFreshTo != nil && a.RateFreshTo.Before(now) {
+		a.RateStatus = UpstreamBalanceStatusStale
+	}
 	if a.BalanceStatus == "" {
 		a.BalanceStatus = UpstreamBalanceStatusUnknown
 	}
@@ -815,14 +835,16 @@ func buildUpstreamSampleWrites(snapshots []UpstreamProbeSnapshot, states map[int
 		if rateOK {
 			write.HasRate = true
 			write.Rate = rate
-			if hasState && state.LastRate != nil && !upstreamMonitorSameNumber(*state.LastRate, rate) {
+			write.RateScope, write.RateSource = snapshot.RateScope, snapshot.RateSource
+			write.NotifyIncrease = snapshot.NotifyIncrease
+			if hasState && state.LastRate != nil && state.LastRateScope == write.RateScope && !upstreamMonitorSameNumber(*state.LastRate, rate) {
 				previous := *state.LastRate
 				write.PreviousRate = &previous
 				write.RateChanged = true
 			}
 		}
 
-		if write.SampledAt != nil || write.RateChanged || (write.HasRate && !hasState) {
+		if write.SampledAt != nil || write.RateChanged || (write.HasRate && (state.LastRate == nil || state.LastRateScope != write.RateScope)) {
 			writes = append(writes, write)
 		}
 	}
@@ -966,16 +988,22 @@ func buildUpstreamAlerts(writes []UpstreamSampleWrite, rules map[int64]UpstreamA
 				minPct = rule.RateMinPct
 			}
 			pct := UpstreamRateChangePct(*write.PreviousRate, write.Rate)
-			if math.Abs(pct) >= minPct {
+			onRise := write.NotifyIncrease && write.RateSource != "" && write.Rate > *write.PreviousRate
+			if math.Abs(pct) >= minPct || onRise {
 				oldRate := *write.PreviousRate
 				newRate := write.Rate
+				label := "上游倍率"
+				if write.RateSource == newAPIPublicRate || write.RateSource == newAPIBoundRate {
+					label = "上游参考倍率"
+				}
 				alerts = append(alerts, UpstreamAlert{
-					AccountID: write.AccountID,
-					Kind:      "rate_jump",
-					Level:     "warning",
-					OldRate:   &oldRate,
-					NewRate:   &newRate,
-					Message: fmt.Sprintf("上游倍率 ×%s → ×%s（%+.1f%%）",
+					pushOnProbe: onRise,
+					AccountID:   write.AccountID,
+					Kind:        "rate_jump",
+					Level:       "warning",
+					OldRate:     &oldRate,
+					NewRate:     &newRate,
+					Message: fmt.Sprintf("%s ×%s → ×%s（%+.1f%%）", label,
 						strconv.FormatFloat(oldRate, 'f', 4, 64),
 						strconv.FormatFloat(newRate, 'f', 4, 64),
 						pct),

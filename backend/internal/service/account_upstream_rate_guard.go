@@ -496,6 +496,17 @@ func evaluateAndApplyLoadedAccountUpstreamRateGuard(
 		return
 	}
 
+	// A missing or reference-only quote cannot prove recovery from a pause
+	// triggered by the authenticated New API rate.
+	if existingPause != nil && existingPause.RateSource == UpstreamRateGuardSourceProbe && upstreamBillingProbeEnabled(account) {
+		if snapshot := decodeUpstreamBillingProbeSnapshot(account.Extra); snapshot != nil && snapshot.UpstreamKind == UpstreamKindNewAPI {
+			_, source, valid := ResolveAccountUpstreamRateForGuard(account, now)
+			if !valid || source != UpstreamRateGuardSourceProbe || snapshot.NewAPIRate == nil || snapshot.NewAPIRate.Error != "" || snapshot.NewAPIRate.Source != newAPIChannelRate {
+				return
+			}
+		}
+	}
+
 	var groups []*Group
 	var groupStamps map[int64]time.Time
 	if cfg.Mode == UpstreamRateGuardModeSellingPrice || cfg.Mode == UpstreamRateGuardModeBoth {
