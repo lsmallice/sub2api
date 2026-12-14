@@ -241,6 +241,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	body = ensureDeepSeekChatReasoningPlaceholders(account, body)
 	// AI Studio rejects replayed tool calls without a Gemini thought signature.
 	body = ensureGeminiChatThoughtSignatures(account, body)
+	body = applyOutboundMaxOutputTokensCap(ctx, c, s.settingService, s.billingService, account, body, incompleteProtocolOpenAIChat)
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, targetURL, bytes.NewReader(body))
 	releaseUpstreamCtx()
@@ -571,7 +572,7 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 	}
 
 	usage := OpenAIUsage{}
-	if parsed, ok := extractOpenAIUsageFromJSONBytes(InjectChatCompletionCacheCreation(respBody, resp.Header)); ok {
+	if parsed, ok := extractOpenAIChatUsageFromJSONBytes(InjectChatCompletionCacheCreation(respBody, resp.Header)); ok {
 		usage = parsed
 	}
 	// Inspect the original envelope before conversion drops explicit failure markers.

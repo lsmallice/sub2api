@@ -6,12 +6,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	_ "modernc.org/sqlite"
 	"testing"
 	"time"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
-	_ "modernc.org/sqlite"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/enttest"
@@ -43,42 +40,58 @@ func newProvisionalRevokeEnv(t *testing.T, balance, credited float64) *provision
 	t.Cleanup(func() { _ = db.Close() })
 	_, err = db.Exec("PRAGMA foreign_keys = ON")
 	require.NoError(t, err)
-	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(entsql.OpenDB(dialect.SQLite, db))))
+	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(dbent.OpenDB(dbent.DialectSQLite, db))))
 	t.Cleanup(func() { _ = client.Close() })
+	require.NoError(t, EnsurePaymentSQLiteTables(t.Context(), db))
 	_, err = db.Exec(`CREATE TABLE deposit_transactions (
 		id INTEGER PRIMARY KEY,
 		chain TEXT NOT NULL, tx_hash TEXT NOT NULL, log_index INTEGER NOT NULL,
 		order_id INTEGER, status TEXT NOT NULL,
 		provisional INTEGER NOT NULL DEFAULT 0,
 		credited_at TIMESTAMP, revoked_at TIMESTAMP, revoke_reason TEXT,
-		UNIQUE(chain, tx_hash, log_index))`)
+		UNIQUE(chain, tx_hash, log_index));
+	CREATE TABLE IF NOT EXISTS redeem_codes (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		code TEXT NULL UNIQUE,
+		code_hash TEXT NULL UNIQUE,
+		code_prefix TEXT NULL,
+		type TEXT NOT NULL DEFAULT 'balance',
+		value REAL NOT NULL DEFAULT 0,
+		status TEXT NOT NULL DEFAULT 'unused',
+		used_by INTEGER NULL,
+		used_at TIMESTAMP NULL,
+		notes TEXT NULL,
+		source_ref TEXT NULL,
+		created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		expires_at TIMESTAMP NULL,
+		group_id INTEGER NULL,
+		validity_days INTEGER NOT NULL DEFAULT 30,
+		subsite_id INTEGER NULL
+	)`)
 	require.NoError(t, err)
 
-	user, err := client.User.Create().
-		SetEmail("provisional-revoke@example.invalid").
-		SetPasswordHash("test-only").
-		SetBalance(balance).
-		Save(t.Context())
+	user, err := CreateUserSQL(t.Context(), client, &User{Email: "provisional-revoke@example.invalid", PasswordHash: "test-only", Balance: balance})
 	require.NoError(t, err)
-	order, err := client.PaymentOrder.Create().
-		SetUserID(user.ID).
-		SetUserEmail(user.Email).
-		SetUserName("fixture").
-		SetAmount(credited).
-		SetPayAmount(credited).
-		SetFeeRate(0).
-		SetRechargeCode("crypto-fixture").
-		SetOutTradeNo("crypto-fixture-out").
-		SetPaymentType("crypto").
-		SetPaymentTradeNo("0xfixture").
-		SetOrderType("balance").
-		SetProviderKey("crypto").
-		SetStatus("COMPLETED").
-		SetPaidAt(time.Now()).
-		SetExpiresAt(time.Now()).
-		SetClientIP("crypto").
-		SetSrcHost("crypto").
-		Save(t.Context())
+	now := time.Now().UTC()
+	order, err := CreatePaymentOrder(t.Context(), client, &PaymentOrder{
+		UserID:         user.ID,
+		UserEmail:      user.Email,
+		UserName:       "fixture",
+		Amount:         credited,
+		PayAmount:      credited,
+		FeeRate:        0,
+		RechargeCode:   "crypto-fixture",
+		OutTradeNo:     "crypto-fixture-out",
+		PaymentType:    "crypto",
+		PaymentTradeNo: "0xfixture",
+		OrderType:      "balance",
+		ProviderKey:    testPtr("crypto"),
+		Status:         "COMPLETED",
+		PaidAt:         &now,
+		ExpiresAt:      now,
+		ClientIP:       "crypto",
+		SrcHost:        "crypto",
+	})
 	require.NoError(t, err)
 
 	env := &provisionalRevokeEnv{
@@ -101,7 +114,7 @@ func (e *provisionalRevokeEnv) insertDeposit(t *testing.T, orderID any, status s
 
 func (e *provisionalRevokeEnv) balance(t *testing.T) float64 {
 	t.Helper()
-	user, err := e.client.User.Get(t.Context(), e.userID)
+	user, err := GetUserByIDSQL(t.Context(), e.client, e.userID)
 	require.NoError(t, err)
 	return user.Balance
 }

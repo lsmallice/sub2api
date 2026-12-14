@@ -71,11 +71,9 @@ function createMainPublicSettings(overrides: Partial<PublicSettings> = {}): Publ
     account_quota_notify_enabled: false,
     balance_low_notify_threshold: 0,
     channel_monitor_enabled: true,
-    channel_monitor_default_interval_seconds: 60,
     available_channels_enabled: true,
     model_plaza_enabled: true,
     model_plaza_require_auth: false,
-    plugin_management_enabled: false,
     affiliate_enabled: true,
     usage_user_ranking_enabled: true,
     site_footer_text: 'Main Footer',
@@ -154,16 +152,16 @@ describe('tenant_profile read-only overlay & rollback', () => {
     expect(appStore.effectiveCustomMenuItems).toEqual([])
     expect(appStore.effectiveAffiliateEnabled).toBe(false)
     expect(appStore.effectiveUsageUserRankingEnabled).toBe(false)
-    expect(appStore.effectiveInvoiceEnabled).toBe(false)
+    expect(appStore.effectiveInvoiceEnabled).toBe(true)
     expect(appStore.effectivePurchaseSubscriptionEnabled).toBe(false)
     expect(appStore.effectiveAvailableChannelsEnabled).toBe(false)
     expect(appStore.effectiveTenantActive).toBe(true)
     expect(appStore.effectiveModelPlazaDescription).toBe('Partner Plaza Copy')
     expect(appStore.effectiveContactInfo).toBe('')
 
-    // Feature flag registry must also respect the overlay.
+    // Feature flag registry must also respect the overlay (while inheriting platform invoice_enabled).
     expect(isFeatureFlagEnabled(FeatureFlags.affiliate)).toBe(false)
-    expect(isFeatureFlagEnabled(FeatureFlags.invoice)).toBe(false)
+    expect(isFeatureFlagEnabled(FeatureFlags.invoice)).toBe(true)
     expect(isFeatureFlagEnabled(FeatureFlags.availableChannels)).toBe(false)
 
     // Document title uses effective site name and suppresses main custom menu items.
@@ -249,5 +247,13 @@ describe('tenant_profile read-only overlay & rollback', () => {
     expect(appStore.effectiveUsageUserRankingEnabled).toBe(true)
     expect(appStore.effectiveInvoiceEnabled).toBe(false)
     expect(appStore.effectiveAvailableChannelsEnabled).toBe(false)
+
+    // When platform enables invoicing, dedicated isolated hosts inherit invoice_enabled cleanly.
+    appStore.cachedPublicSettings = {
+      ...appStore.cachedPublicSettings!,
+      invoice_enabled: true,
+    }
+    expect(appStore.effectiveInvoiceEnabled).toBe(true)
+    expect(isFeatureFlagEnabled(FeatureFlags.invoice)).toBe(true)
   })
 })

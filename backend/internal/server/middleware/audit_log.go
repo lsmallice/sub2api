@@ -246,7 +246,6 @@ func truncateAuditExtraString(value string, limit int) string {
 
 // auditSensitiveReads 需要审计的敏感 GET 读取（method+FullPath → 动作名）。
 var auditSensitiveReads = map[string]string{
-	"GET /api/v1/admin/request-captures/small/:record":                        "admin.small_request_retention.content.read",
 	"GET /api/v1/admin/request-captures/:task/requests/:record/content/:part": "admin.request_capture.content.read",
 	"GET /api/v1/admin/request-captures/:task/export":                         "admin.request_capture.export",
 	"GET /api/v1/admin/request-captures/:task/requests/:record/export":        "admin.request_capture.export",
@@ -262,7 +261,6 @@ var auditSensitiveReads = map[string]string{
 	"GET /api/v1/admin/users/:id/api-keys":                                    "admin.users.api_keys.read",
 	"GET /api/v1/admin/groups/:id/api-keys":                                   "admin.groups.api_keys.read",
 	"GET /api/v1/admin/backups/s3-config":                                     "admin.backups.s3_config.read",
-	"GET /api/v1/admin/data-management/s3/config":                             "admin.data_management.s3_config.read",
 	"GET /api/v1/admin/usage/:id/zero-output-diagnostic":                      "admin.usage.read_zero_output_diagnostic",
 	// 查看 API Key 的浏览器端封存密文是一条敏感读：它把（加密后的）凭据交回前端，
 	// 必须留痕，用户事后也能在审计里看到自己何时被读取过。
@@ -510,7 +508,6 @@ var auditBodyOmittedRoutes = map[string]struct{}{
 	"PUT /api/v1/admin/account-ops/config":                       {},
 	"PUT /api/v1/admin/account-ops/notification-settings":        {},
 	"PUT /api/v1/admin/account-ops/webhooks/:id":                 {},
-	"POST /api/v1/admin/system/mihomo":                           {},
 	"PUT /api/v1/admin/crypto/config":                            {},
 	"POST /api/v1/admin/crypto/rpc/test":                         {},
 	"POST /api/v1/admin/crypto/rpc/auto-pick":                    {},

@@ -109,8 +109,7 @@ const destinations = computed((): Destination[] => {
       : isFeatureFlagEnabled(FeatureFlags.affiliate)
   const availableChannelsEnabledForUser =
     !isTenantIsolated && isFeatureFlagEnabled(FeatureFlags.availableChannels)
-  const invoiceEnabledForUser =
-    !isTenantIsolated && isFeatureFlagEnabled(FeatureFlags.invoice)
+  const invoiceEnabledForUser = isFeatureFlagEnabled(FeatureFlags.invoice)
   const subsiteFeatureEnabled = isFeatureFlagEnabled(FeatureFlags.subsite)
   const ownsSubsiteResolved = subsiteFeatureEnabled && isMainSiteUser && (ownsSubsite.value || subsiteAppOwns.value)
   const showSubsiteApply =
@@ -183,7 +182,6 @@ const destinations = computed((): Destination[] => {
     { path: '/admin/groups', label: t('admin.groups.title'), icon: 'i-lucide-folder', group: 'admin', keywords: ['groups', '分组管理', '分组'] },
     ...(!auth.isSimpleMode ? [{ path: '/admin/subscriptions', label: t('nav.subscriptions'), icon: 'i-lucide-credit-card', group: 'admin' as const, keywords: ['subscriptions', '订阅管理'] }] : []),
     { path: '/admin/accounts', label: t('admin.accounts.title'), icon: 'i-lucide-server', group: 'admin', keywords: ['accounts', '账号管理', '账号'] },
-    ...(isFeatureFlagEnabled(FeatureFlags.pluginManagement) ? [{ path: '/admin/plugins', label: t('nav.plugins'), icon: 'i-lucide-box', group: 'admin' as const, keywords: ['plugins', '插件管理'] }] : []),
     { path: '/admin/announcements', label: t('nav.announcements'), icon: 'i-lucide-megaphone', group: 'admin', keywords: ['announcements', '公告', '公告管理'] },
     { path: '/admin/tickets', label: t('tickets.adminTitle'), icon: 'i-lucide-message-circle', group: 'admin', keywords: ['tickets', '工单管理', '工单'] },
     { path: '/admin/proxies', label: t('nav.proxies'), icon: 'i-lucide-server', group: 'admin', keywords: ['proxies', 'ip管理', '代理管理'] },
@@ -215,7 +213,7 @@ const destinations = computed((): Destination[] => {
       { path: '/admin/orders/dashboard', label: t('nav.paymentDashboard'), icon: 'i-lucide-clipboard-list', group: 'admin' as const, keywords: ['payment', 'dashboard', '支付概览', '支付看板'] },
       { path: '/admin/orders', label: t('nav.orderManagement'), icon: 'i-lucide-clipboard-list', group: 'admin' as const, keywords: ['orders', '订单管理'] },
       { path: '/admin/orders/plans', label: t('nav.paymentPlans'), icon: 'i-lucide-clipboard-list', group: 'admin' as const, keywords: ['plans', '订阅套餐', '支付套餐'] },
-      ...(isFeatureFlagEnabled(FeatureFlags.invoice) ? [
+      ...(!isTenantIsolated && isFeatureFlagEnabled(FeatureFlags.invoice) ? [
         { path: '/admin/orders/invoices', label: t('nav.invoiceManagement'), icon: 'i-lucide-file-text', group: 'admin' as const, keywords: ['invoice', 'invoices', '发票', '发票管理', '开票审核'] },
       ] : []),
     ] : []),

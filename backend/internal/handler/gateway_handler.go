@@ -103,6 +103,13 @@ func (h *GatewayHandler) DrainAsyncWorkers(ctx context.Context) {
 			h.gatewayService.DrainAsyncSessionWrites(ctx)
 		}()
 	}
+	if h.geminiCompatService != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h.geminiCompatService.DrainAsyncSessionWrites(ctx)
+		}()
+	}
 	if h.userService != nil {
 		wg.Add(1)
 		go func() {
@@ -122,17 +129,6 @@ func (h *GatewayHandler) DrainAsyncWorkers(ctx context.Context) {
 		}()
 	}
 	wg.Wait()
-}
-
-// streamKeepaliveInterval returns the configured interval for compatibility
-// streaming requests. A nil config or an explicit zero keeps the feature
-// disabled, matching the native OpenAI handlers and preserving test/lightweight
-// handler construction semantics.
-func (h *GatewayHandler) streamKeepaliveInterval() time.Duration {
-	if h == nil || h.cfg == nil || h.cfg.Gateway.StreamKeepaliveInterval <= 0 {
-		return 0
-	}
-	return time.Duration(h.cfg.Gateway.StreamKeepaliveInterval) * time.Second
 }
 
 // NewGatewayHandler creates a new GatewayHandler
@@ -210,43 +206,19 @@ func (h *GatewayHandler) UpstreamPlatformForModel(ctx context.Context, apiKey *s
 // Messages handles Claude API compatible messages endpoint
 // POST /v1/messages
 func (h *GatewayHandler) Messages(c *gin.Context) {
-	requestStart := time.Now()
-	c.Request = c.Request.WithContext(h.gatewayService.PrepareSchedulerRequestContext(c.Request.Context()))
-
-	// 从context获取apiKey和user（ApiKeyAuth中间件已设置）
-	apiKey, ok := middleware2.GetAPIKeyFromContext(c)
+	ingress, ok := prepareGatewayAuthIngress(c, h.gatewayService.PrepareSchedulerRequestContext, "handler.gateway.messages", h.errorResponse)
 	if !ok {
-		h.errorResponse(c, http.StatusUnauthorized, "authentication_error", "Invalid API key")
 		return
 	}
-
-	subject, ok := middleware2.GetAuthSubjectFromContext(c)
-	if !ok {
-		h.errorResponse(c, http.StatusInternalServerError, "api_error", "User context not found")
-		return
-	}
-	reqLog := requestLogger(
-		c,
-		"handler.gateway.messages",
-		zap.Int64("user_id", subject.UserID),
-		zap.Int64("api_key_id", apiKey.ID),
-		zap.Any("group_id", apiKey.GroupID),
-	)
+	requestStart := ingress.requestStart
+	apiKey := ingress.apiKey
+	subject := ingress.subject
+	reqLog := ingress.reqLog
 	defer h.maybeLogCompatibilityFallbackMetrics(reqLog)
 
 	// 读取请求体
-	body, err := readLenientJSONRequestBodyWithPrealloc(c.Request, h.cfg)
-	if err != nil {
-		if handleRequestBodyReadError(c, reqLog, err) {
-			return
-		}
-		status, message := requestBodyReadFailure(reqLog, c.Request, err)
-		h.errorResponse(c, status, "invalid_request_error", message)
-		return
-	}
-
-	if len(body) == 0 {
-		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Request body is empty")
+	body, ok := readGatewayRequestBody(c, reqLog, true, h.cfg, h.errorResponse)
+	if !ok {
 		return
 	}
 
@@ -345,10 +317,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			h.errorResponse(c, http.StatusForbidden, "permission_error", service.ImageGenerationPermissionMessage())
 			return
 		}
-		imgCtx := service.WithOpenAIImageGenerationIntent(c.Request.Context())
-		permissions := service.APIKeyQueueRequestPermissionsFromContext(imgCtx)
-		permissions.Capabilities |= service.APIKeyQueueCapabilityImageGeneration
-		c.Request = c.Request.WithContext(service.WithAPIKeyQueueRequestPermissions(imgCtx, permissions))
+		attachImageGenerationIntentContext(c)
 	}
 
 	// Track if we've started streaming (for error handling)
@@ -420,9 +389,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	// validation/billing so pre-stream errors retain their normal HTTP status.
 	stopStreamHeaderKeepalive := func() {}
 	if reqStream {
-		stopStreamHeaderKeepalive = service.StartOpenAIStreamSSEKeepalive(c, h.streamKeepaliveInterval())
-		// Anthropic 直通：上游响应头到达前不写 200，保证上游 4xx/5xx 原样透传。
-		service.GateOpenAIStreamSSEKeepaliveUntilUpstream(c)
+		stopStreamHeaderKeepalive = service.StartStreamSSEKeepalive(
+			c,
+			service.ResolveStreamSSEKeepaliveOptions(h.cfg, service.StreamSSEKeepaliveProtocolAnthropic),
+		)
 	}
 	defer stopStreamHeaderKeepalive()
 
@@ -628,6 +598,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			accountReleaseFunc := selection.ReleaseFunc
 			if !selection.Acquired {
 				if selection.WaitPlan == nil {
+					selection.ReleaseRouteProbe()
 					if fs.LastFailoverErr != nil {
 						h.handleFailoverExhausted(c, fs.LastFailoverErr, service.PlatformGemini, streamStarted)
 						return
@@ -646,6 +617,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				if err != nil {
 					reqLog.Warn("gateway.account_wait_counter_increment_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 				} else if !canWait {
+					selection.ReleaseRouteProbe()
 					if fs.LastFailoverErr != nil {
 						h.handleFailoverExhausted(c, fs.LastFailoverErr, service.PlatformGemini, streamStarted)
 						return
@@ -678,6 +650,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				if err != nil {
 					reqLog.Warn("gateway.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 					releaseWait()
+					selection.ReleaseRouteProbe()
 					if !failoverClientGone(c) && !service.IsGinClientContextErrorMatch(c, err) && fs.LastFailoverErr != nil {
 						h.handleFailoverExhausted(c, fs.LastFailoverErr, service.PlatformGemini, streamStarted)
 						return
@@ -692,6 +665,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			admissionCtx := service.ContextWithSelectionProfitGate(c.Request.Context(), selection)
 			latest, vetoed, reason := h.gatewayService.GatewayProfitControlVetoLatest(admissionCtx, account)
 			if vetoed {
+				selection.ReleaseRouteProbe()
 				if accountReleaseFunc != nil {
 					accountReleaseFunc()
 				}
@@ -733,6 +707,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			service.ClearOpsUpstreamStatusCode(c)
 			if account.IsGeminiOpenAIProtocol() {
 				if h.openAIGatewayService == nil {
+					selection.ReleaseRouteProbe()
 					h.handleStreamingAwareError(c, http.StatusBadGateway, "upstream_error", "OpenAI gateway is not configured", streamStarted)
 					if accountReleaseFunc != nil {
 						accountReleaseFunc()
@@ -910,6 +885,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 			}
 
+			h.gatewayService.SettleRouteGroupForwardResult(c.Request.Context(), c, apiKey, reqModel, result)
 			submitGeminiUsage(result)
 			return
 		}
@@ -1051,6 +1027,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			if account.IsInterceptWarmupEnabled() {
 				interceptType := detectInterceptType(body, reqModel, parsedReq.MaxTokens, isClaudeCodeClient)
 				if interceptType != InterceptTypeNone {
+					selection.ReleaseRouteProbe()
 					if selection.Acquired && selection.ReleaseFunc != nil {
 						selection.ReleaseFunc()
 					}
@@ -1067,6 +1044,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			accountReleaseFunc := selection.ReleaseFunc
 			if !selection.Acquired {
 				if selection.WaitPlan == nil {
+					selection.ReleaseRouteProbe()
 					if fs.LastFailoverErr != nil {
 						h.handleFailoverExhausted(c, fs.LastFailoverErr, platform, streamStarted)
 						return
@@ -1085,6 +1063,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				if err != nil {
 					reqLog.Warn("gateway.account_wait_counter_increment_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 				} else if !canWait {
+					selection.ReleaseRouteProbe()
 					if fs.LastFailoverErr != nil {
 						h.handleFailoverExhausted(c, fs.LastFailoverErr, platform, streamStarted)
 						return
@@ -1117,6 +1096,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				if err != nil {
 					reqLog.Warn("gateway.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 					releaseWait()
+					selection.ReleaseRouteProbe()
 					if !failoverClientGone(c) && !service.IsGinClientContextErrorMatch(c, err) && fs.LastFailoverErr != nil {
 						h.handleFailoverExhausted(c, fs.LastFailoverErr, platform, streamStarted)
 						return
@@ -1131,6 +1111,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			admissionCtx := service.ContextWithSelectionProfitGate(c.Request.Context(), selection)
 			latest, vetoed, reason := h.gatewayService.GatewayProfitControlVetoLatest(admissionCtx, account)
 			if vetoed {
+				selection.ReleaseRouteProbe()
 				if accountReleaseFunc != nil {
 					accountReleaseFunc()
 				}
@@ -1553,6 +1534,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 			}
 
+			h.gatewayService.SettleRouteGroupForwardResult(c.Request.Context(), c, currentAPIKey, reqModel, result)
 			submitForwardUsage(result)
 			// 转发成功，会话槽保持既有空闲超时语义
 			upstreamServedSession = true
@@ -3502,36 +3484,7 @@ func (h *GatewayHandler) submitUsageRecordTask(parent context.Context, task serv
 
 // submitMandatoryUsageRecordTask never silently drops billing work on pool overflow.
 func (h *GatewayHandler) submitMandatoryUsageRecordTask(parent context.Context, task service.UsageRecordTask) {
-	if task == nil {
-		return
-	}
-	var transferred bool
-	task, transferred = transferBalancePreauthorizationUsageTask(parent, task)
-	if !transferred {
-		logger.L().With(
-			zap.String("component", "handler.gateway.usage"),
-		).Error("gateway.balance_preauthorization_duplicate_usage_task", zap.Error(errDuplicateBalancePreauthorizationUsageTask))
-	}
-	task, _ = wrapUsageRecordTaskContext(parent, task)
-	if h.usageRecordWorkerPool != nil {
-		if mode := h.usageRecordWorkerPool.Submit(task); !mode.Dropped() {
-			return
-		}
-		logger.L().With(
-			zap.String("component", "handler.gateway.usage"),
-		).Warn("gateway.usage_record_task_mandatory_sync_fallback")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			logger.L().With(
-				zap.String("component", "handler.gateway.usage"),
-				zap.Any("panic", recovered),
-			).Error("gateway.usage_record_task_panic_recovered")
-		}
-	}()
-	task(ctx)
+	submitMandatoryUsageRecordTaskCommon(parent, h.usageRecordWorkerPool, "handler.gateway.usage", "gateway", task)
 }
 
 // getUserMsgQueueMode 获取当前请求的 UMQ 模式

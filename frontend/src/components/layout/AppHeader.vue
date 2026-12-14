@@ -300,6 +300,26 @@ function formatHeaderMoney(value: number) {
   flex: 1 1 0%;
 }
 
+/* Keep live page-header status (e.g. monitor timestamp + countdown) and its compact
+   actions (vendor status + refresh) on one horizontal row instead of wrapping to two rows. */
+.console-toolbar:has(> .console-toolbar-start .user-page-header__status) {
+  flex-wrap: nowrap;
+  gap: 8px;
+}
+
+.console-toolbar:has(> .console-toolbar-start .user-page-header__status) > .console-toolbar-start {
+  flex: 1 1 0%;
+  min-width: 0;
+  overflow: hidden;
+  flex-wrap: nowrap;
+}
+
+.console-toolbar:has(> .console-toolbar-start .user-page-header__status) > .console-toolbar-end {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+
 /* Legacy page controls teleported into the bar get UButton / UInput md sizes (32px). */
 @media (min-width: 640px) {
   :is(.console-navbar.console-navbar, .console-toolbar.console-toolbar) :is(.btn, .select-trigger, .date-picker-trigger) {
@@ -309,6 +329,14 @@ function formatHeaderMoney(value: number) {
     border-radius: calc(var(--ui-radius) * 1.5);
     font-size: 14px;
     line-height: 20px;
+  }
+
+  /* Match <Select> (USelectMenu) height and radius to sibling UInput/UButton inside navbar/toolbar
+     while preserving USelectMenu's horizontal padding for its trailing chevron. */
+  :is(.console-navbar.console-navbar, .console-toolbar.console-toolbar) .select-menu-trigger {
+    min-height: 32px;
+    padding-block: 5px;
+    border-radius: calc(var(--ui-radius) * 1.5);
   }
 
   :is(.console-navbar.console-navbar, .console-toolbar.console-toolbar) .btn:has(> svg:only-child) {

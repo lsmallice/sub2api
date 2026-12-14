@@ -6,6 +6,7 @@
 
 import { apiClient, buildApiUrl } from './client'
 import { SILENT_STEP_UP } from './silentStepUp'
+import '@/utils/subsiteSecurityErrors'
 import type {
   AccountUpstreamBillingRatesWithEtagResult,
   DetectUpstreamRequestIdHeaderPreviewParams,
@@ -24,6 +25,10 @@ import type {
   SyncUpstreamTimePricingResult,
   UpdateChannelRequest
 } from './admin/channels'
+import type {
+  GroupAccountPriorityPlanItem,
+  GroupAutoPriorityResult
+} from './admin/groups'
 import type { AdminUsageStatsResponse, SimpleApiKey } from './admin/usage'
 import { newClientID, type TicketAttachment } from './tickets'
 import type {
@@ -89,6 +94,7 @@ export interface SubsiteWallet {
 export interface SubsiteOverviewStats {
   total_users: number
   active_users: number
+  today_new_users: number
   today_requests: number
   today_tokens: number
   today_billed: number
@@ -246,6 +252,7 @@ export interface SubsiteAssignableGroup {
   rate_multiplier: number
   enabled: boolean
   is_self_operated: boolean
+  sort_order?: number
 }
 
 export interface UpdateSubsiteGroupRequest {
@@ -276,6 +283,15 @@ export interface BatchUpdateSubsiteGroupsResponse {
   items: SubsiteGroupConfig[]
   updated_count: number
   max_markup_ratio?: number
+}
+
+export interface SubsiteGroupSortOrderUpdateItem {
+  group_id: number
+  sort_order: number
+}
+
+export interface UpdateSubsiteGroupSortOrdersResponse {
+  updated_count: number
 }
 
 export interface SubsiteAnnouncement {
@@ -790,6 +806,18 @@ export async function batchUpdateGroups(
     items: Array.isArray(data?.items) ? data.items : [],
     updated_count: Number(data?.updated_count ?? items.length),
     max_markup_ratio: data?.max_markup_ratio,
+  }
+}
+
+export async function updateGroupSortOrders(
+  updates: SubsiteGroupSortOrderUpdateItem[],
+): Promise<UpdateSubsiteGroupSortOrdersResponse> {
+  const { data } = await apiClient.put<UpdateSubsiteGroupSortOrdersResponse>(
+    '/subsite-admin/groups/sort-order',
+    { updates },
+  )
+  return {
+    updated_count: Number(data?.updated_count ?? updates.length),
   }
 }
 
@@ -1465,6 +1493,7 @@ export interface SubsiteSelfOperatedAccountQuery extends SubsiteListQuery {
   status?: string
   group_id?: number | string
   upstream_host?: string
+  has_upstream_balance?: boolean
   sort_by?: string
   sort_order?: 'asc' | 'desc'
 }
@@ -1525,6 +1554,7 @@ export interface SubsiteSelfOperatedGroup {
   description?: string | null
   platform: string
   rate_multiplier: number
+  sort_order?: number
   is_exclusive: boolean
   status: 'active' | 'disabled' | string
   subscription_type?: string
@@ -1549,6 +1579,8 @@ export interface SubsiteSelfOperatedGroup {
   self_operated_funding_mode: SubsiteSelfOperatedFundingMode
   account_count: number
   active_account_count: number
+  current_concurrency?: number
+  max_concurrency?: number
   bound_accounts?: SubsiteSelfOperatedGroupBoundAccount[]
   account_groups?: SubsiteSelfOperatedGroupBoundAccount[]
   created_at: string
@@ -1583,6 +1615,7 @@ export interface CreateSubsiteSelfOperatedGroupRequest {
   video_price_1080p?: number | null
   video_model_prices?: Record<string, Record<string, number>> | null
   supported_model_scopes?: string[] | null
+  sort_order?: number
   account_ids?: number[]
 }
 
@@ -1610,6 +1643,7 @@ export interface UpdateSubsiteSelfOperatedGroupRequest {
   video_price_1080p?: number | null
   video_model_prices?: Record<string, Record<string, number>> | null
   supported_model_scopes?: string[] | null
+  sort_order?: number
 }
 
 export async function listSelfOperatedAccounts(
@@ -1740,6 +1774,29 @@ export async function bindSelfOperatedGroupAccounts(
   return data
 }
 
+export type SubsiteGroupAccountPriorityPlanItem = GroupAccountPriorityPlanItem
+export type SubsiteGroupAutoPriorityResult = GroupAutoPriorityResult
+
+export async function previewSelfOperatedGroupAutoPriority(
+  id: number,
+): Promise<SubsiteGroupAutoPriorityResult> {
+  const { data } = await apiClient.get<SubsiteGroupAutoPriorityResult>(
+    `/subsite-admin/self-operated/groups/${id}/auto-priority/preview`,
+    SILENT_STEP_UP,
+  )
+  return data
+}
+
+export async function autoConfigureSelfOperatedGroupPriority(
+  id: number,
+): Promise<SubsiteGroupAutoPriorityResult> {
+  const { data } = await apiClient.post<SubsiteGroupAutoPriorityResult>(
+    `/subsite-admin/self-operated/groups/${id}/auto-priority`,
+    {},
+  )
+  return data
+}
+
 export async function deleteSelfOperatedGroup(id: number): Promise<{ message: string }> {
   const { data } = await apiClient.delete<{ message: string }>(
     `/subsite-admin/self-operated/groups/${id}`,
@@ -1855,6 +1912,7 @@ export async function getSelfOperatedUpstreamBillingRatesWithEtag(
     search?: string
     group_id?: number | string
     upstream_host?: string
+    has_upstream_balance?: boolean
     sort_by?: string
     sort_order?: 'asc' | 'desc'
   },
@@ -2674,6 +2732,7 @@ export const subsiteAdminAPI = {
   listGroupModels,
   updateGroup,
   batchUpdateGroups,
+  updateGroupSortOrders,
   listAnnouncements,
   createAnnouncement,
   updateAnnouncement,
@@ -2732,6 +2791,8 @@ export const subsiteAdminAPI = {
   batchSelfOperatedGroups,
   switchSelfOperatedGroupFundingMode,
   bindSelfOperatedGroupAccounts,
+  previewSelfOperatedGroupAutoPriority,
+  autoConfigureSelfOperatedGroupPriority,
   deleteSelfOperatedGroup,
   getSelfOperatedAccountTestUrl,
   getSelfOperatedAccountModels,

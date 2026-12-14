@@ -108,7 +108,9 @@ func capturePreparedMediaUsage(ctx context.Context, usage *UsageLog, input *Open
 
 func (s *OpenAIGatewayService) prepareMediaUsage(ctx context.Context, input *OpenAIRecordUsageInput) (*MediaBillingIntent, error) {
 	capture := &preparedMediaUsage{}
-	if err := s.RecordUsage(context.WithValue(ctx, preparedMediaUsageKey{}, capture), input); err != nil {
+	// Synthetic pre-forward billing preparation must never mark a route healthy or claim a probe.
+	prepareCtx := WithRouteHealthOutcomeSkipped(context.WithValue(ctx, preparedMediaUsageKey{}, capture))
+	if err := s.RecordUsage(prepareCtx, input); err != nil {
 		return nil, err
 	}
 	if capture.intent == nil {
@@ -126,6 +128,9 @@ func (s *OpenAIGatewayService) HasDurableMediaBilling() bool {
 func (s *OpenAIGatewayService) RecordMediaUsage(ctx context.Context, input *OpenAIRecordUsageInput) error {
 	if !s.HasDurableMediaBilling() {
 		return s.RecordUsage(ctx, input)
+	}
+	if input != nil && input.Result != nil {
+		s.SettleRouteGroupForwardResult(ctx, nil, input.APIKey, input.OriginalModel, input.Result, input.CyberBlocked)
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
@@ -181,6 +186,13 @@ func (s *OpenAIGatewayService) settleMediaBillingJob(ctx context.Context, job *M
 	// exhausted-key auth eviction, rate-limit counters, and user-platform quota)
 	// as soon as ApplyMediaBillingJob commits, before guard.Finalize / preauth
 	// recovery can fail transiently and return early (a subsequent retry sees Applied=false).
+	if result != nil && isBonusOnly && cmd.SubsiteID != nil && *cmd.SubsiteID > 0 && (result.Applied || cmd.SubsiteBonusCost > 0) {
+		if s.billingCacheService != nil {
+			_ = s.billingCacheService.InvalidateSubsiteBonusBalance(ctx, *cmd.SubsiteID, cmd.UserID)
+		} else if s.subsiteService != nil {
+			s.subsiteService.InvalidateBonusBalanceCache(ctx, *cmd.SubsiteID, cmd.UserID)
+		}
+	}
 	if result != nil && result.Applied {
 		if isBonusOnly {
 			intent.Usage.SubsiteBonusDeducted = result.SubsiteBonusDeducted

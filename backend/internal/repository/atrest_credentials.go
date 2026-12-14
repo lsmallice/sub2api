@@ -1,14 +1,13 @@
 package repository
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
 
-	dbent "github.com/Wei-Shaw/sub2api/ent"
-	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/atrest"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -326,42 +325,113 @@ func jsonSubvalueEqual(left, right any) bool {
 	return leftErr == nil && rightErr == nil && string(leftJSON) == string(rightJSON)
 }
 
-// accountCredentialsFromEntity 返回账号的权威凭据：明文优先，封存行才用密文。
+var (
+	jsonNullBytes            = []byte("null")
+	jsonEmptyObjBytes        = []byte("{}")
+	jsonTrueBytes            = []byte("true")
+	sealedMarkerJSONKeyBytes = []byte(`"` + sealedCredentialsMarker + `"`)
+)
+
+// accountCredentialsFromRawBytes decodes accounts.credentials with a zero-map fast
+// path for sealed production rows ("_sealed": true) when credentials_cipher is valid,
+// while strictly preserving plaintext-override semantics when "_sealed" is absent.
+func accountCredentialsFromRawBytes(accountID int64, credentialsRaw []byte, credentialsCipher *string) (map[string]any, error) {
+	ciphertext := strings.TrimSpace(derefString(credentialsCipher))
+	trimmed := bytes.TrimSpace(credentialsRaw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, jsonNullBytes) || bytes.Equal(trimmed, jsonEmptyObjBytes) {
+		if ciphertext == "" {
+			return map[string]any{}, nil
+		}
+		credentials, err := decryptCredentialsCipher(ciphertext)
+		if err != nil {
+			logger.LegacyPrintf("repository.account",
+				"[AtRest] credentials_cipher decrypt failed: account=%d err=%v", accountID, err)
+			return nil, fmt.Errorf("account %d credentials cannot be decrypted: %w", accountID, err)
+		}
+		return credentials, nil
+	}
+	if ciphertext != "" && bytes.Contains(trimmed, sealedMarkerJSONKeyBytes) {
+		var probe struct {
+			Sealed json.RawMessage `json:"_sealed"`
+		}
+		if err := json.Unmarshal(trimmed, &probe); err != nil {
+			return nil, fmt.Errorf("unmarshal accounts.credentials (id=%d): %w", accountID, err)
+		}
+		if bytes.Equal(bytes.TrimSpace(probe.Sealed), jsonTrueBytes) {
+			credentials, err := decryptCredentialsCipher(ciphertext)
+			if err != nil {
+				logger.LegacyPrintf("repository.account",
+					"[AtRest] credentials_cipher decrypt failed: account=%d err=%v", accountID, err)
+				return nil, fmt.Errorf("account %d credentials cannot be decrypted: %w", accountID, err)
+			}
+			return credentials, nil
+		}
+	}
+
+	var rawCreds map[string]any
+	if err := json.Unmarshal(trimmed, &rawCreds); err != nil {
+		return nil, fmt.Errorf("unmarshal accounts.credentials (id=%d): %w", accountID, err)
+	}
+	if rawCreds == nil {
+		rawCreds = map[string]any{}
+	}
+	if len(rawCreds) > 0 && !IsSealedCredentials(rawCreds) {
+		return rawCreds, nil
+	}
+	if ciphertext == "" {
+		return rawCreds, nil
+	}
+	credentials, err := decryptCredentialsCipher(ciphertext)
+	if err != nil {
+		logger.LegacyPrintf("repository.account",
+			"[AtRest] credentials_cipher decrypt failed: account=%d err=%v", accountID, err)
+		return nil, fmt.Errorf("account %d credentials cannot be decrypted: %w", accountID, err)
+	}
+	return credentials, nil
+}
+
+// accountCredentialsFromStored 返回账号的权威凭据：明文优先，封存行才用密文。
 //
 // 2026-11-22 事故的直接原因就是读取「密文优先」：密文列存在但环境密钥被删除后
 // 网关读不到 api_key，全站 502。现在明文列有可用内容时直接返回明文；封存行
 // （明文列只有结构键）或明文为空时才解密，解密失败 fail-closed。
-func accountCredentialsFromEntity(m *dbent.Account) (map[string]any, error) {
-	if m == nil {
-		return nil, nil
-	}
-	plain := copyJSONMap(normalizeJSONMap(m.Credentials))
+func accountCredentialsFromStored(accountID int64, rawCredentials map[string]any, credentialsCipher *string) (map[string]any, error) {
+	plain := copyJSONMap(normalizeJSONMap(rawCredentials))
 	if len(plain) > 0 && !IsSealedCredentials(plain) {
 		return plain, nil
 	}
-	ciphertext := derefString(m.CredentialsCipher)
+	ciphertext := derefString(credentialsCipher)
 	if strings.TrimSpace(ciphertext) == "" {
 		return plain, nil
 	}
 	credentials, err := decryptCredentialsCipher(ciphertext)
 	if err != nil {
 		logger.LegacyPrintf("repository.account",
-			"[AtRest] credentials_cipher decrypt failed: account=%d err=%v", m.ID, err)
-		return nil, fmt.Errorf("account %d credentials cannot be decrypted: %w", m.ID, err)
+			"[AtRest] credentials_cipher decrypt failed: account=%d err=%v", accountID, err)
+		return nil, fmt.Errorf("account %d credentials cannot be decrypted: %w", accountID, err)
 	}
 	return credentials, nil
 }
 
-// accountCredentialsWriteState 读取账号当前是否已封存（用于 ent 更新路径）。
-func accountCredentialsWriteState(ctx context.Context, client *dbent.Client, id int64) (bool, error) {
-	sealed, err := client.Account.Query().
-		Where(dbaccount.IDEQ(id)).
-		Select(dbaccount.FieldCredentials).
-		Only(ctx)
-	if err != nil {
+// accountCredentialsWriteState 读取账号当前是否已封存（用于更新路径，兼容 PostgreSQL 与 SQLite）。
+func accountCredentialsWriteState(ctx context.Context, exec sqlQueryer, id int64) (bool, error) {
+	var raw []byte
+	if err := scanSingleRow(
+		ctx,
+		exec,
+		`SELECT credentials FROM accounts WHERE id = $1 AND deleted_at IS NULL`,
+		[]any{id},
+		&raw,
+	); err != nil {
 		return false, err
 	}
-	return IsSealedCredentials(sealed.Credentials), nil
+	var credentials map[string]any
+	if len(raw) > 0 && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &credentials); err != nil {
+			return false, fmt.Errorf("decode account %d credentials write state: %w", id, err)
+		}
+	}
+	return IsSealedCredentials(credentials), nil
 }
 
 // isAccountCredentialsSealed 报告账号当前在库明文列是否处于封存投影状态。

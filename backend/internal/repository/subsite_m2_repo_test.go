@@ -4,17 +4,14 @@ package repository
 
 import (
 	"context"
-	"testing"
-	"time"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 	"github.com/DATA-DOG/go-sqlmock"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
+	"testing"
+	"time"
 )
 
 func TestChannelMonitorV2ScopedGroupIDs_BypassGlobalGroupFilter(t *testing.T) {
@@ -323,7 +320,7 @@ func TestGroupAndAccountRepositories_BatchLockOrderAndTenantScopedChannelCleanup
 		require.NoError(t, err)
 		defer func() { _ = db.Close() }()
 
-		client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+		client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 		repo := newGroupRepositoryWithSQL(client, nil)
 
 		mock.ExpectBegin()
@@ -334,14 +331,14 @@ func TestGroupAndAccountRepositories_BatchLockOrderAndTenantScopedChannelCleanup
 
 		for _, gid := range []int64{30, 10} {
 			// UserSubscription Exist check
-			mock.ExpectQuery(`SELECT "user_subscriptions"\."id" FROM "user_subscriptions"`).
+			mock.ExpectQuery(`SELECT 1 FROM user_subscriptions WHERE group_id = \$1 AND deleted_at IS NULL LIMIT 1`).
 				WithArgs(gid).
-				WillReturnRows(sqlmock.NewRows([]string{"id"}))
+				WillReturnRows(sqlmock.NewRows([]string{"1"}))
 			// api_key_group_routes & user_allowed_groups
 			mock.ExpectQuery(`SELECT to_regclass\(\$1::text\) IS NOT NULL`).WithArgs("api_key_group_routes").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 			mock.ExpectQuery(`SELECT to_regclass\(\$1::text\) IS NOT NULL`).WithArgs("user_allowed_groups").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 			// account_groups delete
-			mock.ExpectExec(`DELETE FROM "account_groups"`).WithArgs(gid).WillReturnResult(sqlmock.NewResult(0, 0))
+			mock.ExpectExec(`DELETE FROM account_groups WHERE group_id = \$1`).WithArgs(gid).WillReturnResult(sqlmock.NewResult(0, 0))
 			// tenant-scoped channel cleanup
 			mock.ExpectQuery(`SELECT to_regclass\(\$1::text\) IS NOT NULL`).WithArgs("channels").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
 			mock.ExpectQuery(`SELECT to_regclass\(\$1::text\) IS NOT NULL`).WithArgs("channel_groups").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
@@ -353,8 +350,8 @@ func TestGroupAndAccountRepositories_BatchLockOrderAndTenantScopedChannelCleanup
 				WithArgs(gid, subA).
 				WillReturnResult(sqlmock.NewResult(0, 1))
 			// soft-delete group
-			mock.ExpectExec(`UPDATE "groups" SET "updated_at" = \$1, "deleted_at" = \$2`).
-				WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), gid, subA).
+			mock.ExpectExec(`UPDATE groups SET deleted_at = \$3, updated_at = \$3 WHERE deleted_at IS NULL AND \(id = \$1 AND subsite_id = \$2\)`).
+				WithArgs(gid, subA, sqlmock.AnyArg()).
 				WillReturnResult(sqlmock.NewResult(0, 1))
 		}
 		mock.ExpectCommit()
@@ -378,7 +375,7 @@ func TestGroupAndAccountRepositories_BatchLockOrderAndTenantScopedChannelCleanup
 		require.NoError(t, err)
 		defer func() { _ = db.Close() }()
 
-		client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+		client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 		repo := newAccountRepositoryWithSQL(client, nil, nil)
 
 		mock.ExpectBegin()
@@ -387,15 +384,15 @@ func TestGroupAndAccountRepositories_BatchLockOrderAndTenantScopedChannelCleanup
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(50)).AddRow(int64(90)))
 
 		for _, aid := range []int64{90, 50} {
-			mock.ExpectExec(`DELETE FROM "account_groups"`).WithArgs(aid).WillReturnResult(sqlmock.NewResult(0, 0))
+			mock.ExpectExec(`DELETE FROM account_groups WHERE account_id = \$1`).WithArgs(aid).WillReturnResult(sqlmock.NewResult(0, 0))
 			mock.ExpectExec(`DELETE FROM scheduled_test_plans WHERE account_id = \$1`).WithArgs(aid).WillReturnResult(sqlmock.NewResult(0, 0))
 			mock.ExpectQuery(`SELECT to_regclass\(\$1::text\) IS NOT NULL`).WithArgs("channels").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
 			mock.ExpectQuery(`SELECT to_regclass\(\$1::text\) IS NOT NULL`).WithArgs("channel_account_stats_pricing_rules").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
 			mock.ExpectExec(`(?s)UPDATE channel_account_stats_pricing_rules r\s+SET account_ids = array_remove\(r\.account_ids, \$1\), updated_at = NOW\(\)\s+FROM channels c\s+WHERE r\.channel_id = c\.id\s+AND c\.subsite_id = \$2\s+AND \$1 = ANY\(r\.account_ids\)`).
 				WithArgs(aid, subA).
 				WillReturnResult(sqlmock.NewResult(0, 1))
-			mock.ExpectExec(`UPDATE "accounts" SET "updated_at" = \$1, "deleted_at" = \$2`).
-				WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), aid, subA).
+			mock.ExpectExec(`UPDATE accounts SET deleted_at = \$3, updated_at = \$3 WHERE deleted_at IS NULL AND \(id = \$1 AND subsite_id = \$2\)`).
+				WithArgs(aid, subA, sqlmock.AnyArg()).
 				WillReturnResult(sqlmock.NewResult(0, 1))
 		}
 		mock.ExpectCommit()

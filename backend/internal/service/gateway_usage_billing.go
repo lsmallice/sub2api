@@ -294,6 +294,8 @@ func postUsageBilling(ctx context.Context, p *postUsageBillingParams, deps *bill
 				AllowPartialClamp: true,
 			}); err != nil {
 				slog.Error("deduct subsite bonus failed", "subsite_id", p.SubsiteSnapshot.SubsiteID, "user_id", p.User.ID, "error", err)
+			} else {
+				invalidateSubsiteBonusBalanceAfterMutation(billingCtx, deps, p.SubsiteSnapshot.SubsiteID, p.User.ID)
 			}
 		}
 	} else {
@@ -600,14 +602,7 @@ type usageBillingCoreOutcome struct {
 	syncBalanceForSubsiteSpread bool
 }
 
-func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog, p *postUsageBillingParams, deps *billingDeps, repo UsageBillingRepository) (applied bool, billingErr error) {
-	defer func() {
-		var account *Account
-		if p != nil {
-			account = p.Account
-		}
-		observeSmallUsage(ctx, usageLog, account, billingErr, applied)
-	}()
+func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog, p *postUsageBillingParams, deps *billingDeps, repo UsageBillingRepository) (bool, error) {
 	outcome, err := applyUsageBillingCore(ctx, nil, requestID, usageLog, p, deps, repo)
 	return outcome.applied, err
 }
@@ -696,8 +691,13 @@ func applyUsageBillingCore(ctx, applyBudgetCtx context.Context, requestID string
 	}()
 
 	if applyErr == nil && result != nil {
-		if result.Applied && IsSelfOperatedBonusOnly(p.SubsiteSnapshot) && usageLog != nil {
-			usageLog.SubsiteBonusDeducted = result.SubsiteBonusDeducted
+		if IsSelfOperatedBonusOnly(p.SubsiteSnapshot) && p.SubsiteSnapshot != nil && p.User != nil {
+			if result.Applied && usageLog != nil {
+				usageLog.SubsiteBonusDeducted = result.SubsiteBonusDeducted
+			}
+			if result.Applied || cmd.SubsiteBonusCost > 0 {
+				invalidateSubsiteBonusBalanceAfterMutation(ensurePostCommitCtx(), deps, p.SubsiteSnapshot.SubsiteID, p.User.ID)
+			}
 		}
 		evictExhaustedUsageAuthCaches(ensurePostCommitCtx(), p, result)
 	}
@@ -747,6 +747,19 @@ func applyUsageBillingCore(ctx, applyBudgetCtx context.Context, requestID string
 	}
 	outcome.applied = true
 	return outcome, nil
+}
+
+func invalidateSubsiteBonusBalanceAfterMutation(ctx context.Context, deps *billingDeps, subsiteID, userID int64) {
+	if deps == nil || subsiteID <= 0 || userID <= 0 {
+		return
+	}
+	if deps.billingCacheService != nil {
+		_ = deps.billingCacheService.InvalidateSubsiteBonusBalance(ctx, subsiteID, userID)
+		return
+	}
+	if deps.subsiteService != nil {
+		deps.subsiteService.InvalidateBonusBalanceCache(ctx, subsiteID, userID)
+	}
 }
 
 func evictExhaustedUsageAuthCaches(ctx context.Context, p *postUsageBillingParams, result *UsageBillingApplyResult) {
@@ -1358,6 +1371,19 @@ func writeUsageLogBestEffort(ctx context.Context, repo UsageLogRepository, usage
 
 // RecordUsage 记录使用量并扣费（或更新订阅用量）
 func (s *GatewayService) RecordUsage(ctx context.Context, input *RecordUsageInput) error {
+	if s != nil && input != nil {
+		fallbackModel := ""
+		outcome := RouteHealthOutcomeSuccess
+		if input.Result != nil {
+			fallbackModel = input.Result.Model
+			if input.Result.NonBillableUpstreamError || (input.Result.ClientDisconnect && input.Result.Usage.OutputTokens == 0) {
+				outcome = RouteHealthOutcomeNeutral
+			} else if input.Result.IncompleteStream && !input.Result.ClientDisconnect {
+				outcome = RouteHealthOutcomeFailure
+			}
+		}
+		settleRouteGroupOutcome(ctx, s.routeGroupHealthTracker(), input.APIKey, input.OriginalModel, fallbackModel, outcome)
+	}
 	return s.recordUsageCore(ctx, &recordUsageCoreInput{
 		Result:             input.Result,
 		APIKey:             input.APIKey,
@@ -1705,6 +1731,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		Stream:                   usageLog.Stream,
 		OpenAIWSMode:             usageLog.OpenAIWSMode,
 		ClaudeRefusal:            claudeRefusal,
+		PolicyRefusalBilled:      result.PolicyRefusalBilled,
 		ClientDisconnect:         result.ClientDisconnect,
 		NonBillableUpstreamError: nonBillableUpstreamError,
 		OutputTokens:             usageLog.OutputTokens,
@@ -1810,7 +1837,6 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		return nil
 	}
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
-		observeSmallUsage(ctx, usageLog, account, errSmallSimpleMode, false)
 		if !nonBillableUpstreamError {
 			writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.gateway")
 			recordTeamUsageDailyBestEffort(ctx, s.teamUsageRecorder, usageLog)
@@ -2124,13 +2150,6 @@ func applyUsageBillingWithTransientRetryDetailed(
 		ok, err := applyUsageBilling(ctx, requestID, usageLog, p, deps, repo)
 		return usageBillingCoreOutcome{applied: ok}, 1, err
 	}
-	defer func() {
-		var account *Account
-		if p != nil {
-			account = p.Account
-		}
-		observeSmallUsage(ctx, usageLog, account, billingErr, outcome.applied)
-	}()
 
 	hasRawCost := p != nil && p.Cost != nil
 	var rawActualCost float64

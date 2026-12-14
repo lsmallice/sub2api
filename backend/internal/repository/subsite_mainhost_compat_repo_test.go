@@ -5,13 +5,6 @@ package repository
 import (
 	"context"
 	"database/sql"
-	"regexp"
-	"strings"
-	"testing"
-	"time"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 	"github.com/DATA-DOG/go-sqlmock"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -20,6 +13,10 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
 )
 
 func TestComputeProtectedClawbackLimits_ProtectsPreMigrationBalance(t *testing.T) {
@@ -79,7 +76,7 @@ func TestSubsiteRepoClawback_PreMigrationBalanceProtection(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
 		defer func() { _ = db.Close() }()
-		repo := NewSubsiteRepository(db).(*subsiteRepository)
+		repo := repoMustType[*subsiteRepository](t, NewSubsiteRepository(db))
 
 		mock.ExpectQuery(`SELECT email, COALESCE\(username, ''\), role, status, balance_disabled, subsite_id, balance::text, COALESCE\(subsite_pre_migration_balance, 0\)::text`).
 			WithArgs(int64(101)).
@@ -117,7 +114,7 @@ func TestSubsiteRepoClawback_PreMigrationBalanceProtection(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
 		defer func() { _ = db.Close() }()
-		repo := NewSubsiteRepository(db).(*subsiteRepository)
+		repo := repoMustType[*subsiteRepository](t, NewSubsiteRepository(db))
 
 		mock.ExpectBegin()
 		mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
@@ -159,7 +156,7 @@ func TestSubsiteRepoClawback_PreMigrationBalanceProtection(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
 		defer func() { _ = db.Close() }()
-		repo := NewSubsiteRepository(db).(*subsiteRepository)
+		repo := repoMustType[*subsiteRepository](t, NewSubsiteRepository(db))
 
 		// bal=260, pre_migration=200, ownerNetFunded=20 -> maxRefundable=20, maxForfeitable=40, deduct=60, afterBal=200!
 		mock.ExpectBegin()
@@ -312,7 +309,7 @@ func TestBindUserSubsiteIfEmpty_ReusesEntTxFromContext(t *testing.T) {
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectCommit()
 
-	entClient := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	entClient := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 	tx, err := entClient.Tx(ctx)
 	require.NoError(t, err)
 	txCtx := dbent.NewTxContext(ctx, tx)
@@ -346,7 +343,7 @@ func TestSubsiteRepo_TxAware_GetUserSubsiteID_And_IncrementDailyNewUsers(t *test
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectRollback()
 
-	entClient := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	entClient := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 	tx, err := entClient.Tx(ctx)
 	require.NoError(t, err)
 	txCtx := dbent.NewTxContext(ctx, tx)

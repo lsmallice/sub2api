@@ -95,6 +95,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 		return nil, s.writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 	}
 	geminiReq = ensureGeminiFunctionCallThoughtSignatures(geminiReq)
+	geminiReq = applyOutboundMaxOutputTokensCap(ctx, c, s.settingServiceForOutboundCap(), nil, account, geminiReq, incompleteProtocolGemini, mappedModel, originalModel)
 
 	proxyURL := boundAccountProxyURL(account)
 
@@ -635,6 +636,11 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 		return nil, errors.New("streaming not supported")
 	}
 
+	directOutcome := newDirectStreamOutcome(context.Background(), c, resp)
+	directOutcome.Enable()
+	directOutcome.MarkOutputCommitted()
+	defer directOutcome.Finish()
+
 	anthState := apicompat.NewAnthropicEventToResponsesState()
 	anthState.Model = originalModel
 	ccState := apicompat.NewResponsesEventToChatState()
@@ -646,6 +652,7 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 	firstChunk := true
 
 	writeChatChunk := func(chunk apicompat.ChatCompletionsChunk) bool {
+		directOutcome.ObserveChatChunk(chunk)
 		sse, err := apicompat.ChatChunkToSSE(chunk)
 		if err != nil {
 			return false
@@ -984,6 +991,7 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 		}
 	}
 
+	directOutcome.MarkCompleted()
 	_, _ = io.WriteString(c.Writer, "data: [DONE]\n\n")
 	flusher.Flush()
 

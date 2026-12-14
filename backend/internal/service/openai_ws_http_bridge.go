@@ -14,6 +14,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/streamengine"
 	"github.com/Wei-Shaw/sub2api/internal/util/clientprivacy"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -670,7 +671,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if IsUpstreamFinancialError(resp.StatusCode, respBody) || upstreamFinancialMessage(rawUpstreamMsg) {
 			clientStatus = http.StatusBadGateway
 			clientMsg = UpstreamUnavailableMessage
-		} else if ContextShouldRedactUpstreamErrors(c) {
+		} else if ContextShouldRedactUpstreamErrors(c) || clientprivacy.HasVendorPromo(rawUpstreamMsg) {
 			clientMsg = ClientUpstreamErrorMessage(upstreamMsg)
 		} else if clientMsg == "" {
 			clientMsg = http.StatusText(resp.StatusCode)
@@ -773,17 +774,17 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	}
 
 	maxLineSize := defaultMaxLineSize
-	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
-		maxLineSize = s.cfg.Gateway.MaxLineSize
+	if s.cfg != nil {
+		maxLineSize = streamengine.ResolveMaxLineSize(s.cfg.Gateway.MaxLineSize, defaultMaxLineSize)
 	}
 	if hasResponsesClientToolMapping(clientToolMapping) {
 		resp.Body = newResponsesClientToolStreamBody(resp.Body, clientToolMapping, maxLineSize)
 	}
 	scanner := bufio.NewScanner(resp.Body)
-	scanBuf := getSSEScannerBuf64K()
-	attachSSEScannerBuffer(scanner, scanBuf[:], maxLineSize)
+	scanBuf := streamengine.GetScannerBuf64K()
+	streamengine.AttachScannerBuffer(scanner, scanBuf[:], maxLineSize)
 	observeOpenAIStreamSilence(scanner, resp.Body, nil)
-	defer putSSEScannerBuf64K(scanBuf)
+	defer streamengine.PutScannerBuf64K(scanBuf)
 
 	pendingSSEEventType := ""
 	finalizeBareError := func() error {
@@ -807,7 +808,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if stripped, changed := stripOpenAISafetyReviewMisalignmentDetails(clientMessage); changed {
 			clientMessage = stripped
 		}
-		if ContextShouldRedactUpstreamErrors(c) {
+		if ContextShouldRedactUpstreamErrors(c) || clientprivacy.HasVendorPromoBytes(clientMessage) {
 			clientMessage = clientprivacy.JSON(clientMessage)
 		}
 		messages := append(pendingClientMessages, clientMessage)
@@ -1006,7 +1007,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			if stripped, changed := stripOpenAISafetyReviewMisalignmentDetails(clientMessage); changed {
 				clientMessage = stripped
 			}
-			if ContextShouldRedactUpstreamErrors(c) {
+			if ContextShouldRedactUpstreamErrors(c) || clientprivacy.HasVendorPromoBytes(clientMessage) {
 				clientMessage = clientprivacy.JSON(clientMessage)
 			}
 		}

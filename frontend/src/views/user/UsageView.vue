@@ -22,7 +22,7 @@
             <span class="shrink-0 text-sm font-medium text-muted">{{ t('admin.dashboard.timeRange') }}</span>
             <DateRangePicker
               ref="dateRangeRef"
-              trigger-class="max-sm:h-10 max-sm:justify-start max-sm:text-sm max-sm:ring-accented max-sm:[&>span]:flex-1 max-sm:[&>span]:text-left"
+              trigger-class="h-10 rounded-xl max-sm:justify-start max-sm:text-sm max-sm:ring-accented max-sm:[&>span]:flex-1 max-sm:[&>span]:text-left"
               v-model:start-date="startDate"
               v-model:end-date="endDate"
               @change="onDateRangeChange"
@@ -103,7 +103,7 @@
       <UCard class="shadow-xs dark:shadow-none" :ui="{ root: 'overflow-visible', body: 'p-4 sm:p-5' }">
         <div v-if="activeTab === 'errors'" class="grid grid-cols-1 items-end gap-4 sm:grid-cols-2 xl:grid-cols-5">
           <UFormField :label="t('admin.usage.requestId')">
-            <UInput v-model="errorFilter.request_id" type="text" name="usage-error-request-id" autocomplete="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" size="lg" class="w-full" :ui="{ base: 'py-[11px]' }" :placeholder="t('usage.requestIdPlaceholder')" @change="applyErrorFilters" @keyup.enter="applyErrorFilters" />
+            <UInput v-model="errorFilter.request_id" type="text" name="usage-error-request-id" autocomplete="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" class="w-full" :ui="{ base: 'h-10 rounded-xl' }" :placeholder="t('usage.requestIdPlaceholder')" @change="applyErrorFilters" @keyup.enter="applyErrorFilters" />
           </UFormField>
           <UFormField :label="t('usage.errors.keyName')">
             <Select v-model="errorFilter.api_key_id" :options="errorKeyOptions" @change="applyErrorFilters" />
@@ -128,7 +128,7 @@
         </div>
         <div v-else class="grid grid-cols-1 items-end gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
           <UFormField :label="t('admin.usage.requestId')">
-            <UInput v-model="filters.request_id" type="text" name="usage-request-id" autocomplete="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" size="lg" class="w-full" :ui="{ base: 'py-[11px]' }" :placeholder="t('usage.requestIdPlaceholder')" @change="applyRequestIdFilter" @keyup.enter="applyRequestIdFilter" />
+            <UInput v-model="filters.request_id" type="text" name="usage-request-id" autocomplete="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" class="w-full" :ui="{ base: 'h-10 rounded-xl' }" :placeholder="t('usage.requestIdPlaceholder')" @change="applyRequestIdFilter" @keyup.enter="applyRequestIdFilter" />
           </UFormField>
           <UFormField v-if="selectedTeamId === null || teamApiKeys.length > 0" :label="t('usage.apiKeyFilter')">
             <Select v-model="filters.api_key_id" :options="apiKeyOptions" @change="applyFilters" />
@@ -231,6 +231,7 @@
             icon="i-lucide-folder-down"
             class="min-h-11 sm:min-h-0"
             data-testid="usage-export-tasks-trigger"
+            v-on="usageExportTasksModal.prefetchHandlers"
             @click="asyncExport.openModal"
           >
             {{ t('usage.exportTasks.menuLabel') }}
@@ -338,6 +339,7 @@
     </div>
   </AppLayout>
   <UsageExportTasksModal
+    v-if="asyncExport.modalOpen.value"
     :show="asyncExport.modalOpen.value"
     :jobs="asyncExport.jobs.value"
     :loading="asyncExport.loadingJobs.value"
@@ -352,7 +354,7 @@
 
 <script setup lang="ts">
 import '@/styles/console-workspace.css'
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { DropdownMenuItem } from '@nuxt/ui'
 import { getActivePinia } from 'pinia'
@@ -372,9 +374,20 @@ import ModelDistributionChart from '@/components/charts/ModelDistributionChart.v
 import GroupDistributionChart from '@/components/charts/GroupDistributionChart.vue'
 import EndpointDistributionChart from '@/components/charts/EndpointDistributionChart.vue'
 import TokenUsageTrend from '@/components/charts/TokenUsageTrend.vue'
-import UserErrorRequestsTable from '@/components/user/UserErrorRequestsTable.vue'
-import UserTokenRanking from '@/components/admin/usage/UserTokenRanking.vue'
-import UsageExportTasksModal from '@/components/usage/UsageExportTasksModal.vue'
+import type UserTokenRankingComponent from '@/components/admin/usage/UserTokenRanking.vue'
+import { defineAsyncModal } from '@/composables/useAsyncModal'
+
+const UserErrorRequestsTable = defineAsyncComponent(
+  () => import('@/components/user/UserErrorRequestsTable.vue'),
+)
+const UserTokenRanking = defineAsyncComponent(
+  () => import('@/components/admin/usage/UserTokenRanking.vue'),
+)
+const usageExportTasksModal = defineAsyncModal(
+  () => import('@/components/usage/UsageExportTasksModal.vue'),
+  { name: 'UsageExportTasksModal', titleKey: 'usage.exportTasks.title', width: 'wide' },
+)
+const UsageExportTasksModal = usageExportTasksModal.component
 import type { UserBreakdownParams } from '@/api/admin/dashboard'
 import type { CreateUsageExportRequest } from '@/api/usage'
 import UserPageHeader from '@/components/user/UserPageHeader.vue'
@@ -676,7 +689,7 @@ watch(usageRankingEnabled, (enabled) => {
   }
 })
 const rankingMounted = ref(false)
-const rankingRef = ref<InstanceType<typeof UserTokenRanking> | null>(null)
+const rankingRef = ref<InstanceType<typeof UserTokenRankingComponent> | null>(null)
 
 const filters = ref<UsageQueryParams>({
   start_date: startDate.value,
@@ -837,9 +850,20 @@ const toggleInflight = () => {
 }
 const loadLogs = async (silent = false) => {
   if (silent && loading.value) return
-  const generation = silent ? logsGeneration : ++logsGeneration
+  const generation = ++logsGeneration
   const cacheGen = getViewCacheGeneration()
+  const requestedPage = pagination.page
+  const requestedPageSize = pagination.page_size
+  const requestedStart = startDate.value
+  const requestedEnd = endDate.value
+  const cacheable =
+    requestedPage === 1 &&
+    isDefaultUsageQuery() &&
+    sortState.sort_by === 'created_at' &&
+    sortState.sort_order === 'desc'
   if (!silent) {
+    silentLogsAbortController?.abort()
+    silentLogsAbortController = null
     abortController?.abort()
     abortController = new AbortController()
     loading.value = true
@@ -849,7 +873,7 @@ const loadLogs = async (silent = false) => {
   }
   const controller = silent ? silentLogsAbortController! : abortController!
   try {
-    const res = await usageAPI.query(buildUsageListParams(pagination.page, pagination.page_size), {
+    const res = await usageAPI.query(buildUsageListParams(requestedPage, requestedPageSize), {
       signal: controller.signal,
     })
     if (generation !== logsGeneration || !isViewCacheGenerationCurrent(cacheGen)) return
@@ -857,13 +881,13 @@ const loadLogs = async (silent = false) => {
       usageLogs.value = res.items
       pagination.total = res.total
       hasLoadedLogsOnce.value = true
-      if (pagination.page === 1 && isDefaultUsageQuery() && sortState.sort_by === 'created_at' && sortState.sort_order === 'desc') {
+      if (cacheable) {
         setViewCache(
           USAGE_LOGS_CACHE_KEY,
           {
-            start_date: startDate.value,
-            end_date: endDate.value,
-            page_size: pagination.page_size,
+            start_date: requestedStart,
+            end_date: requestedEnd,
+            page_size: requestedPageSize,
             items: res.items,
             total: res.total,
           },
@@ -1598,8 +1622,8 @@ watch(endpointDistributionSource, () => {
 .usage-stats-strip :deep(.signal-usage-metrics) { border: 0; }
 .usage-stats-strip :deep(.signal-usage-metrics > .card) { border-radius: 0; box-shadow: none; background: transparent; }
 /* Usage / error records switch: neutral track with a raised pill. */
-.usage-tabs { display: inline-flex; gap: 2px; padding: 3px; border-radius: 8px; background: var(--ui-bg-elevated); }
-.usage-tab { min-height: 32px; padding: 4px 14px; border-radius: 6px; font-size: 13px; font-weight: 500; color: var(--ui-text-muted); transition: background-color 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)), color 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)); }
+.usage-tabs { display: inline-flex; gap: 2px; padding: 3px; border-radius: 12px; background: var(--ui-bg-elevated); }
+.usage-tab { min-height: 32px; padding: 4px 14px; border-radius: 9px; font-size: 13px; font-weight: 500; color: var(--ui-text-muted); transition: background-color 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)), color 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)); }
 @media (max-width: 639px) { .usage-tab { min-height: 44px; } }
 @media (hover: hover) and (pointer: fine) {
   .usage-tab:hover { color: var(--ui-text-highlighted); }

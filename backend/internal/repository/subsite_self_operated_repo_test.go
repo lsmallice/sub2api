@@ -5,12 +5,6 @@ package repository
 import (
 	"context"
 	"database/sql"
-	"regexp"
-	"testing"
-	"time"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 	sqlmock "github.com/DATA-DOG/go-sqlmock"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/enttest"
@@ -18,6 +12,9 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/Wei-Shaw/sub2api/migrations"
 	"github.com/stretchr/testify/require"
+	"regexp"
+	"testing"
+	"time"
 )
 
 func newSelfOperatedSQLiteClient(t *testing.T, dsn string) *dbent.Client {
@@ -27,9 +24,58 @@ func newSelfOperatedSQLiteClient(t *testing.T, dsn string) *dbent.Client {
 	t.Cleanup(func() { _ = db.Close() })
 	_, err = db.Exec("PRAGMA foreign_keys = ON")
 	require.NoError(t, err)
-	drv := entsql.OpenDB(dialect.SQLite, db)
+	drv := dbent.OpenDB(dbent.DialectSQLite, db)
 	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(drv)))
 	t.Cleanup(func() { _ = client.Close() })
+	require.NoError(t, service.EnsureCoreHubSQLiteTables(context.Background(), db))
+	_, err = db.Exec(`
+		CREATE TABLE IF NOT EXISTS account_groups (
+			account_id INTEGER NOT NULL,
+			group_id INTEGER NOT NULL,
+			priority INTEGER NOT NULL DEFAULT 50,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (account_id, group_id)
+		);
+		CREATE TABLE IF NOT EXISTS proxies (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT NOT NULL,
+			protocol TEXT NOT NULL,
+			host TEXT NOT NULL,
+			port INTEGER NOT NULL,
+			username TEXT NULL,
+			password TEXT NULL,
+			password_cipher TEXT NULL,
+			status TEXT NOT NULL DEFAULT 'active',
+			expires_at DATETIME NULL,
+			fallback_mode TEXT NOT NULL DEFAULT 'none',
+			backup_proxy_id INTEGER NULL,
+			expiry_warn_days INTEGER NOT NULL DEFAULT 7,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			deleted_at DATETIME NULL
+		);
+		CREATE TABLE IF NOT EXISTS user_subscriptions (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id INTEGER NOT NULL,
+			group_id INTEGER NOT NULL,
+			starts_at DATETIME NOT NULL,
+			expires_at DATETIME NOT NULL,
+			status TEXT NOT NULL DEFAULT 'active',
+			daily_window_start DATETIME NULL,
+			weekly_window_start DATETIME NULL,
+			monthly_window_start DATETIME NULL,
+			daily_usage_usd REAL NOT NULL DEFAULT 0,
+			weekly_usage_usd REAL NOT NULL DEFAULT 0,
+			monthly_usage_usd REAL NOT NULL DEFAULT 0,
+			assigned_by INTEGER NULL,
+			assigned_at DATETIME NOT NULL,
+			notes TEXT NULL,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			deleted_at DATETIME NULL
+		);
+	`)
+	require.NoError(t, err)
 	return client
 }
 
@@ -204,26 +250,21 @@ func TestAPIKeyRepository_GetByKeyForAuth_PreservesSelfOperatedGroup_SQLite(t *t
 	ctx := context.Background()
 	subsiteID := int64(77)
 
-	u, err := client.User.Create().
-		SetEmail("getbykey-selfop@test.com").
-		SetPasswordHash("hash").
-		SetRole(service.RoleUser).
-		SetStatus(service.StatusActive).
-		SetConcurrency(5).
-		SetSubsiteID(subsiteID).
-		Save(ctx)
+	u, err := service.CreateUserSQL(ctx, client, &service.User{Email: "getbykey-selfop@test.com", PasswordHash: "hash", Role: service.RoleUser, Status: service.StatusActive, Concurrency: 5, SubsiteID: service.UserPtr[int64](subsiteID)})
 	require.NoError(t, err)
 
-	g, err := client.Group.Create().
-		SetName("g-selfop-auth").
-		SetPlatform(service.PlatformOpenAI).
-		SetStatus(service.StatusActive).
-		SetSubscriptionType(service.SubscriptionTypeStandard).
-		SetRateMultiplier(1.25).
-		SetSubsiteID(subsiteID).
-		SetSelfOperatedFundingMode(service.SubsiteFundingModeBonusOnly).
-		Save(ctx)
-	require.NoError(t, err)
+	groupRepo := newGroupRepositoryWithSQL(client, repo.sql)
+	modeBonus := service.SubsiteFundingModeBonusOnly
+	g := &service.Group{
+		Name:                    "g-selfop-auth",
+		Platform:                service.PlatformOpenAI,
+		Status:                  service.StatusActive,
+		SubscriptionType:        service.SubscriptionTypeStandard,
+		RateMultiplier:          1.25,
+		SubsiteID:               &subsiteID,
+		SelfOperatedFundingMode: &modeBonus,
+	}
+	require.NoError(t, groupRepo.Create(ctx, g))
 
 	key := &service.APIKey{
 		UserID:  u.ID,
@@ -339,11 +380,13 @@ func TestGroupAndAccountRepositories_SelfOperatedIsolation_SQLite(t *testing.T) 
 	require.NoError(t, accountRepo.Create(ctx, sub2Acc))
 
 	// Even if mis-bound in account_groups, queryAccountsByGroup (exercised via ListByGroup on SQLite) enforces subsite_id parity
-	require.NoError(t, client.AccountGroup.Create().SetAccountID(mainAcc.ID).SetGroupID(mainGroup.ID).SetPriority(1).Exec(ctx))
-	require.NoError(t, client.AccountGroup.Create().SetAccountID(sub1Acc.ID).SetGroupID(mainGroup.ID).SetPriority(2).Exec(ctx))
-	require.NoError(t, client.AccountGroup.Create().SetAccountID(sub1Acc.ID).SetGroupID(sub1Group.ID).SetPriority(1).Exec(ctx))
-	require.NoError(t, client.AccountGroup.Create().SetAccountID(sub2Acc.ID).SetGroupID(sub1Group.ID).SetPriority(2).Exec(ctx))
-	require.NoError(t, client.AccountGroup.Create().SetAccountID(mainAcc.ID).SetGroupID(sub1Group.ID).SetPriority(3).Exec(ctx))
+	require.NoError(t, insertAccountGroups(ctx, client, []service.AccountGroup{
+		{AccountID: mainAcc.ID, GroupID: mainGroup.ID, Priority: 1},
+		{AccountID: sub1Acc.ID, GroupID: mainGroup.ID, Priority: 2},
+		{AccountID: sub1Acc.ID, GroupID: sub1Group.ID, Priority: 1},
+		{AccountID: sub2Acc.ID, GroupID: sub1Group.ID, Priority: 2},
+		{AccountID: mainAcc.ID, GroupID: sub1Group.ID, Priority: 3},
+	}))
 
 	mainSched, err := accountRepo.ListByGroup(ctx, mainGroup.ID)
 	require.NoError(t, err)
@@ -373,7 +416,7 @@ func TestGroupAndAccountRepositories_SelfOperatedIsolation_SQLite(t *testing.T) 
 				_, err := pgMockRepo.ListSchedulableByPlatform(ctx, service.PlatformOpenAI)
 				return err
 			},
-			want: `"subsite_id" IS NULL`,
+			want: `subsite_id IS NULL`,
 		},
 		{
 			name: "ListSchedulableByPlatforms",
@@ -382,7 +425,7 @@ func TestGroupAndAccountRepositories_SelfOperatedIsolation_SQLite(t *testing.T) 
 				_, err := pgMockRepo.ListSchedulableByPlatforms(ctx, []string{service.PlatformOpenAI})
 				return err
 			},
-			want: `"subsite_id" IS NULL`,
+			want: `subsite_id IS NULL`,
 		},
 		{
 			name: "ListSchedulableUngroupedByPlatform",
@@ -391,7 +434,7 @@ func TestGroupAndAccountRepositories_SelfOperatedIsolation_SQLite(t *testing.T) 
 				_, err := pgMockRepo.ListSchedulableUngroupedByPlatform(ctx, service.PlatformOpenAI)
 				return err
 			},
-			want: `"subsite_id" IS NULL`,
+			want: `subsite_id IS NULL`,
 		},
 		{
 			name: "ListSchedulableUngroupedByPlatforms",
@@ -400,7 +443,7 @@ func TestGroupAndAccountRepositories_SelfOperatedIsolation_SQLite(t *testing.T) 
 				_, err := pgMockRepo.ListSchedulableUngroupedByPlatforms(ctx, []string{service.PlatformOpenAI})
 				return err
 			},
-			want: `"subsite_id" IS NULL`,
+			want: `subsite_id IS NULL`,
 		},
 		{
 			name: "ListSchedulableByGroupID",
@@ -505,8 +548,10 @@ func TestAccountRepository_ListBySubsiteIDWithFilters_GroupSortAndUpstreamHost(t
 	require.NoError(t, accountRepo.Create(ctx, accOtherSub))
 
 	// Bind accAlpha to sub1Group (and simulate a mis-bound mainGroup link to verify defense-in-depth).
-	require.NoError(t, client.AccountGroup.Create().SetAccountID(accAlpha.ID).SetGroupID(sub1Group.ID).SetPriority(1).Exec(ctx))
-	require.NoError(t, client.AccountGroup.Create().SetAccountID(accAlpha.ID).SetGroupID(mainGroup.ID).SetPriority(2).Exec(ctx))
+	require.NoError(t, insertAccountGroups(ctx, client, []service.AccountGroup{
+		{AccountID: accAlpha.ID, GroupID: sub1Group.ID, Priority: 1},
+		{AccountID: accAlpha.ID, GroupID: mainGroup.ID, Priority: 2},
+	}))
 
 	// 1. Owned group filter returns only accAlpha
 	boundList, boundPage, err := filteredRepo.ListBySubsiteIDWithFilters(ctx, sub1, pagination.PaginationParams{Page: 1, PageSize: 20}, service.SubsiteAccountListFilter{
@@ -564,7 +609,7 @@ func TestAccountRepository_ListBySubsiteIDWithFilters_GroupSortAndUpstreamHost(t
 	require.Empty(t, hostItems)
 	require.Equal(t, int64(0), hostPage.Total)
 	require.NoError(t, pgMock.ExpectationsWereMet())
-	require.Contains(t, capturedCountSQL, `"subsite_id"`)
+	require.Contains(t, capturedCountSQL, `subsite_id`)
 	require.Contains(t, capturedCountSQL, `regexp_replace`)
 	require.Contains(t, capturedCountSQL, `ORDER BY`)
 }
@@ -708,11 +753,13 @@ func TestGroupAndAccountRepositories_SoftDeletedGroupDoesNotLeakIntoSubsiteAccou
 	}
 	require.NoError(t, accountRepo.Create(ctx, acc1))
 	require.NoError(t, accountRepo.Create(ctx, acc2))
-	require.NoError(t, client.AccountGroup.Create().SetAccountID(acc1.ID).SetGroupID(gDeleteForSubsite.ID).SetPriority(1).Exec(ctx))
-	require.NoError(t, client.AccountGroup.Create().SetAccountID(acc1.ID).SetGroupID(gLive.ID).SetPriority(2).Exec(ctx))
-	require.NoError(t, client.AccountGroup.Create().SetAccountID(acc1.ID).SetGroupID(gLegacyOrphan.ID).SetPriority(3).Exec(ctx))
-	require.NoError(t, client.AccountGroup.Create().SetAccountID(acc1.ID).SetGroupID(gForeign.ID).SetPriority(4).Exec(ctx))
-	require.NoError(t, client.AccountGroup.Create().SetAccountID(acc2.ID).SetGroupID(gLegacyOrphan.ID).SetPriority(1).Exec(ctx))
+	require.NoError(t, insertAccountGroups(ctx, client, []service.AccountGroup{
+		{AccountID: acc1.ID, GroupID: gDeleteForSubsite.ID, Priority: 1},
+		{AccountID: acc1.ID, GroupID: gLive.ID, Priority: 2},
+		{AccountID: acc1.ID, GroupID: gLegacyOrphan.ID, Priority: 3},
+		{AccountID: acc1.ID, GroupID: gForeign.ID, Priority: 4},
+		{AccountID: acc2.ID, GroupID: gLegacyOrphan.ID, Priority: 1},
+	}))
 
 	// 1. DeleteForSubsite rejects wrong subsite and cleans account_groups atomically for the owner.
 	require.ErrorIs(t, groupRepo.DeleteForSubsite(ctx, gDeleteForSubsite.ID, sub2), service.ErrGroupNotFound)

@@ -51,6 +51,7 @@ func TestRequestErrorContractClassification(t *testing.T) {
 			{"cn_balance", map[string]any{"type": "invalid_request_error", "code": "400901", "message": "余额不足"}, false},
 			{"model", map[string]any{"type": "invalid_request_error", "code": "model_not_found"}, false},
 			{"siwc_capability", map[string]any{"type": "invalid_request_error", "code": "subscription_sharing_unsupported_capability", "message": "SIWC cannot preserve agent_message routing and opaque content"}, false},
+			{"codex_capability", map[string]any{"type": "invalid_request_error", "code": "codex_unsupported_capability", "param": "input", "message": "User codex supports text, image, and file input."}, false},
 			{"siwc_search", map[string]any{"type": "invalid_request_error", "code": "siwc_search_incomplete", "message": "search response incomplete"}, false},
 			{"overload", map[string]any{"type": "invalid_request_error", "message": "Our servers are currently overloaded. Please try again later."}, false},
 			{"transient400", map[string]any{"type": "invalid_request_error", "message": "An error occurred while processing your request"}, false},

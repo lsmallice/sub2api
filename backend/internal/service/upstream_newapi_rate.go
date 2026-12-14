@@ -484,7 +484,8 @@ func (s *UpstreamBillingProbeService) notifyNewAPIRateRise(ctx context.Context, 
 	guard, cache := s.resolveAlertEmailRateGuard()
 	for _, recipient := range audience.emailRecipients {
 		if guard != nil {
-			if allowed, _ := guard.allow(ctx, cache, NotificationEmailSendInput{Event: NotificationEmailEventUpstreamBalanceAlert, RecipientEmail: recipient, SourceID: key}); !allowed {
+			input := NotificationEmailSendInput{Event: NotificationEmailEventUpstreamBalanceAlert, RecipientEmail: recipient, SourceID: key}
+			if allowed, _ := guard.Allow(ctx, cache, toEmailNotificationInput(input)); !allowed {
 				continue
 			}
 		}

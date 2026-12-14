@@ -3,9 +3,9 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"fmt"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
-	"github.com/Wei-Shaw/sub2api/ent/proxy"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/nativeipv6"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
@@ -23,14 +23,20 @@ func ProvideManagedProxyRepository(client *dbent.Client, db *sql.DB, encryptor s
 }
 
 func (r *proxyRepository) FindNativeIPv6Proxy(ctx context.Context, address string) (*service.Proxy, error) {
-	p, err := r.client.Proxy.Query().Where(proxy.ProtocolEQ(nativeipv6.Scheme), proxy.HostEQ(address)).Only(ctx)
-	if dbent.IsNotFound(err) {
-		return nil, service.ErrProxyNotFound
-	}
+	proxies, err := queryProxyRows(ctx, clientFromContext(ctx, r.client),
+		`SELECT `+proxyColumns+` FROM proxies WHERE deleted_at IS NULL AND protocol = $1 AND host = $2 LIMIT 2`,
+		nativeipv6.Scheme, address)
 	if err != nil {
 		return nil, err
 	}
-	return proxyEntityToService(p)
+	switch len(proxies) {
+	case 0:
+		return nil, service.ErrProxyNotFound
+	case 1:
+		return &proxies[0], nil
+	default:
+		return nil, fmt.Errorf("multiple live proxies for native IPv6 address")
+	}
 }
 
 func ProvideManagedAccountRepository(client *dbent.Client, db *sql.DB, cache service.SchedulerCache, encryptor service.SecretEncryptor) service.AccountRepository {

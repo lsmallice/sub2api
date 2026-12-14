@@ -18,12 +18,16 @@ import (
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/Wei-Shaw/sub2api/internal/service/announcement"
+	"github.com/Wei-Shaw/sub2api/internal/service/email"
+	"github.com/Wei-Shaw/sub2api/internal/service/ticket"
 	"github.com/shopspring/decimal"
 )
 
 const (
 	subsiteMaxRedeemBatchCount    = 100
 	subsiteMaxGroupBatchSize      = 500
+	subsiteMaxGroupSortOrder      = 1_000_000
 	subsiteRedeemCodeAlphabet     = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 	subsiteClosePolicyFallback    = "fallback_main_standard"
 	subsiteClosePolicyKeepDisable = "keep_disabled"
@@ -36,9 +40,9 @@ type SubsiteConsoleService struct {
 	subsiteService           *SubsiteService
 	userRepo                 UserRepository
 	apiKeyRepo               APIKeyRepository
-	announcementSvc          *AnnouncementService
+	announcementSvc          *announcement.AnnouncementService
 	authService              *AuthService
-	emailService             *EmailService
+	emailService             *email.EmailService
 	totpService              *TotpService
 	billingCache             *BillingCacheService
 	authCache                APIKeyAuthCacheInvalidator
@@ -116,9 +120,9 @@ func NewSubsiteConsoleService(
 	subsiteService *SubsiteService,
 	userRepo UserRepository,
 	apiKeyRepo APIKeyRepository,
-	announcementSvc *AnnouncementService,
+	announcementSvc *announcement.AnnouncementService,
 	authService *AuthService,
-	emailService *EmailService,
+	emailService *email.EmailService,
 	totpService *TotpService,
 	billingCache *BillingCacheService,
 	authCache APIKeyAuthCacheInvalidator,
@@ -681,6 +685,7 @@ type subsiteOwnerAssignableGroup struct {
 	SubsiteMinRateMultiplier *float64
 	IsExclusive              bool
 	IsSelfOperated           bool
+	SortOrder                int
 }
 
 // SubsiteAssignableGroupView describes a group a subsite owner may assign to
@@ -697,6 +702,7 @@ type SubsiteAssignableGroupView struct {
 	RateMultiplier              float64  `json:"rate_multiplier"`
 	Enabled                     bool     `json:"enabled"`
 	IsSelfOperated              bool     `json:"is_self_operated"`
+	SortOrder                   int      `json:"sort_order"`
 }
 
 // listOwnerAssignableGroups returns the union of authorized platform distributable
@@ -756,6 +762,7 @@ func (s *SubsiteConsoleService) listOwnerAssignableGroups(ctx context.Context, s
 				RateMultiplier: g.RateMultiplier,
 				IsExclusive:    g.IsExclusive,
 				IsSelfOperated: true,
+				SortOrder:      g.SortOrder,
 			})
 		}
 	}
@@ -798,6 +805,7 @@ func (s *SubsiteConsoleService) ListOwnerAssignableGroups(ctx context.Context, s
 				RateMultiplier:      ag.RateMultiplier,
 				Enabled:             true,
 				IsSelfOperated:      true,
+				SortOrder:           ag.SortOrder,
 			})
 			continue
 		}
@@ -815,6 +823,7 @@ func (s *SubsiteConsoleService) ListOwnerAssignableGroups(ctx context.Context, s
 			RateMultiplier:              floor,
 			Enabled:                     false,
 			IsSelfOperated:              false,
+			SortOrder:                   0,
 		}
 		if cfg, ok := cfgByGroup[ag.ID]; ok {
 			item.Enabled = cfg.Enabled
@@ -822,9 +831,16 @@ func (s *SubsiteConsoleService) ListOwnerAssignableGroups(ctx context.Context, s
 				item.DisplayName = cfg.DisplayName
 			}
 			item.RateMultiplier = ComputeSubsiteEffectiveRate(floor, cfg.RateMultiplier, 0)
+			item.SortOrder = cfg.SortOrder
 		}
 		out = append(out, item)
 	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].SortOrder != out[j].SortOrder {
+			return out[i].SortOrder < out[j].SortOrder
+		}
+		return out[i].GroupID < out[j].GroupID
+	})
 	return out, nil
 }
 
@@ -907,6 +923,12 @@ func (s *SubsiteConsoleService) ListOwnerGroups(ctx context.Context, subsite *Su
 		}
 		out = append(out, buildSubsiteOwnerGroupView(dg, cfgPtr, ownerPersonalRatePtr(ownerRates, dg.ID)))
 	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].SortOrder != out[j].SortOrder {
+			return out[i].SortOrder < out[j].SortOrder
+		}
+		return out[i].GroupID < out[j].GroupID
+	})
 	return out, nil
 }
 
@@ -958,6 +980,32 @@ type SubsiteDistributableGroupBatchUpdateItem struct {
 type subsiteBatchGroupRepository interface {
 	BatchUpsertGroupConfigs(ctx context.Context, cfgs []*SubsiteGroupConfig) error
 	BatchUpdateGroupSubsiteDistribution(ctx context.Context, items []SubsiteDistributableGroupBatchUpdateItem) error
+}
+
+// SubsiteGroupSortOrderUpdate represents a single owner sort-order mutation for either
+// an authorized hosted distributable group or an owned self-operated group.
+type SubsiteGroupSortOrderUpdate struct {
+	GroupID   int64
+	SortOrder int
+}
+
+// SubsiteGroupSortOrderUpsertItem carries a validated hosted-group sort-order write
+// plus its floor fallback rate when inserting a hidden default row for an unconfigured group.
+type SubsiteGroupSortOrderUpsertItem struct {
+	GroupID               int64
+	SortOrder             int
+	DefaultRateMultiplier float64
+}
+
+type subsiteGroupSortOrderRepository interface {
+	BatchUpsertGroupSortOrders(ctx context.Context, subsiteID int64, items []SubsiteGroupSortOrderUpsertItem) error
+}
+
+func validateSubsiteGroupSortOrder(sortOrder int) error {
+	if sortOrder < 0 || sortOrder > subsiteMaxGroupSortOrder {
+		return infraerrors.BadRequest("INVALID_SORT_ORDER", fmt.Sprintf("sort_order must be between 0 and %d", subsiteMaxGroupSortOrder))
+	}
+	return nil
 }
 
 func resolveOwnerGroupDescriptionFields(descPatch *string, legacyDesc string, hidePatch *bool, existing *SubsiteGroupConfig) (string, bool) {
@@ -1171,8 +1219,8 @@ type subsiteDistributionRevokeRepository interface {
 // SubsiteTicketAttachmentRepository is an optional SubsiteRepository extension
 // providing tenant-scoped ticket image storage and attachment-aware mutations.
 type SubsiteTicketAttachmentRepository interface {
-	UploadSubsiteTicketAttachment(ctx context.Context, subsiteID, ownerUserID int64, record TicketAttachmentRecord) (*TicketAttachment, error)
-	GetSubsiteTicketAttachment(ctx context.Context, subsiteID, ownerUserID, ticketID, attachmentID int64) (*TicketAttachmentContent, error)
+	UploadSubsiteTicketAttachment(ctx context.Context, subsiteID, ownerUserID int64, record ticket.TicketAttachmentRecord) (*ticket.TicketAttachment, error)
+	GetSubsiteTicketAttachment(ctx context.Context, subsiteID, ownerUserID, ticketID, attachmentID int64) (*ticket.TicketAttachmentContent, error)
 	DeletePendingSubsiteTicketAttachment(ctx context.Context, subsiteID, ownerUserID, attachmentID int64) error
 	CreateSubsiteOwnerTicketWithAttachments(ctx context.Context, subsiteID, ownerUserID int64, subject, content, priority string, attachmentIDs []int64, imageOnly bool) (*SubsiteTicketDetail, error)
 	ReplySubsiteTicketWithAttachments(ctx context.Context, subsiteID, ownerUserID, ticketID int64, content string, attachmentIDs []int64, imageOnly bool) (*SubsiteTicketMessageItem, error)
@@ -1267,6 +1315,9 @@ func (s *SubsiteConsoleService) UpdateOwnerGroup(ctx context.Context, subsite *S
 		input.RateMultiplier < floor-1e-9 || input.RateMultiplier <= 0 ||
 		input.RateMultiplier > subsiteMaxDBRateMultiplier {
 		return nil, ErrSubsiteRateOutOfBounds
+	}
+	if err := validateSubsiteGroupSortOrder(input.SortOrder); err != nil {
+		return nil, err
 	}
 
 	needsPreserve := (input.DescriptionPatch == nil && input.Description == "") ||
@@ -1531,6 +1582,9 @@ func (s *SubsiteConsoleService) BatchUpdateOwnerGroupsWithViews(ctx context.Cont
 			item.RateMultiplier > subsiteMaxDBRateMultiplier {
 			return nil, ErrSubsiteRateOutOfBounds
 		}
+		if err := validateSubsiteGroupSortOrder(item.SortOrder); err != nil {
+			return nil, err
+		}
 		var existingPtr *SubsiteGroupConfig
 		if ec, exists := existingByGroup[item.GroupID]; exists {
 			copied := ec
@@ -1631,34 +1685,230 @@ func (s *SubsiteConsoleService) BatchUpdateOwnerGroupsWithViews(ctx context.Cont
 		}
 		out = append(out, buildSubsiteOwnerGroupView(dg, cfgPtr, ownerPersonalRatePtr(ownerRates, dg.ID)))
 	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].SortOrder != out[j].SortOrder {
+			return out[i].SortOrder < out[j].SortOrder
+		}
+		return out[i].GroupID < out[j].GroupID
+	})
 	return out, nil
+}
+
+// UpdateOwnerGroupSortOrders atomically updates sort_order across both authorized hosted
+// distributable groups (subsite_group_configs.sort_order) and owned self-operated groups
+// (groups.sort_order). Fails closed before writing if any group_id is unauthorized or invalid.
+func (s *SubsiteConsoleService) UpdateOwnerGroupSortOrders(
+	ctx context.Context,
+	subsite *Subsite,
+	updates []SubsiteGroupSortOrderUpdate,
+) (int, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return 0, ErrServiceUnavailable
+	}
+	if len(updates) == 0 {
+		return 0, infraerrors.BadRequest("INVALID_REQUEST", "updates must not be empty")
+	}
+	if len(updates) > subsiteMaxGroupBatchSize {
+		return 0, infraerrors.BadRequest("INVALID_REQUEST", fmt.Sprintf("updates cannot exceed %d entries", subsiteMaxGroupBatchSize))
+	}
+
+	distGroups, err := s.listOwnerAuthorizedDistributableGroups(ctx, subsite)
+	if err != nil {
+		return 0, err
+	}
+	distByID := make(map[int64]SubsiteDistributableGroup, len(distGroups))
+	for _, dg := range distGroups {
+		distByID[dg.ID] = dg
+	}
+
+	// Lazily load owner's self-operated groups only when an update references a non-hosted group ID.
+	var (
+		selfGroupsLoaded bool
+		selfGroupByID    map[int64]Group
+	)
+	loadSelfGroups := func() error {
+		if selfGroupsLoaded {
+			return nil
+		}
+		selfGroupsLoaded = true
+		selfGroupByID = make(map[int64]Group)
+		scoped := s.scopedGroupRepo()
+		if scoped == nil {
+			return nil
+		}
+		for page := 1; page <= 20; page++ {
+			pageItems, pageRes, listErr := scoped.ListBySubsiteID(
+				ctx,
+				subsite.ID,
+				pagination.PaginationParams{Page: page, PageSize: 100},
+				"", "", "",
+			)
+			if listErr != nil {
+				return listErr
+			}
+			for _, g := range pageItems {
+				if g.ID > 0 && g.SubsiteID != nil && *g.SubsiteID == subsite.ID {
+					selfGroupByID[g.ID] = g
+				}
+			}
+			if len(pageItems) == 0 || pageRes == nil || page >= pageRes.Pages {
+				break
+			}
+		}
+		return nil
+	}
+
+	seen := make(map[int64]struct{}, len(updates))
+	hostedPlan := make([]SubsiteGroupSortOrderUpdate, 0, len(updates))
+	selfOpPlan := make([]GroupSortOrderUpdate, 0)
+	for _, u := range updates {
+		if u.GroupID <= 0 {
+			return 0, ErrSubsiteGroupNotDistributable
+		}
+		if err := validateSubsiteGroupSortOrder(u.SortOrder); err != nil {
+			return 0, err
+		}
+		if _, dup := seen[u.GroupID]; dup {
+			return 0, infraerrors.BadRequest("DUPLICATE_GROUP_ID", fmt.Sprintf("duplicate group_id %d in sort order updates", u.GroupID))
+		}
+		seen[u.GroupID] = struct{}{}
+
+		if _, isHosted := distByID[u.GroupID]; isHosted {
+			hostedPlan = append(hostedPlan, u)
+			continue
+		}
+		if err := loadSelfGroups(); err != nil {
+			return 0, err
+		}
+		if _, isSelfOp := selfGroupByID[u.GroupID]; isSelfOp {
+			selfOpPlan = append(selfOpPlan, GroupSortOrderUpdate{
+				ID:        u.GroupID,
+				SortOrder: u.SortOrder,
+			})
+			continue
+		}
+		return 0, ErrSubsiteGroupNotDistributable
+	}
+
+	if len(hostedPlan) > 0 {
+		ownerRates, rateErr := s.loadOwnerPersonalGroupRates(ctx, subsite)
+		if rateErr != nil {
+			return 0, rateErr
+		}
+		if sortRepo, ok := repo.(subsiteGroupSortOrderRepository); ok {
+			upsertItems := make([]SubsiteGroupSortOrderUpsertItem, 0, len(hostedPlan))
+			for _, u := range hostedPlan {
+				target := distByID[u.GroupID]
+				floor := ComputeSubsiteFloorRateWithOwnerDiscount(
+					target.RateMultiplier,
+					target.SubsiteMinRateMultiplier,
+					ownerPersonalRatePtr(ownerRates, target.ID),
+				)
+				upsertItems = append(upsertItems, SubsiteGroupSortOrderUpsertItem{
+					GroupID:               u.GroupID,
+					SortOrder:             u.SortOrder,
+					DefaultRateMultiplier: floor,
+				})
+			}
+			if err := sortRepo.BatchUpsertGroupSortOrders(ctx, subsite.ID, upsertItems); err != nil {
+				return 0, err
+			}
+		} else {
+			existingCfgs, cfgErr := repo.ListGroupConfigsBySubsiteID(ctx, subsite.ID)
+			if cfgErr != nil {
+				return 0, cfgErr
+			}
+			existingByGroup := make(map[int64]SubsiteGroupConfig, len(existingCfgs))
+			for _, ec := range existingCfgs {
+				existingByGroup[ec.GroupID] = ec
+			}
+			for _, u := range hostedPlan {
+				var cfg SubsiteGroupConfig
+				if ec, ok := existingByGroup[u.GroupID]; ok {
+					cfg = ec
+					cfg.SortOrder = u.SortOrder
+				} else {
+					target := distByID[u.GroupID]
+					floor := ComputeSubsiteFloorRateWithOwnerDiscount(
+						target.RateMultiplier,
+						target.SubsiteMinRateMultiplier,
+						ownerPersonalRatePtr(ownerRates, target.ID),
+					)
+					cfg = SubsiteGroupConfig{
+						SubsiteID:      subsite.ID,
+						GroupID:        u.GroupID,
+						Enabled:        false,
+						RateMultiplier: floor,
+						SortOrder:      u.SortOrder,
+					}
+				}
+				if err := repo.UpsertGroupConfig(ctx, &cfg); err != nil {
+					return 0, err
+				}
+			}
+		}
+	}
+
+	if len(selfOpPlan) > 0 {
+		if s.groupRepo == nil {
+			return 0, ErrServiceUnavailable
+		}
+		if scopedSortRepo, ok := s.groupRepo.(SubsiteSelfOperatedSortOrderGroupRepository); ok && scopedSortRepo != nil {
+			if err := scopedSortRepo.UpdateSortOrdersForSubsite(ctx, subsite.ID, selfOpPlan); err != nil {
+				return 0, err
+			}
+		} else {
+			for _, u := range selfOpPlan {
+				grp, gErr := s.getOwnedSelfOperatedGroup(ctx, subsite.ID, u.ID)
+				if gErr != nil {
+					return 0, gErr
+				}
+				grp.SortOrder = u.SortOrder
+				if err := s.groupRepo.Update(ctx, grp); err != nil {
+					return 0, err
+				}
+			}
+		}
+	}
+
+	s.subsiteService.InvalidateCaches(ctx)
+	for _, u := range selfOpPlan {
+		if s.authCache != nil && u.ID > 0 {
+			s.authCache.InvalidateAuthCacheByGroupID(ctx, u.ID)
+		}
+		if s.schedulerSnapshot != nil && u.ID > 0 {
+			s.schedulerSnapshot.InvalidateGroup(ctx, u.ID)
+		}
+	}
+	return len(hostedPlan) + len(selfOpPlan), nil
 }
 
 // --- Owner Announcements (strictly scoped to subsite_id) ---
 
-func (s *SubsiteConsoleService) ListOwnerAnnouncements(ctx context.Context, subsite *Subsite, params pagination.PaginationParams, status, search string) ([]Announcement, *pagination.PaginationResult, error) {
+func (s *SubsiteConsoleService) ListOwnerAnnouncements(ctx context.Context, subsite *Subsite, params pagination.PaginationParams, status, search string) ([]announcement.Announcement, *pagination.PaginationResult, error) {
 	if s == nil || s.announcementSvc == nil || subsite == nil {
 		return nil, nil, ErrServiceUnavailable
 	}
 	sid := subsite.ID
-	return s.announcementSvc.List(ctx, params, AnnouncementListFilters{
+	return s.announcementSvc.List(ctx, params, announcement.AnnouncementListFilters{
 		Status:    strings.TrimSpace(status),
 		Search:    strings.TrimSpace(search),
 		SubsiteID: &sid,
 	})
 }
 
-func (s *SubsiteConsoleService) CreateOwnerAnnouncement(ctx context.Context, subsite *Subsite, actorID int64, input *CreateAnnouncementInput) (*Announcement, error) {
+func (s *SubsiteConsoleService) CreateOwnerAnnouncement(ctx context.Context, subsite *Subsite, actorID int64, input *announcement.CreateAnnouncementInput) (*announcement.Announcement, error) {
 	if s == nil || s.announcementSvc == nil || subsite == nil || input == nil {
 		return nil, ErrServiceUnavailable
 	}
 	cleanTitle := SanitizeSubsitePlainText(input.Title, 200)
 	if cleanTitle == "" {
-		return nil, ErrAnnouncementInvalidTitle
+		return nil, announcement.ErrAnnouncementInvalidTitle
 	}
 	cleanContent := SanitizeSubsitePlainText(input.Content, 10000)
 	if cleanContent == "" {
-		return nil, ErrAnnouncementContentRequired
+		return nil, announcement.ErrAnnouncementContentRequired
 	}
 	sid := subsite.ID
 	aid := actorID
@@ -1671,7 +1921,7 @@ func (s *SubsiteConsoleService) CreateOwnerAnnouncement(ctx context.Context, sub
 	return s.announcementSvc.Create(ctx, &scoped)
 }
 
-func (s *SubsiteConsoleService) UpdateOwnerAnnouncement(ctx context.Context, subsite *Subsite, actorID, announcementID int64, input *UpdateAnnouncementInput) (*Announcement, error) {
+func (s *SubsiteConsoleService) UpdateOwnerAnnouncement(ctx context.Context, subsite *Subsite, actorID, announcementID int64, input *announcement.UpdateAnnouncementInput) (*announcement.Announcement, error) {
 	if s == nil || s.announcementSvc == nil || subsite == nil || input == nil {
 		return nil, ErrServiceUnavailable
 	}
@@ -1680,7 +1930,7 @@ func (s *SubsiteConsoleService) UpdateOwnerAnnouncement(ctx context.Context, sub
 		return nil, err
 	}
 	if existing == nil || existing.SubsiteID == nil || *existing.SubsiteID != subsite.ID {
-		return nil, ErrAnnouncementNotFound
+		return nil, announcement.ErrAnnouncementNotFound
 	}
 	aid := actorID
 	showFalse := false
@@ -1688,14 +1938,14 @@ func (s *SubsiteConsoleService) UpdateOwnerAnnouncement(ctx context.Context, sub
 	if input.Title != nil {
 		cleanTitle := SanitizeSubsitePlainText(*input.Title, 200)
 		if cleanTitle == "" {
-			return nil, ErrAnnouncementInvalidTitle
+			return nil, announcement.ErrAnnouncementInvalidTitle
 		}
 		scoped.Title = &cleanTitle
 	}
 	if input.Content != nil {
 		cleanContent := SanitizeSubsitePlainText(*input.Content, 10000)
 		if cleanContent == "" {
-			return nil, ErrAnnouncementContentRequired
+			return nil, announcement.ErrAnnouncementContentRequired
 		}
 		scoped.Content = &cleanContent
 	}
@@ -1713,7 +1963,7 @@ func (s *SubsiteConsoleService) DeleteOwnerAnnouncement(ctx context.Context, sub
 		return err
 	}
 	if existing == nil || existing.SubsiteID == nil || *existing.SubsiteID != subsite.ID {
-		return ErrAnnouncementNotFound
+		return announcement.ErrAnnouncementNotFound
 	}
 	return s.announcementSvc.Delete(ctx, announcementID)
 }
@@ -2569,7 +2819,7 @@ func normalizeSubsiteTicketMessageContent(raw string, hasAttachments bool) (stri
 	}
 	if strings.TrimSpace(raw) == "" {
 		if hasAttachments {
-			return TicketImageOnlyContent, true, nil
+			return ticket.TicketImageOnlyContent, true, nil
 		}
 		return "", false, infraerrors.BadRequest("TICKET_CONTENT_REQUIRED", "content is required")
 	}
@@ -2589,7 +2839,7 @@ func (s *SubsiteConsoleService) CreateOwnerTicketWithAttachments(ctx context.Con
 	if repo == nil || subsite == nil {
 		return nil, ErrServiceUnavailable
 	}
-	normalizedIDs, err := ticketNormalizeAttachmentIDs(attachmentIDs)
+	normalizedIDs, err := ticket.NormalizeAttachmentIDs(attachmentIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -2621,7 +2871,7 @@ func (s *SubsiteConsoleService) ReplyOwnerTicketWithAttachments(ctx context.Cont
 	if repo == nil || subsite == nil {
 		return nil, ErrServiceUnavailable
 	}
-	normalizedIDs, err := ticketNormalizeAttachmentIDs(attachmentIDs)
+	normalizedIDs, err := ticket.NormalizeAttachmentIDs(attachmentIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -2639,7 +2889,7 @@ func (s *SubsiteConsoleService) ReplyOwnerTicketWithAttachments(ctx context.Cont
 	return repo.ReplySubsiteTicket(ctx, subsite.ID, subsite.OwnerUserID, ticketID, cleanContent)
 }
 
-func (s *SubsiteConsoleService) UploadOwnerTicketAttachment(ctx context.Context, subsite *Subsite, in UploadTicketAttachmentInput) (*TicketAttachment, error) {
+func (s *SubsiteConsoleService) UploadOwnerTicketAttachment(ctx context.Context, subsite *Subsite, in ticket.UploadTicketAttachmentInput) (*ticket.TicketAttachment, error) {
 	repo := s.repo()
 	if repo == nil || subsite == nil {
 		return nil, ErrServiceUnavailable
@@ -2648,13 +2898,13 @@ func (s *SubsiteConsoleService) UploadOwnerTicketAttachment(ctx context.Context,
 	if !ok {
 		return nil, ErrServiceUnavailable
 	}
-	contentType, width, height, err := detectTicketImage(in.Data)
+	contentType, width, height, err := ticket.DetectImage(in.Data)
 	if err != nil {
 		return nil, err
 	}
 	sum := sha256.Sum256(in.Data)
-	record := TicketAttachmentRecord{
-		FileName:    sanitizeTicketAttachmentFileName(in.FileName, contentType),
+	record := ticket.TicketAttachmentRecord{
+		FileName:    ticket.SanitizeAttachmentFileName(in.FileName, contentType),
 		ContentType: contentType,
 		SizeBytes:   len(in.Data),
 		Width:       width,
@@ -2665,13 +2915,13 @@ func (s *SubsiteConsoleService) UploadOwnerTicketAttachment(ctx context.Context,
 	return attRepo.UploadSubsiteTicketAttachment(ctx, subsite.ID, subsite.OwnerUserID, record)
 }
 
-func (s *SubsiteConsoleService) GetOwnerTicketAttachment(ctx context.Context, subsite *Subsite, ticketID, attachmentID int64) (*TicketAttachmentContent, error) {
+func (s *SubsiteConsoleService) GetOwnerTicketAttachment(ctx context.Context, subsite *Subsite, ticketID, attachmentID int64) (*ticket.TicketAttachmentContent, error) {
 	repo := s.repo()
 	if repo == nil || subsite == nil {
 		return nil, ErrServiceUnavailable
 	}
 	if ticketID <= 0 || attachmentID <= 0 {
-		return nil, ticketInvalid("invalid ticket or attachment ID")
+		return nil, ticket.InvalidRequest("invalid ticket or attachment ID")
 	}
 	attRepo, ok := repo.(SubsiteTicketAttachmentRepository)
 	if !ok {
@@ -2681,8 +2931,8 @@ func (s *SubsiteConsoleService) GetOwnerTicketAttachment(ctx context.Context, su
 	if err != nil {
 		return nil, err
 	}
-	if att == nil || !IsAllowedTicketImageContentType(att.ContentType) {
-		return nil, ErrTicketAttachmentNotFound
+	if att == nil || !ticket.IsAllowedTicketImageContentType(att.ContentType) {
+		return nil, ticket.ErrTicketAttachmentNotFound
 	}
 	return att, nil
 }
@@ -2693,7 +2943,7 @@ func (s *SubsiteConsoleService) DeletePendingOwnerTicketAttachment(ctx context.C
 		return ErrServiceUnavailable
 	}
 	if attachmentID <= 0 {
-		return ticketInvalid("invalid attachment ID")
+		return ticket.InvalidRequest("invalid attachment ID")
 	}
 	attRepo, ok := repo.(SubsiteTicketAttachmentRepository)
 	if !ok {
@@ -2702,7 +2952,7 @@ func (s *SubsiteConsoleService) DeletePendingOwnerTicketAttachment(ctx context.C
 	return attRepo.DeletePendingSubsiteTicketAttachment(ctx, subsite.ID, subsite.OwnerUserID, attachmentID)
 }
 
-func (s *SubsiteConsoleService) UpdateOwnerTicketStatus(ctx context.Context, subsite *Subsite, ticketID int64, status string) (*Ticket, error) {
+func (s *SubsiteConsoleService) UpdateOwnerTicketStatus(ctx context.Context, subsite *Subsite, ticketID int64, status string) (*ticket.Ticket, error) {
 	repo := s.repo()
 	if repo == nil || subsite == nil {
 		return nil, ErrServiceUnavailable
@@ -3573,11 +3823,11 @@ func (s *SubsiteConsoleService) sendSubsiteApplicationApprovedEmail(ctx context.
 	consoleURL := ""
 	if s.settingService != nil {
 		if baseURL := strings.TrimRight(strings.TrimSpace(s.settingService.GetFrontendURL(mainCtx)), "/"); baseURL != "" {
-			consoleURL = sanitizeSubsiteConsoleNoticeURL(baseURL + "/subsite-admin")
+			consoleURL = email.SanitizeSubsiteConsoleNoticeURL(baseURL + "/subsite-admin")
 		}
 	}
 
-	return s.emailService.SendSubsiteApplicationApprovedNotice(mainCtx, SubsiteApplicationApprovedEmailInput{
+	return s.emailService.SendSubsiteApplicationApprovedNotice(mainCtx, email.SubsiteApplicationApprovedEmailInput{
 		ApplicationID:  app.ID,
 		UserID:         app.UserID,
 		RecipientEmail: recipientEmail,

@@ -16,7 +16,6 @@ import (
 	"syscall"
 	"time"
 
-	_ "github.com/Wei-Shaw/sub2api/ent/runtime"
 	"github.com/Wei-Shaw/sub2api/internal/atrestmigrate"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
@@ -60,13 +59,8 @@ func fmtStartup(v any) string {
 	}
 }
 
-func startOptionalBackgroundServices(startPluginManager, startPromptAudit func(context.Context) error) {
+func startOptionalBackgroundServices(startPromptAudit func(context.Context) error) {
 	disabled := service.BackgroundJobsDisabled()
-	if !disabled && startPluginManager != nil {
-		if err := startPluginManager(context.Background()); err != nil {
-			log.Printf("Plugin manager started in degraded state: %v", err)
-		}
-	}
 	// A serving canary still needs audit configuration and request enforcement.
 	// Its shared queue uses row locks; financial/maintenance workers stay disabled.
 	requestAudit := !service.CryptoAdminTestMode() && strings.EqualFold(strings.TrimSpace(os.Getenv("SUB2API_ENABLE_REQUEST_AUDIT")), "true")
@@ -317,15 +311,11 @@ func runMainServer() {
 			}
 		}()
 	}
-	var startPluginManager func(context.Context) error
-	if app.PluginManager != nil {
-		startPluginManager = app.PluginManager.Start
-	}
 	var startPromptAudit func(context.Context) error
 	if app.PromptAudit != nil {
 		startPromptAudit = app.PromptAudit.Start
 	}
-	startOptionalBackgroundServices(startPluginManager, startPromptAudit)
+	startOptionalBackgroundServices(startPromptAudit)
 
 	// 启动服务器
 	go func() {

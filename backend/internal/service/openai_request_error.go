@@ -37,6 +37,7 @@ func isOpenAIDeterministicRequestError(status int, payload []byte) bool {
 		return false
 	}
 	if openAIStructuredUpstreamErrorCodeMatches(payload, "subscription_sharing_unsupported_capability") ||
+		openAIStructuredUpstreamErrorCodeMatches(payload, "codex_unsupported_capability") ||
 		openAIStructuredUpstreamErrorCodeMatches(payload, "siwc_search_incomplete") {
 		return false
 	}

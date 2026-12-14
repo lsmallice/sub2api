@@ -6,12 +6,14 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay"
+	"github.com/Wei-Shaw/sub2api/internal/cryptopayhost"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/notify"
 	"github.com/Wei-Shaw/sub2api/internal/notify/webhook"
 	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	subemail "github.com/Wei-Shaw/sub2api/internal/service/email"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -60,23 +62,28 @@ type localCryptoRuntime struct {
 	CryptoDepositHandler *handler.CryptoDepositHandler
 }
 
-func provideLocalCryptoRuntime(cfg *config.Config, db *sql.DB, client *ent.Client, settings *service.SettingService, payments *service.PaymentService, bark *notify.UserBarkService, push *notify.PushAdapter, totp *service.TotpService, email *service.EmailService, rdb *redis.Client) localCryptoRuntime {
+func provideLocalCryptoRuntime(cfg *config.Config, db *sql.DB, client *ent.Client, settings *service.SettingService, payments *service.PaymentService, bark *notify.UserBarkService, push *notify.PushAdapter, totp *service.TotpService, email *subemail.EmailService, rdb *redis.Client) localCryptoRuntime {
 	// The normal constructor checks shared wallet state synchronously, even
 	// when this process delegates chain scanning. Skip construction entirely.
 	if cfg.Server.DelegatePayments {
 		return localCryptoRuntime{}
 	}
-	addresses := cryptopay.NewAddressService(db, settings)
-	creditor := cryptopay.NewDepositCreditor(client, payments, db)
-	creditor.SetBarkNotifier(bark)
-	creditor.SetPushNotifier(push)
-	runtime := cryptopay.NewService(db, settings, creditor, addresses, cfg, rdb)
-	runtime.SetPushNotifier(notify.NewOwnerPushAdapter(bark, 1))
-	// Operator notifications (webhook/email) are best effort and wired from the
-	// same crypto.config row the sweep destination lives in.
-	runtime.SetEventNotifier(cryptopay.NewEventNotifier(settings, email))
-	payments.SetDepositAddressResolver(runtime)
-	return localCryptoRuntime{CryptoService: runtime, CryptoHandler: handler.NewCryptoHandler(addresses, settings, runtime, totp, cfg), CryptoDepositHandler: handler.NewCryptoDepositHandler(runtime)}
+	rt := cryptopayhost.BuildRuntime(cryptopayhost.RuntimeDeps{
+		Config:   cfg,
+		DB:       db,
+		Client:   client,
+		Settings: settings,
+		Payments: payments,
+		Bark:     bark,
+		Push:     push,
+		Email:    email,
+		Redis:    rdb,
+	})
+	return localCryptoRuntime{
+		CryptoService:        rt.Service,
+		CryptoHandler:        handler.NewCryptoHandler(rt.Addresses, settings, rt.Service, totp, cfg),
+		CryptoDepositHandler: handler.NewCryptoDepositHandler(rt.Service),
+	}
 }
 
 func provideLocalPaymentOrderExpiry(cfg *config.Config, payments *service.PaymentService, lockCache service.LeaderLockCache, db *sql.DB) *service.PaymentOrderExpiryService {

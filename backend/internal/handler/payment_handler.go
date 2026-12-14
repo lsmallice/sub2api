@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -15,6 +14,7 @@ import (
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
+	"github.com/Wei-Shaw/sub2api/internal/service/invoice"
 	"github.com/gin-gonic/gin"
 )
 
@@ -22,7 +22,7 @@ import (
 type PaymentHandler struct {
 	paymentService *service.PaymentService
 	configService  *service.PaymentConfigService
-	invoiceService *service.InvoiceService
+	invoiceService *invoice.InvoiceService
 	cfg            *config.Config
 }
 
@@ -444,7 +444,7 @@ func (h *PaymentHandler) GetMyOrders(c *gin.Context) {
 		return
 	}
 	items := sanitizePaymentOrdersForResponse(orders)
-	if h.invoiceService != nil && len(items) > 0 && !h.isSubsitePaymentScope(c) && h.invoiceService.IsEnabled(c.Request.Context()) {
+	if h.invoiceService != nil && len(items) > 0 && h.invoiceService.IsEnabled(c.Request.Context()) {
 		orderIDs := make([]int64, 0, len(items))
 		for _, it := range items {
 			orderIDs = append(orderIDs, it.ID)
@@ -614,7 +614,7 @@ type PublicOrderVerifyResult struct {
 	CompletedAt *time.Time `json:"completed_at,omitempty"`
 }
 
-func buildPublicOrderResult(order *dbent.PaymentOrder) PublicOrderResult {
+func buildPublicOrderResult(order *service.PaymentOrder) PublicOrderResult {
 	return PublicOrderResult{
 		ID:                order.ID,
 		OutTradeNo:        order.OutTradeNo,
@@ -636,7 +636,7 @@ func buildPublicOrderResult(order *dbent.PaymentOrder) PublicOrderResult {
 	}
 }
 
-func buildPublicOrderVerifyResult(order *dbent.PaymentOrder) PublicOrderVerifyResult {
+func buildPublicOrderVerifyResult(order *service.PaymentOrder) PublicOrderVerifyResult {
 	return PublicOrderVerifyResult{
 		OutTradeNo:  order.OutTradeNo,
 		Status:      order.Status,
@@ -743,10 +743,10 @@ type PaymentOrderResult struct {
 	RefundRequestReason *string                      `json:"refund_request_reason,omitempty"`
 	PlanID              *int64                       `json:"plan_id,omitempty"`
 	ProviderInstanceID  *string                      `json:"provider_instance_id,omitempty"`
-	Invoice             *service.OrderInvoiceSummary `json:"invoice,omitempty"`
+	Invoice             *invoice.OrderInvoiceSummary `json:"invoice,omitempty"`
 }
 
-func sanitizePaymentOrdersForResponse(orders []*dbent.PaymentOrder) []PaymentOrderResult {
+func sanitizePaymentOrdersForResponse(orders []*service.PaymentOrder) []PaymentOrderResult {
 	out := make([]PaymentOrderResult, 0, len(orders))
 	for _, order := range orders {
 		if item := sanitizePaymentOrderForResponse(order); item != nil {
@@ -756,7 +756,7 @@ func sanitizePaymentOrdersForResponse(orders []*dbent.PaymentOrder) []PaymentOrd
 	return out
 }
 
-func sanitizePaymentOrderForResponse(order *dbent.PaymentOrder) *PaymentOrderResult {
+func sanitizePaymentOrderForResponse(order *service.PaymentOrder) *PaymentOrderResult {
 	if order == nil {
 		return nil
 	}

@@ -851,6 +851,57 @@ describe('EditAccountModal', () => {
     )
   })
 
+  it('loads the Codex request compression toggle and writes false when it is cleared', async () => {
+    const account = buildAccount()
+    account.type = 'oauth'
+    account.extra = { codex_request_compression: true }
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+    const toggle = wrapper.get('[data-testid="edit-codex-request-compression-toggle"]')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+
+    await toggle.trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.codex_request_compression).toBe(false)
+  })
+
+  it('submits the Codex request compression toggle when switched on for OAuth and setup-token accounts', async () => {
+    for (const accountType of ['oauth', 'setup-token'] as const) {
+      const account = buildAccount()
+      account.type = accountType
+      updateAccountMock.mockReset()
+      checkMixedChannelRiskMock.mockReset()
+      checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+      updateAccountMock.mockResolvedValue(account)
+
+      const wrapper = mountModal(account)
+      const toggle = wrapper.get('[data-testid="edit-codex-request-compression-toggle"]')
+      expect(toggle.attributes('aria-checked')).toBe('false')
+
+      await toggle.trigger('click')
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+      expect(updateAccountMock).toHaveBeenCalledTimes(1)
+      expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.codex_request_compression).toBe(true)
+    }
+  })
+
+  it('omits the Codex request compression toggle for OpenAI API key accounts', async () => {
+    const account = buildAccount()
+    account.type = 'apikey'
+    const wrapper = mountModal(account)
+
+    expect(
+      wrapper.find('[data-testid="edit-codex-request-compression-toggle"]').exists()
+    ).toBe(false)
+  })
+
   it('writes the upstream request id header into extra only when it changes', async () => {
     const account = buildAccount()
     account.extra = { openai_compact_mode: 'force_on' }
@@ -2454,6 +2505,59 @@ describe('EditAccountModal section nav', () => {
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty(
       'openai_ignore_default_service_tier_downgrade'
     )
+    wrapper.unmount()
+  })
+
+  it('auto-enables upstream billing probe when enabling upstream_balance_alert and does not disable unset probe on unrelated edits (#1068)', async () => {
+    // 1. Legacy account with unset upstream_billing_probe_enabled: unrelated submit must NOT send false.
+    const legacyAcc = buildAccount()
+    legacyAcc.extra = {}
+    updateAccountMock.mockReset().mockResolvedValue(legacyAcc)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+
+    const wrapper1 = mountModal(legacyAcc)
+    await flushPromises()
+    await wrapper1.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]).not.toHaveProperty('upstream_billing_probe_enabled')
+    wrapper1.unmount()
+
+    // 2. Enabling upstream_balance_alert automatically turns on upstream_billing_probe_enabled.
+    const alertAcc = buildAccount()
+    alertAcc.extra = {}
+    updateAccountMock.mockReset().mockResolvedValue(alertAcc)
+    const wrapper2 = mountModal(alertAcc)
+    await flushPromises()
+    const probeToggle = wrapper2.get('[data-testid="upstream-billing-auto-probe"]')
+    expect(probeToggle.attributes('aria-checked')).toBe('false')
+
+    await wrapper2.get('[data-testid="upstream-balance-alert-enabled"]').trigger('click')
+    await flushPromises()
+    expect(probeToggle.attributes('aria-checked')).toBe('true')
+
+    await wrapper2.get<HTMLInputElement>('[data-testid="upstream-balance-alert-threshold"]').setValue('15')
+    await flushPromises()
+    await wrapper2.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.upstream_billing_probe_enabled).toBe(true)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.upstream_balance_alert).toMatchObject({
+      enabled: true,
+      threshold: 15,
+      notify_email: true
+    })
+    wrapper2.unmount()
+  })
+
+  it('locks tabbed edit form minimum height to prevent centered modal bounce when deleting models', async () => {
+    const wrapper = mountModal(buildAccount())
+    await flushPromises()
+
+    const form = wrapper.get('form#edit-account-form')
+    expect(form.classes()).toContain('min-h-[min(680px,calc(95dvh_-_11rem))]')
+    expect(form.classes()).toContain('sm:min-h-[min(680px,calc(90dvh_-_9.75rem))]')
     wrapper.unmount()
   })
 

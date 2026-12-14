@@ -13,13 +13,13 @@ import (
 	"testing"
 	"time"
 
-	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/service/ticket"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -218,14 +218,14 @@ func (r *m3HandlerOrderRepo) ClawbackUserBalanceAtomic(_ context.Context, input 
 
 type m3HandlerPaymentStub struct {
 	mu          sync.Mutex
-	auditLogs   map[int64][]*dbent.PaymentAuditLog
+	auditLogs   map[int64][]*service.PaymentAuditLog
 	submitFn    func(ctx context.Context, subsiteID, ownerUserID, orderID int64, amount float64, reason, idempotencyKey string) (*service.SubsiteRefundRequestOutcome, error)
 	submitCalls int
 	seenReqKeys map[string]float64
 	orderRepo   *m3HandlerOrderRepo
 }
 
-func (p *m3HandlerPaymentStub) GetOrderAuditLogs(_ context.Context, oid int64) ([]*dbent.PaymentAuditLog, error) {
+func (p *m3HandlerPaymentStub) GetOrderAuditLogs(_ context.Context, oid int64) ([]*service.PaymentAuditLog, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.auditLogs[oid], nil
@@ -247,7 +247,7 @@ func (p *m3HandlerPaymentStub) SubmitSubsiteRefundRequest(ctx context.Context, s
 		}
 		ord := p.orderRepo.orders[orderID]
 		return &service.SubsiteRefundRequestOutcome{
-			Order: &dbent.PaymentOrder{
+			Order: &service.PaymentOrder{
 				ID:           orderID,
 				Status:       service.OrderStatusRefundRequested,
 				RefundAmount: ord.RefundAmount,
@@ -273,7 +273,7 @@ func (p *m3HandlerPaymentStub) SubmitSubsiteRefundRequest(ctx context.Context, s
 	ord.ActiveRequestAuditID = 9001
 	p.seenReqKeys[idempotencyKey] = amount
 	return &service.SubsiteRefundRequestOutcome{
-		Order: &dbent.PaymentOrder{
+		Order: &service.PaymentOrder{
 			ID:                  orderID,
 			Status:              ord.Status,
 			RefundAmount:        ord.RefundAmount,
@@ -303,7 +303,7 @@ func newM3HandlerTestSetup(t *testing.T) (*SubsiteAdminHandler, *m3HandlerOrderR
 			subsites: map[int64]*service.Subsite{subID: sub},
 		},
 		groupCfgs: make(map[int64]service.SubsiteGroupConfig),
-		tickets:   make(map[int64]*service.Ticket),
+		tickets:   make(map[int64]*ticket.Ticket),
 	}
 	now := time.Now().UTC()
 	bal := 120.5
@@ -400,7 +400,7 @@ func newM3HandlerTestSetup(t *testing.T) (*SubsiteAdminHandler, *m3HandlerOrderR
 	payStub := &m3HandlerPaymentStub{
 		orderRepo:   orderRepo,
 		seenReqKeys: make(map[string]float64),
-		auditLogs: map[int64][]*dbent.PaymentAuditLog{
+		auditLogs: map[int64][]*service.PaymentAuditLog{
 			801: {
 				{
 					ID:        1,

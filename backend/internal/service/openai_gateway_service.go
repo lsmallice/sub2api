@@ -504,6 +504,7 @@ type OpenAIGatewayService struct {
 	cfg                     *config.Config
 	codexDetector           CodexClientRestrictionDetector
 	schedulerSnapshot       *SchedulerSnapshotService
+	routeHealth             *RouteGroupHealthTracker
 	concurrencyService      *ConcurrencyService
 	billingService          *BillingService
 	rateLimitService        *RateLimitService
@@ -512,7 +513,6 @@ type OpenAIGatewayService struct {
 	authCacheInvalidator    atomic.Pointer[APIKeyAuthCacheInvalidator]
 	userGroupRateResolver   *userGroupRateResolver
 	httpUpstream            HTTPUpstream
-	pluginManager           *PluginManager
 	deferredService         *DeferredService
 	openAITokenProvider     *OpenAITokenProvider
 	grokTokenProvider       *GrokTokenProvider
@@ -546,6 +546,9 @@ type OpenAIGatewayService struct {
 	openaiModelTransientFailOpenCount   atomic.Int64
 	openaiProxyStreamCircuit            *openAIProxyStreamCircuit
 	openaiProxyStreamFailOpenLogAt      atomic.Int64
+	openaiSIWCCapabilityCacheOnce       sync.Once
+	openaiSIWCCapabilityCache           *openAISIWCCapabilityCache
+	openaiSIWCCapabilityFailOpenLogAt   atomic.Int64
 	modelAvailabilityDiagCache          modelAvailabilityDiagnosisCache
 	codexQuotaOverdraftOnce             sync.Once
 	codexQuotaOverdraft                 *CodexQuotaOverdraftCoordinator

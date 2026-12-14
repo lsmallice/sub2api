@@ -16,6 +16,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/Wei-Shaw/sub2api/internal/service/email"
 	"github.com/stretchr/testify/require"
 )
 
@@ -101,14 +102,14 @@ type stubAlertSecurityReader struct {
 	SubsiteSecurityReader
 	mu            sync.Mutex
 	mode          string
-	cfg           *SMTPConfig
+	cfg           *email.SMTPConfig
 	adminDisabled bool
 	err           error
 	calls         int
-	onGet         func(call int) (string, *SMTPConfig, bool, error)
+	onGet         func(call int) (string, *email.SMTPConfig, bool, error)
 }
 
-func (r *stubAlertSecurityReader) GetSMTPConfig(_ context.Context, _ int64) (string, *SMTPConfig, bool, error) {
+func (r *stubAlertSecurityReader) GetSMTPConfig(_ context.Context, _ int64) (string, *email.SMTPConfig, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.calls++
@@ -123,15 +124,15 @@ type spyUpstreamBalanceEmailSender struct {
 	calls          []spyEmailCall
 	err            error
 	securityReader SubsiteSecurityReader
-	rateGuard      *emailRateGuard
-	guardCache     EmailCache
+	rateGuard      *email.RateGuard
+	guardCache     email.EmailCache
 }
 
 func (s *spyUpstreamBalanceEmailSender) SubsiteSecurityReader() SubsiteSecurityReader {
 	return s.securityReader
 }
 
-func (s *spyUpstreamBalanceEmailSender) AlertEmailRateGuard() (*emailRateGuard, EmailCache) {
+func (s *spyUpstreamBalanceEmailSender) AlertEmailRateGuard() (*email.RateGuard, email.EmailCache) {
 	return s.rateGuard, s.guardCache
 }
 
@@ -735,7 +736,7 @@ func TestUpstreamBalanceAlertSubsiteTenantIsolationAndFailClosed(t *testing.T) {
 	// while preserving subsite tenant context.
 	emailSpy.securityReader = &stubAlertSecurityReader{
 		mode: SubsiteSMTPModeCustom,
-		cfg:  &SMTPConfig{Provider: EmailRelayProviderSMTP, Host: "smtp.aurora.example.org", Port: 587, From: "noreply@aurora.example.org"},
+		cfg:  &email.SMTPConfig{Provider: email.EmailRelayProviderSMTP, Host: "smtp.aurora.example.org", Port: 587, From: "noreply@aurora.example.org"},
 	}
 	now = now.Add(2 * time.Hour)
 	_, err = svc.ProbeAccount(context.Background(), 21)
@@ -787,7 +788,7 @@ func TestUpstreamBalanceAlertLifecycleOnSubsiteAndAdminEdits(t *testing.T) {
 
 	// Enable custom SMTP for subsite: create now accepts & normalizes custom_emails and strips spoofed state.
 	smtpReader.mode = SubsiteSMTPModeCustom
-	smtpReader.cfg = &SMTPConfig{Provider: EmailRelayProviderSMTP, Host: "smtp.studio.example.com", Port: 587, From: "noreply@studio.example.com"}
+	smtpReader.cfg = &email.SMTPConfig{Provider: email.EmailRelayProviderSMTP, Host: "smtp.studio.example.com", Port: 587, From: "noreply@studio.example.com"}
 
 	// Subsite create strips spoofed state and persists normalized config.
 	created, err := consoleSvc.CreateOwnerSelfOperatedAccount(context.Background(), subsite, 500, SubsiteSelfOperatedAccountCreateInput{
@@ -1736,14 +1737,14 @@ func TestUpstreamBalanceAlertH2_SubsiteCustomEmailsFailClosedWriteAndDelivery(t 
 	for _, tc := range []struct {
 		name          string
 		mode          string
-		cfg           *SMTPConfig
+		cfg           *email.SMTPConfig
 		adminDisabled bool
 		err           error
 	}{
 		{"inherit_platform", SubsiteSMTPModeInheritPlatform, nil, false, nil},
 		{"disabled", SubsiteSMTPModeDisabled, nil, false, nil},
-		{"admin_disabled_custom", SubsiteSMTPModeCustom, &SMTPConfig{Host: "smtp.helios.example.org"}, true, nil},
-		{"incomplete_custom_smtp", SubsiteSMTPModeCustom, &SMTPConfig{Host: ""}, false, nil},
+		{"admin_disabled_custom", SubsiteSMTPModeCustom, &email.SMTPConfig{Host: "smtp.helios.example.org"}, true, nil},
+		{"incomplete_custom_smtp", SubsiteSMTPModeCustom, &email.SMTPConfig{Host: ""}, false, nil},
 		{"reader_error", "", nil, false, errors.New("db unavailable")},
 	} {
 		t.Run("write_rejects_"+tc.name, func(t *testing.T) {
@@ -1800,7 +1801,7 @@ func TestUpstreamBalanceAlertH2_SubsiteCustomEmailsFailClosedWriteAndDelivery(t 
 
 	// Enable valid custom SMTP -> update succeeds; then disable custom SMTP -> duplicate strips custom_emails.
 	smtpReader.mode = SubsiteSMTPModeCustom
-	smtpReader.cfg = &SMTPConfig{Provider: EmailRelayProviderSMTP, Host: "smtp.helios.example.org", Port: 587, From: "noreply@helios.example.org"}
+	smtpReader.cfg = &email.SMTPConfig{Provider: email.EmailRelayProviderSMTP, Host: "smtp.helios.example.org", Port: 587, From: "noreply@helios.example.org"}
 	updated, err := consoleSvc.UpdateOwnerSelfOperatedAccount(ctx, subsite, acc.ID, SubsiteSelfOperatedAccountUpdateInput{
 		Extra: map[string]any{
 			UpstreamBalanceAlertExtraKey: map[string]any{
@@ -1826,9 +1827,9 @@ func TestUpstreamBalanceAlertH2_SubsiteCustomEmailsFailClosedWriteAndDelivery(t 
 	// 2. Delivery-time TOCTOU: custom SMTP active during audience resolution, revoked before SendEmail -> fail closed (0 emails sent).
 	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
 	toctouReader := &stubAlertSecurityReader{
-		onGet: func(call int) (string, *SMTPConfig, bool, error) {
+		onGet: func(call int) (string, *email.SMTPConfig, bool, error) {
 			if call == 1 {
-				return SubsiteSMTPModeCustom, &SMTPConfig{Provider: EmailRelayProviderSMTP, Host: "smtp.helios.example.org", Port: 587}, false, nil
+				return SubsiteSMTPModeCustom, &email.SMTPConfig{Provider: email.EmailRelayProviderSMTP, Host: "smtp.helios.example.org", Port: 587}, false, nil
 			}
 			return SubsiteSMTPModeInheritPlatform, nil, false, nil
 		},
@@ -1917,8 +1918,8 @@ func TestUpstreamBalanceAlertH2_APIKeyRotationAndSubsiteRecipientCooldown(t *tes
 		cfg:          &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{AllowInsecureHTTP: true}}},
 	}
 	cdCache := newMemoryBalanceCooldownCache(func() time.Time { return now })
-	guard := newEmailRateGuard()
-	guard.now = func() time.Time { return now }
+	guard := email.NewRateGuard()
+	guard.SetNowFunc(func() time.Time { return now })
 	emailSpy := &spyUpstreamBalanceEmailSender{rateGuard: guard}
 
 	probeSvc := NewUpstreamBillingProbeService(repo, testSvc, nil)
@@ -1991,11 +1992,11 @@ func TestUpstreamBalanceAlertH2_EmailRateGuardQuotasAndSyntheticDrop(t *testing.
 	ctx := context.Background()
 	now := time.Date(2026, 12, 9, 14, 0, 0, 0, time.UTC)
 	subID := int64(91)
-	guard := newEmailRateGuard()
-	guard.now = func() time.Time { return now }
+	guard := email.NewRateGuard()
+	guard.SetNowFunc(func() time.Time { return now })
 	smtpReader := &stubAlertSecurityReader{
 		mode: SubsiteSMTPModeCustom,
-		cfg:  &SMTPConfig{Provider: EmailRelayProviderSMTP, Host: "smtp.quota.example.org", Port: 587, From: "noreply@quota.example.org"},
+		cfg:  &email.SMTPConfig{Provider: email.EmailRelayProviderSMTP, Host: "smtp.quota.example.org", Port: 587, From: "noreply@quota.example.org"},
 	}
 	emailSpy := &spyUpstreamBalanceEmailSender{
 		securityReader: smtpReader,
@@ -2030,7 +2031,7 @@ func TestUpstreamBalanceAlertH2_EmailRateGuardQuotasAndSyntheticDrop(t *testing.
 	for i := 0; i < 8; i++ {
 		_, _ = svc.deliverUpstreamBalanceAlert(ctx, &Account{ID: int64(9200 + i), Name: "P", Platform: PlatformOpenAI}, cfg, singleAudience, 1.0, "USD", 5*time.Minute, true)
 	}
-	require.Len(t, emailSpy.calls, emailGuardUpstreamBalanceAlertHourlyCap, "per-recipient hourly cap must enforce limit=6")
+	require.Len(t, emailSpy.calls, email.EmailGuardUpstreamBalanceAlertHourlyCap, "per-recipient hourly cap must enforce limit=6")
 
 	// 3. Per-subsite hourly quota (20/hour) stops blasting distinct recipients across many accounts.
 	emailSpy.calls = nil
@@ -2044,7 +2045,7 @@ func TestUpstreamBalanceAlertH2_EmailRateGuardQuotasAndSyntheticDrop(t *testing.
 		}
 		_, _ = svc.deliverUpstreamBalanceAlert(ctx, &Account{ID: int64(9300 + i), Name: "S", Platform: PlatformOpenAI, SubsiteID: &subID}, cfg, aud, 1.0, "USD", 5*time.Minute, false)
 	}
-	require.Len(t, emailSpy.calls, emailGuardSubsiteAlertHourlyCap, "per-subsite hourly quota must cap total subsite alert emails at 20/hr")
+	require.Len(t, emailSpy.calls, email.EmailGuardSubsiteAlertHourlyCap, "per-subsite hourly quota must cap total subsite alert emails at 20/hr")
 
 	// 4. Concurrent deliveries against shared emailRateGuard are race-free.
 	emailSpy.calls = nil
@@ -2065,7 +2066,7 @@ func TestUpstreamBalanceAlertH2_EmailRateGuardQuotasAndSyntheticDrop(t *testing.
 		}(i)
 	}
 	wg.Wait()
-	require.Len(t, emailSpy.calls, emailGuardSubsiteAlertHourlyCap, "concurrent subsite alert fan-out must never exceed subsite hourly quota")
+	require.Len(t, emailSpy.calls, email.EmailGuardSubsiteAlertHourlyCap, "concurrent subsite alert fan-out must never exceed subsite hourly quota")
 }
 
 func TestUpstreamBalanceAlertH2_RealEmailServiceUsesDistributedRateGuardAndBlocksCustomSMTPFallback(t *testing.T) {
@@ -2075,7 +2076,7 @@ func TestUpstreamBalanceAlertH2_RealEmailServiceUsesDistributedRateGuardAndBlock
 	emailSvc := NewEmailService(nil, dist)
 	emailSvc.SetSubsiteSecurityReader(&stubAlertSecurityReader{
 		mode: SubsiteSMTPModeCustom,
-		cfg:  &SMTPConfig{Provider: EmailRelayProviderSMTP, Host: "smtp.sub95.example.org", Port: 587, From: "noreply@sub95.example.org"},
+		cfg:  &email.SMTPConfig{Provider: email.EmailRelayProviderSMTP, Host: "smtp.sub95.example.org", Port: 587, From: "noreply@sub95.example.org"},
 	})
 
 	svc := NewUpstreamBillingProbeService(nil, nil, nil)
@@ -2160,8 +2161,8 @@ func TestUpstreamBalanceAlertH2_CodeRabbitHardening(t *testing.T) {
 
 	t.Run("CR#3: local cooldown still suppresses after Redis outage recovers empty", func(t *testing.T) {
 		now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
-		guard := newEmailRateGuard()
-		guard.now = func() time.Time { return now }
+		guard := email.NewRateGuard()
+		guard.SetNowFunc(func() time.Time { return now })
 		emailSpy := &spyUpstreamBalanceEmailSender{rateGuard: guard}
 
 		svc := NewUpstreamBillingProbeService(nil, nil, nil)
@@ -2187,8 +2188,8 @@ func TestUpstreamBalanceAlertH2_CodeRabbitHardening(t *testing.T) {
 		now := time.Date(2026, 12, 9, 15, 30, 0, 0, time.UTC)
 		subID := int64(102)
 		cdCache := newMemoryBalanceCooldownCache(func() time.Time { return now })
-		guard := newEmailRateGuard()
-		guard.now = func() time.Time { return now }
+		guard := email.NewRateGuard()
+		guard.SetNowFunc(func() time.Time { return now })
 
 		entered := make(chan struct{}, 2)
 		releaseSend := make(chan struct{})
@@ -2254,11 +2255,11 @@ func TestUpstreamBalanceAlertH2_CodeRabbitHardening(t *testing.T) {
 	t.Run("CR#5: exhausted subsite quota must NOT drain third-party recipient quota", func(t *testing.T) {
 		now := time.Date(2026, 12, 9, 16, 0, 0, 0, time.UTC)
 		subID := int64(104)
-		guard := newEmailRateGuard()
-		guard.now = func() time.Time { return now }
+		guard := email.NewRateGuard()
+		guard.SetNowFunc(func() time.Time { return now })
 		smtpReader := &stubAlertSecurityReader{
 			mode: SubsiteSMTPModeCustom,
-			cfg:  &SMTPConfig{Provider: EmailRelayProviderSMTP, Host: "smtp.sub104.example.org", Port: 587, From: "noreply@sub104.example.org"},
+			cfg:  &email.SMTPConfig{Provider: email.EmailRelayProviderSMTP, Host: "smtp.sub104.example.org", Port: 587, From: "noreply@sub104.example.org"},
 		}
 		emailSpy := &spyUpstreamBalanceEmailSender{securityReader: smtpReader, rateGuard: guard}
 		svc := NewUpstreamBillingProbeService(nil, nil, nil)
@@ -2268,7 +2269,7 @@ func TestUpstreamBalanceAlertH2_CodeRabbitHardening(t *testing.T) {
 		cfg := UpstreamBalanceAlertConfig{Enabled: true, Threshold: &threshold, NotifyEmail: true, NotifyBark: false}
 
 		// Exhaust subsite #104's 20/hr quota across 20 distinct emails.
-		for i := 0; i < emailGuardSubsiteAlertHourlyCap; i++ {
+		for i := 0; i < email.EmailGuardSubsiteAlertHourlyCap; i++ {
 			aud := &upstreamBalanceAlertAudience{
 				isSubsite:         true,
 				subsiteID:         subID,
@@ -2278,7 +2279,7 @@ func TestUpstreamBalanceAlertH2_CodeRabbitHardening(t *testing.T) {
 			}
 			_, _ = svc.deliverUpstreamBalanceAlert(ctx, &Account{ID: int64(10400 + i), Name: "S", Platform: PlatformOpenAI, SubsiteID: &subID}, cfg, aud, 1.0, "USD", 5*time.Minute, false)
 		}
-		require.Len(t, emailSpy.calls, emailGuardSubsiteAlertHourlyCap)
+		require.Len(t, emailSpy.calls, email.EmailGuardSubsiteAlertHourlyCap)
 
 		// Now exhausted subsite #104 tries 10 times to send to innocent@example.org (all rejected by subsite quota).
 		for i := 0; i < 10; i++ {
@@ -2291,7 +2292,7 @@ func TestUpstreamBalanceAlertH2_CodeRabbitHardening(t *testing.T) {
 			}
 			_, _ = svc.deliverUpstreamBalanceAlert(ctx, &Account{ID: int64(10500 + i), Name: "S", Platform: PlatformOpenAI, SubsiteID: &subID}, cfg, aud, 1.0, "USD", 5*time.Minute, true)
 		}
-		require.Len(t, emailSpy.calls, emailGuardSubsiteAlertHourlyCap)
+		require.Len(t, emailSpy.calls, email.EmailGuardSubsiteAlertHourlyCap)
 
 		// Innocent recipient must still have its ENTIRE 6/hr per-recipient quota untouched!
 		emailSpy.calls = nil
@@ -2300,10 +2301,10 @@ func TestUpstreamBalanceAlertH2_CodeRabbitHardening(t *testing.T) {
 			brandName:       "Platform",
 			emailRecipients: []string{"innocent@example.org"},
 		}
-		for i := 0; i < emailGuardUpstreamBalanceAlertHourlyCap; i++ {
+		for i := 0; i < email.EmailGuardUpstreamBalanceAlertHourlyCap; i++ {
 			_, _ = svc.deliverUpstreamBalanceAlert(ctx, &Account{ID: int64(10600 + i), Name: "P", Platform: PlatformOpenAI}, cfg, platformAud, 1.0, "USD", 5*time.Minute, true)
 		}
-		require.Len(t, emailSpy.calls, emailGuardUpstreamBalanceAlertHourlyCap, "exhausted subsite must never consume innocent recipient's quota")
+		require.Len(t, emailSpy.calls, email.EmailGuardUpstreamBalanceAlertHourlyCap, "exhausted subsite must never consume innocent recipient's quota")
 	})
 
 	t.Run("CR#6: custom-recipient delivery bypasses stale SubsiteSecurityService cache when Redis version is unreadable", func(t *testing.T) {
@@ -2312,7 +2313,7 @@ func TestUpstreamBalanceAlertH2_CodeRabbitHardening(t *testing.T) {
 			cfg: &SubsiteSecurityConfig{
 				SubsiteID:     subID,
 				SMTPMode:      SubsiteSMTPModeCustom,
-				SMTPProvider:  EmailRelayProviderSMTP,
+				SMTPProvider:  email.EmailRelayProviderSMTP,
 				SMTPHost:      "smtp.sub105.example.org",
 				SMTPPort:      587,
 				SMTPFromEmail: "noreply@sub105.example.org",
@@ -2371,7 +2372,7 @@ func TestUpstreamBalanceAlertH2_CodeRabbitHardening(t *testing.T) {
 		repo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{}}
 		smtpReader := &stubAlertSecurityReader{
 			mode: SubsiteSMTPModeCustom,
-			cfg:  &SMTPConfig{Provider: EmailRelayProviderSMTP, Host: "smtp.sub106.example.org", Port: 587, From: "noreply@sub106.example.org"},
+			cfg:  &email.SMTPConfig{Provider: email.EmailRelayProviderSMTP, Host: "smtp.sub106.example.org", Port: 587, From: "noreply@sub106.example.org"},
 		}
 		emailSvc := NewEmailService(nil, nil)
 		emailSvc.SetSubsiteSecurityReader(smtpReader)
@@ -2422,5 +2423,216 @@ func TestUpstreamBalanceAlertH2_CodeRabbitHardening(t *testing.T) {
 			},
 		})
 		require.ErrorIs(t, err, ErrUpstreamBalanceAlertCustomEmailsRequireCustomSMTP)
+	})
+}
+
+func TestUpstreamBalanceAlertIssue1068_SubsiteOwnerEmailResolutionAndSMTPDisabledFallback(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("resolves verified extra emails when subsite owner primary email is synthetic OAuth or disabled", func(t *testing.T) {
+		now := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+		subID := int64(201)
+		subID2 := int64(202)
+		repo := &upstreamBillingProbeAccountRepo{
+			accounts: map[int64]*Account{
+				20101: {
+					ID:        20101,
+					Name:      "OAuth Owner Relay",
+					Platform:  PlatformOpenAI,
+					Type:      AccountTypeAPIKey,
+					Status:    StatusActive,
+					SubsiteID: &subID,
+					Credentials: map[string]any{
+						"api_key":  "test-key-1068-oauth",
+						"base_url": "https://relay-oauth.example.com",
+					},
+					Extra: map[string]any{
+						UpstreamBillingProbeEnabledExtraKey: true,
+						UpstreamBalanceAlertExtraKey: map[string]any{
+							"enabled":          true,
+							"threshold":        20.0,
+							"cooldown_minutes": 60,
+							"notify_email":     true,
+							"notify_bark":      false,
+						},
+					},
+				},
+				20201: {
+					ID:        20201,
+					Name:      "Disabled Primary Owner Relay",
+					Platform:  PlatformOpenAI,
+					Type:      AccountTypeAPIKey,
+					Status:    StatusActive,
+					SubsiteID: &subID2,
+					Credentials: map[string]any{
+						"api_key":  "test-key-1068-dis",
+						"base_url": "https://relay-dis.example.com",
+					},
+					Extra: map[string]any{
+						UpstreamBillingProbeEnabledExtraKey: true,
+						UpstreamBalanceAlertExtraKey: map[string]any{
+							"enabled":          true,
+							"threshold":        20.0,
+							"cooldown_minutes": 60,
+							"notify_email":     true,
+							"notify_bark":      false,
+						},
+					},
+				},
+			},
+		}
+		httpStub := &balanceAlertProbeHTTPStub{remaining: 2.5, unit: "USD"}
+		testSvc := &AccountTestService{
+			httpUpstream: httpStub,
+			cfg:          &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{AllowInsecureHTTP: true}}},
+		}
+		svc := NewUpstreamBillingProbeService(repo, testSvc, nil)
+		svc.now = func() time.Time { return now }
+		emailSpy := &spyUpstreamBalanceEmailSender{}
+		svc.emailSender = emailSpy
+		svc.SetSubsiteRepository(&stubBalanceAlertSubsiteRepo{
+			subsites: map[int64]*Subsite{
+				subID:  {ID: subID, OwnerUserID: 2001, Status: SubsiteStatusActive, SiteName: "OAuth Subsite"},
+				subID2: {ID: subID2, OwnerUserID: 2002, Status: SubsiteStatusActive, SiteName: "OptOut Subsite"},
+			},
+			domains: map[int64]string{
+				subID:  "oauth-sub.example.org",
+				subID2: "optout-sub.example.org",
+			},
+		})
+		svc.SetUserRepository(&stubBalanceAlertUserRepo{
+			users: map[int64]*User{
+				2001: {
+					ID:     2001,
+					Role:   RoleUser,
+					Status: StatusActive,
+					Email:  "linuxdo_2001@linuxdo.local",
+					BalanceNotifyExtraEmails: []NotifyEmailEntry{
+						{Email: "unverified@example.org", Verified: false, Disabled: false},
+						{Email: "disabled@example.org", Verified: true, Disabled: true},
+						{Email: "Owner-Verified@RealMail.org", Verified: true, Disabled: false},
+					},
+				},
+				2002: {
+					ID:                                2002,
+					Role:                              RoleUser,
+					Status:                            StatusActive,
+					Email:                             "primary-muted@example.org",
+					BalanceNotifyPrimaryEmailDisabled: true,
+					BalanceNotifyExtraEmails: []NotifyEmailEntry{
+						{Email: "alerts-only@realmail.org", Verified: true, Disabled: false},
+					},
+				},
+			},
+		})
+
+		_, err := svc.ProbeAccount(ctx, 20101)
+		require.NoError(t, err)
+		require.Len(t, emailSpy.calls, 1)
+		require.Equal(t, "owner-verified@realmail.org", emailSpy.calls[0].to)
+
+		_, err = svc.ProbeAccount(ctx, 20201)
+		require.NoError(t, err)
+		require.Len(t, emailSpy.calls, 2)
+		require.Equal(t, "alerts-only@realmail.org", emailSpy.calls[1].to)
+	})
+
+	t.Run("real EmailService delivers subsite owner alert via platform SMTP when subsite SMTP mode is disabled or broken custom SMTP, while custom_emails stays strictly fail-closed", func(t *testing.T) {
+		platSMTP := startNotificationEmailTestSMTPServer(t)
+		platformSettings := &countingSMTPSettingRepo{values: platSMTP.settings()}
+		emailSvc := NewEmailService(platformSettings, nil)
+
+		subIDDisabled := int64(211)
+		subIDBroken := int64(212)
+		smtpReader := &stubAlertSecurityReader{mode: SubsiteSMTPModeDisabled}
+		emailSvc.SetSubsiteSecurityReader(smtpReader)
+
+		svc := NewUpstreamBillingProbeService(nil, nil, nil)
+		svc.SetEmailService(emailSvc)
+
+		threshold := 10.0
+		cfg := UpstreamBalanceAlertConfig{Enabled: true, Threshold: &threshold, NotifyEmail: true, NotifyBark: false}
+		ownerAudDisabled := &upstreamBalanceAlertAudience{
+			isSubsite:         true,
+			subsiteID:         subIDDisabled,
+			subsiteTenant:     &SubsiteTenant{ID: subIDDisabled, Status: SubsiteStatusActive, SiteName: "DisabledSMTP Sub"},
+			brandName:         "DisabledSMTP Sub",
+			emailRecipients:   []string{"owner211@realmail.org"},
+			usingCustomEmails: false,
+		}
+		delivered, err := svc.deliverUpstreamBalanceAlert(ctx, &Account{ID: 21101, Name: "Rel-211", Platform: PlatformOpenAI, SubsiteID: &subIDDisabled}, cfg, ownerAudDisabled, 1.5, "USD", 60*time.Minute, false)
+		require.NoError(t, err)
+		require.True(t, delivered, "subsite owner alert must still deliver via platform pool when end-user SMTP is disabled")
+		require.Equal(t, int64(1), platSMTP.messageCount())
+		require.Contains(t, platSMTP.lastMessage(), "DisabledSMTP Sub")
+
+		// Broken custom SMTP for verified subsite owner email falls back cleanly to platform pool.
+		smtpReader.mode = SubsiteSMTPModeCustom
+		smtpReader.cfg = &email.SMTPConfig{
+			Provider: email.EmailRelayProviderSMTP,
+			Host:     "127.0.0.1",
+			Port:     1, // closed port -> dial error
+			From:     "noreply@broken.example.org",
+			UseTLS:   false,
+		}
+		ownerAudBroken := &upstreamBalanceAlertAudience{
+			isSubsite:         true,
+			subsiteID:         subIDBroken,
+			subsiteTenant:     &SubsiteTenant{ID: subIDBroken, Status: SubsiteStatusActive, SiteName: "BrokenSMTP Sub"},
+			brandName:         "BrokenSMTP Sub",
+			emailRecipients:   []string{"owner212@realmail.org"},
+			usingCustomEmails: false,
+		}
+		delivered, err = svc.deliverUpstreamBalanceAlert(ctx, &Account{ID: 21201, Name: "Rel-212", Platform: PlatformOpenAI, SubsiteID: &subIDBroken}, cfg, ownerAudBroken, 1.5, "USD", 60*time.Minute, false)
+		require.NoError(t, err)
+		require.True(t, delivered, "subsite owner alert must fall back to platform pool when custom SMTP fails")
+		require.Equal(t, int64(2), platSMTP.messageCount())
+
+		// Arbitrary custom_emails with broken custom SMTP MUST NOT fall back to platform pool (H2 invariant).
+		customAudBroken := &upstreamBalanceAlertAudience{
+			isSubsite:         true,
+			subsiteID:         subIDBroken,
+			subsiteTenant:     &SubsiteTenant{ID: subIDBroken, Status: SubsiteStatusActive, SiteName: "BrokenSMTP Sub"},
+			brandName:         "BrokenSMTP Sub",
+			emailRecipients:   []string{"thirdparty@realmail.org"},
+			usingCustomEmails: true,
+		}
+		delivered, err = svc.deliverUpstreamBalanceAlert(ctx, &Account{ID: 21202, Name: "Rel-212-Custom", Platform: PlatformOpenAI, SubsiteID: &subIDBroken}, cfg, customAudBroken, 1.5, "USD", 60*time.Minute, false)
+		require.Error(t, err)
+		require.False(t, delivered)
+		require.Equal(t, int64(2), platSMTP.messageCount(), "custom_emails must never fall back to platform SMTP pool")
+	})
+
+	t.Run("exempts upstream balance alert from 10/day global non-transactional cap while preserving 6/hr cap", func(t *testing.T) {
+		now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		guard := email.NewRateGuard()
+		guard.SetNowFunc(func() time.Time { return now })
+		rcpt := "busy-admin@realmail.org"
+
+		// Saturate the 10/day global non-transactional cap with unrelated events.
+		for i := 0; i < email.EmailGuardGlobalNonTransactionalDailyCap; i++ {
+			allowed, reason := guard.Allow(ctx, nil, email.NotificationSendInput{
+				Event:          "misc.notice." + strconv.Itoa(i),
+				RecipientEmail: rcpt,
+			})
+			require.True(t, allowed, "pre-saturation event %d should be allowed (reason=%s)", i, reason)
+		}
+
+		// Upstream balance alert MUST still pass up to its dedicated 6/hr event cap.
+		for i := 0; i < email.EmailGuardUpstreamBalanceAlertHourlyCap; i++ {
+			allowed, reason := guard.Allow(ctx, nil, email.NotificationSendInput{
+				Event:          NotificationEmailEventUpstreamBalanceAlert,
+				RecipientEmail: rcpt,
+				SourceID:       strconv.Itoa(3000 + i),
+			})
+			require.True(t, allowed, "upstream balance alert #%d must not be blocked by unrelated global cap (reason=%s)", i, reason)
+		}
+		allowed, reason := guard.Allow(ctx, nil, email.NotificationSendInput{
+			Event:          NotificationEmailEventUpstreamBalanceAlert,
+			RecipientEmail: rcpt,
+			SourceID:       "3999",
+		})
+		require.False(t, allowed)
+		require.Equal(t, "event_cap", reason)
 	})
 }

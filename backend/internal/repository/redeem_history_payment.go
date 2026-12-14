@@ -26,7 +26,7 @@ func (r *redeemCodeRepository) populateHistoryPaymentTypes(ctx context.Context, 
 	if len(byID) == 0 {
 		return nil
 	}
-	rows, err := r.client.QueryContext(ctx, `
+	rows, err := clientFromContext(ctx, r.client).QueryContext(ctx, `
 SELECT rc.id, po.payment_type
 FROM redeem_codes rc
 JOIN payment_orders po ON po.user_id = rc.used_by AND po.order_type = 'balance'

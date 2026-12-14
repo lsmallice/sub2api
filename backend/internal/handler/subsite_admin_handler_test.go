@@ -19,6 +19,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/service/announcement"
+	"github.com/Wei-Shaw/sub2api/internal/service/email"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -38,7 +40,6 @@ type fakeConsoleSubsiteRepo struct {
 	summary      *service.SubsiteDashboardSummary
 	dailyTrend   []service.SubsiteUsageDaily
 	openTickets  int64
-	nextDomainID int64
 	ownerRates   map[int64]map[int64]float64
 }
 
@@ -385,19 +386,19 @@ func (r *fakeConsoleAPIKeyRepo) ListByUserID(_ context.Context, userID int64, pa
 }
 
 type fakeConsoleAnnouncementRepo struct {
-	service.AnnouncementRepository
-	items map[int64]*service.Announcement
+	announcement.AnnouncementRepository
+	items map[int64]*announcement.Announcement
 }
 
-func (r *fakeConsoleAnnouncementRepo) GetByID(_ context.Context, id int64) (*service.Announcement, error) {
+func (r *fakeConsoleAnnouncementRepo) GetByID(_ context.Context, id int64) (*announcement.Announcement, error) {
 	if a, ok := r.items[id]; ok {
 		cp := *a
 		return &cp, nil
 	}
-	return nil, service.ErrAnnouncementNotFound
+	return nil, announcement.ErrAnnouncementNotFound
 }
 
-func (r *fakeConsoleAnnouncementRepo) Update(_ context.Context, a *service.Announcement) error {
+func (r *fakeConsoleAnnouncementRepo) Update(_ context.Context, a *announcement.Announcement) error {
 	cp := *a
 	r.items[a.ID] = &cp
 	return nil
@@ -515,7 +516,7 @@ func TestSubsiteAdminHandler_OverviewVerifyDNSGroupClampingAPIKeyMaskAndPassword
 		},
 	}
 	annRepo := &fakeConsoleAnnouncementRepo{
-		items: map[int64]*service.Announcement{
+		items: map[int64]*announcement.Announcement{
 			90: {ID: 90, SubsiteID: nil, Title: "Main Site Announcement"},
 			91: {ID: 91, SubsiteID: &otherSubID, Title: "Other Subsite Announcement"},
 			92: {ID: 92, SubsiteID: &subID, Title: "Own Subsite Announcement"},
@@ -526,8 +527,8 @@ func TestSubsiteAdminHandler_OverviewVerifyDNSGroupClampingAPIKeyMaskAndPassword
 	cfg := &config.Config{}
 	cfg.Subsite.CnameTarget = "cname.example.test"
 
-	service.SetSMTPAllowPrivateTargetsForTest(true)
-	t.Cleanup(func() { service.SetSMTPAllowPrivateTargetsForTest(false) })
+	email.SetSMTPAllowPrivateTargetsForTest(true)
+	t.Cleanup(func() { email.SetSMTPAllowPrivateTargetsForTest(false) })
 	smtpPort, smtpConns := startHandlerFakeSMTPServer(t)
 	emailSettingRepo := &oauthPendingFlowSettingRepoStub{
 		values: map[string]string{

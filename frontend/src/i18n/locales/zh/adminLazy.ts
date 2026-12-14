@@ -13,7 +13,6 @@ import ops from './admin/ops'
 import settings from './admin/settings'
 import audit from './admin/audit'
 import promptAudit from './admin/promptAudit'
-import plugins from './admin/plugins'
 import crypto from './admin/crypto'
 import subsites from './admin/subsites'
 import adminTeams from './admin/teams'
@@ -55,7 +54,6 @@ export default {
     ...settings,
     ...audit,
     ...promptAudit,
-    ...plugins,
     ...crypto,
     ...subsites,
     ...adminTeams,

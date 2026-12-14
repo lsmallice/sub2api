@@ -1440,6 +1440,39 @@ func (r *subsiteRepository) BatchUpsertGroupConfigs(ctx context.Context, cfgs []
 	return tx.Commit()
 }
 
+// BatchUpsertGroupSortOrders atomically updates sort_order on existing subsite_group_configs rows
+// (without touching enabled, pricing, display, image, or disabled_models fields) and inserts
+// hidden floor-rate defaults for authorized unconfigured groups.
+func (r *subsiteRepository) BatchUpsertGroupSortOrders(ctx context.Context, subsiteID int64, items []service.SubsiteGroupSortOrderUpsertItem) error {
+	if r == nil || r.db == nil || subsiteID <= 0 || len(items) == 0 {
+		return nil
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx,
+		`INSERT INTO subsite_group_configs (subsite_id, group_id, enabled, display_name, description, hide_description, rate_multiplier, sort_order)
+		 VALUES ($1, $2, FALSE, '', '', FALSE, $3, $4)
+		 ON CONFLICT (subsite_id, group_id) DO UPDATE SET
+		     sort_order = EXCLUDED.sort_order,
+		     updated_at = NOW()`,
+	)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmt.Close() }()
+
+	for _, item := range items {
+		if _, err := stmt.ExecContext(ctx, subsiteID, item.GroupID, item.DefaultRateMultiplier, item.SortOrder); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (r *subsiteRepository) InsertGroupConfigsIfAbsent(ctx context.Context, cfgs []*service.SubsiteGroupConfig) (int, error) {
 	if r == nil || r.db == nil || len(cfgs) == 0 {
 		return 0, nil
@@ -3879,11 +3912,14 @@ func (r *subsiteRepository) QueryUsageDaily(ctx context.Context, subsiteID int64
 
 func (r *subsiteRepository) GetDashboardSummary(ctx context.Context, subsiteID int64, now time.Time) (*service.SubsiteDashboardSummary, error) {
 	summary := &service.SubsiteDashboardSummary{SubsiteID: subsiteID}
+	todayStart := timezone.StartOfDay(now)
 	if err := r.db.QueryRowContext(ctx,
-		`SELECT COUNT(*), COUNT(*) FILTER (WHERE status = 'active')
+		`SELECT COUNT(*),
+		        COUNT(*) FILTER (WHERE status = 'active'),
+		        COUNT(*) FILTER (WHERE created_at >= $2)
 		   FROM users WHERE subsite_id = $1 AND deleted_at IS NULL`,
-		subsiteID,
-	).Scan(&summary.TotalUsers, &summary.ActiveUsers); err != nil {
+		subsiteID, todayStart,
+	).Scan(&summary.TotalUsers, &summary.ActiveUsers, &summary.TodayNewUsers); err != nil {
 		return nil, err
 	}
 
@@ -4366,6 +4402,7 @@ func (r *subsiteRepository) enrichSubsiteUserSummaries(ctx context.Context, subs
 		  WHERE s.user_id = ANY($1)
 		    AND s.team_id IS NULL
 		    AND s.status IN (0, 1, 2, 3)
+		    AND s.user_id > 0
 		  GROUP BY s.user_id`,
 		pq.Array(ids),
 	)
@@ -5732,6 +5769,7 @@ func (r *subsiteRepository) GetSubsiteUserUnsettledPersonalSettlements(ctx conte
 		  AND u.subsite_id = $2
 		  AND s.team_id IS NULL
 		  AND s.status IN (0, 1, 2, 3)
+		  AND s.user_id > 0
 	`, userID, subsiteID).Scan(&unsettled); err != nil {
 		return 0, err
 	}
@@ -6815,14 +6853,15 @@ func (r *subsiteRepository) CreateSubsiteApplicationAtomic(ctx context.Context, 
 		balRaw            string
 		frozenRaw         string
 		totalRechargedRaw string
+		balanceDisabled   bool
 	)
 	err = tx.QueryRowContext(ctx,
-		`SELECT id, status, subsite_id, balance::text, frozen_balance::text, total_recharged::text
+		`SELECT id, status, subsite_id, balance::text, frozen_balance::text, total_recharged::text, balance_disabled
 		   FROM users
 		  WHERE id = $1 AND deleted_at IS NULL
 		  FOR UPDATE`,
 		input.UserID,
-	).Scan(&uid, &userStatus, &userSubsiteID, &balRaw, &frozenRaw, &totalRechargedRaw)
+	).Scan(&uid, &userStatus, &userSubsiteID, &balRaw, &frozenRaw, &totalRechargedRaw, &balanceDisabled)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, service.ErrUserNotFound
@@ -6883,6 +6922,9 @@ func (r *subsiteRepository) CreateSubsiteApplicationAtomic(ctx context.Context, 
 		return nil, service.ErrSubsiteApplyTermsChanged
 	}
 	if qualType == service.SubsiteQualificationBalanceFee && feeDec.IsPositive() {
+		if balanceDisabled {
+			return nil, service.ErrBalanceDisabled
+		}
 		_ = frozenRaw
 		unsettledPersonal, uErr := sumUnsettledPersonalSettlementsQuery(ctx, tx, input.UserID)
 		if uErr != nil {
@@ -6896,7 +6938,7 @@ func (r *subsiteRepository) CreateSubsiteApplicationAtomic(ctx context.Context, 
 			return nil, service.ErrSubsiteInsufficientBalance
 		}
 		res, updErr := tx.ExecContext(ctx,
-			`UPDATE users SET balance = balance - $1, updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL AND balance >= $1`,
+			`UPDATE users SET balance = balance - $1, updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL AND balance_disabled = FALSE AND balance >= $1`,
 			feeDec.StringFixed(8), input.UserID,
 		)
 		if updErr != nil {

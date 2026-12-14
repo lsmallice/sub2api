@@ -2,6 +2,7 @@
   "version": 1,
   "sites": [
     "POST /subsite-admin/domains :: src/api/subsiteAdmin.ts#addDomain",
+    "POST /subsite-admin/self-operated/groups/${id}/auto-priority :: src/api/subsiteAdmin.ts#autoConfigureSelfOperatedGroupPriority",
     "POST /subsite-admin/bonus-redeem-codes/batch-revoke :: src/api/subsiteAdmin.ts#batchRevokeBonusRedeemCodes",
     "POST /subsite-admin/redeem-codes/batch-revoke :: src/api/subsiteAdmin.ts#batchRevokeRedeemCodes",
     "POST /subsite-admin/self-operated/accounts/batch :: src/api/subsiteAdmin.ts#batchSelfOperatedAccounts",
@@ -74,6 +75,7 @@
     "PUT /subsite-admin/announcements/${id} :: src/api/subsiteAdmin.ts#updateAnnouncement",
     "PUT /subsite-admin/brand :: src/api/subsiteAdmin.ts#updateBrand",
     "PUT /subsite-admin/groups/auto-sync-rule :: src/api/subsiteAdmin.ts#updateGroupAutoSyncRule",
+    "PUT /subsite-admin/groups/sort-order :: src/api/subsiteAdmin.ts#updateGroupSortOrders",
     "PUT /subsite-admin/groups/${groupId} :: src/api/subsiteAdmin.ts#updateGroup",
     "PUT /subsite-admin/security/captcha :: src/api/subsiteAdmin.ts#updateSecurityCaptcha",
     "PUT /subsite-admin/security/oauth :: src/api/subsiteAdmin.ts#updateSecurityOAuth",

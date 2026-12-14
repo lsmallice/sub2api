@@ -66,7 +66,6 @@ var (
 	reTrailingPartialPrefix     = regexp.MustCompile(`\b(sk-|uak_|AIza|adm_sc_)[A-Za-z0-9_-]*$`)
 	reLeadingLongToken          = regexp.MustCompile(`^[A-Za-z0-9._~+/=-]{6,}`)
 	reLeadingQuotedSuffix       = regexp.MustCompile(`^[A-Za-z0-9._~+/=-]+(\\?")`)
-	reNonNullFinishReason       = regexp.MustCompile(`"(?:finish_reason|finishReason)"\s*:\s*"[^"]+"`)
 )
 
 type captureCtxKey struct{}
@@ -375,15 +374,16 @@ type Attempt struct {
 	// Incremental SSE line parser state. Lines completely inside one Read chunk
 	// are scanned directly from the chunk slice with zero copy/alloc; only
 	// cross-chunk lines spill into lineScratch (capped at MaxSSELineScanBytes).
-	lineScratch      []byte
-	lineOverflow     bool
-	lineStartedJSON  bool
-	lineInString     bool
-	lineEscaped      bool
-	pendingEventType string
-	sseEventCount    int
-	lastSSEEventType string
-	sawTerminalEvent bool
+	lineScratch       []byte
+	lineOverflow      bool
+	lineStartedJSON   bool
+	lineInString      bool
+	lineEscaped       bool
+	pendingEventType  string
+	pendingEventKnown bool
+	sseEventCount     int
+	lastSSEEventType  string
+	sawTerminalEvent  bool
 
 	// 3-tier progress & semantic metadata extracted incrementally before truncation.
 	relayKeepaliveSet     map[string]struct{}
@@ -393,6 +393,8 @@ type Attempt struct {
 	stopReason            string
 	hasRawUsage           bool
 	rawUsageJSON          []byte
+	rawUsagePending       []byte
+	rawUsageResolved      bool
 }
 
 // SetAccountID records the upstream account ID associated with this attempt.
@@ -504,6 +506,8 @@ func (a *Attempt) clearBuffers() {
 	a.lineInString = false
 	a.lineEscaped = false
 	a.rawUsageJSON = nil
+	a.rawUsagePending = nil
+	a.rawUsageResolved = false
 	a.acceptedEventTypes = nil
 	a.mu.Unlock()
 }
@@ -521,7 +525,7 @@ func (a *Attempt) discardBuffers() {
 	if !a.sawTerminalEvent && a.bodyContainsTerminalSignalLocked() {
 		a.sawTerminalEvent = true
 	}
-	if len(a.rawUsageJSON) > 0 {
+	if len(a.rawUsageJSON) > 0 || a.pendingRawUsageValidLocked() {
 		a.hasRawUsage = true
 	}
 	a.head = nil
@@ -532,6 +536,8 @@ func (a *Attempt) discardBuffers() {
 	a.lineInString = false
 	a.lineEscaped = false
 	a.rawUsageJSON = nil
+	a.rawUsagePending = nil
+	a.rawUsageResolved = false
 	a.mu.Unlock()
 }
 
@@ -575,11 +581,26 @@ func (a *Attempt) appendBody(chunk []byte) {
 	rem := chunk
 	if len(a.head) < MaxBodyHeadBytes {
 		space := MaxBodyHeadBytes - len(a.head)
+		toCopy := rem
+		if len(toCopy) > space {
+			toCopy = rem[:space]
+		}
+		if needed := len(a.head) + len(toCopy); needed > cap(a.head) {
+			newCap := cap(a.head) * 2
+			if newCap < needed {
+				newCap = needed
+			}
+			if newCap > MaxBodyHeadBytes {
+				newCap = MaxBodyHeadBytes
+			}
+			grown := make([]byte, len(a.head), newCap)
+			copy(grown, a.head)
+			a.head = grown
+		}
+		a.head = append(a.head, toCopy...)
 		if len(rem) <= space {
-			a.head = append(a.head, rem...)
 			return
 		}
-		a.head = append(a.head, rem[:space]...)
 		rem = rem[space:]
 	}
 	if len(rem) == 0 {
@@ -702,11 +723,22 @@ func (a *Attempt) processSSELineLocked(line []byte) {
 	}
 
 	if bytes.HasPrefix(line, []byte("event:")) {
-		ev := strings.TrimSpace(string(line[len("event:"):]))
-		if ev != "" {
-			a.pendingEventType = truncateUTF8(SanitizePGText(ev), MaxSSEEventTypeBytes)
-			a.lastSSEEventType = a.pendingEventType
-			if IsTerminalSSEEventType(a.pendingEventType) {
+		rawEv := bytes.TrimSpace(line[len("event:"):])
+		if len(rawEv) > 0 {
+			if interned, known := internSSEEventTypeBytes(rawEv); known {
+				a.pendingEventType = interned
+				a.pendingEventKnown = true
+				a.lastSSEEventType = interned
+				if IsTerminalSSEEventType(interned) {
+					a.sawTerminalEvent = true
+				}
+				return
+			}
+			ev := truncateUTF8(SanitizePGText(string(rawEv)), MaxSSEEventTypeBytes)
+			a.pendingEventType = ev
+			a.pendingEventKnown = false
+			a.lastSSEEventType = ev
+			if IsTerminalSSEEventType(ev) {
 				a.sawTerminalEvent = true
 			}
 		}
@@ -718,40 +750,95 @@ func (a *Attempt) processSSELineLocked(line []byte) {
 		if bytes.Equal(payload, []byte("[DONE]")) {
 			a.lastSSEEventType = "[DONE]"
 			a.pendingEventType = ""
+			a.pendingEventKnown = false
 			a.sawTerminalEvent = true
 			return
 		}
-		if reNonNullFinishReason.Match(payload) {
-			a.sawTerminalEvent = true
-		}
 
 		eventType := a.pendingEventType
+		eventLowerKnown := a.pendingEventKnown
 		a.pendingEventType = ""
+		a.pendingEventKnown = false
 		if eventType != "" {
 			a.lastSSEEventType = eventType
 			if IsTerminalSSEEventType(eventType) {
 				a.sawTerminalEvent = true
 			}
-		} else if typ := extractShallowJSONType(payload); typ != "" {
-			eventType = truncateUTF8(SanitizePGText(typ), MaxSSEEventTypeBytes)
+		} else if typ, known := extractShallowJSONTypeInterned(payload); typ != "" {
+			if known {
+				eventType = typ
+				eventLowerKnown = true
+			} else {
+				eventType = truncateUTF8(SanitizePGText(typ), MaxSSEEventTypeBytes)
+			}
 			a.lastSSEEventType = eventType
 			if IsTerminalSSEEventType(eventType) {
 				a.sawTerminalEvent = true
 			}
 		}
 
-		a.analyzeSSEPayloadLocked(eventType, payload)
+		a.analyzeSSEPayloadLocked(eventType, eventLowerKnown, payload)
 	}
 }
 
-func (a *Attempt) analyzeSSEPayloadLocked(eventType string, payload []byte) {
-	eventLower := strings.ToLower(strings.TrimSpace(eventType))
+func (a *Attempt) analyzeSSEPayloadLocked(eventType string, eventLowerKnown bool, payload []byte) {
+	eventLower := eventType
+	if !eventLowerKnown && eventType != "" {
+		eventLower = strings.ToLower(strings.TrimSpace(eventType))
+	}
 
-	// Always extract stop_reason and usage from valid JSON payloads when present.
 	isJSONObject := len(payload) >= 2 && payload[0] == '{'
+
+	// Single-pass OpenAI Chat Completions fast path: extract choices delta bytes,
+	// finish_reason, and refusal in one scan without regex or redundant gjson calls.
+	var chatScan chatChoicesScanResult
+	chatScanned := false
+	if isJSONObject && eventLower == "" && bytes.Contains(payload, []byte(`"choices"`)) {
+		if res, ok := extractChatChoicesFast(payload); ok {
+			chatScan = res
+			chatScanned = true
+			if res.anyFinishReason {
+				a.sawTerminalEvent = true
+			}
+			if res.firstFinishReason != "" {
+				a.stopReason = res.firstFinishReason
+			}
+		}
+	}
+
+	// Regex-free check for non-null finish_reason / finishReason across non-chat or
+	// fallback frames (handles arbitrary whitespace around ':').
+	hasNonNullFR := false
+	if chatScanned {
+		hasNonNullFR = chatScan.anyFinishReason
+		if !hasNonNullFR && bytes.Contains(payload, keyFinishReasonCamel) {
+			hasNonNullFR = scanNonNullQuotedKeyValue(payload, keyFinishReasonCamel)
+			if hasNonNullFR {
+				a.sawTerminalEvent = true
+			}
+		}
+	} else {
+		hasNonNullFR = scanNonNullFinishReason(payload)
+		if hasNonNullFR {
+			a.sawTerminalEvent = true
+		}
+	}
+
+	// Always extract usage and stop_reason from valid JSON payloads when present.
 	if isJSONObject {
 		a.extractUsageFromJSONLocked(payload)
-		a.extractStopReasonFromSSELocked(eventLower, payload)
+		if chatScanned {
+			if chatScan.firstRefusal && a.stopReason == "" {
+				a.stopReason = "refusal"
+			}
+			if bytes.Contains(payload, []byte(`"stop_reason"`)) ||
+				bytes.Contains(payload, keyFinishReasonCamel) ||
+				bytes.Contains(payload, []byte(`"incomplete"`)) {
+				a.extractStopReasonFromSSELocked(eventLower, payload, hasNonNullFR)
+			}
+		} else {
+			a.extractStopReasonFromSSELocked(eventLower, payload, hasNonNullFR)
+		}
 	}
 
 	// HTTP >= 400 responses never advance progress beyond "none".
@@ -793,8 +880,14 @@ func (a *Attempt) analyzeSSEPayloadLocked(eventType string, payload []byte) {
 		"response.refusal.delta",
 		"response.custom_tool_call_input.delta",
 		"response.mcp_call_arguments.delta",
-		"response.code_interpreter_call_code.delta":
-		if bytes.Contains(payload, []byte(`"delta"`)) {
+		"response.code_interpreter_call_code.delta",
+		"response.audio.delta":
+		if n, ok := extractResponsesDeltaBytesFast(payload); ok {
+			if n > 0 {
+				a.addDeliveredLocked(n)
+				return
+			}
+		} else if bytes.Contains(payload, []byte(`"delta"`)) || bytes.Contains(payload, []byte(`\u`)) {
 			if delta := gjson.GetBytes(payload, "delta"); delta.Type == gjson.String {
 				if n := deliveredTextBytes(delta.String()); n > 0 {
 					a.addDeliveredLocked(n)
@@ -803,18 +896,6 @@ func (a *Attempt) analyzeSSEPayloadLocked(eventType string, payload []byte) {
 			}
 		}
 		// Whitespace-only delta (e.g. " " in response.reasoning_summary_text.delta) is accepted, not delivered.
-		a.markAcceptedLocked(eventLower)
-		return
-
-	case "response.audio.delta":
-		if bytes.Contains(payload, []byte(`"delta"`)) {
-			if delta := gjson.GetBytes(payload, "delta"); delta.Type == gjson.String {
-				if n := deliveredTextBytes(delta.String()); n > 0 {
-					a.addDeliveredLocked(n)
-					return
-				}
-			}
-		}
 		a.markAcceptedLocked(eventLower)
 		return
 
@@ -872,7 +953,12 @@ func (a *Attempt) analyzeSSEPayloadLocked(eventType string, payload []byte) {
 
 	// Anthropic Messages SSE events.
 	case "content_block_delta":
-		if bytes.Contains(payload, []byte(`"delta"`)) {
+		if added, ok := extractAnthropicContentBlockDeltaFast(payload); ok {
+			if added > 0 {
+				a.addDeliveredLocked(added)
+				return
+			}
+		} else if bytes.Contains(payload, []byte(`"delta"`)) || bytes.Contains(payload, []byte(`\u`)) {
 			var added int64
 			if t := gjson.GetBytes(payload, "delta.text"); t.Type == gjson.String {
 				added += deliveredTextBytes(t.String())
@@ -902,7 +988,16 @@ func (a *Attempt) analyzeSSEPayloadLocked(eventType string, payload []byte) {
 	}
 
 	// OpenAI Chat Completions SSE chunks ("choices":[...]).
-	if bytes.Contains(payload, []byte(`"choices"`)) {
+	if chatScanned {
+		if chatScan.delivered > 0 {
+			a.addDeliveredLocked(chatScan.delivered)
+			return
+		}
+		if chatScan.hasChoice {
+			a.markAcceptedLocked("chat.chunk")
+			return
+		}
+	} else if bytes.Contains(payload, []byte(`"choices"`)) {
 		choices := gjson.GetBytes(payload, "choices")
 		if choices.IsArray() {
 			var added int64
@@ -924,7 +1019,11 @@ func (a *Attempt) analyzeSSEPayloadLocked(eventType string, payload []byte) {
 	}
 
 	// Gemini SSE chunks ("candidates":[...] or "response":{"candidates":[...]}).
-	if bytes.Contains(payload, []byte(`"candidates"`)) || bytes.Contains(payload, []byte(`"usageMetadata"`)) {
+	if bytes.Contains(payload, []byte(`"candidates"`)) || bytes.Contains(payload, []byte(`"usageMetadata"`)) || bytes.Contains(payload, keyBlockReason) {
+		if IsGeminiPresetFillerPayload(payload) {
+			a.markAcceptedLocked("gemini.preset_filler")
+			return
+		}
 		cands := gjson.GetBytes(payload, "candidates")
 		if !cands.Exists() {
 			cands = gjson.GetBytes(payload, "response.candidates")
@@ -942,7 +1041,10 @@ func (a *Attempt) analyzeSSEPayloadLocked(eventType string, payload []byte) {
 			a.markAcceptedLocked("gemini.shell_chunk")
 			return
 		}
-		if gjson.GetBytes(payload, "usageMetadata").Exists() || gjson.GetBytes(payload, "response.usageMetadata").Exists() {
+		if gjson.GetBytes(payload, "usageMetadata").Exists() ||
+			gjson.GetBytes(payload, "response.usageMetadata").Exists() ||
+			gjson.GetBytes(payload, "promptFeedback").Exists() ||
+			gjson.GetBytes(payload, "response.promptFeedback").Exists() {
 			a.markAcceptedLocked("gemini.shell_chunk")
 			return
 		}
@@ -975,23 +1077,130 @@ func (a *Attempt) addDeliveredLocked(n int64) {
 	a.upstreamProgress = UpstreamProgressDelivered
 }
 
+var (
+	keyUsagePrefix = []byte(`"usage`)
+	keyUsage       = []byte(`"usage"`)
+	keyOrigin      = []byte(`"origin"`)
+	keyBlockReason = []byte(`"blockReason"`)
+)
+
+// IsGeminiPresetFillerPayload reports whether payload is a synthetic
+// relay-injected Gemini preset filler frame (top-level or wrapped
+// "origin":"preset"). Such frames are relayed downstream untouched, but must
+// not count as delivered model output or first-token latency.
+func IsGeminiPresetFillerPayload(payload []byte) bool {
+	if len(payload) < 2 || !bytes.Contains(payload, keyOrigin) {
+		return false
+	}
+	if res := gjson.GetBytes(payload, "origin"); res.Type == gjson.String && strings.EqualFold(strings.TrimSpace(res.String()), "preset") {
+		return true
+	}
+	if res := gjson.GetBytes(payload, "response.origin"); res.Type == gjson.String && strings.EqualFold(strings.TrimSpace(res.String()), "preset") {
+		return true
+	}
+	return false
+}
+
+func (a *Attempt) recordRawUsageCandidateLocked(raw []byte) {
+	if len(raw) <= 2 || raw[0] != '{' {
+		return
+	}
+	// Only defer scrubbing/compaction for bounded <= MaxRawUsageJSONBytes-128 clean
+	// JSON candidates guaranteed to remain valid when materialized. Larger or
+	// non-clean candidates scrub/compact immediately and only overwrite previous
+	// usage when compactAndScrubUsageJSON produces a non-empty result, so an
+	// oversized later frame (>2KB) never clobbers an earlier valid pending usage.
+	if len(raw) <= MaxRawUsageJSONBytes-128 && bytes.IndexByte(raw, 0) < 0 && utf8.Valid(raw) && json.Valid(raw) {
+		a.rawUsagePending = append(a.rawUsagePending[:0], raw...)
+		a.rawUsageResolved = false
+		return
+	}
+	if cleaned := compactAndScrubUsageJSON(string(raw)); len(cleaned) > 0 {
+		a.rawUsageJSON = cleaned
+		a.rawUsagePending = a.rawUsagePending[:0]
+		a.rawUsageResolved = true
+		a.hasRawUsage = true
+	}
+}
+
+func (a *Attempt) materializeRawUsageLocked() []byte {
+	if !a.rawUsageResolved && len(a.rawUsagePending) > 0 {
+		if cleaned := compactAndScrubUsageJSON(string(a.rawUsagePending)); len(cleaned) > 0 {
+			a.rawUsageJSON = cleaned
+			a.hasRawUsage = true
+		}
+		a.rawUsagePending = nil
+		a.rawUsageResolved = true
+	}
+	return a.rawUsageJSON
+}
+
+// pendingRawUsageValidLocked reports whether the deferred raw usage candidate
+// would produce a non-empty scrubbed/compacted JSON object without running
+// regexes on normal output_tokens > 0 requests that discard buffers.
+func (a *Attempt) pendingRawUsageValidLocked() bool {
+	if len(a.rawUsagePending) == 0 {
+		return false
+	}
+	// Margin of 128 bytes covers any expansion from secret redaction (`[redacted]`).
+	if len(a.rawUsagePending) <= MaxRawUsageJSONBytes-128 {
+		return true
+	}
+	return len(a.materializeRawUsageLocked()) > 0
+}
+
+// RawUsageJSON returns the lazily compacted and redacted raw usage JSON bytes,
+// caching the materialized result on the attempt under lock.
+func (a *Attempt) RawUsageJSON() json.RawMessage {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	raw := a.materializeRawUsageLocked()
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make(json.RawMessage, len(raw))
+	copy(out, raw)
+	return out
+}
+
 func (a *Attempt) extractUsageFromJSONLocked(payload []byte) {
-	if !bytes.Contains(payload, []byte(`"usage"`)) && !bytes.Contains(payload, []byte(`"usageMetadata"`)) {
+	idx := bytes.Index(payload, keyUsagePrefix)
+	if idx < 0 {
+		return
+	}
+	// Fast-skip `"usage":null` (present on every OpenAI Chat Completions SSE
+	// chunk when stream_options.include_usage=true) without running 5x gjson.
+	if bytes.HasPrefix(payload[idx:], keyUsage) {
+		afterKey := idx + len(keyUsage)
+		pos := skipJSONSpace(payload, afterKey)
+		if pos < len(payload) && payload[pos] == ':' {
+			pos = skipJSONSpace(payload, pos+1)
+			if pos+4 <= len(payload) &&
+				payload[pos] == 'n' && payload[pos+1] == 'u' && payload[pos+2] == 'l' && payload[pos+3] == 'l' &&
+				!bytes.Contains(payload[pos+4:], keyUsagePrefix) {
+				return
+			}
+		}
+	}
+	if raw, ok := extractUsageObjectFast(payload); ok {
+		if len(raw) > 2 {
+			a.recordRawUsageCandidateLocked(raw)
+		}
 		return
 	}
 	for _, path := range []string{"response.usage", "message.usage", "usage", "usageMetadata", "response.usageMetadata"} {
 		res := gjson.GetBytes(payload, path)
 		if res.Exists() && res.IsObject() && len(res.Raw) > 2 {
-			if cleaned := compactAndScrubUsageJSON(res.Raw); len(cleaned) > 0 {
-				a.rawUsageJSON = cleaned
-				a.hasRawUsage = true
-			}
+			a.recordRawUsageCandidateLocked([]byte(res.Raw))
 			return
 		}
 	}
 }
 
-func (a *Attempt) extractStopReasonFromSSELocked(eventLower string, payload []byte) {
+func (a *Attempt) extractStopReasonFromSSELocked(eventLower string, payload []byte, hasNonNullFinishReason bool) {
 	if bytes.Contains(payload, []byte(`"stop_reason"`)) {
 		for _, path := range []string{"delta.stop_reason", "stop_reason", "message.stop_reason"} {
 			if res := gjson.GetBytes(payload, path); res.Type == gjson.String {
@@ -1002,7 +1211,7 @@ func (a *Attempt) extractStopReasonFromSSELocked(eventLower string, payload []by
 			}
 		}
 	}
-	if bytes.Contains(payload, []byte(`"finish_reason"`)) {
+	if hasNonNullFinishReason && bytes.Contains(payload, keyFinishReasonSnake) {
 		if res := gjson.GetBytes(payload, "choices.0.finish_reason"); res.Type == gjson.String {
 			if sr := strings.TrimSpace(res.String()); sr != "" {
 				a.stopReason = sr
@@ -1010,11 +1219,23 @@ func (a *Attempt) extractStopReasonFromSSELocked(eventLower string, payload []by
 			}
 		}
 	}
-	if bytes.Contains(payload, []byte(`"finishReason"`)) {
+	if hasNonNullFinishReason && bytes.Contains(payload, keyFinishReasonCamel) {
 		for _, path := range []string{"candidates.0.finishReason", "response.candidates.0.finishReason"} {
 			if res := gjson.GetBytes(payload, path); res.Type == gjson.String {
 				if sr := strings.TrimSpace(res.String()); sr != "" {
 					a.stopReason = sr
+					return
+				}
+			}
+		}
+	}
+	if bytes.Contains(payload, keyBlockReason) {
+		for _, path := range []string{"promptFeedback.blockReason", "response.promptFeedback.blockReason"} {
+			if res := gjson.GetBytes(payload, path); res.Type == gjson.String {
+				sr := strings.TrimSpace(res.String())
+				if sr != "" && !strings.EqualFold(sr, "BLOCKED_REASON_UNSPECIFIED") && !strings.EqualFold(sr, "BLOCK_REASON_UNSPECIFIED") {
+					a.stopReason = sr
+					a.sawTerminalEvent = true
 					return
 				}
 			}
@@ -1042,7 +1263,7 @@ func (a *Attempt) extractStopReasonFromSSELocked(eventLower string, payload []by
 		a.stopReason = "refusal"
 		return
 	}
-	if bytes.Contains(payload, []byte(`"refusal"`)) && a.stopReason == "" {
+	if a.stopReason == "" && bytes.Contains(payload, []byte(`"refusal"`)) {
 		if res := gjson.GetBytes(payload, "choices.0.delta.refusal"); res.Type == gjson.String && strings.TrimSpace(res.String()) != "" {
 			a.stopReason = "refusal"
 		}
@@ -1074,12 +1295,12 @@ func (a *Attempt) analyzeNonStreamJSONLocked() {
 
 	// Extract usage & stop_reason even on truncated/error JSON when visible.
 	a.extractUsageFromJSONLocked(payload)
-	if a.rawUsageJSON == nil && a.bodyTruncated {
+	if len(a.rawUsageJSON) == 0 && !a.pendingRawUsageValidLocked() && a.bodyTruncated {
 		if tailBytes := a.linearTailLocked(); len(tailBytes) > 0 {
 			a.extractUsageFromTailSnippetLocked(tailBytes)
 		}
 	}
-	a.extractStopReasonFromSSELocked("", payload)
+	a.extractStopReasonFromSSELocked("", payload, scanNonNullFinishReason(payload))
 
 	if a.upstreamStatus >= 400 {
 		return
@@ -1103,15 +1324,17 @@ func (a *Attempt) analyzeNonStreamJSONLocked() {
 	if output := gjson.GetBytes(payload, "output"); output.IsArray() {
 		delivered += deliveredBytesFromResponsesOutput(output)
 	}
-	cands := gjson.GetBytes(payload, "candidates")
-	if !cands.Exists() {
-		cands = gjson.GetBytes(payload, "response.candidates")
-	}
-	if cands.IsArray() {
-		cands.ForEach(func(_, cand gjson.Result) bool {
-			delivered += deliveredBytesFromGeminiCandidate(cand)
-			return true
-		})
+	if !IsGeminiPresetFillerPayload(payload) {
+		cands := gjson.GetBytes(payload, "candidates")
+		if !cands.Exists() {
+			cands = gjson.GetBytes(payload, "response.candidates")
+		}
+		if cands.IsArray() {
+			cands.ForEach(func(_, cand gjson.Result) bool {
+				delivered += deliveredBytesFromGeminiCandidate(cand)
+				return true
+			})
+		}
 	}
 
 	if delivered > 0 {
@@ -1126,6 +1349,8 @@ func (a *Attempt) analyzeNonStreamJSONLocked() {
 		gjson.GetBytes(payload, "output").Exists() ||
 		gjson.GetBytes(payload, "candidates").Exists() ||
 		gjson.GetBytes(payload, "response.candidates").Exists() ||
+		gjson.GetBytes(payload, "promptFeedback").Exists() ||
+		gjson.GetBytes(payload, "response.promptFeedback").Exists() ||
 		gjson.GetBytes(payload, "usage").Exists() ||
 		gjson.GetBytes(payload, "usageMetadata").Exists() {
 		a.markAcceptedLocked("json.response")
@@ -1172,38 +1397,38 @@ func (a *Attempt) extractUsageFromTailSnippetLocked(tail []byte) {
 		case '}':
 			depth--
 			if depth == 0 {
-				if cleaned := compactAndScrubUsageJSON(string(rest[:i+1])); len(cleaned) > 0 {
-					a.rawUsageJSON = cleaned
-					a.hasRawUsage = true
-				}
+				a.recordRawUsageCandidateLocked(rest[:i+1])
 				return
 			}
 		}
 	}
 }
 
-// extractShallowJSONType extracts a top-level "type":"..." field from an SSE
-// JSON prefix without allocating a decoder or parsing the full frame.
-func extractShallowJSONType(b []byte) string {
+// extractShallowJSONTypeInterned extracts a top-level "type":"..." field from
+// an SSE JSON prefix without allocating when the event type is a known static literal.
+func extractShallowJSONTypeInterned(b []byte) (string, bool) {
 	idx := bytes.Index(b, []byte(`"type"`))
 	if idx < 0 {
-		return ""
+		return "", false
 	}
 	rest := b[idx+len(`"type"`):]
 	rest = bytes.TrimLeft(rest, " \t")
 	if len(rest) == 0 || rest[0] != ':' {
-		return ""
+		return "", false
 	}
 	rest = bytes.TrimLeft(rest[1:], " \t")
 	if len(rest) == 0 || rest[0] != '"' {
-		return ""
+		return "", false
 	}
 	rest = rest[1:]
 	end := bytes.IndexByte(rest, '"')
 	if end <= 0 || end > MaxSSEEventTypeBytes {
-		return ""
+		return "", false
 	}
-	return string(rest[:end])
+	if interned, known := internSSEEventTypeBytes(rest[:end]); known {
+		return interned, true
+	}
+	return string(rest[:end]), false
 }
 
 // Snapshot builds an immutable, redacted, size-bounded Snapshot of the latest
@@ -1262,11 +1487,12 @@ func (c *Capture) Snapshot(downstreamBytes int64, requestWrittenFallback bool) *
 		upstreamProgress = UpstreamProgressDelivered
 	}
 	stopReason := a.stopReason
-	hasRawUsage := a.hasRawUsage || len(a.rawUsageJSON) > 0
+	rawUsage := a.materializeRawUsageLocked()
+	hasRawUsage := a.hasRawUsage || len(rawUsage) > 0
 	var rawUsageCopy json.RawMessage
-	if len(a.rawUsageJSON) > 0 {
-		rawUsageCopy = make(json.RawMessage, len(a.rawUsageJSON))
-		copy(rawUsageCopy, a.rawUsageJSON)
+	if len(rawUsage) > 0 {
+		rawUsageCopy = make(json.RawMessage, len(rawUsage))
+		copy(rawUsageCopy, rawUsage)
 	}
 	var acceptedCopy []string
 	if len(a.acceptedEventTypes) > 0 {
@@ -1326,10 +1552,10 @@ func IsTerminalSSEEventType(eventType string) bool {
 
 func (a *Attempt) bodyContainsTerminalSignalLocked() bool {
 	tailBytes := a.linearTailLocked()
-	if len(tailBytes) > 0 && reNonNullFinishReason.Match(tailBytes) {
+	if len(tailBytes) > 0 && scanNonNullFinishReason(tailBytes) {
 		return true
 	}
-	if len(a.head) > 0 && reNonNullFinishReason.Match(a.head) {
+	if len(a.head) > 0 && scanNonNullFinishReason(a.head) {
 		return true
 	}
 	return false

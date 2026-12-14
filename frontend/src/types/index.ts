@@ -331,20 +331,14 @@ export interface PublicSettings {
   balance_low_notify_threshold: number
   balance_low_notify_recharge_url?: string
   channel_monitor_enabled: boolean
-  /** Exclusive mode: v1 active probes or v2 passive aggregation. Default v2. */
-  channel_monitor_mode?: 'v1' | 'v2'
-  channel_monitor_default_interval_seconds: number
   /** When true, user monitor hides RPM/TPM so scale cannot be reverse-estimated. */
   channel_monitor_hide_throughput?: boolean
-  /** When true, user monitor shows account quota/balance snapshots (default off). */
-  channel_monitor_show_quota?: boolean
   /** When true, user monitor hides the user ranking tab and /users payload. */
   channel_monitor_hide_user_ranking?: boolean
   available_channels_enabled: boolean
   infinite_canvas_menu_enabled?: boolean
   model_plaza_enabled: boolean
   model_plaza_require_auth: boolean
-  plugin_management_enabled: boolean
   /** Removed from the public API; retained only for old injected configs. */
   service_quota_enabled?: boolean
   affiliate_enabled: boolean
@@ -453,6 +447,10 @@ export interface Announcement {
   content: string
   status: AnnouncementStatus
   notify_mode: AnnouncementNotifyMode
+  show_on_subsites?: boolean
+  subsite_id?: number | null
+  subsite_name?: string
+  subsite_domain?: string
   targeting: AnnouncementTargeting
   starts_at?: string
   ends_at?: string
@@ -1903,6 +1901,50 @@ export interface WindowStats {
   cost: number // Account cost (account multiplier)
   standard_cost?: number
   user_cost?: number
+}
+
+export type AccountCacheWindowMinutes = 5 | 15 | 60
+
+export interface AccountCacheStats {
+  requests: number
+  cache_hit_requests: number
+  input_tokens: number
+  cache_read_tokens: number
+  cache_creation_tokens: number
+  /** Canonical token-weighted ratio in [0, 1], null when input denominator is 0. */
+  cache_rate: number | null
+  /** Fraction of requests with cache_read_tokens > 0 in [0, 1], null when requests is 0. */
+  request_hit_rate: number | null
+}
+
+export interface GroupCacheSummaryAccount extends AccountCacheStats {
+  account_id: number
+  name: string
+  platform: string
+  type: string
+  status: string
+  schedulable: boolean
+  priority: number
+  low_cache: boolean
+}
+
+export interface GroupCacheSummaryAggregate extends AccountCacheStats {
+  total_accounts: number
+  active_accounts: number
+  low_cache_accounts: number
+  idle_accounts: number
+}
+
+export interface GroupCacheSummaryResponse {
+  window_minutes: AccountCacheWindowMinutes
+  group: {
+    id: number
+    name: string
+    platform: string
+  }
+  summary: GroupCacheSummaryAggregate
+  accounts: GroupCacheSummaryAccount[]
+  computed_at: string
 }
 
 export interface UsageProgress {

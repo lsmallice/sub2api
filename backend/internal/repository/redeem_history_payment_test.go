@@ -31,9 +31,9 @@ func init() {
 func TestHistoryPaymentSourceMatchesExactOwnedOrders(t *testing.T) {
 	repo, client := newRedeemCodePaymentBalanceRepo(t)
 	ctx := t.Context()
-	u, err := client.User.Create().SetEmail("source@example.com").SetPasswordHash("test").Save(ctx)
+	u, err := service.CreateUserSQL(ctx, client, &service.User{Email: "source@example.com", PasswordHash: "test"})
 	require.NoError(t, err)
-	other, err := client.User.Create().SetEmail("other@example.com").SetPasswordHash("test").Save(ctx)
+	other, err := service.CreateUserSQL(ctx, client, &service.User{Email: "other@example.com", PasswordHash: "test"})
 	require.NoError(t, err)
 	cases := []struct {
 		name, typ, payment, want string
@@ -51,16 +51,18 @@ func TestHistoryPaymentSourceMatchesExactOwnedOrders(t *testing.T) {
 	}
 	wants := map[int64]string{}
 	for _, tc := range cases {
-		create := client.RedeemCode.Create().SetType(tc.typ).SetValue(100).
-			SetUsedBy(u.ID).SetUsedAt(time.Now()).SetStatus(service.StatusUsed)
+		var code, hash, prefix any
 		if tc.plaintext {
-			create.SetCode(tc.name)
+			code = tc.name
 		} else {
-			create.SetCodeHash(service.HashRedeemCode(tc.name)).SetCodePrefix(service.RedeemCodePrefixFromPlaintext(tc.name))
+			hash, prefix = service.HashRedeemCode(tc.name), service.RedeemCodePrefixFromPlaintext(tc.name)
 		}
-		record, err := create.Save(ctx)
-		require.NoError(t, err)
-		wants[record.ID] = tc.want
+		var id int64
+		require.NoError(t, scanSingleRow(ctx, client, `INSERT INTO redeem_codes
+			(code, code_hash, code_prefix, type, value, used_by, used_at, status, created_at)
+			VALUES ($1, $2, $3, $4, 100, $5, $6, $7, $6) RETURNING id`,
+			[]any{code, hash, prefix, tc.typ, u.ID, time.Now(), service.StatusUsed}, &id))
+		wants[id] = tc.want
 		if tc.payment == "" {
 			continue
 		}
@@ -68,10 +70,12 @@ func TestHistoryPaymentSourceMatchesExactOwnedOrders(t *testing.T) {
 		if tc.crossUser {
 			owner = other.ID
 		}
-		_, err = client.PaymentOrder.Create().SetUserID(owner).SetUserEmail("source@example.com").SetUserName("source").
-			SetAmount(100).SetPayAmount(102).SetRechargeCode(tc.name).SetOutTradeNo(tc.name).
-			SetPaymentType(tc.payment).SetPaymentTradeNo(tc.name).SetOrderType("balance").SetStatus("COMPLETED").
-			SetExpiresAt(time.Now()).SetClientIP("127.0.0.1").SetSrcHost("example.com").Save(ctx)
+		_, err = service.CreatePaymentOrder(ctx, client, &service.PaymentOrder{
+			UserID: owner, UserEmail: "source@example.com", UserName: "source",
+			Amount: 100, PayAmount: 102, RechargeCode: tc.name, OutTradeNo: tc.name,
+			PaymentType: tc.payment, PaymentTradeNo: tc.name, OrderType: "balance", Status: "COMPLETED",
+			ExpiresAt: time.Now(), ClientIP: "127.0.0.1", SrcHost: "example.com",
+		})
 		require.NoError(t, err)
 	}
 	items, page, err := repo.ListByUserPaginated(ctx, u.ID, pagination.PaginationParams{Page: 1, PageSize: 20}, "balance")

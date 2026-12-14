@@ -1650,13 +1650,15 @@ func normalizeOpenAIAPIKeyStoreFalseReasoningReplay(c *gin.Context, body []byte,
 		return normalizeOpenAIAPIKeyStoreFalseReasoningReplayDecoded(body, knownStoreFalse)
 	}
 
-	// Only reasoning metadata needs decoding. Keep items slice nil while nothing
+	// Only reasoning metadata needs rewriting. Keep items slice nil while nothing
 	// changes so no-op requests incur zero heap allocations.
-	var items []string
-	unchangedCount := 0
-	changed := false
-	fallback := false
-	var itemErr error
+	var (
+		items          []string
+		itemBuf        []byte
+		unchangedCount int
+		changed        bool
+		fallback       bool
+	)
 
 	ensureItems := func() {
 		if items != nil {
@@ -1772,38 +1774,52 @@ func normalizeOpenAIAPIKeyStoreFalseReasoningReplay(c *gin.Context, body []byte,
 			return true
 		}
 
-		var decoded map[string]any
-		if err := decodeOpenAIJSONUseNumber(unsafe.Slice(unsafe.StringData(elem), len(elem)), &decoded); err != nil {
-			itemErr = err
+		// Rewrite the reasoning/call item via byte-spans so large encrypted_content
+		// payloads are copied verbatim without decoding into map[string]any.
+		elemBytes := unsafe.Slice(unsafe.StringData(elem), len(elem))
+		itemBuf = append(itemBuf[:0], '{')
+		firstMember := true
+		summaryWritten := false
+		rewroteOK := jsonForEachMemberSpan(elemBytes, 0, len(elemBytes), func(k string, _, _, memberStart, memberEnd int) bool {
+			if stripID && k == "id" {
+				return true
+			}
+			if stripCallID && k == "call_id" {
+				return true
+			}
+			if !firstMember {
+				itemBuf = append(itemBuf, ',')
+			}
+			firstMember = false
+			if addSummary && k == "summary" {
+				itemBuf = append(itemBuf, `"summary":[]`...)
+				summaryWritten = true
+				return true
+			}
+			itemBuf = append(itemBuf, elemBytes[memberStart:memberEnd]...)
+			return true
+		})
+		if !rewroteOK {
+			fallback = true
 			return false
 		}
-		if stripID {
-			delete(decoded, "id")
+		if addSummary && !summaryWritten {
+			if !firstMember {
+				itemBuf = append(itemBuf, ',')
+			}
+			itemBuf = append(itemBuf, `"summary":[]`...)
 		}
-		if addSummary {
-			decoded["summary"] = []any{}
-		}
-		if stripCallID {
-			delete(decoded, "call_id")
-		}
-		encoded, err := marshalOpenAIUpstreamJSON(decoded)
-		if err != nil {
-			itemErr = err
-			return false
-		}
+		itemBuf = append(itemBuf, '}')
 		if !changed {
 			ensureItems()
 			changed = true
 		}
-		items = append(items, string(encoded))
+		items = append(items, string(itemBuf))
 		return true
 	})
 
 	if !walkOK || fallback {
 		return normalizeOpenAIAPIKeyStoreFalseReasoningReplayDecoded(body, knownStoreFalse)
-	}
-	if itemErr != nil {
-		return body, false, fmt.Errorf("normalize API-key store=false reasoning replay: %w", itemErr)
 	}
 	if !changed {
 		return body, false, nil
@@ -2303,15 +2319,27 @@ func normalizeOpenAIOAuthResponsesCompatibilityFields(reqBody map[string]any) bo
 	return changed
 }
 
+func resolveOrLocalBodyTop(c *gin.Context, body []byte) BodyTop {
+	top := RequestBodyTop(c, body)
+	if top.idx == nil && int64(len(body)) >= bodyTopMinBytes.Load() {
+		top = BodyTop{body: body, idx: &bodyTopIndex{body: body}}
+	}
+	return top
+}
+
 func normalizeOpenAIOAuthResponsesCompatibilityBody(body []byte) ([]byte, bool, error) {
+	return normalizeOpenAIOAuthResponsesCompatibilityBodyTop(body, resolveOrLocalBodyTop(nil, body))
+}
+
+func normalizeOpenAIOAuthResponsesCompatibilityBodyTop(body []byte, top BodyTop) ([]byte, bool, error) {
 	if len(body) == 0 {
 		return body, false, nil
 	}
 	normalized := body
 	changed := false
-	prompt := gjson.Get(jsonView(normalized), "prompt")
+	prompt := top.Get("prompt")
 	if prompt.Exists() {
-		input := gjson.Get(jsonView(normalized), "input")
+		input := top.Get("input")
 		if prompt.Type != gjson.Null && (!input.Exists() || input.Type == gjson.Null) {
 			next, err := sjson.SetRawBytes(normalized, "input", []byte(prompt.Raw))
 			if err != nil {
@@ -2325,21 +2353,23 @@ func normalizeOpenAIOAuthResponsesCompatibilityBody(body []byte) ([]byte, bool, 
 		}
 		normalized = next
 		changed = true
+		top = resolveOrLocalBodyTop(nil, normalized)
 	}
-	if gjson.Get(jsonView(normalized), "commands").Exists() {
+	if top.Get("commands").Exists() {
 		next, err := sjson.DeleteBytes(normalized, "commands")
 		if err != nil {
 			return body, false, fmt.Errorf("normalize oauth responses delete commands: %w", err)
 		}
 		normalized = next
 		changed = true
+		top = resolveOrLocalBodyTop(nil, normalized)
 	}
 	// Only remove the input-item field, never same-named user content.
 	if !bytes.Contains(normalized, []byte("internal_chat_message_metadata_passthrough")) &&
 		!bytes.Contains(normalized, []byte(`\u`)) {
 		return normalized, changed, nil
 	}
-	input := gjson.Get(jsonView(normalized), "input")
+	input := top.Get("input")
 	if !input.IsArray() {
 		return normalized, changed, nil
 	}
@@ -2376,13 +2406,17 @@ func normalizeGPT63ResponsesRequest(body []byte, model string) ([]byte, error) {
 }
 
 func normalizeGPT6ResponsesSampling(body []byte, model string) ([]byte, bool, error) {
-	if (!openai.IsGPT6SolOrLunaModelSpelling(model) && !openai.IsGPT61SolModelSpelling(model) && !openai.IsGPT61TerraModelSpelling(model) && openai.GPT62ModelID(model) == "" && openai.GPT63ModelID(model) == "") || gjson.GetBytes(body, "reasoning.effort").String() == "none" {
+	return normalizeGPT6ResponsesSamplingTop(body, model, resolveOrLocalBodyTop(nil, body))
+}
+
+func normalizeGPT6ResponsesSamplingTop(body []byte, model string, top BodyTop) ([]byte, bool, error) {
+	if (!openai.IsGPT6SolOrLunaModelSpelling(model) && !openai.IsGPT61SolModelSpelling(model) && !openai.IsGPT61TerraModelSpelling(model) && openai.GPT62ModelID(model) == "" && openai.GPT63ModelID(model) == "") || top.Get("reasoning.effort").String() == "none" {
 		return body, false, nil
 	}
 	out := body
 	changed := false
 	for _, key := range []string{"temperature", "top_p", "top_logprobs", "logprobs"} {
-		if !gjson.GetBytes(out, key).Exists() {
+		if !top.Get(key).Exists() {
 			continue
 		}
 		var err error
@@ -2391,8 +2425,9 @@ func normalizeGPT6ResponsesSampling(body []byte, model string) ([]byte, bool, er
 			return body, false, fmt.Errorf("remove GPT-6 sampling parameter %s: %w", key, err)
 		}
 		changed = true
+		top = resolveOrLocalBodyTop(nil, out)
 	}
-	if include := gjson.GetBytes(out, "include"); include.IsArray() {
+	if include := top.Get("include"); include.IsArray() {
 		items := include.Array()
 		for i := len(items) - 1; i >= 0; i-- {
 			if items[i].String() != "message.output_text.logprobs" {
@@ -2410,29 +2445,42 @@ func normalizeGPT6ResponsesSampling(body []byte, model string) ([]byte, bool, er
 }
 
 func normalizeOpenAIResponsesReasoningMode(body []byte, model string) ([]byte, bool, error) {
+	return normalizeOpenAIResponsesReasoningModeTop(body, model, resolveOrLocalBodyTop(nil, body))
+}
+
+func normalizeOpenAIResponsesReasoningModeTop(body []byte, model string, top BodyTop) ([]byte, bool, error) {
 	if len(body) == 0 {
 		return body, false, nil
 	}
 	// GPT-6 家族的 reasoning.mode 与 reasoning.effort 是独立参数，不做兼容替换，
 	// 但开启思考时上游不接受采样参数，这里去掉。优先用映射后的出站模型：
 	// 请求体里的 model 可能是分组对外别名；没传映射时回退到请求体里的模型。
+	bodyModel := ""
+	bodyModelLoaded := false
+	loadBodyModel := func() string {
+		if !bodyModelLoaded {
+			bodyModel = top.Get("model").String()
+			bodyModelLoaded = true
+		}
+		return bodyModel
+	}
 	target := model
 	if strings.TrimSpace(target) == "" {
-		target = gjson.GetBytes(body, "model").String()
+		target = loadBodyModel()
 	}
 	if openai.IsGPT6SolOrLunaModelSpelling(target) || openai.IsGPT61SolModelSpelling(target) || openai.IsGPT61TerraModelSpelling(target) || openai.GPT62ModelID(target) != "" || openai.GPT63ModelID(target) != "" {
-		return normalizeGPT6ResponsesSampling(body, target)
+		return normalizeGPT6ResponsesSamplingTop(body, target, top)
 	}
 	// Astra 走请求体里的模型名判断，mode 原样保留。
-	if isOpenAIGPT6AstraModel(gjson.GetBytes(body, "model").String()) {
+	if isOpenAIGPT6AstraModel(loadBodyModel()) {
 		return body, false, nil
 	}
-	mode := gjson.GetBytes(body, "reasoning.mode")
+	mode := top.Get("reasoning.mode")
 	if !mode.Exists() || mode.Type != gjson.String {
 		return body, false, nil
 	}
 	updated := body
-	effort := gjson.GetBytes(body, "reasoning.effort")
+	effort := top.Get("reasoning.effort")
 	if (!effort.Exists() || effort.Type == gjson.Null || strings.TrimSpace(effort.String()) == "") &&
 		strings.EqualFold(strings.TrimSpace(mode.String()), "pro") {
 		var err error
@@ -2455,11 +2503,19 @@ func normalizeOpenAIResponsesReasoningMode(body []byte, model string) ([]byte, b
 }
 
 func normalizeOpenAIResponseFormatSchemasBody(body []byte) ([]byte, bool, error) {
+	return normalizeOpenAIResponseFormatSchemasBodyTop(body, resolveOrLocalBodyTop(nil, body))
+}
+
+func normalizeOpenAIResponseFormatSchemasBodyTop(body []byte, top BodyTop) ([]byte, bool, error) {
 	if len(body) == 0 {
 		return body, false, nil
 	}
-	textFormat := strings.TrimSpace(gjson.GetBytes(body, "text.format.type").String())
-	responseFormat := strings.TrimSpace(gjson.GetBytes(body, "response_format.type").String())
+	// Fast-skip when "json_schema" does not appear anywhere (guarded against \u escapes).
+	if !bytes.Contains(body, []byte("json_schema")) && !bytes.Contains(body, []byte(`\u`)) {
+		return body, false, nil
+	}
+	textFormat := strings.TrimSpace(top.Get("text.format.type").String())
+	responseFormat := strings.TrimSpace(top.Get("response_format.type").String())
 	if textFormat != "json_schema" && responseFormat != "json_schema" {
 		return body, false, nil
 	}
@@ -2477,22 +2533,225 @@ func normalizeOpenAIResponseFormatSchemasBody(body []byte) ([]byte, bool, error)
 	return normalized, true, nil
 }
 
+func stripOpenAIChatGPTInternalUnsupportedFields(body []byte, top BodyTop, errPrefix string) ([]byte, bool, error) {
+	if len(body) == 0 {
+		return body, false, nil
+	}
+	var present [8]bool
+	anyPresent := false
+	if top.idx != nil {
+		for i, field := range openAIChatGPTInternalUnsupportedFields {
+			if top.Get(field).Exists() {
+				present[i] = true
+				anyPresent = true
+			}
+		}
+	} else {
+		// Single-pass top-level scan for small/unindexed bodies; fall back to gjson on
+		// escaped keys or malformed JSON.
+		walked := jsonForEachMember(jsonView(body), func(key, _ string) bool {
+			for i, field := range openAIChatGPTInternalUnsupportedFields {
+				if key == field {
+					present[i] = true
+					anyPresent = true
+					break
+				}
+			}
+			return true
+		})
+		if !walked {
+			for i, field := range openAIChatGPTInternalUnsupportedFields {
+				if gjson.Get(jsonView(body), field).Exists() {
+					present[i] = true
+					anyPresent = true
+				}
+			}
+		}
+	}
+	if !anyPresent {
+		return body, false, nil
+	}
+	normalized := body
+	changed := false
+	for i, field := range openAIChatGPTInternalUnsupportedFields {
+		if !present[i] {
+			continue
+		}
+		next, deleteErr := sjson.DeleteBytes(normalized, field)
+		if deleteErr != nil {
+			return body, false, fmt.Errorf("%s %s: %w", errPrefix, field, deleteErr)
+		}
+		normalized = next
+		changed = true
+	}
+	return normalized, changed, nil
+}
+
+// openAIResponsesInputMayHaveOrphanToolOutputs is a one-sided, zero-decode probe
+// guarding decodeOpenAIJSONUseNumber + sanitizeOpenAIResponsesOrphanToolOutputs.
+// It returns false ONLY when guaranteed that sanitizeOpenAIResponsesOrphanToolOutputs
+// would return false; on any escape, non-ASCII tracked field, duplicate tracked key,
+// malformed JSON, or confirmed orphan it returns true to defer to the real decoder.
+func openAIResponsesInputMayHaveOrphanToolOutputs(body []byte, inputRaw string, hasPreviousResponseID bool) bool {
+	if !bytes.Contains(body, []byte(`\u`)) &&
+		!bytes.Contains(body, []byte("function_call_output")) &&
+		!bytes.Contains(body, []byte("tool_search_output")) &&
+		!bytes.Contains(body, []byte("custom_tool_call_output")) &&
+		!bytes.Contains(body, []byte("mcp_tool_call_output")) {
+		return false
+	}
+	if hasPreviousResponseID && !bytes.Contains(body, []byte(`\u`)) &&
+		bytes.Count(body, []byte(`"previous_response_id"`)) == 1 {
+		return false
+	}
+
+	var callIDs map[string]struct{}
+	var refIDs map[string]struct{}
+	var candidateBuf [16]string
+	candidateCallIDs := candidateBuf[:0]
+	needsFullDecode := false
+
+	ok := jsonForEachElement(inputRaw, func(elem string) bool {
+		i := jsonSkipSpace(elem, 0)
+		if i >= len(elem) || elem[i] != '{' {
+			return true
+		}
+		var itemType, callID, id, name string
+		var seenType, seenCallID, seenID, seenName bool
+		memberOK := jsonForEachMember(elem, func(key, val string) bool {
+			switch key {
+			case "type":
+				if seenType {
+					needsFullDecode = true
+					return false
+				}
+				seenType = true
+				s, plain := jsonPlainString(val)
+				if !plain {
+					needsFullDecode = true
+					return false
+				}
+				itemType = s
+			case "call_id":
+				if seenCallID {
+					needsFullDecode = true
+					return false
+				}
+				seenCallID = true
+				s, plain := jsonPlainString(val)
+				if !plain {
+					needsFullDecode = true
+					return false
+				}
+				callID = s
+			case "id":
+				if seenID {
+					needsFullDecode = true
+					return false
+				}
+				seenID = true
+				s, plain := jsonPlainString(val)
+				if !plain {
+					needsFullDecode = true
+					return false
+				}
+				id = s
+			case "name":
+				if seenName {
+					needsFullDecode = true
+					return false
+				}
+				seenName = true
+				s, plain := jsonPlainString(val)
+				if !plain {
+					needsFullDecode = true
+					return false
+				}
+				name = s
+			}
+			return true
+		})
+		if !memberOK || needsFullDecode {
+			needsFullDecode = true
+			return false
+		}
+		trimmedType := strings.TrimSpace(itemType)
+		if trimmedType == "item_reference" {
+			if tid := strings.TrimSpace(id); tid != "" {
+				if refIDs == nil {
+					refIDs = make(map[string]struct{}, 8)
+				}
+				refIDs[tid] = struct{}{}
+			}
+			return true
+		}
+		if isCodexToolCallContextItemType(trimmedType) && !isCodexVideoCallItemType(trimmedType) {
+			cid := strings.TrimSpace(callID)
+			if cid == "" {
+				cid = strings.TrimSpace(id)
+			}
+			if cid != "" {
+				if callIDs == nil {
+					callIDs = make(map[string]struct{}, 8)
+				}
+				callIDs[cid] = struct{}{}
+			}
+		}
+		if openAIResponsesOrphanCleanupCandidate(trimmedType) {
+			cid := strings.TrimSpace(callID)
+			if cid == "" && trimmedType == "function_call_output" && strings.TrimSpace(name) != "" {
+				return true
+			}
+			if cid == "" {
+				needsFullDecode = true
+				return false
+			}
+			candidateCallIDs = append(candidateCallIDs, cid)
+		}
+		return true
+	})
+	if !ok || needsFullDecode {
+		return true
+	}
+	for _, cid := range candidateCallIDs {
+		_, hasCall := callIDs[cid]
+		_, hasRef := refIDs[cid]
+		if !hasCall && !hasRef {
+			return true
+		}
+	}
+	return false
+}
+
 func normalizeOpenAIResponsesWebSocketCompatibilityBody(body []byte, account *Account, responsesLite bool) ([]byte, bool, error) {
-	return normalizeOpenAIResponsesCompatibilityBody(body, account, responsesLite, false)
+	return normalizeOpenAIResponsesCompatibilityBodyWithContext(nil, body, account, responsesLite, false, false)
 }
 
 func normalizeOpenAIResponsesCompatibilityBody(body []byte, account *Account, responsesLite bool, compact bool) ([]byte, bool, error) {
+	return normalizeOpenAIResponsesCompatibilityBodyWithContext(nil, body, account, responsesLite, compact, false)
+}
+
+func normalizeOpenAIResponsesCompatibilityBodyWithContext(
+	c *gin.Context,
+	body []byte,
+	account *Account,
+	responsesLite bool,
+	compact bool,
+	alreadyOAuthNormalized bool,
+) ([]byte, bool, error) {
 	if account == nil || !account.IsOpenAI() {
 		return body, false, nil
 	}
 	normalized := body
 	changed := false
+	legacyChanged := false
 	if account.IsOpenAIOAuthLike() {
 		var err error
-		normalized, changed, err = normalizeOpenAIResponsesLegacyIngress(nil, body)
+		normalized, legacyChanged, err = normalizeOpenAIResponsesLegacyIngress(c, body)
 		if err != nil {
 			return body, false, err
 		}
+		changed = legacyChanged
 	}
 	if accountResolvesToOfficialOpenAIEndpoint(account) {
 		if next, normalizedReasoningContent, err := normalizeOpenAIResponsesReasoningContentReplay(normalized); err != nil {
@@ -2503,54 +2762,67 @@ func normalizeOpenAIResponsesCompatibilityBody(body []byte, account *Account, re
 		}
 	}
 	if account.IsOpenAIApiKey() {
-		if next, normalizedParallel, err := normalizeOpenAIParallelToolCallsWithoutTools(nil, normalized, responsesLite); err != nil {
+		if next, normalizedParallel, err := normalizeOpenAIParallelToolCallsWithoutTools(c, normalized, responsesLite); err != nil {
 			return body, false, err
 		} else if normalizedParallel {
 			normalized = next
 			changed = true
 		}
-		if next, normalizedReasoning, err := normalizeOpenAIAPIKeyStoreFalseReasoningReplay(nil, normalized, false); err != nil {
+		if next, normalizedReasoning, err := normalizeOpenAIAPIKeyStoreFalseReasoningReplay(c, normalized, false); err != nil {
 			return body, false, err
 		} else if normalizedReasoning {
 			normalized = next
 			changed = true
 		}
 	}
-	if sanitized, idsChanged, err := sanitizeOpenAIResponsesInputItemIDs(normalized); err != nil {
+	if sanitized, idsChanged, err := sanitizeOpenAIResponsesInputItemIDsCtx(c, normalized); err != nil {
 		return body, false, fmt.Errorf("sanitize websocket Responses input item IDs: %w", err)
 	} else if idsChanged {
 		normalized = sanitized
 		changed = true
 	}
-	if account != nil && account.IsOpenAI() && account.IsOAuth() {
-		if reasoningBody, reasoningChanged, err := normalizeOpenAIResponsesReasoningMode(normalized, account.GetMappedModel(gjson.Get(jsonView(normalized), "model").String())); err != nil {
-			return body, false, err
-		} else if reasoningChanged {
-			normalized = reasoningBody
-			changed = true
+
+	top := resolveOrLocalBodyTop(c, normalized)
+	skipDuplicateOAuthPasses := alreadyOAuthNormalized && !legacyChanged
+	if !skipDuplicateOAuthPasses {
+		if account.IsOpenAI() && account.IsOAuth() {
+			if reasoningBody, reasoningChanged, err := normalizeOpenAIResponsesReasoningModeTop(normalized, account.GetMappedModel(top.Get("model").String()), top); err != nil {
+				return body, false, err
+			} else if reasoningChanged {
+				normalized = reasoningBody
+				changed = true
+				top = resolveOrLocalBodyTop(c, normalized)
+			}
+		}
+		if account.IsOpenAIOAuthLike() {
+			oauthBody, oauthChanged, err := normalizeOpenAIOAuthResponsesCompatibilityBodyTop(normalized, top)
+			if err != nil {
+				return body, false, err
+			}
+			if oauthChanged {
+				normalized = oauthBody
+				changed = true
+				top = resolveOrLocalBodyTop(c, normalized)
+			}
+			strippedBody, strippedChanged, stripErr := stripOpenAIChatGPTInternalUnsupportedFields(normalized, top, "normalize websocket body delete")
+			if stripErr != nil {
+				return body, false, stripErr
+			}
+			if strippedChanged {
+				normalized = strippedBody
+				changed = true
+				top = resolveOrLocalBodyTop(c, normalized)
+			}
 		}
 	}
-	if account != nil && account.IsOpenAIOAuthLike() {
-		oauthBody, oauthChanged, err := normalizeOpenAIOAuthResponsesCompatibilityBody(normalized)
-		if err != nil {
-			return body, false, err
-		}
-		normalized = oauthBody
-		changed = changed || oauthChanged
-		for _, field := range openAIChatGPTInternalUnsupportedFields {
-			if !gjson.Get(jsonView(normalized), field).Exists() {
-				continue
-			}
-			next, deleteErr := sjson.DeleteBytes(normalized, field)
-			if deleteErr != nil {
-				return body, false, fmt.Errorf("normalize websocket body delete %s: %w", field, deleteErr)
-			}
-			normalized = next
-			changed = true
+	needsOrphanCleanup := false
+	if account.IsOpenAIOAuthLike() {
+		if inputRes := top.Get("input"); inputRes.IsArray() {
+			prevRes := top.Get("previous_response_id")
+			hasPrevRespID := prevRes.Type == gjson.String && strings.TrimSpace(prevRes.Str) != ""
+			needsOrphanCleanup = openAIResponsesInputMayHaveOrphanToolOutputs(normalized, inputRes.Raw, hasPrevRespID)
 		}
 	}
-	needsOrphanCleanup := account != nil && account.IsOpenAIOAuthLike() &&
-		gjson.Get(jsonView(normalized), "input").IsArray()
 	if needsOrphanCleanup || openAIResponsesInputMayNeedTruncation(normalized) {
 		var reqBody map[string]any
 		if err := decodeOpenAIJSONUseNumber(normalized, &reqBody); err != nil {
@@ -2576,15 +2848,18 @@ func normalizeOpenAIResponsesCompatibilityBody(body []byte, account *Account, re
 			}
 			normalized = next
 			changed = true
+			top = resolveOrLocalBodyTop(c, normalized)
 		}
 	}
-	if schemaBody, schemaChanged, err := normalizeOpenAIResponseFormatSchemasBody(normalized); err != nil {
-		return body, false, err
-	} else if schemaChanged {
-		normalized = schemaBody
-		changed = true
+	if !skipDuplicateOAuthPasses {
+		if schemaBody, schemaChanged, err := normalizeOpenAIResponseFormatSchemasBodyTop(normalized, top); err != nil {
+			return body, false, err
+		} else if schemaChanged {
+			normalized = schemaBody
+			changed = true
+		}
 	}
-	if openAIRequestBodyImageGenerationToolNeedsNormalization(nil, normalized) {
+	if openAIRequestBodyImageGenerationToolNeedsNormalization(c, normalized) {
 		var reqBody map[string]any
 		if err := json.Unmarshal(normalized, &reqBody); err != nil {
 			return body, false, fmt.Errorf("normalize websocket image tool body: %w", err)
@@ -2598,15 +2873,13 @@ func normalizeOpenAIResponsesCompatibilityBody(body []byte, account *Account, re
 			changed = true
 		}
 	}
-	if account != nil {
-		if schemaBody, schemaChanged, err := sanitizeOpenAIResponsesToolSchemasForPlatform(normalized, account.Platform); err != nil {
-			return body, false, fmt.Errorf("normalize websocket tool schemas: %w", err)
-		} else if schemaChanged {
-			normalized = schemaBody
-			changed = true
-		}
+	if schemaBody, schemaChanged, err := sanitizeOpenAIResponsesToolSchemasForPlatform(normalized, account.Platform); err != nil {
+		return body, false, fmt.Errorf("normalize websocket tool schemas: %w", err)
+	} else if schemaChanged {
+		normalized = schemaBody
+		changed = true
 	}
-	if aliasBody, aliasChanged, aliasErr := normalizeOpenAIResponsesLegacyWebSearchToolType(normalized); aliasErr != nil {
+	if aliasBody, aliasChanged, aliasErr := normalizeOpenAIResponsesLegacyWebSearchToolTypeCtx(c, normalized); aliasErr != nil {
 		return body, false, fmt.Errorf("normalize websocket legacy web search tool: %w", aliasErr)
 	} else if aliasChanged {
 		normalized = aliasBody
@@ -2622,7 +2895,7 @@ func normalizeOpenAIResponsesCompatibilityBody(body []byte, account *Account, re
 	}
 	// Keep this last: earlier compatibility passes may filter or rebuild input.
 	// Remote compaction v2 requires one trigger as the final input item.
-	if triggerBody, triggerChanged, err := NormalizeCompactionTriggerInputOrder(normalized); err != nil {
+	if triggerBody, triggerChanged, err := NormalizeCompactionTriggerInputOrderCtx(c, normalized); err != nil {
 		return body, false, fmt.Errorf("normalize websocket compaction trigger order: %w", err)
 	} else if triggerChanged {
 		normalized = triggerBody
@@ -2635,40 +2908,46 @@ func normalizeOpenAIResponsesCompatibilityBody(body []byte, account *Account, re
 // 1) 删除 ChatGPT internal API 不支持的顶层 Responses 参数
 // 2) store=false 3) 非 compact 保持 stream=true；compact 强制 stream=false
 func normalizeOpenAIPassthroughOAuthBody(body []byte, compact bool) ([]byte, bool, error) {
+	return normalizeOpenAIPassthroughOAuthBodyWithContext(nil, body, "", compact)
+}
+
+func normalizeOpenAIPassthroughOAuthBodyWithContext(c *gin.Context, body []byte, model string, compact bool) ([]byte, bool, error) {
 	if len(body) == 0 {
 		return body, false, nil
 	}
 
-	normalized, changed, err := normalizeOpenAIOAuthResponsesCompatibilityBody(body)
+	top := resolveOrLocalBodyTop(c, body)
+	normalized, changed, err := normalizeOpenAIOAuthResponsesCompatibilityBodyTop(body, top)
 	if err != nil {
 		return body, false, err
 	}
-	if reasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningMode(normalized, ""); reasoningErr != nil {
+	if changed {
+		top = resolveOrLocalBodyTop(c, normalized)
+	}
+	if reasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningModeTop(normalized, model, top); reasoningErr != nil {
 		return body, false, reasoningErr
 	} else if reasoningChanged {
 		normalized = reasoningBody
 		changed = true
+		top = resolveOrLocalBodyTop(c, normalized)
 	}
 
-	for _, field := range openAIChatGPTInternalUnsupportedFields {
-		if value := gjson.Get(jsonView(normalized), field); !value.Exists() {
-			continue
-		}
-		next, err := sjson.DeleteBytes(normalized, field)
-		if err != nil {
-			return body, false, fmt.Errorf("normalize passthrough body delete %s: %w", field, err)
-		}
-		normalized = next
+	if strippedBody, strippedChanged, stripErr := stripOpenAIChatGPTInternalUnsupportedFields(normalized, top, "normalize passthrough body delete"); stripErr != nil {
+		return body, false, stripErr
+	} else if strippedChanged {
+		normalized = strippedBody
 		changed = true
+		top = resolveOrLocalBodyTop(c, normalized)
 	}
-	if schemaBody, schemaChanged, schemaErr := normalizeOpenAIResponseFormatSchemasBody(normalized); schemaErr != nil {
+	if schemaBody, schemaChanged, schemaErr := normalizeOpenAIResponseFormatSchemasBodyTop(normalized, top); schemaErr != nil {
 		return body, false, schemaErr
 	} else if schemaChanged {
 		normalized = schemaBody
 		changed = true
+		top = resolveOrLocalBodyTop(c, normalized)
 	}
 
-	if inputResult := gjson.Get(jsonView(normalized), "input"); inputResult.Exists() {
+	if inputResult := top.Get("input"); inputResult.Exists() {
 		switch {
 		case inputResult.Type == gjson.String:
 			text := inputResult.String()
@@ -2686,6 +2965,7 @@ func normalizeOpenAIPassthroughOAuthBody(body []byte, compact bool) ([]byte, boo
 			}
 			normalized = next
 			changed = true
+			top = resolveOrLocalBodyTop(c, normalized)
 		case inputResult.Type == gjson.JSON && !inputResult.IsArray():
 			next, err := sjson.SetRawBytes(normalized, "input", []byte("["+inputResult.Raw+"]"))
 			if err != nil {
@@ -2693,19 +2973,21 @@ func normalizeOpenAIPassthroughOAuthBody(body []byte, compact bool) ([]byte, boo
 			}
 			normalized = next
 			changed = true
+			top = resolveOrLocalBodyTop(c, normalized)
 		}
 	}
 
 	if compact {
-		if store := gjson.Get(jsonView(normalized), "store"); store.Exists() {
+		if store := top.Get("store"); store.Exists() {
 			next, err := sjson.DeleteBytes(normalized, "store")
 			if err != nil {
 				return body, false, fmt.Errorf("normalize passthrough body delete store: %w", err)
 			}
 			normalized = next
 			changed = true
+			top = resolveOrLocalBodyTop(c, normalized)
 		}
-		if stream := gjson.Get(jsonView(normalized), "stream"); stream.Exists() {
+		if stream := top.Get("stream"); stream.Exists() {
 			next, err := sjson.DeleteBytes(normalized, "stream")
 			if err != nil {
 				return body, false, fmt.Errorf("normalize passthrough body delete stream: %w", err)
@@ -2714,15 +2996,16 @@ func normalizeOpenAIPassthroughOAuthBody(body []byte, compact bool) ([]byte, boo
 			changed = true
 		}
 	} else {
-		if store := gjson.Get(jsonView(normalized), "store"); !store.Exists() || store.Type != gjson.False {
+		if store := top.Get("store"); !store.Exists() || store.Type != gjson.False {
 			next, err := sjson.SetBytes(normalized, "store", false)
 			if err != nil {
 				return body, false, fmt.Errorf("normalize passthrough body store=false: %w", err)
 			}
 			normalized = next
 			changed = true
+			top = resolveOrLocalBodyTop(c, normalized)
 		}
-		if stream := gjson.Get(jsonView(normalized), "stream"); !stream.Exists() || stream.Type != gjson.True {
+		if stream := top.Get("stream"); !stream.Exists() || stream.Type != gjson.True {
 			next, err := sjson.SetBytes(normalized, "stream", true)
 			if err != nil {
 				return body, false, fmt.Errorf("normalize passthrough body stream=true: %w", err)
@@ -3798,18 +4081,105 @@ func validateGPT61SolCompatRequest(body []byte, model string) error {
 }
 
 func validateGPT61RawEffort(body []byte, model string) error {
+	if len(body) == 0 {
+		return nil
+	}
 	if !openai.IsGPT61SolModelSpelling(model) && !openai.IsGPT61TerraModelSpelling(model) && openai.GPT62ModelID(model) == "" && openai.GPT63ModelID(model) == "" {
 		return nil
 	}
+	var (
+		reasoningRaw       string
+		reasoningEffortRaw string
+		outputConfigRaw    string
+		thinkingRaw        string
+		modelRaw           string
+		seenReasoning      bool
+		seenReasonEffort   bool
+		seenOutputConfig   bool
+		seenThinking       bool
+		seenModel          bool
+		dup                bool
+	)
+	if jsonForEachMember(jsonView(body), func(k, v string) bool {
+		switch k {
+		case "reasoning":
+			if seenReasoning {
+				dup = true
+				return false
+			}
+			seenReasoning = true
+			reasoningRaw = v
+		case "reasoning_effort":
+			if seenReasonEffort {
+				dup = true
+				return false
+			}
+			seenReasonEffort = true
+			reasoningEffortRaw = v
+		case "output_config":
+			if seenOutputConfig {
+				dup = true
+				return false
+			}
+			seenOutputConfig = true
+			outputConfigRaw = v
+		case "thinking":
+			if seenThinking {
+				dup = true
+				return false
+			}
+			seenThinking = true
+			thinkingRaw = v
+		case "model":
+			if seenModel {
+				dup = true
+				return false
+			}
+			seenModel = true
+			modelRaw = v
+		}
+		return true
+	}) && !dup {
+		if seenReasoning && len(reasoningRaw) > 0 && reasoningRaw[0] == '{' {
+			if err := openai.ValidateGPT61ReasoningEffort(model, gjson.Get(reasoningRaw, "effort").String()); err != nil {
+				return err
+			}
+		}
+		if seenReasonEffort {
+			val := gjson.Parse(reasoningEffortRaw).String()
+			if err := openai.ValidateGPT61ReasoningEffort(model, val); err != nil {
+				return err
+			}
+		}
+		if seenOutputConfig && len(outputConfigRaw) > 0 && outputConfigRaw[0] == '{' {
+			if err := openai.ValidateGPT61ReasoningEffort(model, gjson.Get(outputConfigRaw, "effort").String()); err != nil {
+				return err
+			}
+		}
+		if seenThinking && len(thinkingRaw) > 0 && thinkingRaw[0] == '{' && gjson.Get(thinkingRaw, "type").String() == "disabled" {
+			return openai.ValidateGPT61ReasoningEffort(model, "none")
+		}
+		if seenModel {
+			requestedModel := gjson.Parse(modelRaw).String()
+			lower := strings.ToLower(requestedModel)
+			for _, effort := range []string{"none", "minimal"} {
+				if strings.HasSuffix(lower, "-"+effort) {
+					return openai.ValidateGPT61ReasoningEffort(model, effort)
+				}
+			}
+		}
+		return nil
+	}
+	view := jsonView(body)
 	for _, path := range []string{"reasoning.effort", "reasoning_effort", "output_config.effort"} {
-		if err := openai.ValidateGPT61ReasoningEffort(model, gjson.GetBytes(body, path).String()); err != nil {
+		if err := openai.ValidateGPT61ReasoningEffort(model, gjson.Get(view, path).String()); err != nil {
 			return err
 		}
 	}
-	if gjson.GetBytes(body, "thinking.type").String() == "disabled" {
+	if gjson.Get(view, "thinking.type").String() == "disabled" {
 		return openai.ValidateGPT61ReasoningEffort(model, "none")
 	}
-	requestedModel := gjson.GetBytes(body, "model").String()
+	requestedModel := gjson.Get(view, "model").String()
 	for _, effort := range []string{"none", "minimal"} {
 		if strings.HasSuffix(strings.ToLower(requestedModel), "-"+effort) {
 			return openai.ValidateGPT61ReasoningEffort(model, effort)

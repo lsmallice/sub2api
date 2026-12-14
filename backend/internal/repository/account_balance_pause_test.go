@@ -4,18 +4,15 @@ import (
 	"context"
 	"database/sql/driver"
 	"encoding/json"
-	"regexp"
-	"testing"
-	"time"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 	"github.com/DATA-DOG/go-sqlmock"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/accounttimer"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/atrest"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
+	"regexp"
+	"testing"
+	"time"
 )
 
 func TestApplyUpstreamBalancePauseShapesAtomicSQL(t *testing.T) {
@@ -50,8 +47,6 @@ func TestApplyUpstreamBalancePauseShapesAtomicSQL(t *testing.T) {
 	require.Contains(t, q, "extra #>> '{upstream_balance_alert,auto_pause_enabled}' = 'true'")
 	require.Contains(t, q, "AND (NOT $4::boolean OR accounts.updated_at = $5)")
 	require.Contains(t, q, "AND NOT "+accounttimer.ManualOffSQL)
-	require.Contains(t, q, "UPDATE local_reasoning_owners o SET account_updated_at = c.updated_at")
-	require.Contains(t, q, "UPDATE local_quality_group_owners o SET account_updated_at = c.updated_at")
 	require.Contains(t, q, "UPDATE oauth_admission_leases o SET account_updated_at = c.updated_at")
 	require.Contains(t, q, "INSERT INTO scheduler_outbox")
 	require.Equal(t, true, exec.execArgs[0][3])
@@ -74,7 +69,6 @@ func TestClearUpstreamBalancePauseRespectsOtherGuards(t *testing.T) {
 	require.Contains(t, q, "AND NOT "+accounttimer.ManualOffSQL)
 	require.Contains(t, q, "AND NOT "+accounttimer.RateGuardPauseSQL)
 	require.Contains(t, q, "chanshui_quality_pauses")
-	require.Contains(t, q, "local_reasoning_quality_pauses")
 	require.Contains(t, q, "oauth_admission_pause")
 	require.Contains(t, q, "AND "+accounttimer.BalancePauseSQL)
 }
@@ -153,7 +147,7 @@ func TestLockAndMergeAccountProbeExtra_BalancePauseCredentialRotationAndResumeGu
 			db, mock, err := sqlmock.New()
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = db.Close() })
-			client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+			client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 			t.Cleanup(func() { _ = client.Close() })
 
 			mock.ExpectQuery(`(?s)`+regexp.QuoteMeta("SELECT")+`.*`+regexp.QuoteMeta("FOR NO KEY UPDATE")).
@@ -201,7 +195,7 @@ func TestLockAndMergeAccountProbeExtra_BalancePauseCredentialRotationAndResumeGu
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = db.Close() })
-		client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+		client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 		t.Cleanup(func() { _ = client.Close() })
 		repo := newAccountRepositoryWithSQL(client, nil, nil)
 
@@ -211,14 +205,9 @@ func TestLockAndMergeAccountProbeExtra_BalancePauseCredentialRotationAndResumeGu
 			WillReturnRows(sqlmock.NewRows([]string{"identity_unchanged", "ollama_group_unchanged", "ollama_proxy_unchanged", "enabled", "rate_sync_enabled", "snapshot", "ollama_session", "ollama_auto", "ollama_snapshot", "current_extra", "custom_usage_secrets", "sealed", "credentials_cipher"}).
 				AddRow(false, false, true, []byte(`true`), nil, []byte(`{"status":"ok"}`), nil, nil, nil, pauseExtraJSON, nil, false, ""))
 
-		// Verify ent UPDATE explicitly includes "schedulable" = true even under WithPreservedSchedulable(ctx).
-		mock.ExpectBegin()
-		mock.ExpectExec(`(?s)UPDATE "accounts" SET .*"schedulable" = \$\d+.*WHERE "id" = \$\d+`).
-			WillReturnResult(sqlmock.NewResult(0, 1))
-		mock.ExpectQuery(`(?s)SELECT .* FROM "accounts" WHERE "id" = \$1`).
-			WithArgs(int64(45)).
+		// Verify SQL UPDATE explicitly includes schedulable = $N even under WithPreservedSchedulable(ctx).
+		mock.ExpectQuery(`(?s)UPDATE accounts SET .*schedulable = \$\d+.*WHERE id = \$\d+ AND deleted_at IS NULL RETURNING updated_at, schedulable`).
 			WillReturnError(sqlmock.ErrCancelled)
-		mock.ExpectRollback()
 
 		account := &service.Account{
 			ID:          45,
@@ -265,7 +254,7 @@ func TestBulkUpdateAtRest_ClearsBalancePauseAndResumesSchedulable(t *testing.T) 
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = db.Close() })
-		client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+		client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 		t.Cleanup(func() { _ = client.Close() })
 		repo := newAccountRepositoryWithSQL(client, nil, nil)
 
@@ -316,7 +305,7 @@ func TestBulkUpdateAtRest_ClearsBalancePauseAndResumesSchedulable(t *testing.T) 
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = db.Close() })
-		client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+		client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 		t.Cleanup(func() { _ = client.Close() })
 		repo := newAccountRepositoryWithSQL(client, nil, nil)
 
@@ -361,7 +350,7 @@ func TestBulkUpdateAtRest_ClearsBalancePauseAndResumesSchedulable(t *testing.T) 
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = db.Close() })
-		client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+		client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 		t.Cleanup(func() { _ = client.Close() })
 		repo := newAccountRepositoryWithSQL(client, nil, nil)
 

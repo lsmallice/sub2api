@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -25,6 +26,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/googleapi"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/streamengine"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/zerooutputdiag"
 	"github.com/Wei-Shaw/sub2api/internal/util/clientprivacy"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
@@ -75,8 +78,41 @@ type GeminiMessagesCompatService struct {
 	rateLimitService          *RateLimitService
 	httpUpstream              HTTPUpstream
 	antigravityGatewayService *AntigravityGatewayService
+	settingService            *SettingService
 	cfg                       *config.Config
 	responseHeaderFilter      *responseheaders.CompiledHeaderFilter
+	asyncSessionWrites        gatewayAsyncWritePool
+}
+
+// EnableAsyncSessionWrites starts the bounded sharded background pool for
+// best-effort Gemini sticky-session Redis writes (TTL refresh / bind / delete).
+func (s *GeminiMessagesCompatService) EnableAsyncSessionWrites() {
+	if s == nil {
+		return
+	}
+	s.asyncSessionWrites.Enable(defaultGatewayAsyncWriteWorkers, defaultGatewayAsyncWriteQueueSize)
+}
+
+// DrainAsyncSessionWrites flushes pending asynchronous Gemini sticky-session
+// writes during graceful shutdown.
+func (s *GeminiMessagesCompatService) DrainAsyncSessionWrites(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	s.asyncSessionWrites.Stop(ctx)
+}
+
+func (s *GeminiMessagesCompatService) settingServiceForOutboundCap() *SettingService {
+	if s == nil {
+		return nil
+	}
+	if s.settingService != nil {
+		return s.settingService
+	}
+	if s.antigravityGatewayService != nil {
+		return s.antigravityGatewayService.settingService
+	}
+	return nil
 }
 
 func (s *GeminiMessagesCompatService) readUpstreamErrorBody(resp *http.Response) []byte {
@@ -126,7 +162,6 @@ func (s *GeminiMessagesCompatService) SelectAccountForModel(ctx context.Context,
 }
 
 func (s *GeminiMessagesCompatService) SelectAccountForModelWithExclusions(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}) (*Account, error) {
-	ctx = WithLocalQualityGroup(ctx, groupID)
 	ctx = withSchedulerRequestMode(ctx, s.accountRepo, s.schedulerSnapshot)
 	// 1. 确定目标平台和调度模式
 	// Determine target platform and scheduling mode
@@ -145,18 +180,18 @@ func (s *GeminiMessagesCompatService) SelectAccountForModelWithExclusions(ctx co
 
 	// 3. 查询可调度账户（强制平台模式：优先按分组查找，找不到再查全部）
 	// Query schedulable accounts (force platform mode: try group first, fallback to all)
-	accounts, err := s.listSchedulableAccountsOnce(ctx, groupID, platform, hasForcePlatform)
+	accounts, err := s.listSchedulableAccountPtrsOnce(ctx, groupID, platform, hasForcePlatform)
 	if err != nil {
 		return nil, fmt.Errorf("query accounts failed: %w", err)
 	}
 	// 强制平台模式下，分组中找不到账户时回退查询全部
 	if len(accounts) == 0 && groupID != nil && hasForcePlatform {
-		accounts, err = s.listSchedulableAccountsOnce(ctx, nil, platform, hasForcePlatform)
+		accounts, err = s.listSchedulableAccountPtrsOnce(ctx, nil, platform, hasForcePlatform)
 		if err != nil {
 			return nil, fmt.Errorf("query accounts failed: %w", err)
 		}
 	}
-	accounts = applySchedulerFreshnessForRequest(ctx, s.accountRepo, s.schedulerSnapshot, accounts)
+	accounts = applySchedulerFreshnessForRequestPtrs(ctx, s.accountRepo, s.schedulerSnapshot, accounts)
 	// 4. 按优先级 + LRU 选择最佳账号
 	// Select best account by priority + LRU
 	selected := s.selectBestGeminiAccount(ctx, accounts, requestedModel, excludedIDs, platform, useMixedScheduling)
@@ -170,8 +205,12 @@ func (s *GeminiMessagesCompatService) SelectAccountForModelWithExclusions(ctx co
 
 	// 5. 设置粘性会话绑定
 	// Set sticky session binding
-	if sessionHash != "" {
-		_ = s.cache.SetSessionAccountID(ctx, derefGroupID(groupID), cacheKey, selected.ID, geminiStickySessionTTL)
+	if sessionHash != "" && s.cache != nil {
+		gid := derefGroupID(groupID)
+		selectedID := selected.ID
+		_ = s.asyncSessionWrites.DispatchOrSyncKeyed(ctx, stickySessionShardKey(gid, cacheKey), "gemini_set_sticky_session", func(writeCtx context.Context) error {
+			return s.cache.SetSessionAccountID(writeCtx, gid, cacheKey, selectedID, geminiStickySessionTTL)
+		})
 	}
 
 	return s.hydrateSelectedAccount(ctx, selected)
@@ -252,8 +291,11 @@ func (s *GeminiMessagesCompatService) tryStickySessionHit(
 
 	// 检查账号是否需要清理粘性会话
 	// Check if sticky session should be cleared
+	gid := derefGroupID(groupID)
 	if shouldClearStickySession(account, requestedModel) {
-		_ = s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), cacheKey)
+		_ = s.asyncSessionWrites.DispatchOrSyncKeyed(ctx, stickySessionShardKey(gid, cacheKey), "gemini_delete_sticky_session", func(writeCtx context.Context) error {
+			return s.cache.DeleteSessionAccountID(writeCtx, gid, cacheKey)
+		})
 		return nil
 	}
 
@@ -265,7 +307,9 @@ func (s *GeminiMessagesCompatService) tryStickySessionHit(
 
 	// 刷新会话 TTL 并返回账号
 	// Refresh session TTL and return account
-	_ = s.cache.RefreshSessionTTL(ctx, derefGroupID(groupID), cacheKey, geminiStickySessionTTL)
+	_ = s.asyncSessionWrites.DispatchOrSyncKeyed(ctx, stickySessionShardKey(gid, cacheKey), "gemini_refresh_sticky_ttl", func(writeCtx context.Context) error {
+		return s.cache.RefreshSessionTTL(writeCtx, gid, cacheKey, geminiStickySessionTTL)
+	})
 	return s.isolateSelectedAccount(account)
 }
 
@@ -357,7 +401,7 @@ func (s *GeminiMessagesCompatService) passesRateLimitPreCheckWithCache(ctx conte
 // Returns nil if no available account.
 func (s *GeminiMessagesCompatService) selectBestGeminiAccount(
 	ctx context.Context,
-	accounts []Account,
+	accounts []*Account,
 	requestedModel string,
 	excludedIDs map[int64]struct{},
 	platform string,
@@ -366,8 +410,10 @@ func (s *GeminiMessagesCompatService) selectBestGeminiAccount(
 	var selected *Account
 	precheckResult := s.buildPreCheckUsageResultMap(ctx, accounts, requestedModel)
 
-	for i := range accounts {
-		acc := &accounts[i]
+	for _, acc := range accounts {
+		if acc == nil {
+			continue
+		}
 
 		// 跳过被排除的账号
 		if _, excluded := excludedIDs[acc.ID]; excluded {
@@ -393,17 +439,12 @@ func (s *GeminiMessagesCompatService) selectBestGeminiAccount(
 	return selected
 }
 
-func (s *GeminiMessagesCompatService) buildPreCheckUsageResultMap(ctx context.Context, accounts []Account, requestedModel string) map[int64]bool {
+func (s *GeminiMessagesCompatService) buildPreCheckUsageResultMap(ctx context.Context, accounts []*Account, requestedModel string) map[int64]bool {
 	if s.rateLimitService == nil || requestedModel == "" || len(accounts) == 0 {
 		return nil
 	}
 
-	candidates := make([]*Account, 0, len(accounts))
-	for i := range accounts {
-		candidates = append(candidates, &accounts[i])
-	}
-
-	result, err := s.rateLimitService.PreCheckUsageBatch(ctx, candidates, requestedModel)
+	result, err := s.rateLimitService.PreCheckUsageBatch(ctx, accounts, requestedModel)
 	if err != nil {
 		logger.LegacyPrintf("service.gemini_messages_compat", "[Gemini PreCheckBatch] failed: %v", err)
 	}
@@ -503,9 +544,9 @@ func (s *GeminiMessagesCompatService) hydrateSelectedAccount(ctx context.Context
 	return hydrated, nil
 }
 
-func (s *GeminiMessagesCompatService) listSchedulableAccountsOnce(ctx context.Context, groupID *int64, platform string, hasForcePlatform bool) ([]Account, error) {
+func (s *GeminiMessagesCompatService) listSchedulableAccountPtrsOnce(ctx context.Context, groupID *int64, platform string, hasForcePlatform bool) ([]*Account, error) {
 	if s.schedulerSnapshot != nil {
-		accounts, _, err := s.schedulerSnapshot.listSchedulableAccountsForRequest(ctx, groupID, platform, hasForcePlatform)
+		accounts, _, err := s.schedulerSnapshot.listSchedulableAccountPtrsForRequest(ctx, groupID, platform, hasForcePlatform)
 		return accounts, err
 	}
 
@@ -515,13 +556,23 @@ func (s *GeminiMessagesCompatService) listSchedulableAccountsOnce(ctx context.Co
 		queryPlatforms = []string{platform, PlatformAntigravity}
 	}
 
+	var accounts []Account
+	var err error
 	if groupID != nil {
-		return s.accountRepo.ListSchedulableByGroupIDAndPlatforms(ctx, *groupID, queryPlatforms)
+		accounts, err = s.accountRepo.ListSchedulableByGroupIDAndPlatforms(ctx, *groupID, queryPlatforms)
+	} else if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+		accounts, err = s.accountRepo.ListSchedulableByPlatforms(ctx, queryPlatforms)
+	} else {
+		accounts, err = s.accountRepo.ListSchedulableUngroupedByPlatforms(ctx, queryPlatforms)
 	}
-	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
-		return s.accountRepo.ListSchedulableByPlatforms(ctx, queryPlatforms)
+	if err != nil || len(accounts) == 0 {
+		return nil, err
 	}
-	return s.accountRepo.ListSchedulableUngroupedByPlatforms(ctx, queryPlatforms)
+	ptrs := make([]*Account, len(accounts))
+	for i := range accounts {
+		ptrs[i] = &accounts[i]
+	}
+	return ptrs, nil
 }
 
 func (s *GeminiMessagesCompatService) validateUpstreamBaseURL(raw string) (string, error) {
@@ -554,13 +605,13 @@ func (s *GeminiMessagesCompatService) validateUpstreamBaseURL(raw string) (strin
 // Antigravity accounts. Mixed routes must additionally respect the account opt-in.
 func (s *GeminiMessagesCompatService) AntigravityGeminiModelIDs(ctx context.Context, groupID *int64, requireMixed bool) ([]string, error) {
 	ctx = withSchedulerRequestMode(ctx, s.accountRepo, s.schedulerSnapshot)
-	accounts, err := s.listSchedulableAccountsOnce(ctx, groupID, PlatformAntigravity, false)
+	accounts, err := s.listSchedulableAccountPtrsOnce(ctx, groupID, PlatformAntigravity, false)
 	if err != nil {
 		return nil, err
 	}
 	seen := make(map[string]struct{})
 	for _, account := range accounts {
-		if account.Platform != PlatformAntigravity || (requireMixed && !account.IsMixedSchedulingEnabled()) {
+		if account == nil || account.Platform != PlatformAntigravity || (requireMixed && !account.IsMixedSchedulingEnabled()) {
 			continue
 		}
 		for model := range account.GetModelMapping() {
@@ -580,7 +631,7 @@ func (s *GeminiMessagesCompatService) AntigravityGeminiModelIDs(ctx context.Cont
 // HasAntigravityAccounts 检查是否有可用的 antigravity 账户
 func (s *GeminiMessagesCompatService) HasAntigravityAccounts(ctx context.Context, groupID *int64) (bool, error) {
 	ctx = withSchedulerRequestMode(ctx, s.accountRepo, s.schedulerSnapshot)
-	accounts, err := s.listSchedulableAccountsOnce(ctx, groupID, PlatformAntigravity, false)
+	accounts, err := s.listSchedulableAccountPtrsOnce(ctx, groupID, PlatformAntigravity, false)
 	if err != nil {
 		return false, err
 	}
@@ -597,14 +648,14 @@ func (s *GeminiMessagesCompatService) HasAntigravityAccounts(ctx context.Context
 // 4) Any remaining Gemini accounts (fallback)
 func (s *GeminiMessagesCompatService) SelectAccountForAIStudioEndpoints(ctx context.Context, groupID *int64) (*Account, error) {
 	ctx = withSchedulerRequestMode(ctx, s.accountRepo, s.schedulerSnapshot)
-	accounts, err := s.listSchedulableAccountsOnce(ctx, groupID, PlatformGemini, true)
+	accounts, err := s.listSchedulableAccountPtrsOnce(ctx, groupID, PlatformGemini, true)
 	if err != nil {
 		return nil, fmt.Errorf("query accounts failed: %w", err)
 	}
 	if len(accounts) == 0 {
 		return nil, errors.New("no available Gemini accounts")
 	}
-	accounts = applySchedulerFreshnessForRequest(ctx, s.accountRepo, s.schedulerSnapshot, accounts)
+	accounts = applySchedulerFreshnessForRequestPtrs(ctx, s.accountRepo, s.schedulerSnapshot, accounts)
 	if len(accounts) == 0 {
 		return nil, errors.New("no available Gemini accounts after freshness validation")
 	}
@@ -640,8 +691,10 @@ func (s *GeminiMessagesCompatService) SelectAccountForAIStudioEndpoints(ctx cont
 	}
 
 	var selected *Account
-	for i := range accounts {
-		acc := &accounts[i]
+	for _, acc := range accounts {
+		if acc == nil {
+			continue
+		}
 		if selected == nil {
 			selected = acc
 			continue
@@ -709,6 +762,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		return nil, s.writeClaudeError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 	}
 	geminiReq = ensureGeminiFunctionCallThoughtSignatures(geminiReq)
+	geminiReq = applyOutboundMaxOutputTokensCap(ctx, c, s.settingServiceForOutboundCap(), nil, account, geminiReq, incompleteProtocolGemini, mappedModel, originalModel)
 	originalClaudeBody := body
 
 	proxyURL := boundAccountProxyURL(account)
@@ -1425,6 +1479,9 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 	mappedModel := originalModel
 	if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
 		mappedModel = account.GetMappedModel(originalModel)
+	}
+	if action != "countTokens" {
+		body = applyOutboundMaxOutputTokensCap(ctx, c, s.settingServiceForOutboundCap(), nil, account, body, incompleteProtocolGemini, mappedModel, originalModel)
 	}
 
 	proxyURL := boundAccountProxyURL(account)
@@ -2245,6 +2302,12 @@ func (s *GeminiMessagesCompatService) writeGeminiNativeUpstreamError(c *gin.Cont
 		Detail:             upstreamDetail,
 	})
 
+	if WriteGoogleRawSSEErrorIfCommitted(c, resp.StatusCode, respBody) {
+		if upstreamMsg == "" {
+			return fmt.Errorf("gemini upstream error: %d", resp.StatusCode)
+		}
+		return fmt.Errorf("gemini upstream error: %d message=%s", resp.StatusCode, upstreamMsg)
+	}
 	contentType := resp.Header.Get("Content-Type")
 	if contentType == "" {
 		contentType = "application/json"
@@ -2596,6 +2659,11 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	if !ok {
 		return nil, errors.New("streaming not supported")
 	}
+	directOutcome := newDirectStreamOutcome(context.Background(), c, resp)
+	directOutcome.Enable()
+	directOutcome.MarkOutputCommitted()
+	directOutcome.MarkExpectsTerminal()
+	defer directOutcome.Finish()
 	// writeSSE drops write errors, so track them: a failed client write ends the stream at
 	// once (the caller's deferred body close hangs up on the upstream) instead of draining.
 	tracker := &geminiWriteTracker{ResponseWriter: c.Writer}
@@ -2797,6 +2865,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					ms := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &ms
 				}
+				directOutcome.MarkTextDelta()
 				writeSSE(c.Writer, "content_block_delta", map[string]any{
 					"type":  "content_block_delta",
 					"index": openBlockIndex,
@@ -2988,6 +3057,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 		},
 		"usage": usageObj,
 	})
+	directOutcome.MarkCompleted()
 	writeSSE(c.Writer, "message_stop", map[string]any{
 		"type": "message_stop",
 	})
@@ -3042,6 +3112,9 @@ func (s *GeminiMessagesCompatService) writeClaudeError(c *gin.Context, status in
 
 func (s *GeminiMessagesCompatService) writeGoogleError(c *gin.Context, status int, message string) error {
 	message = sanitizeClientUpstreamErrorMessageForContext(c, message)
+	if WriteGoogleSSEErrorIfCommitted(c, status, message) {
+		return fmt.Errorf("%s", message)
+	}
 	MarkResponseCommitted(c)
 	c.JSON(status, gin.H{
 		"error": gin.H{
@@ -3680,6 +3753,32 @@ func (f *geminiNativeSSEFramer) FrameDataPassthrough(line string) []byte {
 }
 
 func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Context, resp *http.Response, startTime time.Time, isOAuth bool, account *Account, upstreamRequestID string, observeGrounding func([]byte)) (*geminiNativeStreamResult, error) {
+	streamInterval := time.Duration(0)
+	if s != nil && s.cfg != nil {
+		streamInterval = streamengine.ResolveDataIntervalTimeout(s.cfg.Gateway.StreamDataIntervalTimeout, false)
+	}
+	keepaliveInterval := s.streamKeepaliveInterval()
+	return s.handleNativeStreamingResponseWithIntervals(c, resp, startTime, isOAuth, account, upstreamRequestID, observeGrounding, streamInterval, keepaliveInterval)
+}
+
+type geminiNativeSSELineEvent struct {
+	line string
+	err  error
+}
+
+var errGeminiNativeSSEPanic = errors.New("gemini native stream reader panic")
+
+func (s *GeminiMessagesCompatService) handleNativeStreamingResponseWithIntervals(
+	c *gin.Context,
+	resp *http.Response,
+	startTime time.Time,
+	isOAuth bool,
+	account *Account,
+	upstreamRequestID string,
+	observeGrounding func([]byte),
+	streamInterval time.Duration,
+	keepaliveInterval time.Duration,
+) (*geminiNativeStreamResult, error) {
 	if s.cfg != nil && s.cfg.Gateway.GeminiDebugResponseHeaders {
 		logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] ========== Streaming Response Headers ==========")
 		for key, values := range resp.Header {
@@ -3694,7 +3793,7 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	}
 
-	// 上游已确认 2xx 才开始允许 pre-header 心跳写下游（Messages 入口有 gate）。
+	// 上游已确认 2xx 才开始允许 pre-header 心跳写下游（Messages/Gemini 入口有 gate）。
 	ArmOpenAIStreamSSEKeepalive(c)
 	c.Status(resp.StatusCode)
 	c.Header("Cache-Control", "no-cache")
@@ -3711,6 +3810,8 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 	if !ok {
 		return nil, errors.New("streaming not supported")
 	}
+	directOutcome := newDirectStreamOutcome(context.Background(), c, resp)
+	defer directOutcome.Finish()
 
 	lineLimit := resolveGeminiSSELineLimit(s.cfg)
 	readLimit := resolveUpstreamResponseReadLimit(s.cfg)
@@ -3728,19 +3829,23 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 	nonBillableUpstreamError := false
 	sawDataEvent := false
 	fallback := &geminiSSEFallbackBody{}
-	framer := geminiNativeSSEFramer{translateCommentToPing: true}
+	framer := geminiNativeSSEFramer{translateCommentToPing: keepaliveInterval == 0}
 	// A failed client write means the client left. The stream then ends at once and the
 	// caller's deferred body close hangs up on the upstream, instead of draining it.
 	clientGone := false
+	lastDownstreamWriteAt := time.Now()
 	emitBytes := func(data []byte) {
 		if clientGone || len(data) == 0 {
 			return
 		}
+		directOutcome.Enable()
+		directOutcome.MarkOutputCommitted()
 		if _, err := c.Writer.Write(data); err != nil {
 			clientGone = true
 			return
 		}
 		flusher.Flush()
+		lastDownstreamWriteAt = time.Now()
 	}
 	var meter geminiOutputMeter
 	sawFinishReason := false
@@ -3765,15 +3870,38 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 		}, nil
 	}
 
-	for {
-		if clientGone || geminiClientGone(c) {
-			return goneResult()
+	handleReadErr := func(err error) (*geminiNativeStreamResult, error) {
+		readErr := normalizeNonClientCancelError(err)
+		if geminiStreamErrorBillable(c, usage, sawDataEvent) {
+			// 上游读流中断但正文与累计 usageMetadata 已下发给客户端：错误照旧返回，
+			// 同时带回已观测结果，由 handler 记账（对齐 Anthropic/OpenAI 链 #5148），
+			// 并完整保留 IncompleteStream / PolicyRefusalBilled 语义。
+			accountID := int64(0)
+			if account != nil {
+				accountID = account.ID
+			}
+			logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] Upstream stream ended early (account=%d), returning observed usage with the error: %v", accountID, readErr)
+			return &geminiNativeStreamResult{
+				usage:                    usage,
+				firstTokenMs:             firstTokenMs,
+				outputTokens:             meter.tokens(),
+				hasFinalOutput:           sawFinishReason && usage.OutputTokens > 0,
+				nonBillableUpstreamError: nonBillableUpstreamError,
+				incompleteStream:         !nonBillableUpstreamError && !sawUpstreamTerminal,
+				policyRefusalBilled:      !nonBillableUpstreamError && best.Kind == geminiSignalPromptBlocked,
+				finished:                 sawFinishReason,
+				partialOnError:           true,
+			}, readErr
 		}
-		line, err := readSSELineStringLimited(reader, lineLimit)
+		return nil, readErr
+	}
+
+	processLine := func(line string, err error) (res *geminiNativeStreamResult, done bool, eof bool, retErr error) {
 		if err != nil && !errors.Is(err, io.EOF) && (clientGone || geminiClientGone(c)) {
 			// A line cut short by the disconnect is dropped: a truncated usageMetadata
 			// would parse into a smaller number than the upstream reported.
-			return goneResult()
+			r, e := goneResult()
+			return r, true, false, e
 		}
 		if len(line) > 0 {
 			kind, payload, framed := framer.Classify(line)
@@ -3808,9 +3936,10 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 
 				isKeepaliveObj := !framer.IsErrorEvent() && isGeminiEmptyKeepalivePayload(rawBytes)
 				if isKeepaliveObj && framer.SuppressKeepalive() {
-					continue
+					return nil, false, false, nil
 				}
-				if !isKeepaliveObj {
+				isPresetFiller := !framer.IsErrorEvent() && !isKeepaliveObj && zerooutputdiag.IsGeminiPresetFillerPayload(rawBytes)
+				if !isKeepaliveObj && !isPresetFiller {
 					sawDataEvent = true
 				}
 				sig, ok := detectGeminiResponseSignal(rawBytes, framer.EventType())
@@ -3832,23 +3961,34 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 				if observeGrounding != nil {
 					observeGrounding(rawBytes)
 				}
-				observedBytes := meter.observe(rawBytes)
+				var observedBytes int
+				if !isPresetFiller {
+					observedBytes = meter.observe(rawBytes)
+				}
 				observer.ObserveGemini(rawBytes)
 				observeGeminiImageOutputs(c, rawBytes)
 				if upstreamFinancialFailureEnvelope(rawBytes) {
 					s.markGeminiResponseSignal(c, account, best, true, upstreamRequestID)
+					directOutcome.MarkFailed()
 					WriteUpstreamFinancialError(c, best.Status, rawBytes)
-					return &geminiNativeStreamResult{usage: usage, firstTokenMs: firstTokenMs, nonBillableUpstreamError: true}, nil
+					return &geminiNativeStreamResult{usage: usage, firstTokenMs: firstTokenMs, nonBillableUpstreamError: true}, true, false, nil
 				}
 
-				if firstTokenMs == nil && !isKeepaliveObj {
+				if sig.Kind == geminiSignalError || framer.IsErrorEvent() {
+					directOutcome.MarkFailed()
+				} else if observedBytes > 0 && !isKeepaliveObj {
+					directOutcome.Enable()
+					directOutcome.MarkTextDelta()
+				}
+
+				if firstTokenMs == nil && !isKeepaliveObj && !isPresetFiller {
 					ms := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &ms
 				}
 
 				clientBytes := sanitizeClientUpstreamErrorBodyForContext(c, http.StatusOK, rawToWriteBytes)
-				if framer.IsErrorEvent() && ContextShouldRedactUpstreamErrors(c) {
-					clientBytes = clientprivacy.JSON(rawToWriteBytes)
+				if framer.IsErrorEvent() && (ContextShouldRedactUpstreamErrors(c) || clientprivacy.HasVendorPromoBytes(clientBytes)) {
+					clientBytes = clientprivacy.JSON(clientBytes)
 				}
 				eventTerminated := false
 				if isOAuth || !bytes.Equal(clientBytes, rawToWriteBytes) {
@@ -3877,39 +4017,154 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 							hasFinalOutput:           sawFinishReason && usage.OutputTokens > 0,
 							nonBillableUpstreamError: false,
 							balanceAborted:           true,
-						}, wrapStreamOutputHoldTopUpFailure(topUpErr)
+						}, true, false, wrapStreamOutputHoldTopUpFailure(topUpErr)
 					}
 				}
 			}
 		}
 
 		if errors.Is(err, io.EOF) {
-			break
+			return nil, false, true, nil
 		}
 		if err != nil {
-			readErr := normalizeNonClientCancelError(err)
-			if geminiStreamErrorBillable(c, usage, sawDataEvent) {
-				// 上游读流中断但正文与累计 usageMetadata 已下发给客户端：错误照旧返回，
-				// 同时带回已观测结果，由 handler 记账（对齐 Anthropic/OpenAI 链 #5148），
-				// 并完整保留 IncompleteStream / PolicyRefusalBilled 语义。
-				accountID := int64(0)
-				if account != nil {
-					accountID = account.ID
-				}
-				logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] Upstream stream ended early (account=%d), returning observed usage with the error: %v", accountID, readErr)
-				return &geminiNativeStreamResult{
-					usage:                    usage,
-					firstTokenMs:             firstTokenMs,
-					outputTokens:             meter.tokens(),
-					hasFinalOutput:           sawFinishReason && usage.OutputTokens > 0,
-					nonBillableUpstreamError: nonBillableUpstreamError,
-					incompleteStream:         !nonBillableUpstreamError && !sawUpstreamTerminal,
-					policyRefusalBilled:      !nonBillableUpstreamError && best.Kind == geminiSignalPromptBlocked,
-					finished:                 sawFinishReason,
-					partialOnError:           true,
-				}, readErr
+			r, e := handleReadErr(err)
+			return r, true, false, e
+		}
+		return nil, false, false, nil
+	}
+
+	if streamInterval <= 0 && keepaliveInterval <= 0 {
+		for {
+			if clientGone || geminiClientGone(c) {
+				return goneResult()
 			}
-			return nil, readErr
+			line, err := readSSELineStringLimited(reader, lineLimit)
+			if res, done, eof, retErr := processLine(line, err); done {
+				return res, retErr
+			} else if eof {
+				break
+			}
+		}
+	} else {
+		events := make(chan geminiNativeSSELineEvent, 16)
+		pumpDone := make(chan struct{})
+		var lastReadAt atomic.Int64
+		lastReadAt.Store(time.Now().UnixNano())
+
+		sendEv := func(ev geminiNativeSSELineEvent) bool {
+			select {
+			case events <- ev:
+				return true
+			case <-pumpDone:
+				return false
+			}
+		}
+		go func() {
+			defer close(events)
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					logSSEReaderPanic("service.gemini_messages_compat", "GeminiNative", recovered)
+					_ = sendEv(geminiNativeSSELineEvent{err: errGeminiNativeSSEPanic})
+				}
+			}()
+			for {
+				line, err := readSSELineStringLimited(reader, lineLimit)
+				if len(line) > 0 {
+					lastReadAt.Store(time.Now().UnixNano())
+				}
+				if !sendEv(geminiNativeSSELineEvent{line: line, err: err}) {
+					return
+				}
+				if err != nil {
+					return
+				}
+			}
+		}()
+		defer func() {
+			close(pumpDone)
+			_ = resp.Body.Close()
+		}()
+
+		var intervalTicker *time.Ticker
+		var intervalCh <-chan time.Time
+		if streamInterval > 0 {
+			intervalTicker = time.NewTicker(streamInterval)
+			defer intervalTicker.Stop()
+			intervalCh = intervalTicker.C
+		}
+
+		var keepaliveTimer *time.Timer
+		var keepaliveCh <-chan time.Time
+		if keepaliveInterval > 0 {
+			keepaliveTimer = time.NewTimer(keepaliveInterval)
+			defer keepaliveTimer.Stop()
+			keepaliveCh = keepaliveTimer.C
+		}
+
+		var clientDone <-chan struct{}
+		if c != nil && c.Request != nil {
+			clientDone = c.Request.Context().Done()
+		}
+
+	streamLoop:
+		for {
+			if clientGone || geminiClientGone(c) {
+				return goneResult()
+			}
+			select {
+			case <-clientDone:
+				return goneResult()
+			case ev, ok := <-events:
+				if !ok {
+					break streamLoop
+				}
+				if res, done, eof, retErr := processLine(ev.line, ev.err); done {
+					return res, retErr
+				} else if eof {
+					break streamLoop
+				}
+			case <-intervalCh:
+				if time.Since(time.Unix(0, lastReadAt.Load())) >= streamInterval {
+					_ = resp.Body.Close()
+					directOutcome.MarkFailed()
+					if !clientGone && !geminiClientGone(c) {
+						MarkOpsStreamErrorValue(c, OpsStreamError{
+							ErrType:         "DEADLINE_EXCEEDED",
+							Code:            "stream_data_interval_timeout",
+							Message:         "Upstream stream data interval timeout",
+							IntendedStatus:  http.StatusGatewayTimeout,
+							CountTowardsSLA: true,
+						})
+						writeGoogleSSEErrorFrame(c, []byte(`{"error":{"code":504,"message":"Upstream stream data interval timeout","status":"DEADLINE_EXCEEDED"}}`))
+					}
+					return handleReadErr(errors.New("stream data interval timeout"))
+				}
+			case <-keepaliveCh:
+				if clientGone || geminiClientGone(c) {
+					return goneResult()
+				}
+				if framer.SuppressKeepalive() {
+					keepaliveCh = nil
+					continue
+				}
+				if framer.MidEvent() {
+					keepaliveTimer.Reset(keepaliveInterval)
+					continue
+				}
+				if elapsed := time.Since(lastDownstreamWriteAt); elapsed < keepaliveInterval {
+					keepaliveTimer.Reset(keepaliveInterval - elapsed)
+					continue
+				}
+				// Gemini 原生 SSE keepalive：使用空 JSON 帧 `data: {}\n\n`，兼容官方 Go/Python/JS SDK，
+				// 不计入 TTFT/输出统计，也不重置上游数据间隔超时 lastReadAt。
+				if _, writeErr := c.Writer.Write(geminiNativeSSEKeepaliveBytes); writeErr != nil {
+					clientGone = true
+					return goneResult()
+				}
+				flusher.Flush()
+				lastDownstreamWriteAt = time.Now()
+				keepaliveTimer.Reset(keepaliveInterval)
+			}
 		}
 	}
 

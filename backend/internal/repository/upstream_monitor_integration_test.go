@@ -44,7 +44,10 @@ func TestUpstreamMonitorWalletRollups(t *testing.T) {
 					"data":        map[string]any{"unit": unit, "wallet_balance": amount, "wallet_status": "available", "remaining": 2.0}},
 			}},
 		})
-		t.Cleanup(func() { require.NoError(t, integrationEntClient.Account.DeleteOneID(account.ID).Exec(ctx)) })
+		t.Cleanup(func() {
+			_, err := softDeleteAccounts(ctx, integrationEntClient, "id = $1", account.ID)
+			require.NoError(t, err)
+		})
 		return account.ID
 	}
 	update := func(id int64, amount float64, minutes int) {
@@ -126,7 +129,8 @@ func TestUpstreamMonitorWalletCutover(t *testing.T) {
 		}},
 	})
 	t.Cleanup(func() {
-		require.NoError(t, integrationEntClient.Account.DeleteOneID(a.ID).Exec(ctx))
+		_, err := softDeleteAccounts(ctx, integrationEntClient, "id = $1", a.ID)
+		require.NoError(t, err)
 	})
 	_, err := integrationDB.ExecContext(ctx, `INSERT INTO upstream_monitor_daily(day, account_id, unit, spend, balance_close)
 		VALUES ($1::date - 1, $2, $3, 7, 150), ($1::date, $2, $3, 13, 113)`, day, a.ID, unit)
@@ -170,7 +174,10 @@ func TestUpstreamMonitorOverviewExecutesAllQueries(t *testing.T) {
 			},
 		},
 	})
-	t.Cleanup(func() { require.NoError(t, integrationEntClient.Account.DeleteOneID(failedAccount.ID).Exec(ctx)) })
+	t.Cleanup(func() {
+		_, err := softDeleteAccounts(ctx, integrationEntClient, "id = $1", failedAccount.ID)
+		require.NoError(t, err)
+	})
 	healthyAccount := mustCreateAccount(t, integrationEntClient, &service.Account{
 		Name: "001-upstream-overview-ok",
 		Extra: map[string]any{
@@ -183,7 +190,10 @@ func TestUpstreamMonitorOverviewExecutesAllQueries(t *testing.T) {
 			},
 		},
 	})
-	t.Cleanup(func() { require.NoError(t, integrationEntClient.Account.DeleteOneID(healthyAccount.ID).Exec(ctx)) })
+	t.Cleanup(func() {
+		_, err := softDeleteAccounts(ctx, integrationEntClient, "id = $1", healthyAccount.ID)
+		require.NoError(t, err)
+	})
 	pendingAccount := mustCreateAccount(t, integrationEntClient, &service.Account{
 		Name: "002-upstream-overview-pending",
 		Extra: map[string]any{
@@ -196,7 +206,10 @@ func TestUpstreamMonitorOverviewExecutesAllQueries(t *testing.T) {
 			},
 		},
 	})
-	t.Cleanup(func() { require.NoError(t, integrationEntClient.Account.DeleteOneID(pendingAccount.ID).Exec(ctx)) })
+	t.Cleanup(func() {
+		_, err := softDeleteAccounts(ctx, integrationEntClient, "id = $1", pendingAccount.ID)
+		require.NoError(t, err)
+	})
 	newAPIFiniteAndWallet := mustCreateAccount(t, integrationEntClient, &service.Account{
 		Name: "003-upstream-overview-newapi-wallet",
 		Extra: map[string]any{
@@ -210,7 +223,8 @@ func TestUpstreamMonitorOverviewExecutesAllQueries(t *testing.T) {
 		},
 	})
 	t.Cleanup(func() {
-		require.NoError(t, integrationEntClient.Account.DeleteOneID(newAPIFiniteAndWallet.ID).Exec(ctx))
+		_, err := softDeleteAccounts(ctx, integrationEntClient, "id = $1", newAPIFiniteAndWallet.ID)
+		require.NoError(t, err)
 	})
 	repo := NewUpstreamMonitorRepository(integrationDB)
 	overview, err := repo.Overview(ctx, now)
@@ -244,7 +258,10 @@ func TestUpstreamMonitorOverviewExecutesAllQueries(t *testing.T) {
 func TestUpstreamMonitorNewAPIRateHistory(t *testing.T) {
 	ctx := context.Background()
 	account := mustCreateAccount(t, integrationEntClient, &service.Account{Name: "newapi-rate-reference"})
-	t.Cleanup(func() { require.NoError(t, integrationEntClient.Account.DeleteOneID(account.ID).Exec(ctx)) })
+	t.Cleanup(func() {
+		_, err := softDeleteAccounts(ctx, integrationEntClient, "id = $1", account.ID)
+		require.NoError(t, err)
+	})
 	repo := NewUpstreamMonitorRepository(integrationDB)
 	monitor := service.NewUpstreamMonitorService(repo)
 	observe := func(group string, rate float64, reason string) {
@@ -276,7 +293,10 @@ func TestUpstreamMonitorNewAPIRateHistory(t *testing.T) {
 func TestUpstreamMonitorConcurrentRateChange(t *testing.T) {
 	ctx := context.Background()
 	a := mustCreateAccount(t, integrationEntClient, &service.Account{Name: "asset-rate-race"})
-	t.Cleanup(func() { require.NoError(t, integrationEntClient.Account.DeleteOneID(a.ID).Exec(ctx)) })
+	t.Cleanup(func() {
+		_, err := softDeleteAccounts(ctx, integrationEntClient, "id = $1", a.ID)
+		require.NoError(t, err)
+	})
 	repo := NewUpstreamMonitorRepository(integrationDB)
 	old := 0.1
 	batch := []service.UpstreamSampleWrite{{AccountID: a.ID, Rate: old, HasRate: true, RateScope: "scope", RateSource: "newapi_channel"}}
@@ -302,7 +322,10 @@ func TestUpstreamMonitorConcurrentRateChange(t *testing.T) {
 func TestUpstreamMonitorRateChangesFractionalPercentage(t *testing.T) {
 	ctx := context.Background()
 	account := mustCreateAccount(t, integrationEntClient, &service.Account{Name: "upstream-fractional-rate"})
-	t.Cleanup(func() { require.NoError(t, integrationEntClient.Account.DeleteOneID(account.ID).Exec(ctx)) })
+	t.Cleanup(func() {
+		_, err := softDeleteAccounts(ctx, integrationEntClient, "id = $1", account.ID)
+		require.NoError(t, err)
+	})
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	_, err := integrationDB.ExecContext(ctx, `
 INSERT INTO upstream_rate_changes(account_id, old_rate, new_rate, changed_at)
@@ -328,7 +351,8 @@ func TestUpstreamMonitorRecordAlertsCooldown(t *testing.T) {
 			ctx := context.Background()
 			account := mustCreateAccount(t, integrationEntClient, &service.Account{Name: "upstream-alert-" + kind})
 			t.Cleanup(func() {
-				require.NoError(t, integrationEntClient.Account.DeleteOneID(account.ID).Exec(ctx))
+				_, err := softDeleteAccounts(ctx, integrationEntClient, "id = $1", account.ID)
+				require.NoError(t, err)
 			})
 			repo := NewUpstreamMonitorRepository(integrationDB)
 			now := time.Now().UTC().Truncate(time.Microsecond)
