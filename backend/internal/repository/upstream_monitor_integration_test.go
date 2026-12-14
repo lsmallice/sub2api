@@ -9,19 +9,30 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
+
+// Account deletion is soft. Isolate both generations of daily rows on a reused
+// integration database so one run never imports another run's cutover spend.
+func monitorTestUnit(t *testing.T) string {
+	t.Helper()
+	unit := "T" + uuid.NewString()[:13]
+	t.Cleanup(func() {
+		for _, table := range []string{"upstream_monitor_daily", "upstream_monitor_asset_daily"} {
+			_, err := integrationDB.ExecContext(context.Background(), `DELETE FROM `+table+` WHERE unit=$1`, unit)
+			require.NoError(t, err)
+		}
+	})
+	return unit
+}
 
 func TestUpstreamMonitorWalletRollups(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
 	repo := NewUpstreamMonitorRepository(integrationDB)
 	monitor := service.NewUpstreamMonitorService(repo)
-	unit := "ASSET_TEST"
-	t.Cleanup(func() {
-		_, err := integrationDB.ExecContext(ctx, `DELETE FROM upstream_monitor_asset_daily WHERE unit=$1`, unit)
-		require.NoError(t, err)
-	})
+	unit := monitorTestUnit(t)
 	create := func(key, wallet string, amount float64, minutes int) int64 {
 		t.Helper()
 		account := mustCreateAccount(t, integrationEntClient, &service.Account{
@@ -106,20 +117,19 @@ func TestUpstreamMonitorWalletCutover(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 	day := service.UpstreamBeijingDay(now)
+	unit := monitorTestUnit(t)
 	a := mustCreateAccount(t, integrationEntClient, &service.Account{
 		Name: "wallet-cutover", Extra: map[string]any{"upstream_billing_probe": map[string]any{
 			"upstream_kind": "sub2api", "status": "ok",
 			"balance": map[string]any{"status": "ok", "received_at": now.UTC().Format(time.RFC3339Nano), "asset_wallet": "first",
-				"data": map[string]any{"unit": "CUTOVER", "remaining": 100}},
+				"data": map[string]any{"unit": unit, "remaining": 100}},
 		}},
 	})
 	t.Cleanup(func() {
 		require.NoError(t, integrationEntClient.Account.DeleteOneID(a.ID).Exec(ctx))
-		_, err := integrationDB.ExecContext(ctx, `DELETE FROM upstream_monitor_asset_daily WHERE unit='CUTOVER'`)
-		require.NoError(t, err)
 	})
 	_, err := integrationDB.ExecContext(ctx, `INSERT INTO upstream_monitor_daily(day, account_id, unit, spend, balance_close)
-		VALUES ($1::date - 1, $2, 'CUTOVER', 7, 150), ($1::date, $2, 'CUTOVER', 13, 113)`, day, a.ID)
+		VALUES ($1::date - 1, $2, $3, 7, 150), ($1::date, $2, $3, 13, 113)`, day, a.ID, unit)
 	require.NoError(t, err)
 	monitor := service.NewUpstreamMonitorService(NewUpstreamMonitorRepository(integrationDB))
 	_, err = monitor.SampleNow(ctx)
@@ -130,11 +140,11 @@ func TestUpstreamMonitorWalletCutover(t *testing.T) {
 	require.NoError(t, err)
 	overview, err := monitor.Overview(ctx)
 	require.NoError(t, err)
-	require.Contains(t, overview.Spend, service.UpstreamSpendTotal{Unit: "CUTOVER", Today: 13, Last7Days: 20, Last30Days: 20, WalletSince: day})
+	require.Contains(t, overview.Spend, service.UpstreamSpendTotal{Unit: unit, Today: 13, Last7Days: 20, Last30Days: 20, WalletSince: day})
 	trend, err := monitor.Trend(ctx, 7)
 	require.NoError(t, err)
 	for _, p := range trend {
-		if p.Unit == "CUTOVER" && p.Day == day {
+		if p.Unit == unit && p.Day == day {
 			require.Equal(t, 100.0, *p.BalanceClose)
 			require.EqualValues(t, 1, p.Accounts)
 			return
