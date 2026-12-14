@@ -1,3 +1,5 @@
+SET LOCAL lock_timeout = '2s';
+
 -- Per-account history remains available for key diagnostics. The aggregate
 -- history uses only opaque, tenant-scoped asset identifiers and observations.
 CREATE TABLE IF NOT EXISTS upstream_monitor_asset_daily (
