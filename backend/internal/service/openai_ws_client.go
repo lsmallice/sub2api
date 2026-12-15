@@ -220,7 +220,7 @@ func (d *coderOpenAIWSClientDialer) Dial(
 	wrapped := streamengine.NewCoderWSConn(nil, errOpenAIWSConnClosed)
 	var httpClient *http.Client
 	if proxy := strings.TrimSpace(proxyURL); proxy != "" {
-		proxyClient, err := d.proxyHTTPClient(proxy)
+		proxyClient, err := d.proxyHTTPClientWithPolicy(proxy, publicHostsOnly)
 		if err != nil {
 			return nil, 0, nil, err
 		}
@@ -259,46 +259,57 @@ func (d *coderOpenAIWSClientDialer) Dial(
 }
 
 func (d *coderOpenAIWSClientDialer) proxyHTTPClient(proxy string) (*http.Client, error) {
+	return d.proxyHTTPClientWithPolicy(proxy, false)
+}
+
+func (d *coderOpenAIWSClientDialer) proxyHTTPClientWithPolicy(proxy string, publicHostsOnly bool) (*http.Client, error) {
 	if d == nil {
 		return nil, errors.New("openai ws dialer is nil")
 	}
-	normalizedProxy := strings.TrimSpace(proxy)
-	if normalizedProxy == "" {
-		return nil, errors.New("proxy url is empty")
-	}
-	_, parsedProxyURL, err := proxyurl.Parse(normalizedProxy)
+	normalizedProxy, parsedProxyURL, err := proxyurl.Parse(proxy)
 	if err != nil {
 		return nil, fmt.Errorf("invalid proxy url: %w", err)
+	}
+	if normalizedProxy == "" || parsedProxyURL == nil {
+		return nil, errors.New("proxy url is empty")
+	}
+	cacheKey := normalizedProxy
+	if publicHostsOnly {
+		cacheKey += "|public_only"
 	}
 	now := time.Now().UnixNano()
 
 	d.proxyMu.Lock()
 	defer d.proxyMu.Unlock()
-	if entry, ok := d.proxyClients[normalizedProxy]; ok && entry != nil && entry.client != nil {
+	if entry, ok := d.proxyClients[cacheKey]; ok && entry != nil && entry.client != nil {
 		entry.lastUsedUnixNano = now
 		d.proxyHits.Add(1)
 		return entry.client, nil
 	}
 	d.cleanupProxyClientsLocked(now)
+	dialFn := (&net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	if publicHostsOnly {
+		dialFn = urlvalidator.NewSafeDialContext(urlvalidator.OutboundPolicy{})
+	}
 	transport := &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout:   10 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		DialContext:         dialFn,
 		MaxIdleConns:        openAIWSProxyTransportMaxIdleConns,
 		MaxIdleConnsPerHost: openAIWSProxyTransportMaxIdleConnsPerHost,
 		IdleConnTimeout:     openAIWSProxyTransportIdleConnTimeout,
 		TLSHandshakeTimeout: 10 * time.Second,
 		ForceAttemptHTTP2:   true,
 	}
-	if err := proxyutil.ConfigureTransportProxy(transport, parsedProxyURL); err != nil {
-		return nil, err
+	if err := proxyutil.ConfigureTransportProxyWithDialer(transport, parsedProxyURL, dialFn); err != nil {
+		return nil, fmt.Errorf("configure ws proxy transport: %w", err)
 	}
 	client := &http.Client{
 		Transport:     transport,
 		CheckRedirect: disallowOpenAIWSRedirects,
 	}
-	d.proxyClients[normalizedProxy] = &openAIWSProxyClientEntry{
+	d.proxyClients[cacheKey] = &openAIWSProxyClientEntry{
 		client:           client,
 		lastUsedUnixNano: now,
 	}

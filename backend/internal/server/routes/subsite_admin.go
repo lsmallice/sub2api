@@ -80,9 +80,11 @@ func RegisterSubsiteAdminRoutesWithSettings(
 	group.GET("/brand", h.SubsiteAdmin.GetBrand)
 	group.PUT("/brand", h.SubsiteAdmin.UpdateBrand)
 
-	// Custom Domains
+	// Custom & Wildcard Domains
 	group.GET("/domains", h.SubsiteAdmin.ListDomains)
 	group.POST("/domains", h.SubsiteAdmin.AddDomain)
+	group.POST("/domains/wildcard", h.SubsiteAdmin.ClaimWildcardDomain)
+	group.POST("/domains/:id/primary", h.SubsiteAdmin.SetPrimaryDomain)
 	group.POST("/domains/:id/verify-dns", heavy, h.SubsiteAdmin.VerifyDomainDNS)
 	group.POST("/domains/:id/check-cname", heavy, h.SubsiteAdmin.CheckDomainCNAME)
 	group.POST("/domains/:id/check-https", heavy, h.SubsiteAdmin.CheckDomainHTTPS)
@@ -107,6 +109,7 @@ func RegisterSubsiteAdminRoutesWithSettings(
 
 	// Downstream Users, L2 Pricing & Tier-4 Assisted Security
 	group.GET("/users", h.SubsiteAdmin.ListUsers)
+	group.POST("/users", stepUp, heavy, h.SubsiteAdmin.CreateUser)
 	group.POST("/users/batch", stepUp, h.SubsiteAdmin.BatchUsers)
 	group.GET("/users/:id", h.SubsiteAdmin.GetUser)
 	group.GET("/users/:id/clawback-preview", h.SubsiteAdmin.GetUserClawbackPreview)
@@ -142,6 +145,8 @@ func RegisterSubsiteAdminRoutesWithSettings(
 	usage.GET("/users", h.SubsiteAdmin.SearchUsageUsers)
 	usage.GET("/api-keys", h.SubsiteAdmin.SearchUsageAPIKeys)
 	usage.GET("/groups", h.SubsiteAdmin.ListUsageGroups)
+	usage.GET("/errors", h.SubsiteAdmin.ListUsageErrors)
+	usage.GET("/errors/:id", h.SubsiteAdmin.GetUsageErrorDetail)
 
 	// Orders, Commission Ledger & Wallet
 	group.GET("/orders", heavy, h.SubsiteAdmin.ListOrders)
@@ -225,6 +230,13 @@ func RegisterSubsiteAdminRoutesWithSettings(
 	selfAccounts.POST("/:id/upstream-request-id-header/detect", stepUp, heavy, h.SubsiteAdmin.DetectSelfOperatedAccountUpstreamRequestIDHeader)
 	selfAccounts.POST("/:id/upstream-billing-probe", heavy, h.SubsiteAdmin.ProbeSelfOperatedAccountUpstreamBilling)
 	selfAccounts.PUT("/:id/upstream-billing-probe", stepUp, h.SubsiteAdmin.SetSelfOperatedAccountUpstreamBillingProbeEnabled)
+	selfAccounts.GET("/:id/scheduled-test-plans", h.SubsiteAdmin.ListSelfOperatedScheduledTestPlans)
+
+	selfScheduled := group.Group("/self-operated/scheduled-test-plans")
+	selfScheduled.POST("", stepUp, heavy, h.SubsiteAdmin.CreateSelfOperatedScheduledTestPlan)
+	selfScheduled.PUT("/:id", stepUp, heavy, h.SubsiteAdmin.UpdateSelfOperatedScheduledTestPlan)
+	selfScheduled.DELETE("/:id", stepUp, h.SubsiteAdmin.DeleteSelfOperatedScheduledTestPlan)
+	selfScheduled.GET("/:id/results", heavy, h.SubsiteAdmin.ListSelfOperatedScheduledTestResults)
 
 	selfGroups := group.Group("/self-operated/groups")
 	selfGroups.GET("", h.SubsiteAdmin.ListSelfOperatedGroups)
@@ -240,6 +252,8 @@ func RegisterSubsiteAdminRoutesWithSettings(
 	selfGroups.PUT("/:id/accounts", stepUp, h.SubsiteAdmin.BindSelfOperatedGroupAccounts)
 	selfGroups.GET("/:id/auto-priority/preview", h.SubsiteAdmin.PreviewSelfOperatedGroupAutoPriority)
 	selfGroups.POST("/:id/auto-priority", stepUp, h.SubsiteAdmin.AutoConfigureSelfOperatedGroupPriority)
+	selfGroups.GET("/:id/quality-check", h.SubsiteAdmin.GetSelfOperatedGroupQualityCheck)
+	selfGroups.PUT("/:id/quality-check", stepUp, h.SubsiteAdmin.SetSelfOperatedGroupQualityCheck)
 	selfGroups.DELETE("/:id", stepUp, h.SubsiteAdmin.DeleteSelfOperatedGroup)
 
 	// Self-Operated Channel Pricing + Peak/Valley (R5 Part A)
@@ -272,4 +286,14 @@ func RegisterSubsiteAdminRoutesWithSettings(
 	selfMonitorV2.GET("/users", h.SubsiteAdmin.GetSelfOperatedChannelMonitorUsers)
 	selfMonitorV2.GET("/quality-events", h.SubsiteAdmin.GetSelfOperatedChannelMonitorQualityEvents)
 	selfMonitorV2.GET("/quality-events/:id/artwork", h.SubsiteAdmin.GetSelfOperatedChannelMonitorQualityArtwork)
+
+	// Self-Operated Static Proxy Pool (HTTP/HTTPS/SOCKS5/SOCKS5H only)
+	selfProxies := group.Group("/self-operated/proxies")
+	selfProxies.GET("", h.SubsiteAdmin.ListSelfOperatedProxies)
+	selfProxies.GET("/all", h.SubsiteAdmin.ListAllActiveSelfOperatedProxies)
+	selfProxies.POST("", stepUp, h.SubsiteAdmin.CreateSelfOperatedProxy)
+	selfProxies.POST("/test-preview", stepUp, heavy, h.SubsiteAdmin.TestSelfOperatedProxyPreview)
+	selfProxies.PUT("/:id", stepUp, h.SubsiteAdmin.UpdateSelfOperatedProxy)
+	selfProxies.DELETE("/:id", stepUp, h.SubsiteAdmin.DeleteSelfOperatedProxy)
+	selfProxies.POST("/:id/test", stepUp, heavy, h.SubsiteAdmin.TestSelfOperatedProxy)
 }

@@ -63,9 +63,11 @@ func ProvideAdminHandlers(
 	userService *service.UserService,
 	admin2FAReset *service.Admin2FAResetService,
 	usageExportService *service.UsageExportService,
+	pricingIntegrityService *service.PricingIntegrityService,
 ) *AdminHandlers {
 	accountHandler.SetUpstreamBillingProbeService(upstreamBillingProbe)
 	channelHandler.SetUpstreamBillingProbeService(upstreamBillingProbe)
+	channelHandler.SetPricingIntegrityService(pricingIntegrityService)
 	accountHandler.SetOllamaCloudUsageService(ollamaCloudUsage)
 	accountHandler.SetCodexTicketSettings(settingService)
 	accountHandler.SetClaudeResetCreditService(claudeResetCredits)
@@ -266,16 +268,21 @@ func ProvideSubsiteAdminHandler(
 func ProvideSubsiteAdminHandlerWithDeps(
 	consoleSvc *service.SubsiteConsoleService,
 	usageSvc *service.UsageService,
+	opsSvc *service.OpsService,
 	channelSvc *service.ChannelService,
 	billingSvc *service.BillingService,
 	pricingSvc *service.PricingService,
 	channelMonitorV2Svc *service.ChannelMonitorV2Service,
 	settingSvc *service.SettingService,
+	scheduledTestSvc *service.ScheduledTestService,
+	groupQualityCheckSvc *service.GroupQualityCheckService,
 ) *SubsiteAdminHandler {
 	h := NewSubsiteAdminHandler(consoleSvc)
 	h.SetUsageService(usageSvc)
+	h.SetOpsService(opsSvc)
 	h.SetChannelDeps(channelSvc, billingSvc, pricingSvc)
 	h.SetChannelMonitorV2Deps(channelMonitorV2Svc, settingSvc)
+	h.SetScheduledQualityDeps(scheduledTestSvc, groupQualityCheckSvc)
 	return h
 }
 

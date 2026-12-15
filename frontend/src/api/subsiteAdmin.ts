@@ -42,12 +42,15 @@ import type {
   UpstreamBillingProbeResult,
   UpstreamBillingProbeSnapshot,
   UpstreamBillingRatesResponse,
-  UsageQueryParams
+  UsageQueryParams,
+  UserErrorRequest,
+  UserErrorRequestDetail
 } from '@/types'
 
 export type SubsiteStatus = 'pending' | 'active' | 'suspended' | 'closed'
 export type SubsiteRebateMode = 'spread_only' | 'hybrid'
 export type SubsiteDomainStatus = 'pending' | 'dns_verified' | 'active' | 'disabled'
+export type SubsiteDomainType = 'custom' | 'wildcard'
 export type SubsiteCertStatus = 'pending_dns' | 'pending_cert' | 'active' | 'error'
 export type SubsiteCommissionStatus = 'frozen' | 'thawed' | 'settled' | 'reversed'
 export type SubsiteDomainErrorCode =
@@ -149,6 +152,9 @@ export interface SubsiteDomain {
   id: number
   subsite_id: number
   domain: string
+  domain_type?: SubsiteDomainType
+  wildcard_base_domain?: string
+  wildcard_prefix?: string
   verify_token: string
   txt_record_host?: string
   cname_target?: string
@@ -369,6 +375,12 @@ export interface SubsiteDownstreamUserApiKey {
 export interface ResetSubsiteUserPasswordRequest {
   mode: 'reset_link'
   reason: string
+}
+
+export interface CreateSubsiteUserRequest {
+  email: string
+  password: string
+  username?: string
 }
 
 export interface ResetSubsiteUserPasswordResponse {
@@ -670,6 +682,7 @@ export interface SubsiteListQuery {
   page_size?: number
   search?: string
   status?: string
+  exclude_disabled?: boolean
   balance_disabled?: string
   action?: string
 }
@@ -691,18 +704,54 @@ export async function updateBrand(payload: Partial<SubsiteBrandConfig>): Promise
   return data
 }
 
-export async function listDomains(): Promise<{ items: SubsiteDomain[]; cname_target?: string }> {
-  const { data } = await apiClient.get<{ items?: SubsiteDomain[]; cname_target?: string } | SubsiteDomain[]>(
-    '/subsite-admin/domains',
-  )
+export interface SubsiteDomainListResponse {
+  items: SubsiteDomain[]
+  cname_target?: string
+  wildcard_base_domains?: string[]
+  wildcard_max_per_subsite?: number
+  wildcard_used_count?: number
+}
+
+export async function listDomains(): Promise<SubsiteDomainListResponse> {
+  const { data } = await apiClient.get<
+    | {
+        items?: SubsiteDomain[]
+        cname_target?: string
+        wildcard_base_domains?: string[]
+        wildcard_max_per_subsite?: number
+        wildcard_used_count?: number
+      }
+    | SubsiteDomain[]
+  >('/subsite-admin/domains')
   if (Array.isArray(data)) {
     return { items: data }
   }
-  return { items: Array.isArray(data?.items) ? data.items : [], cname_target: data?.cname_target }
+  return {
+    items: Array.isArray(data?.items) ? data.items : [],
+    cname_target: data?.cname_target,
+    wildcard_base_domains: Array.isArray(data?.wildcard_base_domains) ? data.wildcard_base_domains : [],
+    wildcard_max_per_subsite:
+      typeof data?.wildcard_max_per_subsite === 'number' ? data.wildcard_max_per_subsite : undefined,
+    wildcard_used_count: typeof data?.wildcard_used_count === 'number' ? data.wildcard_used_count : undefined,
+  }
 }
 
 export async function addDomain(payload: { domain: string; is_primary?: boolean }): Promise<SubsiteDomain> {
   const { data } = await apiClient.post<SubsiteDomain>('/subsite-admin/domains', payload)
+  return data
+}
+
+export async function claimWildcardDomain(payload: {
+  prefix: string
+  base_domain?: string
+  is_primary?: boolean
+}): Promise<SubsiteDomain> {
+  const { data } = await apiClient.post<SubsiteDomain>('/subsite-admin/domains/wildcard', payload)
+  return data
+}
+
+export async function setPrimaryDomain(id: number): Promise<SubsiteDomain> {
+  const { data } = await apiClient.post<SubsiteDomain>(`/subsite-admin/domains/${id}/primary`)
   return data
 }
 
@@ -860,6 +909,13 @@ export async function listUsers(
   const { data } = await apiClient.get<PaginatedResponse<SubsiteDownstreamUser>>('/subsite-admin/users', {
     params,
   })
+  return data
+}
+
+export async function createUser(
+  payload: CreateSubsiteUserRequest,
+): Promise<SubsiteDownstreamUser> {
+  const { data } = await apiClient.post<SubsiteDownstreamUser>('/subsite-admin/users', payload)
   return data
 }
 
@@ -1474,6 +1530,16 @@ export interface SubsiteSelfOperatedAccount {
   concurrency: number
   current_concurrency?: number | null
   load_factor?: number | null
+  proxy_id?: number | null
+  proxy?: {
+    id: number
+    name: string
+    protocol: string
+    host: string
+    port: number
+    username?: string | null
+    status: string
+  } | null
   priority: number
   rate_multiplier?: number | null
   status: 'active' | 'disabled' | 'error' | string
@@ -1510,6 +1576,7 @@ export interface CreateSubsiteSelfOperatedAccountRequest {
   priority?: number
   rate_multiplier?: number | null
   load_factor?: number | null
+  proxy_id?: number | null
   group_ids?: number[]
   expires_at?: number | null
   auto_pause_on_expired?: boolean
@@ -1530,6 +1597,8 @@ export interface UpdateSubsiteSelfOperatedAccountRequest {
   load_factor?: number | null
   status?: 'active' | 'disabled'
   schedulable?: boolean
+  proxy_id?: number | null
+  clear_proxy?: boolean
   group_ids?: number[]
   expires_at?: number | null
   auto_pause_on_expired?: boolean
@@ -1581,6 +1650,7 @@ export interface SubsiteSelfOperatedGroup {
   active_account_count: number
   current_concurrency?: number
   max_concurrency?: number
+  quality_check_enabled?: boolean
   bound_accounts?: SubsiteSelfOperatedGroupBoundAccount[]
   account_groups?: SubsiteSelfOperatedGroupBoundAccount[]
   created_at: string
@@ -2251,6 +2321,59 @@ export async function listUsageGroups(): Promise<SubsiteUsageGroupOption[]> {
   return data
 }
 
+export interface SubsiteUsageError extends UserErrorRequest {
+  user_id?: number
+  user_email?: string
+  api_key_id?: number
+  group_id?: number
+  request_id?: string
+  duration_ms?: number
+  is_self_operated: boolean
+  account_id?: number
+  account_name?: string
+  upstream_model?: string
+  upstream_request_id?: string
+  provider_error_code?: string
+  network_error_type?: string
+}
+
+export interface SubsiteUsageErrorDetail extends SubsiteUsageError, UserErrorRequestDetail {}
+
+export interface SubsiteUsageErrorsParams {
+  page?: number
+  page_size?: number
+  start_date?: string
+  end_date?: string
+  timezone?: string
+  user_id?: number
+  api_key_id?: number
+  group_id?: number
+  model?: string
+  platform?: string
+  status_code?: number
+  category?: string
+  request_id?: string
+  sort_by?: string
+  sort_order?: 'asc' | 'desc'
+}
+
+export async function listUsageErrors(
+  params: SubsiteUsageErrorsParams,
+): Promise<PaginatedResponse<SubsiteUsageError>> {
+  const { data } = await apiClient.get<PaginatedResponse<SubsiteUsageError>>(
+    '/subsite-admin/usage/errors',
+    { params },
+  )
+  return data
+}
+
+export async function getUsageErrorDetail(id: number): Promise<SubsiteUsageErrorDetail> {
+  const { data } = await apiClient.get<SubsiteUsageErrorDetail>(
+    `/subsite-admin/usage/errors/${id}`,
+  )
+  return data
+}
+
 // ==================== Unified Duplicate & Batch Operations ====================
 
 export interface SubsiteBatchItemResult {
@@ -2288,6 +2411,8 @@ export interface BatchSelfOperatedAccountUpdates {
   priority?: number
   group_ids?: number[]
   schedulable?: boolean
+  proxy_id?: number | null
+  clear_proxy?: boolean
 }
 
 export interface BatchSelfOperatedAccountsRequest {
@@ -2715,12 +2840,342 @@ export async function fetchSubsiteWithdrawalAlipayQRBlob(
   return data
 }
 
+// ==================== Self-Operated Static Proxy Pool ====================
+
+export type SubsiteSelfOperatedProxyProtocol = 'http' | 'https' | 'socks5' | 'socks5h'
+export type SubsiteSelfOperatedProxyFallbackMode = 'none' | 'proxy' | 'direct'
+
+export interface SubsiteSelfOperatedProxy {
+  id: number
+  name: string
+  protocol: SubsiteSelfOperatedProxyProtocol | string
+  host: string
+  port: number
+  username: string
+  has_password: boolean
+  status: 'active' | 'inactive' | 'expired' | string
+  expires_at?: string | null
+  fallback_mode: SubsiteSelfOperatedProxyFallbackMode | string
+  backup_proxy_id?: number | null
+  expiry_warn_days: number
+  account_count: number
+  created_at: string
+  updated_at: string
+}
+
+export interface SubsiteSelfOperatedProxyQuery extends SubsiteListQuery {
+  protocol?: string
+  status?: string
+  sort_by?: string
+  sort_order?: 'asc' | 'desc'
+}
+
+export interface CreateSubsiteSelfOperatedProxyRequest {
+  name: string
+  protocol: SubsiteSelfOperatedProxyProtocol
+  host: string
+  port: number
+  username?: string
+  password?: string
+  expires_at?: number | null
+  fallback_mode?: SubsiteSelfOperatedProxyFallbackMode
+  backup_proxy_id?: number | null
+  expiry_warn_days?: number
+}
+
+export interface UpdateSubsiteSelfOperatedProxyRequest {
+  name?: string
+  protocol?: SubsiteSelfOperatedProxyProtocol
+  host?: string
+  port?: number
+  username?: string
+  password?: string
+  clear_password?: boolean
+  status?: 'active' | 'inactive'
+  expires_at?: number | null
+  fallback_mode?: SubsiteSelfOperatedProxyFallbackMode
+  backup_proxy_id?: number | null
+  expiry_warn_days?: number
+}
+
+export interface SubsiteSelfOperatedProxyPreviewRequest {
+  protocol: SubsiteSelfOperatedProxyProtocol
+  host: string
+  port: number
+  username?: string
+  password?: string
+}
+
+export interface SubsiteSelfOperatedProxyTestResult {
+  success: boolean
+  message: string
+  latency_ms?: number
+  ip_address?: string
+  city?: string
+  region?: string
+  country?: string
+  country_code?: string
+}
+
+export async function listSelfOperatedProxies(
+  params?: SubsiteSelfOperatedProxyQuery,
+): Promise<PaginatedResponse<SubsiteSelfOperatedProxy>> {
+  const { data } = await apiClient.get<PaginatedResponse<SubsiteSelfOperatedProxy>>(
+    '/subsite-admin/self-operated/proxies',
+    { params },
+  )
+  return data
+}
+
+export async function listAllSelfOperatedProxies(): Promise<SubsiteSelfOperatedProxy[]> {
+  const { data } = await apiClient.get<SubsiteSelfOperatedProxy[]>(
+    '/subsite-admin/self-operated/proxies/all',
+  )
+  return data
+}
+
+export async function createSelfOperatedProxy(
+  payload: CreateSubsiteSelfOperatedProxyRequest,
+): Promise<SubsiteSelfOperatedProxy> {
+  const { data } = await apiClient.post<SubsiteSelfOperatedProxy>(
+    '/subsite-admin/self-operated/proxies',
+    payload,
+  )
+  return data
+}
+
+export async function updateSelfOperatedProxy(
+  id: number,
+  payload: UpdateSubsiteSelfOperatedProxyRequest,
+): Promise<SubsiteSelfOperatedProxy> {
+  const { data } = await apiClient.put<SubsiteSelfOperatedProxy>(
+    `/subsite-admin/self-operated/proxies/${id}`,
+    payload,
+  )
+  return data
+}
+
+export async function deleteSelfOperatedProxy(id: number): Promise<{ deleted: boolean }> {
+  const { data } = await apiClient.delete<{ deleted: boolean }>(
+    `/subsite-admin/self-operated/proxies/${id}`,
+  )
+  return data
+}
+
+export async function testSelfOperatedProxy(
+  id: number,
+): Promise<SubsiteSelfOperatedProxyTestResult> {
+  const { data } = await apiClient.post<SubsiteSelfOperatedProxyTestResult>(
+    `/subsite-admin/self-operated/proxies/${id}/test`,
+  )
+  return data
+}
+
+export async function testSelfOperatedProxyPreview(
+  payload: SubsiteSelfOperatedProxyPreviewRequest,
+): Promise<SubsiteSelfOperatedProxyTestResult> {
+  const { data } = await apiClient.post<SubsiteSelfOperatedProxyTestResult>(
+    '/subsite-admin/self-operated/proxies/test-preview',
+    payload,
+  )
+  return data
+}
+
+// --- Self-Operated Scheduled Quality/Degradation Probes (#1071) ---
+
+export interface SubsiteScheduledTestStopRule {
+  type: 'fingerprint_mismatch' | 'total_score_below' | 'section_status'
+  threshold?: number | null
+  section?: string
+  status?: string
+}
+
+export interface SubsiteScheduledTestStopCondition {
+  match: 'any' | 'all'
+  expected_model: string
+  rules: SubsiteScheduledTestStopRule[]
+}
+
+export interface SubsiteScheduledTestQualityConfig {
+  protocol: 'auto' | 'chat' | 'anthropic' | 'openai'
+  timeout: number
+  sections: string[]
+  stop_condition?: SubsiteScheduledTestStopCondition
+}
+
+export interface SubsiteScheduledTestActiveAudit {
+  id: string
+  status: string
+  started_at: string
+  expires_at: number
+}
+
+export interface SubsiteScheduledTestPlan {
+  id: number
+  account_id: number
+  group_id?: number | null
+  model_id: string
+  cron_expression: string
+  enabled: boolean
+  max_results: number
+  auto_recover: boolean
+  quality_check_enabled: boolean
+  quality_provider: 'quality_audit' | string
+  quality_config: SubsiteScheduledTestQualityConfig
+  active_audit?: SubsiteScheduledTestActiveAudit
+  last_run_at: string | null
+  next_run_at: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface SubsiteScheduledTestQuota {
+  total_plans: number
+  max_plans: number
+  enabled_quality_plans: number
+  max_enabled_quality_plans: number
+  account_quality_plans: number
+  max_account_quality_plans: number
+}
+
+export interface SubsiteScheduledTestPlanListResponse {
+  plans: SubsiteScheduledTestPlan[]
+  quota: SubsiteScheduledTestQuota
+}
+
+export interface SubsiteScheduledTestResult {
+  id: number
+  plan_id: number
+  status: string
+  response_text: string
+  error_message: string
+  latency_ms: number
+  started_at: string
+  finished_at: string
+  created_at: string
+}
+
+export interface CreateSubsiteScheduledTestPlanRequest {
+  account_id: number
+  group_id?: number | null
+  model_id: string
+  cron_expression: string
+  enabled?: boolean
+  max_results?: number
+  auto_recover?: boolean
+  quality_check_enabled?: boolean
+  quality_provider?: 'quality_audit'
+  quality_config?: SubsiteScheduledTestQualityConfig
+}
+
+export interface UpdateSubsiteScheduledTestPlanRequest {
+  group_id?: number | null
+  model_id?: string
+  cron_expression?: string
+  enabled?: boolean
+  max_results?: number
+  auto_recover?: boolean
+  quality_check_enabled?: boolean
+  quality_provider?: 'quality_audit'
+  quality_config?: SubsiteScheduledTestQualityConfig
+}
+
+export interface SubsiteGroupQualityStatus {
+  group_id: number
+  enabled: boolean
+  status: 'unknown' | 'healthy' | 'suspect' | string
+  checked_accounts: number
+  degraded_accounts: number
+  last_run_at: string | null
+}
+
+export interface SubsiteGroupQualityCheckSettings {
+  group_id: number
+  enabled: boolean
+  interval_minutes: number
+  last_run_at: string | null
+  created_at: string
+  updated_at: string
+}
+
+export async function listSelfOperatedScheduledTestPlans(
+  accountId: number,
+): Promise<SubsiteScheduledTestPlanListResponse> {
+  const { data } = await apiClient.get<SubsiteScheduledTestPlanListResponse>(
+    `/subsite-admin/self-operated/accounts/${accountId}/scheduled-test-plans`,
+  )
+  return data
+}
+
+export async function createSelfOperatedScheduledTestPlan(
+  payload: CreateSubsiteScheduledTestPlanRequest,
+): Promise<SubsiteScheduledTestPlan> {
+  const { data } = await apiClient.post<SubsiteScheduledTestPlan>(
+    '/subsite-admin/self-operated/scheduled-test-plans',
+    payload,
+  )
+  return data
+}
+
+export async function updateSelfOperatedScheduledTestPlan(
+  id: number,
+  payload: UpdateSubsiteScheduledTestPlanRequest,
+): Promise<SubsiteScheduledTestPlan> {
+  const { data } = await apiClient.put<SubsiteScheduledTestPlan>(
+    `/subsite-admin/self-operated/scheduled-test-plans/${id}`,
+    payload,
+  )
+  return data
+}
+
+export async function deleteSelfOperatedScheduledTestPlan(id: number): Promise<void> {
+  await apiClient.delete(`/subsite-admin/self-operated/scheduled-test-plans/${id}`)
+}
+
+export async function listSelfOperatedScheduledTestResults(
+  planId: number,
+  params?: { limit?: number; after_id?: number },
+): Promise<SubsiteScheduledTestResult[]> {
+  const { data } = await apiClient.get<SubsiteScheduledTestResult[]>(
+    `/subsite-admin/self-operated/scheduled-test-plans/${planId}/results`,
+    {
+      params: {
+        ...(params?.limit ? { limit: params.limit } : {}),
+        ...(params?.after_id && params.after_id > 0 ? { after_id: params.after_id } : {}),
+      },
+    },
+  )
+  return data ?? []
+}
+
+export async function getSelfOperatedGroupQualityCheck(
+  groupId: number,
+): Promise<SubsiteGroupQualityStatus> {
+  const { data } = await apiClient.get<SubsiteGroupQualityStatus>(
+    `/subsite-admin/self-operated/groups/${groupId}/quality-check`,
+  )
+  return data
+}
+
+export async function setSelfOperatedGroupQualityCheck(
+  groupId: number,
+  enabled: boolean,
+): Promise<SubsiteGroupQualityCheckSettings> {
+  const { data } = await apiClient.put<SubsiteGroupQualityCheckSettings>(
+    `/subsite-admin/self-operated/groups/${groupId}/quality-check`,
+    { enabled },
+  )
+  return data
+}
+
 export const subsiteAdminAPI = {
   getOverview,
   getBrand,
   updateBrand,
   listDomains,
   addDomain,
+  claimWildcardDomain,
+  setPrimaryDomain,
   verifyDomainDNS,
   checkDomainCNAME,
   checkDomainHTTPS,
@@ -2739,6 +3194,7 @@ export const subsiteAdminAPI = {
   deleteAnnouncement,
   batchUpdateAnnouncements,
   listUsers,
+  createUser,
   getUser,
   updateUserStatus,
   updateUserBalanceDisabled,
@@ -2833,12 +3289,21 @@ export const subsiteAdminAPI = {
   searchUsageUsers,
   searchUsageApiKeys,
   listUsageGroups,
+  listUsageErrors,
+  getUsageErrorDetail,
   listAuditLogs,
   getSecurityConfig,
   updateSecurityCaptcha,
   updateSecurityOAuth,
   updateSecuritySMTP,
   testSecuritySMTP,
+  listSelfOperatedScheduledTestPlans,
+  createSelfOperatedScheduledTestPlan,
+  updateSelfOperatedScheduledTestPlan,
+  deleteSelfOperatedScheduledTestPlan,
+  listSelfOperatedScheduledTestResults,
+  getSelfOperatedGroupQualityCheck,
+  setSelfOperatedGroupQualityCheck,
   getSubsitePayoutAccount,
   sendSubsitePayoutVerifyCode,
   updateSubsitePayoutAccount,
@@ -2848,6 +3313,13 @@ export const subsiteAdminAPI = {
   createSubsiteWithdrawal,
   cancelSubsiteWithdrawal,
   fetchSubsiteWithdrawalAlipayQRBlob,
+  listSelfOperatedProxies,
+  listAllSelfOperatedProxies,
+  createSelfOperatedProxy,
+  updateSelfOperatedProxy,
+  deleteSelfOperatedProxy,
+  testSelfOperatedProxy,
+  testSelfOperatedProxyPreview,
 }
 
 export default subsiteAdminAPI

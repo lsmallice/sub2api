@@ -623,6 +623,7 @@ func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smt
 	if v, ok := settings[SettingKeyBillingInflightReservationEnabled]; ok && v != "" {
 		result.InflightReservationEnabled = v == "true"
 	}
+	result.BillingPricingGuardSettings = ParseBillingPricingGuardSettings(settings[SettingKeyBillingPricingGuardSettings])
 	if v, ok := settings[SettingKeyRewriteMessageCacheControl]; ok && v != "" {
 		result.RewriteMessageCacheControl = v == "true"
 	} else {
@@ -786,6 +787,7 @@ func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smt
 	maxOutCap := parseMaxOutputTokensCapSettings(settings)
 	result.MaxOutputTokensCapEnabled = maxOutCap.Enabled
 	result.MaxOutputTokensGlobalCap = maxOutCap.GlobalCap
+	result.ReleaseChangelog = strings.TrimSpace(settings[SettingKeyReleaseChangelog])
 
 	// Publish Grok default model_mapping options for accounts with empty mapping.
 	xai.SetRuntimeModelMappingOptions(xai.ModelMappingOptions{

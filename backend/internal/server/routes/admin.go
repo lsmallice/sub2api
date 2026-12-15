@@ -217,7 +217,7 @@ func RegisterAdminRoutes(
 		registerGroupQualityCheckRoutes(admin, h)
 
 		// 渠道管理
-		registerChannelRoutes(admin, h)
+		registerChannelRoutes(admin, h, panelRateLimiter)
 
 		// 渠道监控
 		registerChannelMonitorV2Routes(admin, h, settingService)
@@ -394,6 +394,7 @@ func registerOpsRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		ops.GET("/dashboard/snapshot-v2", h.Admin.Ops.GetDashboardSnapshotV2)
 		ops.GET("/dashboard/overview", h.Admin.Ops.GetDashboardOverview)
 		ops.GET("/dashboard/throughput-trend", h.Admin.Ops.GetDashboardThroughputTrend)
+		ops.GET("/dashboard/system-metrics-trend", h.Admin.Ops.GetDashboardSystemMetricsTrend)
 		ops.GET("/dashboard/latency-histogram", h.Admin.Ops.GetDashboardLatencyHistogram)
 		ops.GET("/dashboard/error-trend", h.Admin.Ops.GetDashboardErrorTrend)
 		ops.GET("/dashboard/error-distribution", h.Admin.Ops.GetDashboardErrorDistribution)
@@ -556,6 +557,7 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 		accounts.PUT("/:id/grok-media-eligibility", h.Admin.Account.UpdateGrokMediaEligibility)
 		accounts.PUT("/:id/upstream-billing-probe", h.Admin.Account.SetUpstreamBillingProbeEnabled)
 		accounts.POST("/:id/upstream-billing-probe", h.Admin.Account.ProbeUpstreamBilling)
+		accounts.POST("/:id/multimodal-probe", h.Admin.Account.ProbeOpenAIMultimodal)
 
 		// 上游失败现场：SUB2API_DEBUG_DUMP_DIR 打开时落盘的 txt，可直接下载。
 		// dump 内含客户端请求体与上游响应体（用户提示词、工具结果），与
@@ -994,7 +996,7 @@ func registerTLSFingerprintProfileRoutes(admin *gin.RouterGroup, h *handler.Hand
 	}
 }
 
-func registerChannelRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerChannelRoutes(admin *gin.RouterGroup, h *handler.Handlers, panelRateLimiter *middleware.PanelRateLimiter) {
 	channels := admin.Group("/channels")
 	{
 		channels.GET("", h.Admin.Channel.List)
@@ -1003,7 +1005,9 @@ func registerChannelRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		channels.GET("/:id/operations", h.Admin.Channel.OperationsCatalog)
 		channels.POST("/:id/operations", h.Admin.Channel.MutateOperations)
 		channels.GET("/pricing/sync-models", h.Admin.Channel.SyncPricingModels)
+		channels.GET("/pricing/integrity", panelRateLimiter.Heavy(), h.Admin.Channel.PricingIntegrity)
 		channels.POST("/pricing/sync-upstream-time-pricing", h.Admin.Channel.SyncUpstreamTimePricing)
+		channels.POST("/billing-preview", h.Admin.Channel.PreviewBillingResolution)
 		channels.POST("/domestic-pricing-batch", h.Admin.Channel.DomesticPricingBatch)
 		channels.GET("/:id", h.Admin.Channel.GetByID)
 		channels.POST("", h.Admin.Channel.Create)

@@ -699,6 +699,8 @@ const (
 	// SettingKeyBillingInflightReservationEnabled 余额模式「在途预留」运行时开关（默认 false）。
 	// 空值时回退到部署配置 billing.inflight_reservation.enabled。
 	SettingKeyBillingInflightReservationEnabled = "billing_inflight_reservation_enabled"
+	// SettingKeyBillingPricingGuardSettings 缺失定价守卫与回退策略配置（JSON，默认 legacy + default）。
+	SettingKeyBillingPricingGuardSettings = "billing_pricing_guard_settings"
 	// SettingKeyEnableClientDatelineNormalization 是否对 Anthropic OAuth/SetupToken 账号
 	// 的 /v1/messages 请求体做客户端 dateline 归一化（默认 true）。
 	// 归一化把 system prompt / <system-reminder> 块中 "Today's date is …" 语句里的
@@ -785,6 +787,17 @@ const SettingKeyUsageUserRankingEnabled = "usage_user_ranking_enabled"
 // custom subsite domains. Empty value falls back to cfg.Subsite.CnameTarget.
 const SettingKeySubsiteCnameTarget = "subsite_cname_target"
 
+// Isolated neutral wildcard base-domain provisioning settings for subsites (Issue #1034).
+const (
+	SettingKeySubsiteWildcardBaseDomains   = "subsite_wildcard_base_domains"
+	SettingKeySubsiteWildcardMaxPerSubsite = "subsite_wildcard_max_per_subsite"
+
+	SubsiteDefaultWildcardMaxPerSubsite = 1
+	SubsiteMinWildcardMaxPerSubsite     = 1
+	SubsiteMaxWildcardMaxPerSubsite     = 10
+	SubsiteMaxWildcardBaseDomains       = 10
+)
+
 // Subsite self-application configuration keys and defaults.
 const (
 	SettingKeySubsiteSelfApplyEnabled       = "subsite_self_apply_enabled"
@@ -845,3 +858,7 @@ const (
 	SettingKeyMaxOutputTokensCapEnabled = "max_output_tokens_cap_enabled"
 	SettingKeyMaxOutputTokensGlobalCap  = "max_output_tokens_global_cap"
 )
+
+// Sanitized in-app release changelog JSON override (Issue #1072).
+// Empty value falls back to the embedded sanitized release notes for the current build.
+const SettingKeyReleaseChangelog = "release_changelog"

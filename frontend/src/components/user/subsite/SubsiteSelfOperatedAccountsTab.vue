@@ -226,6 +226,7 @@
       @close="closeActionMenu"
       @test="openTestAccount"
       @view-models="openModelsModal"
+      @schedule="openScheduledTestsModal"
       @duplicate="handleDuplicateAccount"
       @recover-state="handleRecoverAccountState"
       @delete="(acc) => { pendingDeleteAccount = acc }"
@@ -237,6 +238,7 @@
       :account="detailAccount"
       :groups="normalizedGroups"
       :now="upstreamBillingNow"
+      :probing-upstream-billing="detailAccount ? probingUpstreamBilling.has(detailAccount.id) : false"
       :global-probe-enabled="true"
       mode="subsite"
       :capabilities="adapter.tableCapabilities"
@@ -245,6 +247,7 @@
       @edit="(acc) => { detailOpen = false; openEditAccountDialog(acc) }"
       @test="openTestAccount"
       @view-models="openModelsModal"
+      @schedule="openScheduledTestsModal"
       @probe-upstream-billing="(acc) => handleProbeUpstreamBilling(acc)"
       @show-temp-unsched="openTempUnschedDialog"
     />
@@ -254,6 +257,7 @@
       v-if="createModalOpen"
       :show="createModalOpen"
       :groups="normalizedGroups"
+      :proxies="normalizedProxies"
       :adapter="adapter"
       @close="createModalOpen = false"
       @created="handleAccountCreated"
@@ -265,6 +269,7 @@
       :show="editModalOpen"
       :account="editingAccount"
       :groups="normalizedGroups"
+      :proxies="normalizedProxies"
       :adapter="adapter"
       :loading="editLoading"
       @close="closeEditModal"
@@ -277,6 +282,8 @@
       :account-ids="batchEditIds"
       :selected-platforms="batchEditPlatforms"
       :groups="normalizedGroups"
+      :proxies="normalizedProxies"
+      :test-proxy-fn="adapter.testProxy"
       :read-only="readOnly"
       @close="closeBatchEditDialog"
       @updated="handleBatchEditCompleted"
@@ -286,6 +293,7 @@
       v-if="Boolean(testingAccount)"
       :show="Boolean(testingAccount)"
       :account="testingAccount"
+      :groups="normalizedGroups"
       :fetch-models="subsiteAdminAPI.getSelfOperatedAccountModels"
       :build-test-url="subsiteAdminAPI.getSelfOperatedAccountTestUrl"
       :on-fix-account="handleFixTestedAccount"
@@ -310,6 +318,15 @@
       :read-only="readOnly"
       @close="modelsAccount = null"
       @synced="() => loadAccounts()"
+    />
+
+    <SubsiteScheduledTestsModal
+      v-if="Boolean(scheduledTestsAccount)"
+      :show="Boolean(scheduledTestsAccount)"
+      :account="scheduledTestsAccount"
+      :groups="normalizedGroups"
+      :read-only="readOnly"
+      @close="scheduledTestsAccount = null"
     />
 
     <!-- Confirmations -->
@@ -384,7 +401,7 @@ import { defineAsyncModal, useIdleModalPrewarm } from '@/composables/useAsyncMod
 import { useAccountUpstreamBilling } from '@/composables/useAccountUpstreamBilling'
 import { useClipboard } from '@/composables/useClipboard'
 import { useAppStore } from '@/stores'
-import type { Account, AccountListItem, Group } from '@/types'
+import type { Account, AccountListItem, Group, Proxy } from '@/types'
 import type { BatchTestAccount } from '@/utils/accountModelTest'
 import { formatDateTime } from '@/utils/format'
 import { formatMultiplier } from '@/utils/formatters'
@@ -399,12 +416,14 @@ import {
   type SubsiteSelfOperatedAccountBatchAction,
   type SubsiteSelfOperatedAccountType,
   type SubsiteSelfOperatedGroup,
+  type SubsiteSelfOperatedProxy,
 } from '@/api/subsiteAdmin'
 import {
   buildSubsiteAccountListQuery,
   createSubsiteAccountsAdapter,
   normalizeSubsiteAccountToAccount,
   normalizeSubsiteGroupToGroup,
+  normalizeSubsiteProxyToProxy,
 } from './subsiteAccountsAdapter'
 
 type AccountRow = Account | AccountListItem
@@ -481,6 +500,14 @@ const accountModelsModal = defineAsyncModal(
     width: 'wide',
   },
 )
+const scheduledTestsModal = defineAsyncModal(
+  () => import('./SubsiteScheduledTestsModal.vue'),
+  {
+    name: 'SubsiteScheduledTestsModal',
+    titleKey: 'subsiteAdmin.selfOperated.scheduledTests.title',
+    width: 'wide',
+  },
+)
 
 const CreateAccountModal = createAccountModal.component
 const EditAccountModal = editAccountModal.component
@@ -488,6 +515,7 @@ const SubsiteAccountBatchEditModal = batchEditModal.component
 const AccountTestModal = accountTestModal.component
 const AccountBatchTestModal = accountBatchTestModal.component
 const SubsiteAccountModelsModal = accountModelsModal.component
+const SubsiteScheduledTestsModal = scheduledTestsModal.component
 
 const idlePrewarm = useIdleModalPrewarm([createAccountModal, editAccountModal, batchEditModal])
 
@@ -545,6 +573,24 @@ async function loadSubsiteGroupsPool() {
     groupsLoaded.value = true
   } catch {
     // Keep provisional props.groups until an unfiltered fetch succeeds.
+  }
+}
+
+// Subsite static proxies pool (active proxies owned by this subsite for ProxySelector)
+const allSubsiteProxies = ref<SubsiteSelfOperatedProxy[]>([])
+const proxiesLoaded = ref(false)
+const normalizedProxies = computed<Proxy[]>(() =>
+  allSubsiteProxies.value.map(normalizeSubsiteProxyToProxy),
+)
+
+async function loadSubsiteProxiesPool() {
+  if (typeof subsiteAdminAPI.listAllSelfOperatedProxies !== 'function') return
+  try {
+    const items = await subsiteAdminAPI.listAllSelfOperatedProxies()
+    allSubsiteProxies.value = Array.isArray(items) ? items : []
+    proxiesLoaded.value = true
+  } catch {
+    // Non-blocking: proxy selector falls back to "No proxy"
   }
 }
 
@@ -766,6 +812,7 @@ const testingAccount = ref<BatchTestAccount | null>(null)
 const batchTestModalOpen = ref(false)
 const batchTestAccounts = ref<BatchTestAccount[]>([])
 const modelsAccount = ref<SubsiteSelfOperatedAccount | null>(null)
+const scheduledTestsAccount = ref<Account | null>(null)
 const lastCreatedAccount = ref<Account | null>(null)
 
 const detailOpen = ref(false)
@@ -863,7 +910,7 @@ const {
           )
         }
       : undefined,
-  reloadAccounts: () => loadAccounts(),
+  reloadAccounts: () => loadAccounts({ silent: true }),
   t: (key, params) => (params ? t(key, params) : t(key)),
   formatError: (error, fallback) => extractSubsiteErrorMessage(error, fallback, t),
   onSuccess: (msg) => appStore.showSuccess(msg),
@@ -889,10 +936,13 @@ function handleProbeUpstreamBilling(
   return probeUpstreamBillingForAccount(row as Account, override)
 }
 
-async function loadAccounts() {
+async function loadAccounts(options?: { silent?: boolean }) {
   invalidateUpstreamBillingPolls(true)
   const seq = ++accountsLoadSeq
-  loading.value = true
+  const silent = options?.silent === true && loaded.value
+  if (!silent) {
+    loading.value = true
+  }
   try {
     const res = await adapter.listAccounts!(page.value, pageSize.value, currentListFilters())
     if (seq !== accountsLoadSeq) return
@@ -908,7 +958,7 @@ async function loadAccounts() {
     if (seq !== accountsLoadSeq) return
     appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError'), t))
   } finally {
-    if (seq === accountsLoadSeq) {
+    if (seq === accountsLoadSeq && !silent) {
       loading.value = false
     }
   }
@@ -984,6 +1034,7 @@ function openCreateAccountDialog() {
   if (!groupsLoaded.value) {
     void loadSubsiteGroupsPool()
   }
+  void loadSubsiteProxiesPool()
 }
 
 async function handleAccountCreated(account?: Account) {
@@ -1012,6 +1063,7 @@ function openEditAccountDialog(row: AccountRow) {
   if (!groupsLoaded.value) {
     void loadSubsiteGroupsPool()
   }
+  void loadSubsiteProxiesPool()
 }
 
 function closeEditModal() {
@@ -1037,6 +1089,7 @@ function openBatchEditDialog() {
   batchEditPlatforms.value = [...selectedAccountPlatforms.value]
   batchEditModalOpen.value = true
   void loadSubsiteGroupsPool()
+  void loadSubsiteProxiesPool()
 }
 
 function closeBatchEditDialog() {
@@ -1105,6 +1158,10 @@ function openBatchTestModal() {
 
 function openModelsModal(account: AccountRow) {
   modelsAccount.value = account as unknown as SubsiteSelfOperatedAccount
+}
+
+function openScheduledTestsModal(account: AccountRow) {
+  scheduledTestsAccount.value = account as Account
 }
 
 async function handleFixTestedAccount(accountId: number) {
@@ -1465,12 +1522,16 @@ async function confirmBatchOperation() {
 
 async function ensureLoaded() {
   if (!loaded.value) {
-    await Promise.all([loadAccounts(), groupsLoaded.value ? Promise.resolve() : loadSubsiteGroupsPool()])
+    await Promise.all([
+      loadAccounts(),
+      groupsLoaded.value ? Promise.resolve() : loadSubsiteGroupsPool(),
+      proxiesLoaded.value ? Promise.resolve() : loadSubsiteProxiesPool(),
+    ])
   }
 }
 
 async function refresh() {
-  await Promise.all([loadAccounts(), loadSubsiteGroupsPool()])
+  await Promise.all([loadAccounts(), loadSubsiteGroupsPool(), loadSubsiteProxiesPool()])
 }
 
 onMounted(() => {
@@ -1493,6 +1554,7 @@ onUnmounted(() => {
 defineExpose({
   ensureLoaded,
   refresh,
+  refreshProxies: loadSubsiteProxiesPool,
   loadAccounts,
   openCreateAccountDialog,
   openEditAccountDialog,

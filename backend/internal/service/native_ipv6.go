@@ -36,6 +36,12 @@ type nativeIPv6Repository struct {
 	controller *NativeIPv6Controller
 }
 
+type nativeIPv6SubsiteRepository struct {
+	*nativeIPv6Repository
+	SubsiteProxyRepository
+	SubsiteProxyTxRunner
+}
+
 func WrapNativeIPv6Repository(base ProxyRepository, storage NativeIPv6Storage, manager *nativeipv6.Manager, startupErr error, settings ...SettingRepository) ProxyRepository {
 	c := &NativeIPv6Controller{manager: manager, startupErr: startupErr, repo: base, storage: storage}
 	if len(settings) > 0 {
@@ -47,7 +53,14 @@ func WrapNativeIPv6Repository(base ProxyRepository, storage NativeIPv6Storage, m
 		c.wg.Add(1)
 		go func() { defer c.wg.Done(); manager.Run(ctx) }()
 	}
-	return &nativeIPv6Repository{ProxyRepository: base, controller: c}
+	repo := &nativeIPv6Repository{ProxyRepository: base, controller: c}
+	// Keep tenant-scoped operations on the encrypted repository, including its transaction lock.
+	scoped, hasScope := base.(SubsiteProxyRepository)
+	runner, hasTx := base.(SubsiteProxyTxRunner)
+	if hasScope && hasTx {
+		return &nativeIPv6SubsiteRepository{repo, scoped, runner}
+	}
+	return repo
 }
 
 func (r *nativeIPv6Repository) NativeIPv6() *NativeIPv6Controller { return r.controller }
@@ -293,7 +306,7 @@ func boundAccountProxyURL(a *Account) string {
 	if a == nil || a.ProxyID == nil || *a.ProxyID <= 0 {
 		return ""
 	}
-	if a.Proxy == nil || a.Proxy.ID > 0 && a.Proxy.ID != *a.ProxyID || a.Proxy.Status != "" && !a.Proxy.IsActive() {
+	if a.Proxy == nil || !ProxySubsiteIDEqual(a.SubsiteID, a.Proxy.SubsiteID) || a.Proxy.ID > 0 && a.Proxy.ID != *a.ProxyID || a.Proxy.Status != "" && !a.Proxy.IsActive() {
 		return "unavailable://bound-proxy"
 	}
 	if a.Proxy.Protocol == nativeipv6.Scheme && !nativeipv6.IsReady(a.Proxy.Host) {

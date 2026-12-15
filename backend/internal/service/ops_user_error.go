@@ -1,6 +1,9 @@
 package service
 
 import (
+	"encoding/json"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/util/clientprivacy"
@@ -152,4 +155,394 @@ func ToUserErrorRequestDetail(e *OpsErrorLogDetail) *UserErrorRequestDetail {
 		ErrorBody:          string(clientprivacy.JSON([]byte(e.ErrorBody))),
 		UpstreamStatusCode: e.UpstreamStatusCode,
 	}
+}
+
+// subsiteMainBrandTokenRe catches bare main-site / sister-site brand and domain
+// tokens that do not look like full URLs so distributed subsite owner views
+// remain strictly white-label even after clientprivacy redaction.
+var subsiteMainBrandTokenRe = regexp.MustCompile(`(?i)(?:[a-z0-9-]+\.)*kedaya\.[a-z]{2,16}|\bkedaya(?:[_-][a-z0-9]+)*\b|可达鸭|\bsub2api\b|(?:[a-z0-9-]+\.)*chanshui\.[a-z]{2,16}|\bchanshui\b|掺水`)
+
+// SanitizeSubsiteErrorMessage scrubs upstream private diagnostics, relay
+// correlation suffixes, and main-site brand/domain tokens from error messages.
+func SanitizeSubsiteErrorMessage(message string) string {
+	if strings.TrimSpace(message) == "" {
+		return ""
+	}
+	cleaned := ClientUpstreamErrorMessage(clientprivacy.Text(message))
+	return subsiteMainBrandTokenRe.ReplaceAllString(cleaned, "[redacted]")
+}
+
+// SanitizeSubsiteErrorBody scrubs upstream error response bodies via
+// clientprivacy.JSON and removes main-site brand/domain tokens.
+// For distributed (non-self-operated) rows, upstream diagnostic fields such as
+// upstream_request_id and provider_error_code are also recursively stripped.
+func SanitizeSubsiteErrorBody(body string) string {
+	return SanitizeSubsiteErrorBodyForTenant(body, false)
+}
+
+// SanitizeSubsiteErrorBodyForTenant scrubs upstream error response bodies for
+// subsite owners. Distributed rows additionally strip upstream diagnostic JSON
+// keys that clientprivacy.JSON intentionally retains for general clients.
+func SanitizeSubsiteErrorBodyForTenant(body string, isSelfOperated bool) string {
+	if strings.TrimSpace(body) == "" {
+		return ""
+	}
+	raw := []byte(body)
+	if !isSelfOperated {
+		// Strip forbidden JSON keys BEFORE clientprivacy.JSON so SSE "data:" JSON
+		// frames remain parseable even when clientprivacy.Text would otherwise
+		// replace non-string assignment values (e.g. "account_id":99 -> [redacted]).
+		raw = stripDistributedErrorBodyJSONFields(raw)
+	}
+	cleaned := clientprivacy.JSON(raw)
+	if !isSelfOperated {
+		cleaned = stripDistributedErrorBodyJSONFields(cleaned)
+	}
+	return subsiteMainBrandTokenRe.ReplaceAllString(string(cleaned), "[redacted]")
+}
+
+func isDistributedForbiddenErrorBodyKey(key string) bool {
+	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(key), "-", "_"))
+	switch norm {
+	case "upstream_request_id",
+		"upstream_req_id",
+		"provider_error_code",
+		"upstream_model",
+		"network_error_type",
+		"upstream_endpoint",
+		"upstream_error_message",
+		"upstream_error_detail",
+		"upstream_errors",
+		"account_id",
+		"account_name",
+		"api_key_prefix":
+		return true
+	default:
+		return false
+	}
+}
+
+func stripDistributedJSONBytes(raw []byte) ([]byte, bool) {
+	var decoded any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return raw, false
+	}
+	if !stripDistributedJSONValue(decoded) {
+		return raw, false
+	}
+	encoded, err := json.Marshal(decoded)
+	if err != nil {
+		return raw, false
+	}
+	return encoded, true
+}
+
+func stripDistributedErrorBodyJSONFields(raw []byte) []byte {
+	if stripped, ok := stripDistributedJSONBytes(raw); ok {
+		return stripped
+	}
+	// Handle SSE error bodies whose JSON payload lives in "data: ..." frames
+	// (single-line frames or multi-line "data:" continuations within an event).
+	text := string(raw)
+	if !strings.Contains(text, "data:") {
+		return raw
+	}
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	changed := false
+	for i := 0; i < len(lines); {
+		trimmed := strings.TrimSuffix(lines[i], "\r")
+		if trimmed == "" {
+			out = append(out, lines[i])
+			i++
+			continue
+		}
+		// Collect all lines in the current SSE event up to the blank-line boundary
+		// (preserving SSE comments ":..." and fields like "event:", "id:", "retry:").
+		j := i
+		for j < len(lines) && strings.TrimSuffix(lines[j], "\r") != "" {
+			j++
+		}
+		eventLines := lines[i:j]
+		eventOut, eventChanged := stripDistributedSSEEventLines(eventLines)
+		if eventChanged {
+			out = append(out, eventOut...)
+			changed = true
+		} else {
+			out = append(out, eventLines...)
+		}
+		i = j
+	}
+	if !changed {
+		return raw
+	}
+	return []byte(strings.Join(out, "\n"))
+}
+
+func stripDistributedSSEEventLines(eventLines []string) ([]string, bool) {
+	dataIndices := make([]int, 0, 1)
+	payloads := make([]string, 0, 1)
+	hasCR := false
+	for idx, line := range eventLines {
+		cr := strings.HasSuffix(line, "\r")
+		trimmed := strings.TrimSuffix(line, "\r")
+		if !strings.HasPrefix(trimmed, "data:") {
+			continue
+		}
+		if cr {
+			hasCR = true
+		}
+		p := strings.TrimPrefix(trimmed, "data:")
+		p = strings.TrimPrefix(p, " ")
+		dataIndices = append(dataIndices, idx)
+		payloads = append(payloads, p)
+	}
+	if len(dataIndices) == 0 {
+		return eventLines, false
+	}
+
+	// Single data: line in this SSE event.
+	if len(dataIndices) == 1 {
+		stripped, ok := stripDistributedJSONBytes([]byte(payloads[0]))
+		if !ok {
+			return eventLines, false
+		}
+		out := append([]string(nil), eventLines...)
+		suffix := ""
+		if hasCR {
+			suffix = "\r"
+		}
+		out[dataIndices[0]] = "data: " + string(stripped) + suffix
+		return out, true
+	}
+
+	// Multiple data: lines in one event: try parsing the joined multiline SSE
+	// payload as a single JSON document FIRST so intermediate JSON-valid scalar
+	// lines (e.g. `data: "req-multi-99"`) never prevent joined JSON parsing.
+	joined := strings.Join(payloads, "\n")
+	var joinedDoc any
+	if json.Unmarshal([]byte(joined), &joinedDoc) == nil {
+		if !stripDistributedJSONValue(joinedDoc) {
+			return eventLines, false
+		}
+		enc, err := json.Marshal(joinedDoc)
+		if err != nil {
+			return eventLines, false
+		}
+		suffix := ""
+		if hasCR {
+			suffix = "\r"
+		}
+		firstDataIdx := dataIndices[0]
+		isDataIdx := make(map[int]bool, len(dataIndices))
+		for _, idx := range dataIndices {
+			isDataIdx[idx] = true
+		}
+		out := make([]string, 0, len(eventLines)-len(dataIndices)+1)
+		for idx, line := range eventLines {
+			if idx == firstDataIdx {
+				out = append(out, "data: "+string(enc)+suffix)
+				continue
+			}
+			if isDataIdx[idx] {
+				continue
+			}
+			out = append(out, line)
+		}
+		return out, true
+	}
+
+	// Fallback when joined payload is not a single JSON document (for example,
+	// adjacent single-line JSON frames sent without a blank separator): strip
+	// each individually parseable data: line.
+	out := append([]string(nil), eventLines...)
+	anyChanged := false
+	for k, idx := range dataIndices {
+		stripped, ok := stripDistributedJSONBytes([]byte(payloads[k]))
+		if !ok {
+			continue
+		}
+		suffix := ""
+		if strings.HasSuffix(eventLines[idx], "\r") {
+			suffix = "\r"
+		}
+		out[idx] = "data: " + string(stripped) + suffix
+		anyChanged = true
+	}
+	return out, anyChanged
+}
+
+func stripDistributedJSONValue(v any) bool {
+	changed := false
+	switch typed := v.(type) {
+	case map[string]any:
+		for k, child := range typed {
+			if isDistributedForbiddenErrorBodyKey(k) {
+				delete(typed, k)
+				changed = true
+				continue
+			}
+			if stripDistributedJSONValue(child) {
+				changed = true
+			}
+		}
+	case []any:
+		for _, child := range typed {
+			if stripDistributedJSONValue(child) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+// SubsiteUsageError is the subsite-owner-scoped customer error request view.
+// Distributed rows hard-strip upstream/account diagnostics and raw platform
+// group names; self-operated rows additionally expose the owner's own account
+// and safe upstream diagnostic identifiers (never raw headers or secrets).
+type SubsiteUsageError struct {
+	ID              int64     `json:"id"`
+	CreatedAt       time.Time `json:"created_at"`
+	UserID          *int64    `json:"user_id,omitempty"`
+	UserEmail       string    `json:"user_email,omitempty"`
+	APIKeyID        *int64    `json:"api_key_id,omitempty"`
+	KeyName         string    `json:"key_name"`
+	KeyDeleted      bool      `json:"key_deleted"`
+	Model           string    `json:"model"`
+	InboundEndpoint string    `json:"inbound_endpoint"`
+	StatusCode      int       `json:"status_code"`
+	Category        string    `json:"category"`
+	Platform        string    `json:"platform"`
+	Message         string    `json:"message"`
+	ClientIP        string    `json:"client_ip,omitempty"`
+	GroupID         *int64    `json:"group_id,omitempty"`
+	GroupName       string    `json:"group_name,omitempty"`
+	RequestType     *int16    `json:"request_type,omitempty"`
+	Stream          bool      `json:"stream"`
+	UserAgent       string    `json:"user_agent,omitempty"`
+	RequestID       string    `json:"request_id,omitempty"`
+	DurationMs      *int      `json:"duration_ms,omitempty"`
+	IsSelfOperated  bool      `json:"is_self_operated"`
+
+	// Self-operated diagnostics (strictly omitted for distributed rows).
+	AccountID         *int64 `json:"account_id,omitempty"`
+	AccountName       string `json:"account_name,omitempty"`
+	UpstreamModel     string `json:"upstream_model,omitempty"`
+	UpstreamRequestID string `json:"upstream_request_id,omitempty"`
+	ProviderErrorCode string `json:"provider_error_code,omitempty"`
+	NetworkErrorType  string `json:"network_error_type,omitempty"`
+}
+
+// SubsiteUsageErrorList is the paginated subsite customer error request list.
+type SubsiteUsageErrorList struct {
+	Items    []*SubsiteUsageError `json:"items"`
+	Total    int                  `json:"total"`
+	Page     int                  `json:"page"`
+	PageSize int                  `json:"page_size"`
+}
+
+// SubsiteUsageErrorDetail extends SubsiteUsageError with a sanitized response
+// body and safe upstream HTTP status code integer for single-row inspection.
+type SubsiteUsageErrorDetail struct {
+	SubsiteUsageError
+	ErrorBody          string `json:"error_body"`
+	UpstreamStatusCode *int   `json:"upstream_status_code,omitempty"`
+}
+
+// ToSubsiteUsageError projects an internal OpsErrorLog into the allowlisted
+// white-label subsite owner view. Raw platform group names are never exposed
+// when a group is absent from groupNameMap.
+func ToSubsiteUsageError(e *OpsErrorLog, subsiteID int64, groupNameMap map[int64]string) *SubsiteUsageError {
+	if e == nil {
+		return nil
+	}
+	model := e.RequestedModel
+	if model == "" {
+		model = e.Model
+	}
+	clientIP := ""
+	if e.ClientIP != nil {
+		clientIP = *e.ClientIP
+	}
+	groupName := ""
+	if e.GroupID != nil && *e.GroupID > 0 && len(groupNameMap) > 0 {
+		if mapped, ok := groupNameMap[*e.GroupID]; ok {
+			groupName = strings.TrimSpace(mapped)
+		}
+	}
+
+	isSelfOperated := subsiteID > 0 && e.AccountSubsiteID != nil && *e.AccountSubsiteID == subsiteID
+
+	out := &SubsiteUsageError{
+		ID:              e.ID,
+		CreatedAt:       e.CreatedAt,
+		UserID:          copyOpsInt64Ptr(e.UserID),
+		UserEmail:       e.UserEmail,
+		APIKeyID:        copyOpsInt64Ptr(e.APIKeyID),
+		KeyName:         e.APIKeyName,
+		KeyDeleted:      e.APIKeyDeleted,
+		Model:           model,
+		InboundEndpoint: e.InboundEndpoint,
+		StatusCode:      e.StatusCode,
+		Category:        MapUserErrorCategory(e.Phase, e.Type),
+		Platform:        e.Platform,
+		Message:         SanitizeSubsiteErrorMessage(e.Message),
+		ClientIP:        clientIP,
+		GroupID:         copyOpsInt64Ptr(e.GroupID),
+		GroupName:       groupName,
+		RequestType:     copyOpsInt16Ptr(e.RequestType),
+		Stream:          e.Stream,
+		UserAgent:       e.UserAgent,
+		RequestID:       strings.TrimSpace(e.RequestID),
+		DurationMs:      copyOpsIntPtr(e.DurationMs),
+		IsSelfOperated:  isSelfOperated,
+	}
+
+	if isSelfOperated {
+		out.AccountID = copyOpsInt64Ptr(e.AccountID)
+		out.AccountName = strings.TrimSpace(e.AccountName)
+		out.UpstreamModel = strings.TrimSpace(e.UpstreamModel)
+		out.UpstreamRequestID = strings.TrimSpace(e.UpstreamRequestID)
+		out.ProviderErrorCode = strings.TrimSpace(e.ProviderErrorCode)
+		out.NetworkErrorType = strings.TrimSpace(e.NetworkErrorType)
+	}
+	return out
+}
+
+// ToSubsiteUsageErrorDetail projects an internal OpsErrorLogDetail into the
+// allowlisted subsite owner detail view with strict white-label sanitization.
+func ToSubsiteUsageErrorDetail(e *OpsErrorLogDetail, subsiteID int64, groupNameMap map[int64]string) *SubsiteUsageErrorDetail {
+	if e == nil {
+		return nil
+	}
+	base := ToSubsiteUsageError(&e.OpsErrorLog, subsiteID, groupNameMap)
+	return &SubsiteUsageErrorDetail{
+		SubsiteUsageError:  *base,
+		ErrorBody:          SanitizeSubsiteErrorBodyForTenant(e.ErrorBody, base.IsSelfOperated),
+		UpstreamStatusCode: copyOpsIntPtr(e.UpstreamStatusCode),
+	}
+}
+
+func copyOpsInt64Ptr(v *int64) *int64 {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
+}
+
+func copyOpsInt16Ptr(v *int16) *int16 {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
+}
+
+func copyOpsIntPtr(v *int) *int {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
 }

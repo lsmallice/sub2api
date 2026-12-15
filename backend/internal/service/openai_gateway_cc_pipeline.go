@@ -241,6 +241,8 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	body = ensureDeepSeekChatReasoningPlaceholders(account, body)
 	// AI Studio rejects replayed tool calls without a Gemini thought signature.
 	body = ensureGeminiChatThoughtSignatures(account, body)
+	body = normalizeDeepSeekChatMaxTokens(account, body)
+	body = clampOllamaCloudUpstreamMaxTokens(account, body)
 	body = applyOutboundMaxOutputTokensCap(ctx, c, s.settingService, s.billingService, account, body, incompleteProtocolOpenAIChat)
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, targetURL, bytes.NewReader(body))
@@ -269,6 +271,9 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 				upstreamReq.Header.Add(key, v)
 			}
 		}
+	}
+	if isSub2APIUpstreamAccount(account) {
+		applyOpenAIAPIKeyOutboundSessionHeaders(c, account, body, "", "", upstreamReq.Header)
 	}
 	if userAgent != "" {
 		upstreamReq.Header.Set("user-agent", userAgent)

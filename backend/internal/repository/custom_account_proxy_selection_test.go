@@ -18,7 +18,7 @@ func TestAccountProxySelectionLargePoolAndTransactionalLeastUsed(t *testing.T) {
  id BIGINT PRIMARY KEY,name TEXT DEFAULT '',protocol TEXT DEFAULT 'http',host TEXT DEFAULT '192.0.2.1',port INT DEFAULT 8080,
  username TEXT DEFAULT 'SECRET_USER',password TEXT DEFAULT 'SECRET_PASSWORD',status TEXT DEFAULT 'active',
  expires_at TIMESTAMPTZ,deleted_at TIMESTAMPTZ,created_at TIMESTAMPTZ DEFAULT NOW(),updated_at TIMESTAMPTZ DEFAULT NOW(),
- fallback_mode TEXT DEFAULT 'none',backup_proxy_id BIGINT,expiry_warn_days INT DEFAULT 7);
+ fallback_mode TEXT DEFAULT 'none',backup_proxy_id BIGINT,expiry_warn_days INT DEFAULT 7,subsite_id BIGINT);
  CREATE TABLE accounts(id BIGINT PRIMARY KEY,proxy_id BIGINT,deleted_at TIMESTAMPTZ);
  INSERT INTO proxies(id) SELECT generate_series(1,20005);
  UPDATE proxies SET status='inactive' WHERE id=1;
@@ -113,6 +113,17 @@ func TestAccountProxySelectionLargePoolAndTransactionalLeastUsed(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 5, selected)
 	require.NoError(t, tx.Rollback())
+	// Neither a tenant proxy nor a dedicated source belongs to the main shared pool.
+	_, err = db.Exec(`UPDATE proxies SET subsite_id=42 WHERE id=5; UPDATE proxies SET protocol='ipv6' WHERE id=6; UPDATE proxies SET status='inactive' WHERE id=7`)
+	require.NoError(t, err)
+	for _, mode := range []string{"random", "least_used"} {
+		tx, err := client.Tx(t.Context())
+		require.NoError(t, err)
+		selected, err := repo.SelectAccountProxy(dbent.NewTxContext(t.Context(), tx), mode)
+		require.NoError(t, tx.Rollback())
+		require.NoError(t, err)
+		require.Zero(t, selected, mode)
+	}
 	_, err = db.Exec(`UPDATE proxies SET status='inactive'`)
 	require.NoError(t, err)
 	tx, err = client.Tx(context.Background())

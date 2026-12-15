@@ -36,9 +36,11 @@ func isOpenAIDeterministicRequestError(status int, payload []byte) bool {
 	if hit, _, _ := detectOpenAICyberPolicy(payload); hit {
 		return false
 	}
-	if openAIStructuredUpstreamErrorCodeMatches(payload, "subscription_sharing_unsupported_capability") ||
-		openAIStructuredUpstreamErrorCodeMatches(payload, "codex_unsupported_capability") ||
-		openAIStructuredUpstreamErrorCodeMatches(payload, "siwc_search_incomplete") {
+	// SSE envelopes may omit the HTTP status. Keep upstream capability and
+	// route failures eligible for the same handling as their HTTP equivalents.
+	if isOpenAICapabilityMismatchUpstreamError(http.StatusBadRequest, payload) ||
+		isOpenAICodexUpstreamRelayRouteError(http.StatusBadRequest, payload) ||
+		isOpenAISIWCSearchIncompleteError(http.StatusFailedDependency, payload) {
 		return false
 	}
 	for _, path := range []string{"response.error.status_code", "response.error.status", "error.status_code", "error.status", "status_code", "status"} {

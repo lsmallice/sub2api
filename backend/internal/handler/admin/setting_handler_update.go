@@ -255,24 +255,25 @@ type UpdateSettingsRequest struct {
 	BackendModeEnabled bool `json:"backend_mode_enabled"`
 
 	// Gateway forwarding behavior
-	OpenAITTFTMode                         *string `json:"openai_ttft_mode"`
-	EnableFingerprintUnification           *bool   `json:"enable_fingerprint_unification"`
-	EnableMetadataPassthrough              *bool   `json:"enable_metadata_passthrough"`
-	EnableCCHSigning                       *bool   `json:"enable_cch_signing"`
-	EnableClaudeOAuthSystemPromptInjection *bool   `json:"enable_claude_oauth_system_prompt_injection"`
-	ClaudeOAuthSystemPrompt                *string `json:"claude_oauth_system_prompt"`
-	ClaudeOAuthSystemPromptBlocks          *string `json:"claude_oauth_system_prompt_blocks"`
-	EnableAnthropicCacheTTL1hInjection     *bool   `json:"enable_anthropic_cache_ttl_1h_injection"`
-	BalancePreauthorizationEnabled         *bool   `json:"billing_balance_preauthorization_enabled"`
-	InflightReservationEnabled             *bool   `json:"billing_inflight_reservation_enabled"`
-	RewriteMessageCacheControl             *bool   `json:"rewrite_message_cache_control"`
-	EnableClientDatelineNormalization      *bool   `json:"enable_client_dateline_normalization"`
-	AntigravityUserAgentVersion            *string `json:"antigravity_user_agent_version"`
-	OpenAICodexUserAgent                   *string `json:"openai_codex_user_agent"`
-	OpenAICodexClientVersion               *string `json:"openai_codex_client_version"`
-	OpenAICodexVersionAutoSyncEnabled      *bool   `json:"openai_codex_version_auto_sync_enabled"`
-	OpenAICodexTicketEnabled               *bool   `json:"openai_codex_ticket_enabled"`
-	OpenAICodexTicketHarvestProxyURL       *string `json:"openai_codex_ticket_harvest_proxy_url"`
+	OpenAITTFTMode                         *string                              `json:"openai_ttft_mode"`
+	EnableFingerprintUnification           *bool                                `json:"enable_fingerprint_unification"`
+	EnableMetadataPassthrough              *bool                                `json:"enable_metadata_passthrough"`
+	EnableCCHSigning                       *bool                                `json:"enable_cch_signing"`
+	EnableClaudeOAuthSystemPromptInjection *bool                                `json:"enable_claude_oauth_system_prompt_injection"`
+	ClaudeOAuthSystemPrompt                *string                              `json:"claude_oauth_system_prompt"`
+	ClaudeOAuthSystemPromptBlocks          *string                              `json:"claude_oauth_system_prompt_blocks"`
+	EnableAnthropicCacheTTL1hInjection     *bool                                `json:"enable_anthropic_cache_ttl_1h_injection"`
+	BalancePreauthorizationEnabled         *bool                                `json:"billing_balance_preauthorization_enabled"`
+	InflightReservationEnabled             *bool                                `json:"billing_inflight_reservation_enabled"`
+	BillingPricingGuardSettings            *service.BillingPricingGuardSettings `json:"billing_pricing_guard_settings"`
+	RewriteMessageCacheControl             *bool                                `json:"rewrite_message_cache_control"`
+	EnableClientDatelineNormalization      *bool                                `json:"enable_client_dateline_normalization"`
+	AntigravityUserAgentVersion            *string                              `json:"antigravity_user_agent_version"`
+	OpenAICodexUserAgent                   *string                              `json:"openai_codex_user_agent"`
+	OpenAICodexClientVersion               *string                              `json:"openai_codex_client_version"`
+	OpenAICodexVersionAutoSyncEnabled      *bool                                `json:"openai_codex_version_auto_sync_enabled"`
+	OpenAICodexTicketEnabled               *bool                                `json:"openai_codex_ticket_enabled"`
+	OpenAICodexTicketHarvestProxyURL       *string                              `json:"openai_codex_ticket_harvest_proxy_url"`
 
 	// codex_cli_only 加固（global-only）
 	MinCodexVersion                      string `json:"min_codex_version"`
@@ -422,8 +423,9 @@ type UpdateSettingsRequest struct {
 	ZeroOutputCancelGuardHourlyThreshold *int     `json:"zero_output_cancel_guard_hourly_threshold"`
 	ZeroOutputCancelGuardRatioThreshold  *float64 `json:"zero_output_cancel_guard_ratio_threshold"`
 
-	MaxOutputTokensCapEnabled *bool `json:"max_output_tokens_cap_enabled"`
-	MaxOutputTokensGlobalCap  *int  `json:"max_output_tokens_global_cap"`
+	MaxOutputTokensCapEnabled *bool   `json:"max_output_tokens_cap_enabled"`
+	MaxOutputTokensGlobalCap  *int    `json:"max_output_tokens_global_cap"`
+	ReleaseChangelog          *string `json:"release_changelog"`
 }
 
 // UpdateSettings 更新系统设置
@@ -773,6 +775,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		omitted[service.SettingKeyMaxOutputTokensGlobalCap] = struct{}{}
 	} else if *req.MaxOutputTokensGlobalCap < service.MinMaxOutputTokensGlobalCap || *req.MaxOutputTokensGlobalCap > service.MaxMaxOutputTokensGlobalCap {
 		response.BadRequest(c, fmt.Sprintf("max_output_tokens_global_cap must be between %d and %d", service.MinMaxOutputTokensGlobalCap, service.MaxMaxOutputTokensGlobalCap))
+		return
+	}
+	if req.ReleaseChangelog == nil {
+		omitted[service.SettingKeyReleaseChangelog] = struct{}{}
+	} else if _, err := service.NormalizeReleaseChangelogSettingJSON(*req.ReleaseChangelog); err != nil {
+		response.ErrorFrom(c, err)
 		return
 	}
 	passkeyEnabled := previousSettings.PasskeyEnabled
@@ -2149,6 +2157,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.MaxOutputTokensGlobalCap
 		}(),
+		ReleaseChangelog: func() string {
+			if req.ReleaseChangelog != nil {
+				return strings.TrimSpace(*req.ReleaseChangelog)
+			}
+			return previousSettings.ReleaseChangelog
+		}(),
 		OpsMonitoringEnabled: func() bool {
 			if req.OpsMonitoringEnabled != nil {
 				return *req.OpsMonitoringEnabled
@@ -2232,6 +2246,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 				return *req.InflightReservationEnabled
 			}
 			return previousSettings.InflightReservationEnabled
+		}(),
+		BillingPricingGuardSettings: func() service.BillingPricingGuardSettings {
+			if req.BillingPricingGuardSettings != nil {
+				return *req.BillingPricingGuardSettings
+			}
+			return previousSettings.BillingPricingGuardSettings
 		}(),
 		RewriteMessageCacheControl: func() bool {
 			if req.RewriteMessageCacheControl != nil {
@@ -2884,6 +2904,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		EnableAnthropicCacheTTL1hInjection:                     updatedSettings.EnableAnthropicCacheTTL1hInjection,
 		BalancePreauthorizationEnabled:                         updatedSettings.BalancePreauthorizationEnabled,
 		InflightReservationEnabled:                             updatedSettings.InflightReservationEnabled,
+		BillingPricingGuardSettings:                            updatedSettings.BillingPricingGuardSettings,
 		RewriteMessageCacheControl:                             updatedSettings.RewriteMessageCacheControl,
 		EnableClientDatelineNormalization:                      updatedSettings.EnableClientDatelineNormalization,
 		AntigravityUserAgentVersion:                            updatedSettings.AntigravityUserAgentVersion,
@@ -3013,6 +3034,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 
 		MaxOutputTokensCapEnabled: updatedSettings.MaxOutputTokensCapEnabled,
 		MaxOutputTokensGlobalCap:  updatedSettings.MaxOutputTokensGlobalCap,
+		ReleaseChangelog:          updatedSettings.ReleaseChangelog,
 	}
 	if fastPolicy, err := h.settingService.GetOpenAIFastPolicySettings(c.Request.Context()); err != nil {
 		slog.Error("openai_fast_policy_settings_get_failed", "error", err)

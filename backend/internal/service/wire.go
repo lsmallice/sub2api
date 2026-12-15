@@ -462,6 +462,7 @@ func ProvideAccountUsageService(
 
 func ProvideAccountTestService(
 	accountRepo AccountRepository,
+	groupRepo GroupRepository,
 	geminiTokenProvider *GeminiTokenProvider,
 	claudeTokenProvider *ClaudeTokenProvider,
 	grokTokenProvider *GrokTokenProvider,
@@ -482,6 +483,7 @@ func ProvideAccountTestService(
 		cfg,
 		tlsFPProfileService,
 	)
+	service.SetGroupRepository(groupRepo)
 	service.agentIdentityWS = openAIGatewayService
 	service.SetOpenAIGatewayService(openAIGatewayService)
 	service.SetSettingService(settingService)
@@ -904,8 +906,13 @@ func ProvideIdempotencyCleanupService(repo IdempotencyRepository, cfg *config.Co
 func ProvideScheduledTestService(
 	planRepo ScheduledTestPlanRepository,
 	resultRepo ScheduledTestResultRepository,
+	accountRepo AccountRepository,
 ) *ScheduledTestService {
-	return NewScheduledTestService(planRepo, resultRepo)
+	svc := NewScheduledTestService(planRepo, resultRepo)
+	if releaser, ok := accountRepo.(ScheduledChanshuiPauseReleaser); ok {
+		svc.SetChanshuiPauseReleaser(releaser)
+	}
+	return svc
 }
 
 // ProvideScheduledTestRunnerService creates and starts ScheduledTestRunnerService.
@@ -914,11 +921,13 @@ func ProvideScheduledTestRunnerService(
 	scheduledSvc *ScheduledTestService,
 	accountTestSvc *AccountTestService,
 	rateLimitSvc *RateLimitService,
+	subsiteRepo SubsiteRepository,
 	cfg *config.Config,
 	lockCache LeaderLockCache,
 	db *sql.DB,
 ) *ScheduledTestRunnerService {
 	svc := NewScheduledTestRunnerService(planRepo, scheduledSvc, accountTestSvc, rateLimitSvc, cfg)
+	svc.SetSubsiteRepo(subsiteRepo)
 	svc.SetLeaderLock(lockCache, db)
 	startBackgroundJob(svc.Start)
 	return svc
@@ -1300,6 +1309,7 @@ var ProviderSet = wire.NewSet(
 	ProvideAccountUsageService,
 	ProvideAccountTestService,
 	ProvideUpstreamBillingProbeService,
+	NewPricingIntegrityService,
 	ProvideModelWhitelistAutoSyncService,
 	ProvideOllamaCloudUsageService,
 	ProvideSettingService,
@@ -1538,6 +1548,8 @@ func ProvideSubsiteConsoleService(
 	rateLimitSvc *RateLimitService,
 	paymentService *PaymentService,
 	concurrencyService *ConcurrencyService,
+	proxyRepo ProxyRepository,
+	proxyProber ProxyExitInfoProber,
 ) *SubsiteConsoleService {
 	svc := NewSubsiteConsoleService(subsiteService, userRepo, apiKeyRepo, announcementSvc, authService, emailService, totpService, billingCache, authCache, settingService)
 	svc.SetSecurityService(securityService)
@@ -1554,6 +1566,7 @@ func ProvideSubsiteConsoleService(
 	svc.SetSelfOperatedR4Deps(accountTestSvc, upstreamBillingProbeSvc, rateLimitSvc)
 	svc.SetPaymentService(paymentService)
 	svc.SetConcurrencyService(concurrencyService)
+	svc.SetSelfOperatedProxyDeps(proxyRepo, proxyProber)
 	return svc
 }
 

@@ -983,7 +983,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			// usage 与错误一起返回，handler 在错误处理完成后照常提交 usage 记录。
 			// 上游没有 usage 上报的部分按已产出内容和请求体估算，并按上限钳制防止异常狂吐。
 			applyIncompleteAnthropicStreamUsageWithCap(account, streamResult, body, estimatedInputTokens, hasEstimatedInputTokens, incompleteOutputCap, originalModel, resp.Header.Get("x-request-id"), err)
-			if partial := partialStreamUsageResult(c, resp, streamResult, originalModel, mappedModel, startTime, err); partial != nil {
+			if partial := partialStreamUsageResultForAccount(c, resp, account, streamResult, originalModel, mappedModel, startTime, err); partial != nil {
 				return partial, err
 			}
 			return nil, err
@@ -1028,7 +1028,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		ClientDisconnect:              clientDisconnect,
 		IncompleteStream:              incompleteStream,
 		NonBillableUpstreamError:      nonBillableUpstreamError,
-		SearchCount:                   usage.WebSearchRequests,
+		SearchCount:                   anthropicNativeSearchCount(account, usage.WebSearchRequests),
 	}, nil
 }
 
@@ -1174,23 +1174,10 @@ func (s *GatewayService) checkChannelPricingRestriction(ctx context.Context, gro
 	return s.channelService.IsModelRestricted(ctx, *groupID, billingModel)
 }
 
-// billingModelForRestriction 根据计费基准确定限制检查使用的模型。
+// billingModelForRestriction 根据计费基准确定限制检查使用的模型（委托统一解析器）。
 // upstream 返回空（需逐账号检查）。
 func billingModelForRestriction(source, requestedModel, channelMappedModel string) string {
-	switch source {
-	case BillingModelSourceRequested:
-		return requestedModel
-	case BillingModelSourceUpstream:
-		return ""
-	case BillingModelSourceResponse:
-		// The response is not available during dispatch; use mapped pricing
-		// for restriction prechecks and decide billing after the response.
-		return channelMappedModel
-	case BillingModelSourceChannelMapped:
-		return channelMappedModel
-	default:
-		return channelMappedModel
-	}
+	return ResolveBillingModelForRestriction(source, requestedModel, channelMappedModel)
 }
 
 // isUpstreamModelRestrictedByChannel 检查账号映射后的上游模型是否受渠道定价限制。

@@ -271,6 +271,7 @@ var machineAllowlisted = []exactRule{
 	{method: "GET", path: "/api/v1/admin/ops/dashboard/openai-token-stats", res: Resolved{ClassMachineAllowlisted, ReasonOpsAggregate, ResourceNone, "machine:ops.dashboard.openai-token-stats"}},
 	{method: "GET", path: "/api/v1/admin/ops/dashboard/snapshot-v2", res: Resolved{ClassMachineAllowlisted, ReasonOpsAggregate, ResourceNone, "machine:ops.dashboard.snapshot-v2"}},
 	{method: "GET", path: "/api/v1/admin/ops/dashboard/throughput-trend", res: Resolved{ClassMachineAllowlisted, ReasonOpsAggregate, ResourceNone, "machine:ops.dashboard.throughput-trend"}},
+	{method: "GET", path: "/api/v1/admin/ops/dashboard/system-metrics-trend", res: Resolved{ClassMachineAllowlisted, ReasonOpsAggregate, ResourceNone, "machine:ops.dashboard.system-metrics-trend"}},
 	{method: "GET", path: "/api/v1/admin/ops/account-availability", res: Resolved{ClassMachineAllowlisted, ReasonAccountAvailability, ResourceNone, "machine:ops.account-availability"}},
 
 	{method: "GET", path: "/api/v1/admin/ops/auth-cache-invalidation/health", res: Resolved{ClassMachineAllowlisted, ReasonOpsHealthProbe, ResourceNone, "machine:ops.auth-cache-invalidation.health"}},
@@ -366,6 +367,7 @@ var stepUpExact = []exactRule{
 var secretFreeExact = []exactRule{
 	{method: "POST", path: "/api/v1/admin/accounts/today-stats/batch", res: Resolved{ClassSecretFree, ReasonAccountUsageAggregate, ResourceNone, "exact:accounts.today-stats-batch"}},
 	{method: "POST", path: "/api/v1/admin/accounts/usage/batch", res: Resolved{ClassSecretFree, ReasonAccountUsageAggregate, ResourceNone, "exact:accounts.usage-batch"}},
+	{method: "POST", path: "/api/v1/admin/accounts/cache-stats/batch", res: Resolved{ClassSecretFree, ReasonAccountUsageAggregate, ResourceNone, "exact:accounts.cache-stats-batch"}},
 	// 自定义用量读取：账号列表滚动时自动查询/批量拉缓存，只回用量数字，不含上游凭证。
 	{method: "POST", path: "/api/v1/admin/accounts/:id/custom-usage-query", res: Resolved{ClassSecretFree, ReasonAccountUsageAggregate, ResourceNone, "exact:accounts.custom-usage-query"}},
 	{method: "POST", path: "/api/v1/admin/accounts/custom-usage-batch", res: Resolved{ClassSecretFree, ReasonAccountUsageAggregate, ResourceNone, "exact:accounts.custom-usage-batch"}},
@@ -379,6 +381,8 @@ var secretFreeExact = []exactRule{
 	{method: "POST", path: "/api/v1/admin/channels/pricing/sync-upstream-time-pricing", res: Resolved{ClassSecretFree, ReasonUpstreamBillingProbe, ResourceNone, "exact:channels.sync-upstream-time-pricing"}},
 	// 渠道国产模型官方人民币定价批量预览：纯只读按分组候选模型查内置官方定价目录，不落库、不回凭据。
 	{method: "POST", path: "/api/v1/admin/channels/domestic-pricing-batch", res: Resolved{ClassSecretFree, ReasonChannelPricingConfig, ResourceNone, "exact:channels.domestic-pricing-batch"}},
+	// 计费模型与定价解析只读预览：模拟解析链路与守卫动作，SkipAudit，不落库、不回凭据。
+	{method: "POST", path: "/api/v1/admin/channels/billing-preview", res: Resolved{ClassSecretFree, ReasonChannelPricingConfig, ResourceNone, "exact:channels.billing-preview"}},
 	// 账号连通性/模型可用性测试：用库内凭据打上游，只返回测试状态与上游响应，
 	// 不回传凭据。管理端「测试设置」按模型逐个点「测试/测试全部」，要求 2FA 会让
 	// 批量测试每点一次弹一次码。凭据回读（GET /:id/credential）与导出（GET /data）

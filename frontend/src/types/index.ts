@@ -2085,8 +2085,21 @@ export interface CodexUsageSnapshot {
 }
 
 export type OpenAICompactMode = 'auto' | 'force_on' | 'force_off'
+export type OpenAIMultimodalMode = 'auto' | 'force_on' | 'force_off'
 export type OpenAIResponsesMode = 'auto' | 'force_responses' | 'force_chat_completions'
 export type OpenAIEndpointCapability = 'chat_completions' | 'embeddings' | 'seedance'
+
+export interface OpenAIMultimodalProbeResult {
+  account_id: number
+  supported?: boolean
+  status: 'supported' | 'unsupported' | 'inconclusive'
+  http_status?: number
+  checked_at?: string
+  next_probe_at?: string
+  last_error?: string
+  mode: OpenAIMultimodalMode
+  auto_probe_enabled: boolean
+}
 
 export interface OpenAICompactState {
   openai_compact_mode?: OpenAICompactMode
@@ -3132,6 +3145,7 @@ export interface ChanshuiStopCondition {
 export interface ScheduledTestPlan {
   id: number
   account_id: number
+  group_id?: number | null
   model_id: string
   prompt_text: string
   cron_expression: string
@@ -3162,6 +3176,7 @@ export interface ScheduledTestResult {
 
 export interface CreateScheduledTestPlanRequest {
   account_id: number
+  group_id?: number | null
   model_id: string
   prompt_text?: string
   cron_expression: string
@@ -3174,6 +3189,7 @@ export interface CreateScheduledTestPlanRequest {
 }
 
 export interface UpdateScheduledTestPlanRequest {
+  group_id?: number | null
   model_id?: string
   prompt_text?: string
   cron_expression?: string

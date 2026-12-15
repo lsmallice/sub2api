@@ -57,6 +57,21 @@ type SubsiteConsoleService struct {
 	rateLimitSvc             *RateLimitService
 	concurrencySvc           SubsiteAccountLoadReader
 	paymentSvc               SubsitePaymentRefundService
+	proxyRepo                ProxyRepository
+	proxyProber              ProxyExitInfoProber
+}
+
+// SetSelfOperatedProxyDeps attaches the proxy repository and exit-info prober
+// used by subsite self-operated static proxy pool endpoints and account binding.
+func (s *SubsiteConsoleService) SetSelfOperatedProxyDeps(
+	proxyRepo ProxyRepository,
+	proxyProber ProxyExitInfoProber,
+) {
+	if s == nil {
+		return
+	}
+	s.proxyRepo = proxyRepo
+	s.proxyProber = proxyProber
 }
 
 // SetConcurrencyService attaches the live concurrency reader used to enrich
@@ -407,6 +422,29 @@ func (s *SubsiteConsoleService) AddOwnerDomain(ctx context.Context, subsite *Sub
 		}
 	}
 	return dom, nil
+}
+
+func (s *SubsiteConsoleService) ClaimOwnerWildcardDomain(
+	ctx context.Context,
+	subsite *Subsite,
+	prefix string,
+	baseDomain string,
+	isPrimary bool,
+) (*SubsiteDomain, error) {
+	if s == nil || s.subsiteService == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	return s.subsiteService.ClaimWildcardDomain(ctx, subsite.ID, prefix, baseDomain, isPrimary)
+}
+
+func (s *SubsiteConsoleService) SetOwnerPrimaryDomain(ctx context.Context, subsite *Subsite, domainID int64) (*SubsiteDomain, error) {
+	if s == nil || s.subsiteService == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	if err := s.subsiteService.SetPrimaryDomain(ctx, subsite.ID, domainID); err != nil {
+		return nil, err
+	}
+	return s.repo().GetDomainByID(ctx, domainID)
 }
 
 func (s *SubsiteConsoleService) VerifyOwnerDomainDNS(ctx context.Context, subsite *Subsite, domainID int64) (*SubsiteDomain, bool, string, string, error) {
@@ -1969,6 +2007,142 @@ func (s *SubsiteConsoleService) DeleteOwnerAnnouncement(ctx context.Context, sub
 }
 
 // --- Owner Downstream User Management ---
+
+// CreateSubsiteUserInput holds the strictly allowlisted fields a subsite owner
+// may supply when manually creating a downstream user for their own subsite.
+type CreateSubsiteUserInput struct {
+	Email    string
+	Password string
+	Username string
+}
+
+// CreateOwnerUser manually creates a standard zero-balance downstream user
+// atomically bound to the owner's active subsite.
+//
+// Security invariants:
+//   - Requires an active subsite (defense-in-depth alongside SubsiteOwnerAuthMiddleware).
+//   - Hardcodes Role=user, Status=active, Balance=0 (never inherits platform default_balance
+//     or default_subscriptions, preventing free-balance or rebate farming).
+//   - Enforces reserved-email, email-format, platform email-blacklist, and global
+//     case-insensitive + inbox-alias uniqueness with neutral EMAIL_EXISTS errors.
+//   - Never logs or returns plaintext passwords.
+func (s *SubsiteConsoleService) CreateOwnerUser(ctx context.Context, subsite *Subsite, input CreateSubsiteUserInput) (*SubsiteUserSummary, error) {
+	repo := s.repo()
+	if repo == nil || s.userRepo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	if subsite.ID <= 0 || subsite.Status != SubsiteStatusActive {
+		return nil, ErrSubsiteInactive
+	}
+
+	email := strings.ToLower(strings.TrimSpace(input.Email))
+	if isReservedEmail(email) {
+		return nil, ErrEmailReserved
+	}
+	if err := ValidateRegistrationEmailFormat(email); err != nil {
+		return nil, err
+	}
+	if s.settingService != nil && s.settingService.IsRegistrationEmailBlacklisted(ctx, email) {
+		return nil, ErrEmailBlocked
+	}
+
+	if strings.TrimSpace(input.Password) == "" || utf8.RuneCountInString(input.Password) < 8 {
+		return nil, infraerrors.BadRequest("INVALID_PASSWORD", "password must be at least 8 characters")
+	}
+	if len(input.Password) > 72 {
+		return nil, infraerrors.BadRequest("INVALID_PASSWORD", "password must not exceed 72 bytes")
+	}
+
+	username, err := sanitizeUsernameInput(input.Username, "")
+	if err != nil {
+		return nil, err
+	}
+	if username != "" {
+		if err := ValidateUsername(username); err != nil {
+			return nil, err
+		}
+	}
+
+	// Fast pre-check before bcrypt hashing; neutral ErrEmailExists avoids leaking
+	// whether the address belongs to the main site or another subsite.
+	exists, err := s.userRepo.ExistsByEmail(ctx, email)
+	if err != nil {
+		return nil, ErrServiceUnavailable
+	}
+	if exists {
+		return nil, ErrEmailExists
+	}
+	aliasExists, err := s.userRepo.ExistsByEmailAlias(ctx, email)
+	if err != nil {
+		return nil, ErrServiceUnavailable
+	}
+	if aliasExists {
+		return nil, ErrEmailExists
+	}
+
+	concurrency := 5
+	rpmLimit := 0
+	if s.settingService != nil {
+		if c := s.settingService.GetDefaultConcurrency(ctx); c > 0 {
+			concurrency = c
+		}
+		if r := s.settingService.GetDefaultUserRPMLimit(ctx); r > 0 {
+			rpmLimit = r
+		}
+	}
+
+	now := time.Now().UTC()
+	subsiteID := subsite.ID
+	user := &User{
+		Email:          email,
+		Username:       username,
+		Role:           RoleUser,
+		Balance:        0,
+		Concurrency:    concurrency,
+		RPMLimit:       rpmLimit,
+		Status:         StatusActive,
+		SignupSource:   "email",
+		SubsiteID:      &subsiteID,
+		SubsiteBoundAt: &now,
+	}
+	if err := user.SetPassword(input.Password); err != nil {
+		return nil, ErrServiceUnavailable
+	}
+
+	if err := s.userRepo.CreateWithEmailAliasGuard(ctx, user); err != nil {
+		if errors.Is(err, ErrEmailExists) {
+			return nil, ErrEmailExists
+		}
+		return nil, ErrServiceUnavailable
+	}
+
+	if s.subsiteService != nil {
+		s.subsiteService.InvalidateUserSubsiteCache(user.ID)
+		s.subsiteService.BindAffiliateInviterForSubsite(ctx, user.ID, subsite.OwnerUserID)
+	}
+	_ = repo.IncrementDailyNewUsers(ctx, subsite.ID, now, 1)
+	if s.authService != nil {
+		s.authService.SnapshotDefaultPlatformQuotasForUser(ctx, user.ID)
+	}
+
+	createdAt := user.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = now
+	}
+	return &SubsiteUserSummary{
+		ID:                   user.ID,
+		Email:                user.Email,
+		Username:             user.Username,
+		Status:               user.Status,
+		BalanceDisabled:      user.BalanceDisabled,
+		Balance:              user.Balance,
+		TotalRecharged:       user.TotalRecharged,
+		RestrictPublicGroups: user.RestrictPublicGroups,
+		SubsiteID:            subsite.ID,
+		AllowedGroups:        []int64{},
+		CreatedAt:            createdAt,
+	}, nil
+}
 
 // ensureNonAdminSubsiteTarget blocks subsite owners from mutating platform admin
 // accounts (even if an admin carries a matching subsite_id), themselves, or any

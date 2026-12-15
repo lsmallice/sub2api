@@ -70,6 +70,15 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeAnthropicEndpoint(
 		}
 		body = rewritten
 	}
+	if policyBody, changed, policyErr := ApplyAnthropicReasoningEffortPolicyFromContext(ctx, body); policyErr != nil {
+		if IsReasoningEffortPolicyDenied(policyErr) {
+			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+			writeAnthropicError(c, http.StatusForbidden, "forbidden_error", policyErr.Error())
+		}
+		return nil, policyErr
+	} else if changed {
+		body = policyBody
+	}
 	if normalized, changed := NormalizeGLM53AnthropicThinking(body, upstreamModel); changed {
 		body = normalized
 	}
@@ -394,7 +403,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicBufferedResponse(
 		ResponseMsgID:            observedUpstreamResponseMessageID(c),
 		UpstreamHeaders:          resp.Header,
 		Usage:                    claudeUsageToOpenAIUsage(usage),
-		SearchCount:              usage.WebSearchRequests,
+		SearchCount:              anthropicNativeSearchCount(account, usage.WebSearchRequests),
 		Model:                    originalModel,
 		BillingModel:             billingModel,
 		UpstreamModel:            upstreamModel,
@@ -542,7 +551,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 				usage.CacheReadEstimated = true
 			}
 		}
-		result := s.nativeAnthropicStreamResult(c, resp, usage, ttft.MillisecondsPtr(), clientDisconnected || watch.Gone(), originalModel, billingModel, upstreamModel, reasoningEffort, startTime)
+		result := s.nativeAnthropicStreamResult(c, resp, account, usage, ttft.MillisecondsPtr(), clientDisconnected || watch.Gone(), originalModel, billingModel, upstreamModel, reasoningEffort, startTime)
 		result.NonBillableUpstreamError = nonBillable
 		return result
 	}
@@ -1013,6 +1022,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 func (s *OpenAIGatewayService) nativeAnthropicStreamResult(
 	c *gin.Context,
 	resp *http.Response,
+	account *Account,
 	usage *ClaudeUsage,
 	firstTokenMs *int,
 	clientDisconnect bool,
@@ -1030,7 +1040,7 @@ func (s *OpenAIGatewayService) nativeAnthropicStreamResult(
 		ResponseMsgID:    observedUpstreamResponseMessageID(c),
 		UpstreamHeaders:  resp.Header,
 		Usage:            claudeUsageToOpenAIUsage(usage),
-		SearchCount:      usage.WebSearchRequests,
+		SearchCount:      anthropicNativeSearchCount(account, usage.WebSearchRequests),
 		Model:            originalModel,
 		BillingModel:     billingModel,
 		UpstreamModel:    upstreamModel,

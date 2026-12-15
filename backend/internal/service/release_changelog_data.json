@@ -1,0 +1,28 @@
+{
+  "published_at": "2026-12-15",
+  "summary_zh": "本次更新整合了充值入口，优化了更新日志加载与控制台日常体验。",
+  "summary_en": "This update unifies recharge entry points and improves changelog loading and everyday console reliability.",
+  "items": [
+    {
+      "category": "improvement",
+      "title_zh": "侧边栏充值入口合而为一",
+      "title_en": "Unified recharge navigation",
+      "detail_zh": "侧边栏精简为单个「在线充值」入口，进入后可在页面顶部自由切换在线支付、USDT 充值与兑换码充值。",
+      "detail_en": "Merged recharge links into a single Online Top-up sidebar entry with instant in-page switching across payment methods."
+    },
+    {
+      "category": "fix",
+      "title_zh": "修复版本更新日志弹窗加载失败",
+      "title_en": "Fixed in-app changelog loading",
+      "detail_zh": "修复打开版本更新日志时偶发加载失败的问题，确保更新说明稳定展示。",
+      "detail_en": "Resolved an authentication and fallback issue that prevented release notes from loading reliably in the modal."
+    },
+    {
+      "category": "improvement",
+      "title_zh": "控制台界面与稳定性持续优化",
+      "title_en": "Ongoing UI and stability polish",
+      "detail_zh": "优化页面切换速度、暗浅色对比度与移动端显示细节，日常操作更顺手。",
+      "detail_en": "Refined navigation transitions, light/dark contrast, and mobile layout responsiveness across console views."
+    }
+  ]
+}

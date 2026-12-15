@@ -359,6 +359,18 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		h.handleStreamingAwareError(c, status, code, message, streamStarted)
 		return
 	}
+	pricingGuardKind := service.BillingRequestKindToken
+	if service.IsChatCompletionsImageGenerationRequest(reqModel, channelMapping.MappedModel, nil) {
+		pricingGuardKind = service.BillingRequestKindImage
+	}
+	pricingGuardDecision := h.gatewayService.CheckPreRequestPricingGuard(
+		c.Request.Context(), apiKey, subscription, channelMapping, nil, reqModel, pricingGuardKind, service.PlatformAnthropic,
+	)
+	if pricingGuardDecision.Reject {
+		writeAnthropicPricingUnavailableError(h, c, streamStarted)
+		return
+	}
+	deferPricingGuard := pricingGuardDecision.DeferToPostSelection
 	balanceGuard, err := func() (*service.BalancePreauthorizationGuard, error) {
 		preauthorizationBody := body
 		if channelMapping.Mapped {
@@ -414,9 +426,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 	// 计算粘性会话hash
 	parsedReq.SessionContext = &service.SessionContext{
-		ClientIP:  ip.GetClientIP(c),
-		UserAgent: c.GetHeader("User-Agent"),
-		APIKeyID:  apiKey.ID,
+		ClientIP:        ip.GetClientIP(c),
+		UserAgent:       c.GetHeader("User-Agent"),
+		APIKeyID:        apiKey.ID,
+		HeaderSessionID: service.ExtractAnthropicSessionHeaderID(c),
 	}
 	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)
 
@@ -512,7 +525,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		for {
 			routingStart := time.Now()
 			selection, routedKey, err := h.gatewayService.SelectAccountAlongKeyRoutes(c.Request.Context(), apiKey, sessionKey, reqModel, fs.FailedAccountIDs, "", int64(0), service.PlatformGemini) // Gemini 不使用会话限制
+			geminiRouteGroupChanged := false
 			if err == nil && routedKey != nil {
+				geminiRouteGroupChanged = keyRouteGroupChanged(apiKey, routedKey)
 				if bindErr := h.bindSelectedKeyRoute(c, keyRouteBinding{
 					Previous: apiKey, Selected: routedKey, Subscription: &subscription,
 					Mapping: &channelMapping, Guard: &balanceGuard, Body: body, Model: reqModel, PricingAt: pricingAt,
@@ -576,6 +591,16 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 			}
 			account := selection.Account
+			if deferPricingGuard || geminiRouteGroupChanged {
+				postGuard := h.gatewayService.CheckPreRequestPricingGuard(
+					c.Request.Context(), apiKey, subscription, channelMapping, account, reqModel, pricingGuardKind, service.PlatformGemini,
+				)
+				if postGuard.Reject {
+					releaseRejectedKeyRouteSelection(selection)
+					writeAnthropicPricingUnavailableError(h, c, streamStarted)
+					return
+				}
+			}
 			setOpsSelectedAccount(c, account.ID, account.Platform, account.Name)
 
 			// 检查请求拦截（预热请求、SUGGESTION MODE等）
@@ -947,7 +972,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				zap.Int("failed_account_count", len(fs.FailedAccountIDs)),
 			)
 			selection, routedKey, err := h.gatewayService.SelectAccountAlongKeyRoutes(c.Request.Context(), currentAPIKey, sessionKey, reqModel, fs.FailedAccountIDs, parsedReq.MetadataUserID, subject.UserID, platform)
+			mainRouteGroupChanged := false
 			if err == nil && routedKey != nil {
+				mainRouteGroupChanged = keyRouteGroupChanged(currentAPIKey, routedKey)
 				if bindErr := h.bindSelectedKeyRoute(c, keyRouteBinding{
 					Previous: currentAPIKey, Selected: routedKey, Subscription: &currentSubscription,
 					Mapping: &channelMapping, Guard: &balanceGuard, Body: body, Model: reqModel, PricingAt: pricingAt,
@@ -1011,6 +1038,16 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 			}
 			account := selection.Account
+			if deferPricingGuard || mainRouteGroupChanged || fallbackUsed {
+				postGuard := h.gatewayService.CheckPreRequestPricingGuard(
+					c.Request.Context(), currentAPIKey, currentSubscription, channelMapping, account, reqModel, pricingGuardKind, platform,
+				)
+				if postGuard.Reject {
+					releaseRejectedKeyRouteSelection(selection)
+					writeAnthropicPricingUnavailableError(h, c, streamStarted)
+					return
+				}
+			}
 			setOpsSelectedAccount(c, account.ID, account.Platform, account.Name)
 
 			// [DEBUG-STICKY] 打印账号选择结果
@@ -1603,26 +1640,35 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		return
 	}
 
-	// Fallback to default models
-	if responsePlatform == service.PlatformOpenAI {
+	// Fallback to platform default models only for platforms that define a static catalog.
+	// CN providers (kimi/deepseek/zhipu/minimax), composite, and unknown platforms have no
+	// static Claude catalog and must return an empty list when no account models are available.
+	switch responsePlatform {
+	case service.PlatformOpenAI:
 		h.writeModelsListResponse(c, responsePlatform, openai.DefaultModels)
-		return
-	}
-
-	if responsePlatform == service.PlatformGemini {
+	case service.PlatformGemini:
 		h.writeModelsListResponse(c, responsePlatform, geminicli.DefaultModels)
-		return
-	}
-	if responsePlatform == service.PlatformGrok {
+	case service.PlatformGrok:
 		h.writeGrokModelsList(c, responsePlatform, xai.DefaultModelIDs())
-		return
-	}
-	if responsePlatform == service.PlatformTypeSafe {
+	case service.PlatformAntigravity:
+		h.writeModelsListResponse(c, responsePlatform, antigravity.DefaultModels())
+	case service.PlatformCline:
+		h.writeModelsList(c, responsePlatform, []string{service.DefaultClineTestModel})
+	case service.PlatformCommandCode:
+		h.writeModelsList(c, responsePlatform, []string{service.DefaultCommandCodeTestModel})
+	case service.PlatformTypeSafe:
 		h.writeModelsList(c, responsePlatform, []string{typesafe.JevLatestModel})
-		return
+	case service.PlatformAnthropic:
+		h.writeModelsListResponse(c, responsePlatform, claude.DefaultModels)
+	case "":
+		if apiKey == nil || apiKey.Group == nil {
+			h.writeModelsListResponse(c, responsePlatform, claude.DefaultModels)
+			return
+		}
+		h.writeModelsList(c, responsePlatform, []string{})
+	default:
+		h.writeModelsList(c, responsePlatform, []string{})
 	}
-
-	h.writeModelsListResponse(c, responsePlatform, claude.DefaultModels)
 }
 
 func apiKeyModelsListGroupIDs(apiKey *service.APIKey) []int64 {
@@ -2058,12 +2104,10 @@ func defaultModelIDsForPlatform(platform string) []string {
 			}
 		}
 		return ids
+	case service.PlatformDeepseek, service.PlatformZhipu, service.PlatformKimi, service.PlatformMiniMax:
+		return nil
 	default:
-		ids := make([]string, 0, len(claude.DefaultModels))
-		for _, model := range claude.DefaultModels {
-			ids = append(ids, model.ID)
-		}
-		return ids
+		return nil
 	}
 }
 
@@ -3078,9 +3122,10 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 
 	// 计算粘性会话 hash
 	parsedReq.SessionContext = &service.SessionContext{
-		ClientIP:  ip.GetClientIP(c),
-		UserAgent: c.GetHeader("User-Agent"),
-		APIKeyID:  apiKey.ID,
+		ClientIP:        ip.GetClientIP(c),
+		UserAgent:       c.GetHeader("User-Agent"),
+		APIKeyID:        apiKey.ID,
+		HeaderSessionID: service.ExtractAnthropicSessionHeaderID(c),
 	}
 	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)
 

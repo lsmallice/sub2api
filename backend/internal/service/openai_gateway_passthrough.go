@@ -492,8 +492,10 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	responseID := ""
 	imageCount := 0
 	searchCount := 0
+	fixedToolBilling := false
 	var imageOutputSizes []string
 	nonBillableUpstreamError := false
+	evictStickySession := false
 	clientDisconnect := false
 	incompleteStream := false
 	var serviceTier *string
@@ -540,6 +542,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			ClientDisconnect:              clientDisconnect,
 			IncompleteStream:              incompleteStream,
 			NonBillableUpstreamError:      nonBillableUpstreamError,
+			EvictStickySession:            evictStickySession,
 			PolicyRefusalBilled:           usage != nil && usage.Refusal,
 		}
 		if imageCount > 0 {
@@ -549,8 +552,11 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			forwardResult.ImageOutputSizes = imageOutputSizes
 			forwardResult.BillingModel = imageBillingModel
 		}
-		if searchCount > 0 {
+		if searchCount > 0 && (fixedToolBilling || openAINativeSearchBillingApplies(account)) {
 			forwardResult.SearchCount = searchCount
+			if fixedToolBilling {
+				forwardResult.FixedToolBilling = true
+			}
 		}
 		return forwardResult
 	}
@@ -772,6 +778,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 					imageOutputSizes = result.imageOutputSizes
 					searchCount = result.searchCount
 					nonBillableUpstreamError = result.nonBillableUpstreamError
+					evictStickySession = result.evictStickySession
 					clientDisconnect = result.clientDisconnect
 					incompleteStream = result.incompleteStream
 				}
@@ -793,6 +800,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			imageOutputSizes = result.imageOutputSizes
 			searchCount = result.searchCount
 			nonBillableUpstreamError = result.nonBillableUpstreamError
+			evictStickySession = result.evictStickySession
 			clientDisconnect = result.clientDisconnect
 			incompleteStream = result.incompleteStream
 			if !nonBillableUpstreamError && usage != nil {
@@ -888,7 +896,9 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			imageCount = result.imageCount
 			imageOutputSizes = result.imageOutputSizes
 			searchCount = result.searchCount
+			fixedToolBilling = result.fixedToolBilling
 			nonBillableUpstreamError = result.nonBillableUpstreamError
+			evictStickySession = result.evictStickySession
 			if !nonBillableUpstreamError && usage != nil {
 				outputCap := resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokensForProtocol(body, incompleteProtocolOpenAIResponses), resolveModelMaxOutputTokens(s.billingService, account, upstreamPassthroughModel, reqModel))
 				fillDeliveredOpenAIOutputAndZeroInputUsage(usage, 0, body, estimatedInputTokens, hasEstimatedInputTokens, outputCap, incompleteProtocolOpenAIResponses, upstreamPassthroughModel, reqModel)
@@ -897,7 +907,9 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		break
 	}
 	defer func() { _ = resp.Body.Close() }()
-	s.bindHTTPResponseAccount(ctx, c, account, responseID)
+	if !nonBillableUpstreamError {
+		s.bindHTTPResponseAccount(ctx, c, account, responseID)
+	}
 
 	// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
 	if !account.IsShadow() {
@@ -1001,6 +1013,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	}
 
 	body = applyOutboundMaxOutputTokensCap(ctx, c, s.settingService, s.billingService, account, body, incompleteProtocolOpenAIResponses)
+	body, injectedSub2APICacheKey := maybeInjectSub2APIResponsesPromptCacheKey(c, account, body, "")
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
@@ -1059,8 +1072,12 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 		}
 		apiKeyID := getAPIKeyIDFromContext(c)
 		// 先保存客户端原始值，再做 compact 补充，避免后续统一隔离时读到已处理的值。
-		clientSessionID := strings.TrimSpace(req.Header.Get("session_id"))
-		clientConversationID := strings.TrimSpace(req.Header.Get("conversation_id"))
+		clientSessionID := sanitizeSessionID(req.Header.Get("session_id"))
+		clientConversationID := sanitizeSessionID(req.Header.Get("conversation_id"))
+		normalizedHeaderSession := ""
+		if clientSessionID == "" && clientConversationID == "" {
+			normalizedHeaderSession = sanitizeSessionID(explicitOpenAIHeaderSessionID(c))
+		}
 		if isOpenAIResponsesCompactPath(c) {
 			req.Header.Set("accept", "application/json")
 			if req.Header.Get("version") == "" {
@@ -1077,7 +1094,13 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 		}
 		// 用隔离后的 session 标识符覆盖客户端透传值，防止跨用户会话碰撞。
 		if clientSessionID == "" {
+			clientSessionID = normalizedHeaderSession
+		}
+		if clientSessionID == "" {
 			clientSessionID = promptCacheKey
+		}
+		if clientConversationID == "" {
+			clientConversationID = normalizedHeaderSession
 		}
 		if clientConversationID == "" {
 			clientConversationID = promptCacheKey
@@ -1088,11 +1111,14 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 		if clientConversationID != "" {
 			req.Header.Set("conversation_id", isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), clientConversationID))
 		}
-	} else if isOpenAIResponsesCompactPath(c) {
-		// 透传白名单会放行客户端的 Accept: text/event-stream；compact 上游是
-		// unary JSON 协议，API-key 账号同样强制 Accept，避免上游按 SSE 返回
-		// （#3777 期望行为 4）。
-		req.Header.Set("accept", "application/json")
+	} else {
+		applyOpenAIAPIKeyOutboundSessionHeaders(c, account, body, "", injectedSub2APICacheKey, req.Header)
+		if isOpenAIResponsesCompactPath(c) {
+			// 透传白名单会放行客户端的 Accept: text/event-stream；compact 上游是
+			// unary JSON 协议，API-key 账号同样强制 Accept，避免上游按 SSE 返回
+			// （#3777 期望行为 4）。
+			req.Header.Set("accept", "application/json")
+		}
 	}
 
 	// 透传模式也支持账户自定义 User-Agent 与 ForceCodexCLI 兜底。
@@ -1193,8 +1219,9 @@ func shouldFailoverOpenAIPassthroughResponse(account *Account, statusCode int, r
 		return false
 	}
 	if (account == nil || account.Platform != PlatformGrok) &&
-		(isOpenAISubscriptionSharingUnsupportedCapabilityError(statusCode, responseBody) ||
-			isOpenAISIWCSearchIncompleteError(statusCode, responseBody)) {
+		(isOpenAICapabilityMismatchUpstreamError(statusCode, responseBody) ||
+			isOpenAISIWCSearchIncompleteError(statusCode, responseBody) ||
+			isOpenAICodexUpstreamRelayRouteError(statusCode, responseBody)) {
 		return true
 	}
 	if isOpenAIHTTPUpstreamAccessStateError(statusCode, "", responseBody) {
@@ -1541,6 +1568,7 @@ type openaiStreamingResultPassthrough struct {
 	imageOutputSizes         []string
 	searchCount              int
 	nonBillableUpstreamError bool
+	evictStickySession       bool
 	clientDisconnect         bool
 	// incompleteStream is true when the stream ended without any terminal frame, so
 	// no real usage was reported (unless an early frame carried some).
@@ -1560,7 +1588,9 @@ type openaiNonStreamingResultPassthrough struct {
 	imageCount               int
 	imageOutputSizes         []string
 	searchCount              int
+	fixedToolBilling         bool
 	nonBillableUpstreamError bool
+	evictStickySession       bool
 	incompleteOutputTokens   int
 	hasFinalOutput           bool
 	balanceAborted           bool
@@ -2190,6 +2220,10 @@ func openAIStreamFailureStatus(payload []byte, message string) int {
 	if len(bytes.TrimSpace(payload)) == 0 || !gjson.ValidBytes(payload) {
 		return http.StatusBadGateway
 	}
+	if isOpenAICapabilityMismatchUpstreamError(http.StatusBadRequest, payload) ||
+		isOpenAICodexUpstreamRelayRouteError(http.StatusBadRequest, payload) {
+		return http.StatusBadRequest
+	}
 	semanticStatus := openAIStreamFailedEventSemanticStatus(payload, message)
 	if semanticStatus == http.StatusBadRequest && isOpenAIDeterministicRequestError(0, payload) {
 		return http.StatusBadRequest
@@ -2338,6 +2372,10 @@ func openAIStreamFailedEventShouldFailover(payload []byte, message string) bool 
 	if isOpenAIUpstreamAccessStateError(message, payload) {
 		return true
 	}
+	if isOpenAICapabilityMismatchUpstreamError(http.StatusBadRequest, payload) ||
+		isOpenAICodexUpstreamRelayRouteError(http.StatusBadRequest, payload) {
+		return true
+	}
 	semanticStatus := openAIStreamFailureStatus(payload, message)
 	if semanticStatus == http.StatusForbidden {
 		return openAIStream403AccountFailure(payload, message)
@@ -2401,6 +2439,10 @@ func openAIStreamErrorEventShouldFailover(payload []byte, message string) bool {
 	if isOpenAIUpstreamAccessStateError(message, payload) {
 		return true
 	}
+	if isOpenAICapabilityMismatchUpstreamError(http.StatusBadRequest, payload) ||
+		isOpenAICodexUpstreamRelayRouteError(http.StatusBadRequest, payload) {
+		return true
+	}
 	relayErrorType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "response.error.type").String()))
 	if relayErrorType == "" {
 		relayErrorType = strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "error.type").String()))
@@ -2421,8 +2463,13 @@ func openAIStreamErrorEventShouldFailover(payload []byte, message string) bool {
 		return false
 	}
 	for _, path := range []string{"error.code", "response.error.code", "code"} {
-		if code := strings.TrimSpace(gjson.GetBytes(payload, path).String()); code != "" {
-			if code == "request_timeout" {
+		if code := strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, path).String())); code != "" {
+			switch code {
+			case "request_timeout",
+				OpenAIUpstreamStreamReadErrorCode,
+				OpenAIUpstreamHTTP2StreamErrorCode,
+				OpenAIUpstreamStreamTruncatedCode,
+				"upstream_stream_break":
 				return true
 			}
 			break
@@ -2453,6 +2500,19 @@ func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffects(
 			s.excelBPSChannel.grants.Invalidate(account.ID)
 		}
 		return statusCode, false
+	}
+	if account != nil && account.Platform == PlatformOpenAI {
+		if isOpenAICapabilityMismatchUpstreamError(http.StatusBadRequest, payload) {
+			ctx := context.Background()
+			if c != nil && c.Request != nil {
+				ctx = c.Request.Context()
+			}
+			s.RecordOpenAISIWCUnsupportedCapability(ctx, account, http.StatusBadRequest, payload)
+			return http.StatusBadRequest, false
+		}
+		if isOpenAICodexUpstreamRelayRouteError(http.StatusBadRequest, payload) {
+			return http.StatusBadRequest, false
+		}
 	}
 	switch statusCode {
 	case http.StatusForbidden:
@@ -2502,6 +2562,10 @@ func openAIStreamFailedEventRetryableOnSameAccountWithHeaders(account *Account, 
 		}
 	}
 	if !account.IsPoolMode() {
+		return false
+	}
+	if isOpenAICapabilityMismatchUpstreamError(http.StatusBadRequest, payload) ||
+		isOpenAICodexUpstreamRelayRouteError(http.StatusBadRequest, payload) {
 		return false
 	}
 	semanticStatus := openAIStreamFailedEventSemanticStatus(payload, message)
@@ -2628,7 +2692,10 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverErrorWithModel(
 		classificationHeaders = nil
 	}
 	failoverErr := s.newOpenAIAccountFailoverErrorWithClassificationHeaders(account, statusCode, headers, classificationHeaders, payload, message, shouldDisable, retryableOnSameAccount)
-	if failoverErr.IsCredentialFailure() || failoverErr.RequestScopedTransient {
+	if failoverErr.IsCredentialFailure() ||
+		failoverErr.RequestScopedTransient ||
+		failoverErr.Reason == OpenAISubscriptionSharingUnsupportedCapabilityReason ||
+		failoverErr.Reason == OpenAICodexUpstreamRouteUnavailableReason {
 		return failoverErr
 	}
 	// Preserve the existing generic envelope for unclassified stream failures;
@@ -2810,6 +2877,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	suppressCurrentEvent := false
 	responseFailedPending := false
 	nonBillableUpstreamError := false
+	evictStickySession := false
 	var bareErrorPayload []byte
 	bareErrorAccountSideEffectsPending := false
 	upstreamRequestID := strings.TrimSpace(resp.Header.Get("x-request-id"))
@@ -2992,8 +3060,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		s.deepSeekResponseCompatEnabled()
 
 	needModelReplace := strings.TrimSpace(originalModel) != "" && strings.TrimSpace(mappedModel) != "" && strings.TrimSpace(originalModel) != strings.TrimSpace(mappedModel)
-	// 内置检索工具按次计费（issue #491）：透传分支同样要数，否则开了透传的账号
-	// 会整体漏收 web_search 一类的按次费用。计数口径与 Forward 分支一致。
+	// 内置检索工具按次计费（issue #491）：透传分支同样要数（DeepSeek 原生内置
+	// 搜索/读网页免工具费，由 openAINativeSearchBillingApplies 统一排除）。
+	isNativeSearchBilled := openAINativeSearchBillingApplies(account)
 	searchSkipFunctionTools := openAINativeSearchSkipFunctionTools(c)
 	searchCounter := 0
 	var streamSearchSeen map[string]struct{}
@@ -3024,6 +3093,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			imageOutputSizes:         imageCounter.Sizes(),
 			searchCount:              searchCounter,
 			nonBillableUpstreamError: nonBillable,
+			evictStickySession:       evictStickySession,
 			clientDisconnect:         clientDisconnected,
 			incompleteStream:         incompleteStream,
 			incompleteOutputTokens:   incompleteOutputTokens,
@@ -3058,7 +3128,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			if frame.eventType == "" && openAIExplicitUpstreamError(frame.root, "") {
 				frame.eventType = "error"
 			}
-			if openAISSEFrameMayContainGrokSearch(frame) {
+			if isNativeSearchBilled && openAISSEFrameMayContainGrokSearch(frame) {
 				if streamSearchSeen == nil {
 					streamSearchSeen = make(map[string]struct{}, 4)
 				}
@@ -3271,7 +3341,13 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				if eventType == "response.incomplete" && isResponsesContentFilterIncompleteJSON(frame.root.Get("response")) && usage != nil {
 					usage.Refusal = true
 				}
-				if eventType == "response.completed" || eventType == "response.done" || eventType == "response.incomplete" {
+				if eventType == "response.incomplete" && isResponsesAgentTaskUnavailableIncompleteJSON(frame.root.Get("response")) &&
+					(usage == nil || (usage.InputTokens == 0 && usage.OutputTokens == 0 && usage.ImageOutputTokens == 0)) {
+					nonBillableUpstreamError = true
+					evictStickySession = true
+					s.RecordOpenAISIWCAgentTaskUnavailable(ctx, account)
+				}
+				if !nonBillableUpstreamError && (eventType == "response.completed" || eventType == "response.done" || eventType == "response.incomplete") {
 					if snapOut := estimateOpenAIResponsesNonStreamOutputTokens(dataBytes); snapOut > terminalSnapshotOutputTokens {
 						terminalSnapshotOutputTokens = snapOut
 					}
@@ -3713,11 +3789,18 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 		usage = s.parseSSEUsageFromBody(string(body))
 	}
 	applyMSHCacheWriteBucketsToOpenAIUsage(usage, resp.Header)
+	evictStickySession := false
 	if !nonBillableUpstreamError && usage != nil {
 		if openAIChatBodyHasPolicyRefusal(body) {
 			usage.Refusal = true
 		}
-		if usage.OutputTokens == 0 && usage.ImageOutputTokens == 0 {
+		if isResponsesAgentTaskUnavailableIncompleteJSON(gjson.ParseBytes(body)) &&
+			usage.InputTokens == 0 && usage.OutputTokens == 0 && usage.ImageOutputTokens == 0 {
+			nonBillableUpstreamError = true
+			evictStickySession = true
+			s.RecordOpenAISIWCAgentTaskUnavailable(ctx, account)
+		}
+		if !nonBillableUpstreamError && usage.OutputTokens == 0 && usage.ImageOutputTokens == 0 {
 			deliveredOut := estimateOpenAIResponsesNonStreamOutputTokens(body)
 			if deliveredOut == 0 {
 				deliveredOut = estimateOpenAIChatNonStreamOutputTokens(body)
@@ -3757,14 +3840,17 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 	if err != nil {
 		return nil, fmt.Errorf("restore OpenAI Responses client tools: %w", err)
 	}
+	executedSearchCalls := 0
 	if account != nil && account.Platform == PlatformDeepseek && s.deepSeekResponseCompatEnabled() {
 		body = rewriteDeepSeekResponseBody(c, body)
 		// 模型的 web_search tool_call 由网关执行一次，把结果直接交给客户端。
 		// 不回填上游，所以这一轮不会再有第二次上游请求。
 		if group, enabled := deepSeekSearchGroupEnabled(c, account); enabled {
-			if executed, ok := s.applyDeepSeekSearchResults(c, account, group, body); ok {
+			executed, calls, ok := s.applyDeepSeekSearchResults(c, account, group, body)
+			if ok {
 				body = executed
 			}
+			executedSearchCalls += calls
 		}
 	}
 	if normalized, changed := normalizeFractionalCreatedAtForClient(body); changed {
@@ -3777,14 +3863,21 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
 		c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBodyForContext(c, resp.StatusCode, body))
 	}
+	searchCount := executedSearchCalls
+	fixedToolBilling := executedSearchCalls > 0
+	if !fixedToolBilling && openAINativeSearchBillingApplies(account) {
+		searchCount = countNativeSearchCallsFromJSONBytes(body, openAINativeSearchSkipFunctionTools(c))
+	}
 	return &openaiNonStreamingResultPassthrough{
 		OpenAIUsage:              usage,
 		usage:                    usage,
 		nonBillableUpstreamError: nonBillableUpstreamError,
+		evictStickySession:       evictStickySession,
 		responseID:               extractOpenAIResponseIDFromJSONBytes(body),
 		imageCount:               countOpenAIResponseImageOutputsFromJSONBytes(body),
 		imageOutputSizes:         collectOpenAIResponseImageOutputSizesFromJSONBytes(body),
-		searchCount:              countNativeSearchCallsFromJSONBytes(body, openAINativeSearchSkipFunctionTools(c)),
+		searchCount:              searchCount,
+		fixedToolBilling:         fixedToolBilling,
 	}, nil
 }
 

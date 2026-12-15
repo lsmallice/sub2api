@@ -95,17 +95,41 @@
               <USeparator v-if="account.type === 'apikey'" />
             </template>
             <template v-if="account.type === 'apikey'">
-              <section class="space-y-2">
-                <h4 class="text-xs font-medium text-muted">{{ t('admin.accounts.columns.upstreamBillingRate') }}</h4>
-                <UpstreamBillingRateCell :account="account" :now="now" :global-probe-enabled="globalProbeEnabled" :read-only="readOnly" @probe="emit('probe-upstream-billing', account)" />
-              </section>
-              <section class="space-y-2" data-testid="account-detail-upstream-balance">
-                <div class="flex items-center gap-2">
-                  <h4 class="text-xs font-medium text-muted">{{ t('admin.accounts.columns.upstreamBalance') }}</h4>
-                  <UpstreamKindBadge v-if="upstreamKindOf(account)" :kind="upstreamKindOf(account)!" />
-                </div>
-                <UpstreamBalanceCell :account="account" :now="now" align="start" :read-only="readOnly" @probe="emit('probe-upstream-billing', account)" />
-              </section>
+              <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <section class="space-y-2 rounded-xl border border-default bg-elevated/35 p-3">
+                  <div class="flex items-center justify-between gap-2">
+                    <h4 class="text-xs font-medium text-muted">{{ t('admin.accounts.columns.upstreamBillingRate') }}</h4>
+                    <span class="font-mono text-[11px] tabular-nums text-dimmed">
+                      {{ t('admin.accounts.upstreamBilling.compareConfigured') }} {{ formatMultiplier(account.rate_multiplier ?? 1) }}x
+                    </span>
+                  </div>
+                  <UpstreamBillingRateCell
+                    :account="account"
+                    :now="now"
+                    :probing="probingUpstreamBilling"
+                    :global-probe-enabled="globalProbeEnabled"
+                    :read-only="readOnly"
+                    :can-edit-account="!readOnly"
+                    @probe="emit('probe-upstream-billing', account)"
+                    @edit-account="emit('edit', account)"
+                  />
+                </section>
+                <section class="space-y-2 rounded-xl border border-default bg-elevated/35 p-3" data-testid="account-detail-upstream-balance">
+                  <div class="flex items-center justify-between gap-2">
+                    <h4 class="text-xs font-medium text-muted">{{ t('admin.accounts.columns.upstreamBalance') }}</h4>
+                    <UpstreamKindBadge v-if="upstreamKindOf(account)" :kind="upstreamKindOf(account)!" :white-label="mode === 'subsite'" />
+                  </div>
+                  <UpstreamBalanceCell
+                    :account="account"
+                    :now="now"
+                    :probing="probingUpstreamBilling"
+                    align="start"
+                    :read-only="readOnly"
+                    :white-label="mode === 'subsite'"
+                    @probe="emit('probe-upstream-billing', account)"
+                  />
+                </section>
+              </div>
               <section class="space-y-1.5" data-testid="account-detail-upstream-balance-alert">
                 <h4 class="text-xs font-medium text-muted">{{ t('admin.accounts.upstreamBalanceAlert.detailTitle') }}</h4>
                 <div class="flex flex-wrap items-center gap-2 text-xs">
@@ -216,7 +240,7 @@
             <div class="flex flex-wrap gap-2">
               <UButton color="neutral" variant="outline" icon="i-lucide-play" :disabled="readOnly" :label="t('admin.accounts.testConnection')" @click="emit('test', account)" />
               <UButton v-if="caps.allowViewModels" color="neutral" variant="outline" icon="i-lucide-cpu" :label="t('admin.accounts.viewModels')" @click="emit('view-models', account)" />
-              <UButton v-if="caps.allowSchedule" color="neutral" variant="outline" icon="i-lucide-calendar-clock" :label="t('admin.scheduledTests.schedule')" @click="emit('schedule', account)" />
+              <UButton v-if="caps.allowSchedule && (mode !== 'subsite' || (account.type === 'apikey' && account.parent_account_id == null))" color="neutral" variant="outline" icon="i-lucide-calendar-clock" :label="t(mode === 'subsite' ? 'subsiteAdmin.selfOperated.scheduledTests.schedule' : 'admin.scheduledTests.schedule')" @click="emit('schedule', account)" />
             </div>
           </div>
         </template>
@@ -270,6 +294,7 @@ const props = withDefaults(defineProps<{
   timerSummary?: TimerSummary | null
   usageRefreshKey?: number
   globalProbeEnabled?: boolean
+  probingUpstreamBilling?: boolean
   now?: number
   mode?: AccountMode
   capabilities?: Partial<AccountTableCapabilities>
@@ -284,6 +309,7 @@ const props = withDefaults(defineProps<{
   timerRefreshKey: 0,
   usageRefreshKey: 0,
   globalProbeEnabled: true,
+  probingUpstreamBilling: false,
   now: () => Date.now(),
   mode: 'admin',
   readOnly: false,

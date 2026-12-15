@@ -1315,7 +1315,14 @@
           <div class="mb-1 flex items-center gap-2">
             <label class="block text-sm font-medium text-default">{{ t('admin.accounts.proxy') }}</label>
           </div>
-          <ProxySelector v-model="form.proxy_id" :proxies="proxies" allow-ipv6 inherit-default :platform="form.type === 'oauth' ? form.platform : undefined" />
+          <ProxySelector
+            v-model="form.proxy_id"
+            :proxies="proxies"
+            :test-proxy-fn="activeAdapter.testProxy"
+            :allow-ipv6="activeAdapter.mode === 'admin'"
+            :inherit-default="activeAdapter.mode === 'admin'"
+            :platform="form.type === 'oauth' ? form.platform : undefined"
+          />
         </div>
 
         <UpstreamRequestIdHeaderField
@@ -1374,6 +1381,7 @@
                 :show-codex-request-compression="form.platform === 'openai' && accountCategory === 'oauth-based'"
                 :show-codex-fingerprint-mode="form.platform === 'openai' && accountCategory === 'oauth-based'"
                 :show-open-a-i-compact="form.platform === 'openai' && (accountCategory === 'oauth-based' || accountCategory === 'apikey')"
+                :show-open-a-i-multimodal="form.platform === 'openai' && (accountCategory === 'oauth-based' || accountCategory === 'apikey')"
                 :open-a-i-endpoint-capabilities="openAIEndpointCapabilities"
                 :open-a-i-endpoint-capability-options="openAIEndpointCapabilityOptions"
                 :open-a-i-text-generation-capability-enabled="openAITextGenerationCapabilityEnabled"
@@ -1394,6 +1402,8 @@
                 v-model:codex-request-compression-enabled="codexRequestCompressionEnabled"
                 v-model:codex-fingerprint-mode="codexFingerprintMode"
                 v-model:open-a-i-compact-mode="openAICompactMode"
+                v-model:open-a-i-multimodal-mode="openAIMultimodalMode"
+                v-model:open-a-i-multimodal-auto-probe-enabled="openAIMultimodalAutoProbeEnabled"
                 @toggle-openai-endpoint-capability="toggleOpenAIEndpointCapability"
                 @add-openai-compact-mapping="addOpenAICompactModelMapping"
                 @remove-openai-compact-mapping="removeOpenAICompactModelMapping"
@@ -1847,6 +1857,7 @@ import type {
   CreateAccountRequest,
   CodexSessionImportMessage,
   OpenAICompactMode,
+  OpenAIMultimodalMode,
   OpenAIResponsesMode,
   OpenAIEndpointCapability,
   UpstreamBalanceAlertConfig
@@ -2501,6 +2512,8 @@ const showOpenAIIgnoreDefaultServiceTierDowngradeHint = computed(
     isCustomOpenAIBaseUrl(apiKeyBaseUrl.value)
 )
 const openAICompactMode = ref<OpenAICompactMode>('auto')
+const openAIMultimodalMode = ref<OpenAIMultimodalMode>('auto')
+const openAIMultimodalAutoProbeEnabled = ref(true)
 const openAIResponsesMode = ref<OpenAIResponsesMode>('auto')
 // Images 非流式响应缺 b64_json 时由网关下载 url 回填（仅 OpenAI API Key）。
 const openAIImagesUrlToB64JsonEnabled = ref(false)
@@ -3255,6 +3268,8 @@ const resetForm = () => {
   upstreamBillingRateSyncEnabled.value = false
   upstreamBalanceAlertConfig.value = defaultUpstreamBalanceAlertConfig()
   openAICompactMode.value = 'auto'
+  openAIMultimodalMode.value = 'auto'
+  openAIMultimodalAutoProbeEnabled.value = true
   openAIResponsesMode.value = 'auto'
   openAIEndpointCapabilities.value = ['chat_completions', 'embeddings']
   openaiOAuthResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
@@ -3363,6 +3378,16 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
     extra.openai_compact_mode = openAICompactMode.value
   } else {
     delete extra.openai_compact_mode
+  }
+  if (openAIMultimodalMode.value !== 'auto') {
+    extra.openai_multimodal_mode = openAIMultimodalMode.value
+  } else {
+    delete extra.openai_multimodal_mode
+  }
+  if (openAIMultimodalMode.value === 'auto' && !openAIMultimodalAutoProbeEnabled.value) {
+    extra.openai_multimodal_auto_probe = false
+  } else {
+    delete extra.openai_multimodal_auto_probe
   }
 
   if (

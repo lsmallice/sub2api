@@ -21,13 +21,16 @@ import (
 
 // SubsiteAdminHandler serves the Subsite Owner Console (`/api/v1/subsite-admin/*`).
 type SubsiteAdminHandler struct {
-	consoleSvc          *service.SubsiteConsoleService
-	usageSvc            *service.UsageService
-	channelSvc          *service.ChannelService
-	billingSvc          *service.BillingService
-	pricingSvc          *service.PricingService
-	channelMonitorV2Svc *service.ChannelMonitorV2Service
-	settingSvc          *service.SettingService
+	consoleSvc           *service.SubsiteConsoleService
+	usageSvc             *service.UsageService
+	opsSvc               *service.OpsService
+	channelSvc           *service.ChannelService
+	billingSvc           *service.BillingService
+	pricingSvc           *service.PricingService
+	channelMonitorV2Svc  *service.ChannelMonitorV2Service
+	settingSvc           *service.SettingService
+	scheduledTestSvc     *service.ScheduledTestService
+	groupQualityCheckSvc *service.GroupQualityCheckService
 }
 
 func NewSubsiteAdminHandler(consoleSvc *service.SubsiteConsoleService) *SubsiteAdminHandler {
@@ -37,6 +40,12 @@ func NewSubsiteAdminHandler(consoleSvc *service.SubsiteConsoleService) *SubsiteA
 func (h *SubsiteAdminHandler) SetUsageService(svc *service.UsageService) {
 	if h != nil {
 		h.usageSvc = svc
+	}
+}
+
+func (h *SubsiteAdminHandler) SetOpsService(svc *service.OpsService) {
+	if h != nil {
+		h.opsSvc = svc
 	}
 }
 
@@ -59,6 +68,16 @@ func (h *SubsiteAdminHandler) SetChannelMonitorV2Deps(
 	if h != nil {
 		h.channelMonitorV2Svc = channelMonitorV2Svc
 		h.settingSvc = settingSvc
+	}
+}
+
+func (h *SubsiteAdminHandler) SetScheduledQualityDeps(
+	scheduledTestSvc *service.ScheduledTestService,
+	groupQualityCheckSvc *service.GroupQualityCheckService,
+) {
+	if h != nil {
+		h.scheduledTestSvc = scheduledTestSvc
+		h.groupQualityCheckSvc = groupQualityCheckSvc
 	}
 }
 
@@ -157,22 +176,25 @@ type subsiteBrandDTO struct {
 }
 
 type subsiteDomainDTO struct {
-	ID              int64      `json:"id"`
-	SubsiteID       int64      `json:"subsite_id"`
-	Domain          string     `json:"domain"`
-	VerifyToken     string     `json:"verify_token"`
-	TXTRecordHost   string     `json:"txt_record_host,omitempty"`
-	CnameTarget     string     `json:"cname_target,omitempty"`
-	DNSVerifiedAt   *time.Time `json:"dns_verified_at,omitempty"`
-	CertStatus      string     `json:"cert_status"`
-	CertError       *string    `json:"cert_error,omitempty"`
-	CertErrorCode   string     `json:"cert_error_code,omitempty"`
-	CertErrorStatus int        `json:"cert_error_status,omitempty"`
-	CertCheckedAt   *time.Time `json:"cert_checked_at,omitempty"`
-	IsPrimary       bool       `json:"is_primary"`
-	Status          string     `json:"status"`
-	CreatedAt       time.Time  `json:"created_at"`
-	UpdatedAt       time.Time  `json:"updated_at"`
+	ID                 int64      `json:"id"`
+	SubsiteID          int64      `json:"subsite_id"`
+	Domain             string     `json:"domain"`
+	DomainType         string     `json:"domain_type"`
+	WildcardBaseDomain string     `json:"wildcard_base_domain,omitempty"`
+	WildcardPrefix     string     `json:"wildcard_prefix,omitempty"`
+	VerifyToken        string     `json:"verify_token"`
+	TXTRecordHost      string     `json:"txt_record_host,omitempty"`
+	CnameTarget        string     `json:"cname_target,omitempty"`
+	DNSVerifiedAt      *time.Time `json:"dns_verified_at,omitempty"`
+	CertStatus         string     `json:"cert_status"`
+	CertError          *string    `json:"cert_error,omitempty"`
+	CertErrorCode      string     `json:"cert_error_code,omitempty"`
+	CertErrorStatus    int        `json:"cert_error_status,omitempty"`
+	CertCheckedAt      *time.Time `json:"cert_checked_at,omitempty"`
+	IsPrimary          bool       `json:"is_primary"`
+	Status             string     `json:"status"`
+	CreatedAt          time.Time  `json:"created_at"`
+	UpdatedAt          time.Time  `json:"updated_at"`
 }
 
 type subsiteDomainCNAMECheckDTO struct {
@@ -428,23 +450,30 @@ func toSubsiteDomainDTO(d service.SubsiteDomain, cnameTarget string) subsiteDoma
 		v := d.CertLastError
 		certErr = &v
 	}
+	txtRecordHost := "_kedaya-verify." + d.Domain
+	if d.IsWildcard() {
+		txtRecordHost = ""
+	}
 	return subsiteDomainDTO{
-		ID:              d.ID,
-		SubsiteID:       d.SubsiteID,
-		Domain:          d.Domain,
-		VerifyToken:     d.VerifyToken,
-		TXTRecordHost:   "_kedaya-verify." + d.Domain,
-		CnameTarget:     cnameTarget,
-		DNSVerifiedAt:   d.DNSVerifiedAt,
-		CertStatus:      d.CertStatus,
-		CertError:       certErr,
-		CertErrorCode:   certErrCode,
-		CertErrorStatus: certErrStatus,
-		CertCheckedAt:   d.CertCheckedAt,
-		IsPrimary:       d.IsPrimary,
-		Status:          mapSubsiteDomainStatusToDTO(d.Status),
-		CreatedAt:       d.CreatedAt,
-		UpdatedAt:       d.UpdatedAt,
+		ID:                 d.ID,
+		SubsiteID:          d.SubsiteID,
+		Domain:             d.Domain,
+		DomainType:         d.EffectiveDomainType(),
+		WildcardBaseDomain: d.WildcardBaseDomain,
+		WildcardPrefix:     d.WildcardPrefix,
+		VerifyToken:        d.VerifyToken,
+		TXTRecordHost:      txtRecordHost,
+		CnameTarget:        cnameTarget,
+		DNSVerifiedAt:      d.DNSVerifiedAt,
+		CertStatus:         d.CertStatus,
+		CertError:          certErr,
+		CertErrorCode:      certErrCode,
+		CertErrorStatus:    certErrStatus,
+		CertCheckedAt:      d.CertCheckedAt,
+		IsPrimary:          d.IsPrimary,
+		Status:             mapSubsiteDomainStatusToDTO(d.Status),
+		CreatedAt:          d.CreatedAt,
+		UpdatedAt:          d.UpdatedAt,
 	}
 }
 
@@ -838,14 +867,80 @@ func (h *SubsiteAdminHandler) ListDomains(c *gin.Context) {
 		return
 	}
 	cnameTarget, _, _ := h.consoleSvc.SubsiteService().ResolveCnameTarget(c.Request.Context())
+	wildcardCfg, _ := h.consoleSvc.SubsiteService().ResolveWildcardConfigStrict(c.Request.Context())
 	items := make([]subsiteDomainDTO, 0, len(domains))
+	wildcardUsedCount := 0
 	for _, dom := range domains {
+		if dom.IsWildcard() {
+			wildcardUsedCount++
+		}
 		items = append(items, toSubsiteDomainDTO(dom, cnameTarget))
 	}
+	baseDomains := wildcardCfg.BaseDomains
+	if baseDomains == nil {
+		baseDomains = []string{}
+	}
 	response.Success(c, gin.H{
-		"items":        items,
-		"cname_target": cnameTarget,
+		"items":                    items,
+		"cname_target":             cnameTarget,
+		"wildcard_base_domains":    baseDomains,
+		"wildcard_max_per_subsite": wildcardCfg.MaxPerSubsite,
+		"wildcard_used_count":      wildcardUsedCount,
 	})
+}
+
+// ClaimWildcardDomain POST /api/v1/subsite-admin/domains/wildcard
+func (h *SubsiteAdminHandler) ClaimWildcardDomain(c *gin.Context) {
+	subsite, actorID, ok := h.requireSubsite(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		Prefix     string `json:"prefix" binding:"required"`
+		BaseDomain string `json:"base_domain"`
+		IsPrimary  bool   `json:"is_primary"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid request parameters", "INVALID_REQUEST", nil)
+		return
+	}
+	dom, err := h.consoleSvc.ClaimOwnerWildcardDomain(c.Request.Context(), subsite, req.Prefix, req.BaseDomain, req.IsPrimary)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	h.consoleSvc.RecordAuditLog(c.Request.Context(), subsite.ID, actorID, "subsite.domain.claim_wildcard", "domain", strconv.FormatInt(dom.ID, 10), map[string]any{
+		"domain":      dom.Domain,
+		"prefix":      dom.WildcardPrefix,
+		"base_domain": dom.WildcardBaseDomain,
+		"is_primary":  dom.IsPrimary,
+	}, ip.GetClientIP(c))
+
+	cnameTarget, _, _ := h.consoleSvc.SubsiteService().ResolveCnameTarget(c.Request.Context())
+	response.Success(c, toSubsiteDomainDTO(*dom, cnameTarget))
+}
+
+// SetPrimaryDomain POST /api/v1/subsite-admin/domains/:id/primary
+func (h *SubsiteAdminHandler) SetPrimaryDomain(c *gin.Context) {
+	subsite, actorID, ok := h.requireSubsite(c)
+	if !ok {
+		return
+	}
+	domainID, valid := parsePositiveInt64Param(c, "id")
+	if !valid {
+		return
+	}
+	dom, err := h.consoleSvc.SetOwnerPrimaryDomain(c.Request.Context(), subsite, domainID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	h.consoleSvc.RecordAuditLog(c.Request.Context(), subsite.ID, actorID, "subsite.domain.set_primary", "domain", strconv.FormatInt(domainID, 10), map[string]any{
+		"domain": dom.Domain,
+	}, ip.GetClientIP(c))
+
+	cnameTarget, _, _ := h.consoleSvc.SubsiteService().ResolveCnameTarget(c.Request.Context())
+	response.Success(c, toSubsiteDomainDTO(*dom, cnameTarget))
 }
 
 // AddDomain POST /api/v1/subsite-admin/domains
@@ -1482,9 +1577,14 @@ func (h *SubsiteAdminHandler) ListUsers(c *gin.Context) {
 			balanceDisabledFilter = &v
 		}
 	}
+	excludeDisabled := false
+	if rawED := strings.TrimSpace(strings.ToLower(c.Query("exclude_disabled"))); rawED == "true" || rawED == "1" {
+		excludeDisabled = true
+	}
 	items, pageRes, err := h.consoleSvc.ListOwnerUsers(c.Request.Context(), subsite, service.SubsiteUserFilter{
 		Search:           strings.TrimSpace(c.Query("search")),
 		Status:           strings.TrimSpace(c.Query("status")),
+		ExcludeDisabled:  excludeDisabled,
 		BalanceDisabled:  balanceDisabledFilter,
 		PaginationParams: pagination.PaginationParams{Page: page, PageSize: pageSize},
 	})
@@ -1501,6 +1601,39 @@ func (h *SubsiteAdminHandler) ListUsers(c *gin.Context) {
 		total = pageRes.Total
 	}
 	response.Paginated(c, out, total, page, pageSize)
+}
+
+// CreateUser POST /api/v1/subsite-admin/users
+func (h *SubsiteAdminHandler) CreateUser(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	subsite, actorID, ok := h.requireSubsite(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		Email    string `json:"email" binding:"required"`
+		Password string `json:"password" binding:"required"`
+		Username string `json:"username"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid request parameters", "INVALID_REQUEST", nil)
+		return
+	}
+	created, err := h.consoleSvc.CreateOwnerUser(c.Request.Context(), subsite, service.CreateSubsiteUserInput{
+		Email:    req.Email,
+		Password: req.Password,
+		Username: req.Username,
+	})
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	// NEVER log password into audit logs.
+	h.consoleSvc.RecordAuditLog(c.Request.Context(), subsite.ID, actorID, "subsite.user.create", "user", strconv.FormatInt(created.ID, 10), map[string]any{
+		"email":    created.Email,
+		"username": created.Username,
+	}, ip.GetClientIP(c))
+	response.Success(c, toSubsiteUserDTO(*created))
 }
 
 // GetUser GET /api/v1/subsite-admin/users/:id

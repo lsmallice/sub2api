@@ -34,12 +34,13 @@ type subsiteSelfOperatedBoundAccountDTO struct {
 
 type subsiteSelfOperatedGroupDTO struct {
 	*dto.Group
-	SubsiteID          *int64                                `json:"subsite_id,omitempty"`
-	AccountCount       int64                                 `json:"account_count"`
-	ActiveAccountCount int64                                 `json:"active_account_count"`
-	CurrentConcurrency *int                                  `json:"current_concurrency,omitempty"`
-	MaxConcurrency     *int                                  `json:"max_concurrency,omitempty"`
-	BoundAccounts      *[]subsiteSelfOperatedBoundAccountDTO `json:"bound_accounts,omitempty"`
+	SubsiteID           *int64                                `json:"subsite_id,omitempty"`
+	AccountCount        int64                                 `json:"account_count"`
+	ActiveAccountCount  int64                                 `json:"active_account_count"`
+	CurrentConcurrency  *int                                  `json:"current_concurrency,omitempty"`
+	MaxConcurrency      *int                                  `json:"max_concurrency,omitempty"`
+	QualityCheckEnabled *bool                                 `json:"quality_check_enabled,omitempty"`
+	BoundAccounts       *[]subsiteSelfOperatedBoundAccountDTO `json:"bound_accounts,omitempty"`
 }
 
 func toSubsiteSelfOperatedGroupDTO(
@@ -216,6 +217,7 @@ func (h *SubsiteAdminHandler) CreateSelfOperatedAccount(c *gin.Context) {
 		Priority           int               `json:"priority"`
 		RateMultiplier     *float64          `json:"rate_multiplier"`
 		LoadFactor         *int              `json:"load_factor"`
+		ProxyID            *int64            `json:"proxy_id"`
 		GroupIDs           []int64           `json:"group_ids"`
 		ExpiresAt          *int64            `json:"expires_at"`
 		AutoPauseOnExpired *bool             `json:"auto_pause_on_expired"`
@@ -238,6 +240,7 @@ func (h *SubsiteAdminHandler) CreateSelfOperatedAccount(c *gin.Context) {
 		Priority:           req.Priority,
 		RateMultiplier:     req.RateMultiplier,
 		LoadFactor:         req.LoadFactor,
+		ProxyID:            req.ProxyID,
 		GroupIDs:           req.GroupIDs,
 		ExpiresAt:          req.ExpiresAt,
 		AutoPauseOnExpired: req.AutoPauseOnExpired,
@@ -267,41 +270,50 @@ func (h *SubsiteAdminHandler) UpdateSelfOperatedAccount(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Name               *string            `json:"name"`
-		Notes              *string            `json:"notes"`
-		Type               *string            `json:"type"`
-		Credentials        map[string]any     `json:"credentials"`
-		ModelMapping       *map[string]string `json:"model_mapping"`
-		Extra              map[string]any     `json:"extra"`
-		Concurrency        *int               `json:"concurrency"`
-		Priority           *int               `json:"priority"`
-		RateMultiplier     *float64           `json:"rate_multiplier"`
-		LoadFactor         *int               `json:"load_factor"`
-		Status             *string            `json:"status"`
-		Schedulable        *bool              `json:"schedulable"`
-		GroupIDs           *[]int64           `json:"group_ids"`
-		ExpiresAt          *int64             `json:"expires_at"`
-		AutoPauseOnExpired *bool              `json:"auto_pause_on_expired"`
-		ProbeEnabled       *bool              `json:"probe_enabled"`
-		RateSyncEnabled    *bool              `json:"rate_sync_enabled"`
+		Name               *string                `json:"name"`
+		Notes              *string                `json:"notes"`
+		Type               *string                `json:"type"`
+		Credentials        map[string]any         `json:"credentials"`
+		ModelMapping       *map[string]string     `json:"model_mapping"`
+		Extra              map[string]any         `json:"extra"`
+		Concurrency        *int                   `json:"concurrency"`
+		Priority           *int                   `json:"priority"`
+		RateMultiplier     *float64               `json:"rate_multiplier"`
+		LoadFactor         *int                   `json:"load_factor"`
+		Status             *string                `json:"status"`
+		Schedulable        *bool                  `json:"schedulable"`
+		ProxyID            dto.NullableInt64Field `json:"proxy_id"`
+		ClearProxy         bool                   `json:"clear_proxy"`
+		GroupIDs           *[]int64               `json:"group_ids"`
+		ExpiresAt          *int64                 `json:"expires_at"`
+		AutoPauseOnExpired *bool                  `json:"auto_pause_on_expired"`
+		ProbeEnabled       *bool                  `json:"probe_enabled"`
+		RateSyncEnabled    *bool                  `json:"rate_sync_enabled"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid request parameters", "INVALID_REQUEST", nil)
 		return
 	}
 	acc, err := h.consoleSvc.UpdateOwnerSelfOperatedAccount(c.Request.Context(), subsite, accountID, service.SubsiteSelfOperatedAccountUpdateInput{
-		Name:               req.Name,
-		Notes:              req.Notes,
-		Type:               req.Type,
-		Credentials:        req.Credentials,
-		ModelMapping:       req.ModelMapping,
-		Extra:              req.Extra,
-		Concurrency:        req.Concurrency,
-		Priority:           req.Priority,
-		RateMultiplier:     req.RateMultiplier,
-		LoadFactor:         req.LoadFactor,
-		Status:             req.Status,
-		Schedulable:        req.Schedulable,
+		Name:           req.Name,
+		Notes:          req.Notes,
+		Type:           req.Type,
+		Credentials:    req.Credentials,
+		ModelMapping:   req.ModelMapping,
+		Extra:          req.Extra,
+		Concurrency:    req.Concurrency,
+		Priority:       req.Priority,
+		RateMultiplier: req.RateMultiplier,
+		LoadFactor:     req.LoadFactor,
+		Status:         req.Status,
+		Schedulable:    req.Schedulable,
+		ProxyID: func() *int64 {
+			if req.ClearProxy || (req.ProxyID.Set && (req.ProxyID.Value == nil || *req.ProxyID.Value == 0)) {
+				return nil
+			}
+			return req.ProxyID.Value
+		}(),
+		ClearProxy:         req.ClearProxy || (req.ProxyID.Set && (req.ProxyID.Value == nil || *req.ProxyID.Value == 0)),
 		GroupIDs:           req.GroupIDs,
 		ExpiresAt:          req.ExpiresAt,
 		AutoPauseOnExpired: req.AutoPauseOnExpired,
@@ -389,13 +401,28 @@ func (h *SubsiteAdminHandler) ListSelfOperatedGroups(c *gin.Context) {
 		return
 	}
 	concurrencyMap, hasConcurrency := h.consoleSvc.LoadOwnerSelfOperatedGroupsConcurrency(c.Request.Context(), subsite, items)
+	var qualityStatuses map[int64]*service.GroupQualityStatus
+	if h.groupQualityCheckSvc != nil {
+		if statuses, statusErr := h.groupQualityCheckSvc.ListGroupStatusesReadOnly(c.Request.Context()); statusErr == nil {
+			qualityStatuses = statuses
+		}
+	}
 	out := make([]subsiteSelfOperatedGroupDTO, 0, len(items))
 	for i := range items {
+		var row subsiteSelfOperatedGroupDTO
 		if hasConcurrency {
-			out = append(out, toSubsiteSelfOperatedGroupDTO(&items[i], false, concurrencyMap))
+			row = toSubsiteSelfOperatedGroupDTO(&items[i], false, concurrencyMap)
 		} else {
-			out = append(out, toSubsiteSelfOperatedGroupDTO(&items[i], false))
+			row = toSubsiteSelfOperatedGroupDTO(&items[i], false)
 		}
+		if qualityStatuses != nil {
+			enabled := false
+			if st, ok := qualityStatuses[items[i].ID]; ok && st != nil {
+				enabled = st.Enabled
+			}
+			row.QualityCheckEnabled = &enabled
+		}
+		out = append(out, row)
 	}
 	var total int64
 	if pageRes != nil {
@@ -420,11 +447,19 @@ func (h *SubsiteAdminHandler) GetSelfOperatedGroup(c *gin.Context) {
 		return
 	}
 	concurrencyMap, hasConcurrency := h.consoleSvc.LoadOwnerSelfOperatedGroupsConcurrency(c.Request.Context(), subsite, []service.Group{*grp})
+	var row subsiteSelfOperatedGroupDTO
 	if hasConcurrency {
-		response.Success(c, toSubsiteSelfOperatedGroupDTO(grp, true, concurrencyMap))
-		return
+		row = toSubsiteSelfOperatedGroupDTO(grp, true, concurrencyMap)
+	} else {
+		row = toSubsiteSelfOperatedGroupDTO(grp, true)
 	}
-	response.Success(c, toSubsiteSelfOperatedGroupDTO(grp, true))
+	if h.groupQualityCheckSvc != nil {
+		if st, statusErr := h.groupQualityCheckSvc.GetGroupStatus(c.Request.Context(), grp.ID); statusErr == nil && st != nil {
+			enabled := st.Enabled
+			row.QualityCheckEnabled = &enabled
+		}
+	}
+	response.Success(c, row)
 }
 
 // CreateSelfOperatedGroup POST /api/v1/subsite-admin/self-operated/groups
@@ -884,6 +919,8 @@ func (h *SubsiteAdminHandler) BatchSelfOperatedAccounts(c *gin.Context) {
 		Concurrency    *int                       `json:"concurrency"`
 		Priority       *int                       `json:"priority"`
 		GroupIDs       *[]int64                   `json:"group_ids"`
+		ProxyID        dto.NullableInt64Field     `json:"proxy_id"`
+		ClearProxy     bool                       `json:"clear_proxy"`
 		Updates        map[string]json.RawMessage `json:"updates"`
 	}
 	rawBytes, err := json.Marshal(raw)
@@ -897,23 +934,25 @@ func (h *SubsiteAdminHandler) BatchSelfOperatedAccounts(c *gin.Context) {
 	if act == "batch_update" {
 		for k := range raw {
 			switch k {
-			case "ids", "action", "updates", "rate_multiplier", "concurrency", "priority", "group_ids", "schedulable":
+			case "ids", "action", "updates", "rate_multiplier", "concurrency", "priority", "group_ids", "schedulable", "proxy_id", "clear_proxy":
 			default:
 				response.ErrorFrom(c, infraerrors.BadRequest("FORBIDDEN_BATCH_UPDATE_FIELD", "field "+k+" is not allowed in batch_update"))
 				return
 			}
 		}
 		var nested struct {
-			RateMultiplier *float64 `json:"rate_multiplier"`
-			Concurrency    *int     `json:"concurrency"`
-			Priority       *int     `json:"priority"`
-			GroupIDs       *[]int64 `json:"group_ids"`
-			Schedulable    *bool    `json:"schedulable"`
+			RateMultiplier *float64               `json:"rate_multiplier"`
+			Concurrency    *int                   `json:"concurrency"`
+			Priority       *int                   `json:"priority"`
+			GroupIDs       *[]int64               `json:"group_ids"`
+			Schedulable    *bool                  `json:"schedulable"`
+			ProxyID        dto.NullableInt64Field `json:"proxy_id"`
+			ClearProxy     bool                   `json:"clear_proxy"`
 		}
 		if len(req.Updates) > 0 {
 			for k := range req.Updates {
 				switch k {
-				case "rate_multiplier", "concurrency", "priority", "group_ids", "schedulable":
+				case "rate_multiplier", "concurrency", "priority", "group_ids", "schedulable", "proxy_id", "clear_proxy":
 				default:
 					response.ErrorFrom(c, infraerrors.BadRequest("FORBIDDEN_BATCH_UPDATE_FIELD", "field "+k+" is not allowed in batch_update"))
 					return
@@ -931,6 +970,13 @@ func (h *SubsiteAdminHandler) BatchSelfOperatedAccounts(c *gin.Context) {
 			Priority:       nested.Priority,
 			GroupIDs:       nested.GroupIDs,
 			Schedulable:    nested.Schedulable,
+			ProxyID: func() *int64 {
+				if nested.ClearProxy || (nested.ProxyID.Set && (nested.ProxyID.Value == nil || *nested.ProxyID.Value == 0)) {
+					return nil
+				}
+				return nested.ProxyID.Value
+			}(),
+			ClearProxy: nested.ClearProxy || (nested.ProxyID.Set && (nested.ProxyID.Value == nil || *nested.ProxyID.Value == 0)),
 		}
 		if fields.RateMultiplier == nil {
 			fields.RateMultiplier = req.RateMultiplier
@@ -946,6 +992,13 @@ func (h *SubsiteAdminHandler) BatchSelfOperatedAccounts(c *gin.Context) {
 		}
 		if fields.Schedulable == nil {
 			fields.Schedulable = req.Schedulable
+		}
+		if !fields.ClearProxy && fields.ProxyID == nil {
+			if req.ClearProxy || (req.ProxyID.Set && (req.ProxyID.Value == nil || *req.ProxyID.Value == 0)) {
+				fields.ClearProxy = true
+			} else if req.ProxyID.Value != nil {
+				fields.ProxyID = req.ProxyID.Value
+			}
 		}
 		res, err = h.consoleSvc.BatchUpdateOwnerSelfOperatedAccounts(c.Request.Context(), subsite, req.IDs, fields)
 	} else {
@@ -1100,7 +1153,21 @@ func (h *SubsiteAdminHandler) TestSelfOperatedAccount(c *gin.Context) {
 	}
 	var req admin.TestAccountRequest
 	_ = c.ShouldBindJSON(&req)
+	var policyGroupID *int64
+	if req.GroupID != nil && *req.GroupID != 0 {
+		if *req.GroupID < 0 {
+			response.BadRequest(c, "invalid group id")
+			return
+		}
+		grp, grpOK := h.resolveOwnedGroupForQualityCheck(c, subsite, *req.GroupID)
+		if !grpOK {
+			return
+		}
+		gid := grp.ID
+		policyGroupID = &gid
+	}
 	opts := service.AccountTestOptions{
+		GroupID:      policyGroupID,
 		ImageDataURL: req.ImageDataURL,
 		AudioDataURL: req.AudioDataURL,
 	}

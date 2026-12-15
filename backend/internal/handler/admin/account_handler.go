@@ -1429,6 +1429,11 @@ func (h *AccountHandler) Update(c *gin.Context) {
 	if len(req.Credentials) > 0 {
 		h.scheduleOpenAIResponsesProbe(account)
 	}
+	if h.accountTestService != nil && account != nil && account.Platform == service.PlatformOpenAI {
+		if len(req.Credentials) > 0 || (req.Extra != nil && (req.Extra[service.OpenAIMultimodalModeExtraKey] != nil || req.Extra[service.OpenAIMultimodalAutoProbeExtraKey] != nil)) {
+			h.accountTestService.ClearOpenAIMultimodalUnsupportedCache(c.Request.Context(), accountID)
+		}
+	}
 	if h.upstreamBillingProbe != nil {
 		h.upstreamBillingProbe.InvalidateAccountCache(accountID)
 	}
@@ -1489,6 +1494,9 @@ type TestAccountRequest struct {
 	ModelID string `json:"model_id"`
 	Prompt  string `json:"prompt"`
 	Mode    string `json:"mode"`
+	// Optional policy group ID to apply reasoning_effort_mappings &
+	// max_reasoning_effort consistently during manual account testing.
+	GroupID *int64 `json:"group_id,omitempty"`
 	// Optional media for Grok (and future) real generation tests.
 	// ImageDataURL / AudioDataURL are data:<mime>;base64,... payloads.
 	ImageDataURL string `json:"image_data_url"`
@@ -1522,7 +1530,25 @@ func (h *AccountHandler) Test(c *gin.Context) {
 	// Allow empty body, model_id is optional
 	_ = c.ShouldBindJSON(&req)
 
+	var policyGroupID *int64
+	if req.GroupID != nil && *req.GroupID != 0 {
+		if *req.GroupID < 0 {
+			response.BadRequest(c, "Invalid group ID")
+			return
+		}
+		if h.adminService != nil {
+			grp, grpErr := h.adminService.GetGroup(c.Request.Context(), *req.GroupID)
+			if grpErr != nil || grp == nil {
+				response.BadRequest(c, "Group not found")
+				return
+			}
+		}
+		gid := *req.GroupID
+		policyGroupID = &gid
+	}
+
 	opts := service.AccountTestOptions{
+		GroupID:      policyGroupID,
 		ImageDataURL: req.ImageDataURL,
 		AudioDataURL: req.AudioDataURL,
 	}
@@ -3284,6 +3310,62 @@ func RespondAvailableModels(c *gin.Context, accountTestService *service.AccountT
 			})
 		}
 		response.Success(c, models)
+		return
+	}
+
+	// Handle Cline & Command Code accounts
+	if account.Platform == service.PlatformCline {
+		response.Success(c, []claude.Model{{ID: service.DefaultClineTestModel, Type: "model", DisplayName: service.DefaultClineTestModel}})
+		return
+	}
+	if account.Platform == service.PlatformCommandCode {
+		response.Success(c, []claude.Model{{ID: service.DefaultCommandCodeTestModel, Type: "model", DisplayName: service.DefaultCommandCodeTestModel}})
+		return
+	}
+
+	// Non-Anthropic platforms without static default catalogs (e.g. kimi, deepseek, zhipu, minimax)
+	// must never fall through to Claude default models when unmapped.
+	if account.Platform != "" && account.Platform != service.PlatformAnthropic {
+		mapping := account.GetModelMapping()
+		if len(mapping) > 0 {
+			keys := make([]string, 0, len(mapping))
+			for requestedModel := range mapping {
+				keys = append(keys, requestedModel)
+			}
+			sort.Strings(keys)
+			models := make([]claude.Model, 0, len(keys))
+			for _, requestedModel := range keys {
+				models = append(models, claude.Model{
+					ID:          requestedModel,
+					Type:        "model",
+					DisplayName: requestedModel,
+				})
+			}
+			response.Success(c, models)
+			return
+		}
+		if snapshot := account.GetUpstreamModelMetadataSnapshot(); snapshot != nil && len(snapshot.Models) > 0 {
+			keys := make([]string, 0, len(snapshot.Models))
+			for modelID := range snapshot.Models {
+				keys = append(keys, modelID)
+			}
+			sort.Strings(keys)
+			models := make([]claude.Model, 0, len(keys))
+			for _, modelID := range keys {
+				display := snapshot.Models[modelID].DisplayName
+				if strings.TrimSpace(display) == "" {
+					display = modelID
+				}
+				models = append(models, claude.Model{
+					ID:          modelID,
+					Type:        "model",
+					DisplayName: display,
+				})
+			}
+			response.Success(c, models)
+			return
+		}
+		response.Success(c, []claude.Model{})
 		return
 	}
 

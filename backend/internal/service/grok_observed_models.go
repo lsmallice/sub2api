@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -105,9 +106,9 @@ func (s *GrokQuotaService) syncGrokObservedModels(ctx context.Context, account *
 	}
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
-	proxyURL, err := loadBoundAccountProxyURL(ctx, s.proxyRepo, account)
+	proxyURL, err := ResolveAccountProxyURL(ctx, account, s.proxyRepo)
 	if err != nil {
-		return err
+		return fmt.Errorf("resolve grok observed models proxy: %w", err)
 	}
 	if s.httpUpstream == nil {
 		return nil

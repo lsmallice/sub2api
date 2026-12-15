@@ -187,6 +187,12 @@ func managedAccountExtraKeysPreservedOnUpdate() []string {
 		UpstreamBalanceAlertExtraKey,
 		UpstreamBalanceAlertStateExtraKey,
 		UpstreamBalancePauseExtraKey,
+		OpenAIMultimodalSupportedExtraKey,
+		OpenAIMultimodalCheckedAtExtraKey,
+		OpenAIMultimodalLastStatusExtraKey,
+		OpenAIMultimodalLastErrorExtraKey,
+		OpenAIMultimodalNextProbeAtExtraKey,
+		OpenAIMultimodalProbeFailuresExtraKey,
 	}
 }
 
@@ -198,6 +204,12 @@ func preserveManagedAccountExtra(account *Account, normalizedExtra map[string]an
 	}
 	delete(normalizedExtra, UpstreamBalanceAlertStateExtraKey)
 	delete(normalizedExtra, UpstreamBalancePauseExtraKey)
+	delete(normalizedExtra, OpenAIMultimodalSupportedExtraKey)
+	delete(normalizedExtra, OpenAIMultimodalCheckedAtExtraKey)
+	delete(normalizedExtra, OpenAIMultimodalLastStatusExtraKey)
+	delete(normalizedExtra, OpenAIMultimodalLastErrorExtraKey)
+	delete(normalizedExtra, OpenAIMultimodalNextProbeAtExtraKey)
+	delete(normalizedExtra, OpenAIMultimodalProbeFailuresExtraKey)
 	for _, key := range managedAccountExtraKeysPreservedOnUpdate() {
 		// Explicitly supplied administrator configs are intentional updates.
 		// Preserve runtime snapshots and server-owned pause markers, while

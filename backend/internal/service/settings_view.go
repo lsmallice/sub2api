@@ -244,23 +244,24 @@ type SystemSettings struct {
 	ClaudeOAuthSystemPromptBlocks          string // Claude OAuth mimic 路径注入的 system blocks JSON 配置；空值使用内置默认
 	EnableAnthropicCacheTTL1hInjection     bool   // 是否对 Anthropic OAuth/SetupToken 请求体注入 1h cache_control ttl（默认 false）
 	// 两套预扣费系统的运行时开关（默认都关）。空值时回退部署配置。
-	BalancePreauthorizationEnabled       bool   // 余额预扣 hold
-	InflightReservationEnabled           bool   // 在途余额预留
-	EnableClientDatelineNormalization    bool   // 是否对 Anthropic OAuth/SetupToken 请求体做客户端 dateline 归一化（默认 true）
-	RewriteMessageCacheControl           bool   // 是否改写 messages[*].content[*].cache_control（默认 false）
-	AntigravityUserAgentVersion          string // Antigravity 上游 User-Agent 版本号；空值使用配置/默认值
-	OpenAICodexUserAgent                 string // OpenAI Codex 上游完整 User-Agent；空值由 Codex 客户端版本号拼出标准 TUI UA
-	OpenAICodexClientVersion             string // 出站声明的 Codex 客户端版本号（管理员覆写）；空值跟随自动同步值
-	OpenAICodexClientVersionSynced       string // 自动同步到的官方最新稳定版版本号（只读展示）
-	OpenAICodexVersionAutoSyncEnabled    bool   // 是否启用 Codex 客户端版本号自动同步（默认 true）
-	OpenAICodexTicketEnabled             bool   // Codex 292 打票总开关；关闭则不打票不注入
-	OpenAICodexTicketHarvestProxyURL     string // Codex 292 打票代理 URL；空则回退 yaml/env
-	MinCodexVersion                      string // codex_cli_only 最低 Codex 引擎版本；空=不检查
-	MaxCodexVersion                      string // codex_cli_only 最高 Codex 引擎版本；空=不检查
-	CodexCLIOnlyBlacklist                string // codex_cli_only 全局黑名单 JSON（[]AllowedClientEntry，OR deny）
-	CodexCLIOnlyWhitelist                string // codex_cli_only 全局白名单 JSON（[]AllowedClientEntry，AND allow）
-	CodexCLIOnlyAllowAppServerClients    bool   // codex_cli_only App Server 开关：对未列名客户端开闸（默认 false）
-	CodexCLIOnlyEngineFingerprintSignals string // codex_cli_only 引擎指纹门信号列表 JSON（[]EngineFingerprintSignal）
+	BalancePreauthorizationEnabled       bool                        // 余额预扣 hold
+	InflightReservationEnabled           bool                        // 在途余额预留
+	BillingPricingGuardSettings          BillingPricingGuardSettings // 缺失定价守卫与计费回退策略
+	EnableClientDatelineNormalization    bool                        // 是否对 Anthropic OAuth/SetupToken 请求体做客户端 dateline 归一化（默认 true）
+	RewriteMessageCacheControl           bool                        // 是否改写 messages[*].content[*].cache_control（默认 false）
+	AntigravityUserAgentVersion          string                      // Antigravity 上游 User-Agent 版本号；空值使用配置/默认值
+	OpenAICodexUserAgent                 string                      // OpenAI Codex 上游完整 User-Agent；空值由 Codex 客户端版本号拼出标准 TUI UA
+	OpenAICodexClientVersion             string                      // 出站声明的 Codex 客户端版本号（管理员覆写）；空值跟随自动同步值
+	OpenAICodexClientVersionSynced       string                      // 自动同步到的官方最新稳定版版本号（只读展示）
+	OpenAICodexVersionAutoSyncEnabled    bool                        // 是否启用 Codex 客户端版本号自动同步（默认 true）
+	OpenAICodexTicketEnabled             bool                        // Codex 292 打票总开关；关闭则不打票不注入
+	OpenAICodexTicketHarvestProxyURL     string                      // Codex 292 打票代理 URL；空则回退 yaml/env
+	MinCodexVersion                      string                      // codex_cli_only 最低 Codex 引擎版本；空=不检查
+	MaxCodexVersion                      string                      // codex_cli_only 最高 Codex 引擎版本；空=不检查
+	CodexCLIOnlyBlacklist                string                      // codex_cli_only 全局黑名单 JSON（[]AllowedClientEntry，OR deny）
+	CodexCLIOnlyWhitelist                string                      // codex_cli_only 全局白名单 JSON（[]AllowedClientEntry，AND allow）
+	CodexCLIOnlyAllowAppServerClients    bool                        // codex_cli_only App Server 开关：对未列名客户端开闸（默认 false）
+	CodexCLIOnlyEngineFingerprintSignals string                      // codex_cli_only 引擎指纹门信号列表 JSON（[]EngineFingerprintSignal）
 
 	// Web Search Emulation
 	WebSearchEmulationEnabled bool // 是否启用 web search 模拟
@@ -362,6 +363,9 @@ type SystemSettings struct {
 	// 出站 max_output_tokens 自动钳制保护
 	MaxOutputTokensCapEnabled bool
 	MaxOutputTokensGlobalCap  int
+
+	// 脱敏版应用内版本更新日志（JSON 字符串，空值回退内置摘要）
+	ReleaseChangelog string
 }
 
 type DefaultSubscriptionSetting struct {

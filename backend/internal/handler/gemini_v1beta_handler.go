@@ -552,6 +552,18 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		googleError(c, status, message)
 		return
 	}
+	geminiPricingKind := service.BillingRequestKindToken
+	if isGeminiImageReq(reqModel, modelName) {
+		geminiPricingKind = service.BillingRequestKindImage
+	}
+	geminiPricingGuard := h.gatewayService.CheckPreRequestPricingGuard(
+		c.Request.Context(), apiKey, subscription, channelMapping, nil, reqModel, geminiPricingKind, service.PlatformGemini,
+	)
+	if geminiPricingGuard.Reject {
+		writeGeminiPricingUnavailableError(c)
+		return
+	}
+	deferGeminiPricingGuard := geminiPricingGuard.DeferToPostSelection
 
 	// Reserve the user's live balance before selecting an account or forwarding
 	// to Gemini. This native entrypoint shares the same request-local hold guard
@@ -616,9 +628,10 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		parsedReq, _ := service.ParseGatewayRequest(service.NewRequestBodyRef(body), domain.PlatformGemini)
 		if parsedReq != nil {
 			parsedReq.SessionContext = &service.SessionContext{
-				ClientIP:  ip.GetClientIP(c),
-				UserAgent: c.GetHeader("User-Agent"),
-				APIKeyID:  apiKey.ID,
+				ClientIP:        ip.GetClientIP(c),
+				UserAgent:       c.GetHeader("User-Agent"),
+				APIKeyID:        apiKey.ID,
+				HeaderSessionID: service.ExtractAnthropicSessionHeaderID(c),
 			}
 		}
 		sessionHash = h.gatewayService.GenerateSessionHash(parsedReq)
@@ -750,7 +763,9 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			googleError(c, http.StatusServiceUnavailable, geminiCachedContentUnavailableMessage)
 			return
 		}
+		geminiV1BetaRouteGroupChanged := false
 		if err == nil && routedKey != nil {
+			geminiV1BetaRouteGroupChanged = keyRouteGroupChanged(apiKey, routedKey)
 			if bindErr := h.bindSelectedKeyRoute(c, keyRouteBinding{
 				Previous: apiKey, Selected: routedKey, Subscription: &subscription,
 				Mapping: &channelMapping, Guard: &balanceGuard, Body: body, Model: reqModel, PricingAt: pricingAt,
@@ -802,6 +817,16 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			}
 		}
 		account := selection.Account
+		if (deferGeminiPricingGuard || geminiV1BetaRouteGroupChanged) && account != nil {
+			postGuard := h.gatewayService.CheckPreRequestPricingGuard(
+				c.Request.Context(), apiKey, subscription, channelMapping, account, reqModel, geminiPricingKind, service.PlatformGemini,
+			)
+			if postGuard.Reject {
+				releaseRejectedKeyRouteSelection(selection)
+				writeGeminiPricingUnavailableError(c)
+				return
+			}
+		}
 		if boundCache != nil && (account == nil || account.ID != boundCache.AccountID || !service.IsGeminiExplicitCacheAccount(account) || account.GetMappedModel(modelName) != boundCache.UpstreamModelID()) {
 			releaseRejectedKeyRouteSelection(selection)
 			googleError(c, http.StatusServiceUnavailable, geminiCachedContentUnavailableMessage)

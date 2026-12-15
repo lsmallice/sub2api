@@ -146,6 +146,7 @@ func (s *OpenAIGatewayService) forwardViaNativeAnthropicCommon(
 }
 
 type openAINativeAnthropicBufferedSpec struct {
+	account            *Account
 	logPrefix          string
 	incompletePath     string
 	originalModel      string
@@ -218,7 +219,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicBufferedCommon(
 			RequestID:                requestID,
 			UpstreamHeaders:          resp.Header,
 			Usage:                    claudeUsageToOpenAIUsage(&usage),
-			SearchCount:              usage.WebSearchRequests,
+			SearchCount:              anthropicNativeSearchCount(spec.account, usage.WebSearchRequests),
 			NonBillableUpstreamError: outcome.failed,
 			Model:                    spec.originalModel,
 			BillingModel:             spec.billingModel,
@@ -444,6 +445,7 @@ type openAINativeAnthropicStreamEnv struct {
 }
 
 type openAINativeAnthropicStreamSpec struct {
+	account           *Account
 	logPrefix         string
 	incompletePath    string
 	errorStreamKind   string
@@ -545,7 +547,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingCommon(
 			RequestID:                requestID,
 			UpstreamHeaders:          resp.Header,
 			Usage:                    openUsage,
-			SearchCount:              usage.WebSearchRequests,
+			SearchCount:              anthropicNativeSearchCount(spec.account, usage.WebSearchRequests),
 			NonBillableUpstreamError: nonBillable,
 			Model:                    spec.originalModel,
 			BillingModel:             spec.billingModel,

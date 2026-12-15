@@ -110,6 +110,13 @@ const billingSettlementsUserUnsettledV2IndexMigration = "475_billing_settlements
 const billingSettlementsUserUnsettledV2Index = "idx_billing_balance_settlements_user_unsettled_v2"
 const mediaBillingJobsRecoveryIndexMigration = "477_media_billing_jobs_recovery_index_notx.sql"
 const mediaBillingJobsRecoveryIndex = "idx_media_billing_jobs_recovery_available_at"
+const opsErrorLogsUserSubsiteTimeIndexMigration = "479_ops_error_logs_user_subsite_time_index_notx.sql"
+const opsErrorLogsUserSubsiteTimeIndex = "idx_ops_error_logs_user_subsite_time"
+const scheduledTestPlansSubsiteIndexesMigration = "481_scheduled_test_plans_subsite_indexes_notx.sql"
+const scheduledTestPlansSubsiteEnabledNextRunIndex = "idx_stp_subsite_enabled_next_run"
+const scheduledTestPlansSubsiteAccountQualityUniqueIndex = "uq_stp_subsite_account_quality"
+const proxiesSubsiteIDIndexMigration = "483_proxies_subsite_id_index_notx.sql"
+const proxiesSubsiteActiveIndex = "idx_proxies_subsite_active"
 
 type migrationChecksumCompatibilityRule struct {
 	fileChecksum       string
@@ -606,6 +613,20 @@ func prepareNonTransactionalMigration(ctx context.Context, db migrationConnectio
 		return dropInvalidIndexIfPresent(ctx, db, billingSettlementsUserUnsettledV2Index)
 	case mediaBillingJobsRecoveryIndexMigration:
 		return dropInvalidIndexIfPresent(ctx, db, mediaBillingJobsRecoveryIndex)
+	case opsErrorLogsUserSubsiteTimeIndexMigration:
+		return dropInvalidIndexIfPresent(ctx, db, opsErrorLogsUserSubsiteTimeIndex)
+	case scheduledTestPlansSubsiteIndexesMigration:
+		for _, indexName := range []string{
+			scheduledTestPlansSubsiteEnabledNextRunIndex,
+			scheduledTestPlansSubsiteAccountQualityUniqueIndex,
+		} {
+			if err := dropInvalidIndexIfPresent(ctx, db, indexName); err != nil {
+				return err
+			}
+		}
+		return nil
+	case proxiesSubsiteIDIndexMigration:
+		return dropInvalidIndexIfPresent(ctx, db, proxiesSubsiteActiveIndex)
 	default:
 		return nil
 	}

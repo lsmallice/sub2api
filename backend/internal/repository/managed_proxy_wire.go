@@ -24,7 +24,7 @@ func ProvideManagedProxyRepository(client *dbent.Client, db *sql.DB, encryptor s
 
 func (r *proxyRepository) FindNativeIPv6Proxy(ctx context.Context, address string) (*service.Proxy, error) {
 	proxies, err := queryProxyRows(ctx, clientFromContext(ctx, r.client),
-		`SELECT `+proxyColumns+` FROM proxies WHERE deleted_at IS NULL AND protocol = $1 AND host = $2 LIMIT 2`,
+		`SELECT `+proxyColumns+` FROM proxies WHERE deleted_at IS NULL AND subsite_id IS NULL AND protocol = $1 AND host = $2 LIMIT 2`,
 		nativeipv6.Scheme, address)
 	if err != nil {
 		return nil, err
