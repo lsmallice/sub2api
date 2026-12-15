@@ -609,6 +609,11 @@ export function createMockApi(now = new Date()) {
     max_output_tokens_cap_enabled: true,
     max_output_tokens_global_cap: 1100000,
   }
+  const demoRegistrationIPLimitSettings = {
+    registration_ip_limit_enabled: false,
+    registration_ip_limit_count: 3,
+    registration_ip_limit_window_hours: 24,
+  }
   const demoBillingPricingGuardSettings: {
     mode: 'legacy' | 'allow_warn' | 'reject'
     fallback_policy: 'default' | 'strict' | 'mapping_chain'
@@ -628,6 +633,7 @@ export function createMockApi(now = new Date()) {
     ...demoInvoiceConfig,
     ...demoZeroOutputSettings,
     ...demoMaxOutputTokensCapSettings,
+    ...demoRegistrationIPLimitSettings,
     billing_pricing_guard_settings: copy(demoBillingPricingGuardSettings),
   })
   const demoInvoiceRates: Record<string, number> = { EXEMPT: 3, '6%': 10, '13%': 17 }
@@ -3051,8 +3057,8 @@ export function createMockApi(now = new Date()) {
               redis_conn_idle: 10, db_conn_active: 3, db_conn_idle: 8, db_conn_waiting: 0, goroutine_count: 142, concurrency_queue_depth: 0, account_switch_count: 2,
             },
             job_heartbeats: [], success_count: 1420, error_count_total: 3, business_limited_count: 1, error_count_sla: 2,
-            request_count_total: 1423, request_count_sla: 1422, token_consumed: 284600, sla: 99.86, error_rate: 0.21,
-            upstream_error_rate: 0.14, upstream_error_count_excl_429_529: 2, upstream_429_count: 1, upstream_529_count: 0,
+            request_count_total: 1423, request_count_sla: 1422, token_consumed: 284600, sla: 0.9986, error_rate: 0.0021,
+            upstream_error_rate: 0.0014, upstream_error_count_excl_429_529: 2, upstream_429_count: 1, upstream_529_count: 0,
             qps: { current: 1.8, peak: 4.2, avg: 1.5 }, tps: { current: 820, peak: 1940, avg: 680 },
             duration: { p50_ms: 420, p90_ms: 980, p95_ms: 1240, p99_ms: 1850, avg_ms: 510, max_ms: 2300 },
             ttft: { p50_ms: 210, p90_ms: 480, p95_ms: 620, p99_ms: 910, avg_ms: 260, max_ms: 1120 },
@@ -4429,8 +4435,18 @@ export function createMockApi(now = new Date()) {
         const hasFeatureTogglePatch = featureToggleKeys.some(k => k in body)
         const hasZeroOutputPatch = Object.keys(body).some(k => k.startsWith('zero_output_'))
         const hasMaxOutputCapPatch = Object.keys(body).some(k => k.startsWith('max_output_tokens_'))
+        const hasRegistrationIPLimitPatch = Object.keys(body).some(k => k.startsWith('registration_ip_limit_'))
         const hasPricingGuardPatch = 'billing_pricing_guard_settings' in body
-        if (!('payment_recharge_center_enabled' in body) && !hasInvoicePatch && !hasFeatureTogglePatch && !hasZeroOutputPatch && !hasMaxOutputCapPatch && !hasPricingGuardPatch) throw new PreviewError(405, '演示不支持修改其他系统设置')
+        if (!('payment_recharge_center_enabled' in body) && !hasInvoicePatch && !hasFeatureTogglePatch && !hasZeroOutputPatch && !hasMaxOutputCapPatch && !hasRegistrationIPLimitPatch && !hasPricingGuardPatch) throw new PreviewError(405, '演示不支持修改其他系统设置')
+        if (typeof body.registration_ip_limit_enabled === 'boolean') {
+          demoRegistrationIPLimitSettings.registration_ip_limit_enabled = body.registration_ip_limit_enabled
+        }
+        if (typeof body.registration_ip_limit_count === 'number' && Number.isFinite(body.registration_ip_limit_count)) {
+          demoRegistrationIPLimitSettings.registration_ip_limit_count = Math.min(1000, Math.max(1, Math.trunc(body.registration_ip_limit_count)))
+        }
+        if (typeof body.registration_ip_limit_window_hours === 'number' && Number.isFinite(body.registration_ip_limit_window_hours)) {
+          demoRegistrationIPLimitSettings.registration_ip_limit_window_hours = Math.min(8760, Math.max(0, Math.trunc(body.registration_ip_limit_window_hours)))
+        }
         if (hasPricingGuardPatch && body.billing_pricing_guard_settings && typeof body.billing_pricing_guard_settings === 'object') {
           const next = body.billing_pricing_guard_settings as Record<string, unknown>
           if (next.mode === 'legacy' || next.mode === 'allow_warn' || next.mode === 'reject') {

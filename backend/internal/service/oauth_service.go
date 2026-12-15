@@ -306,9 +306,9 @@ func (s *OAuthService) RefreshAccountToken(ctx context.Context, account *Account
 		return nil, fmt.Errorf("no refresh token available")
 	}
 
-	proxyURL, err := loadBoundAccountProxyURL(ctx, s.proxyRepo, account)
+	proxyURL, err := ResolveAccountProxyURL(ctx, account, s.proxyRepo)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("resolve account proxy: %w", err)
 	}
 
 	return s.RefreshToken(ctx, refreshToken, proxyURL)

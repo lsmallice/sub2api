@@ -294,6 +294,8 @@ export default {
       USER_NOT_ACTIVE: '账号已被禁用',
       EMAIL_FORMAT_INVALID: '邮箱格式不正确，请检查长度或特殊字符。',
       EMAIL_BLOCKED: '该邮箱不允许注册，请更换其他邮箱。',
+      EMAIL_SUFFIX_NOT_ALLOWED: '该邮箱域名不在允许注册范围内。',
+      REGISTRATION_IP_LIMIT_EXCEEDED: '当前 IP 注册账号数量已达上限，请稍后再试或联系管理员。',
       OAUTH_BROKER_REQUIRED: '该第三方登录需从登录页重新发起，请返回登录页重试。',
       OAUTH_DISABLED: '当前站点未启用该第三方登录方式。',
       OAUTH_CUSTOM_DIRECT_REQUIRED: '请直接在本站登录页发起该第三方登录。',
@@ -306,6 +308,7 @@ export default {
     emailSuffixNotAllowed: '该邮箱域名不在允许注册范围内。',
     emailSuffixNotAllowedWithAllowed: '该邮箱域名不被允许。可用域名：{suffixes}',
     emailSuffixAllowedMore: '等 {count} 项',
+    registrationIpLimitExceeded: '当前 IP 注册账号数量已达上限，请稍后再试或联系管理员。',
     loginSuccess: '登录成功！欢迎回来。',
     accountCreatedSuccess: '账户创建成功！欢迎使用 {siteName}。',
     reloginRequired: '会话已过期，请重新登录。',
@@ -609,6 +612,31 @@ export default {
     planNoteDesc: 'Cloudflare Workers Free 计划仅允许向已验证的目标邮箱发信；如需向任意注册用户发送验证码、找回密码或系统通知，请升级至 Workers Paid 计划或改用自有 SMTP 服务器。',
     openDashboard: '打开 Cloudflare 控制台',
     openDocs: '查看官方 REST API 文档',
+  },
+
+  // 全局命令面板与快捷键提示（见 components/layout/ConsoleNavigationSearch.vue）
+  commandPalette: {
+    groups: {
+      navigation: '页面导航',
+      admin: '管理控制台',
+      quickActions: '快捷操作',
+    },
+    actions: {
+      toggleTheme: '切换明暗主题',
+      toggleThemeDesc: '在浅色与深色外观间快速切换',
+      focusSearch: '聚焦当前页搜索框',
+      focusSearchDesc: '定位到当前页面中的搜索输入框',
+    },
+    emptyHint: '可输入页面名称、路由路径或关键词（如 密钥、账单、主题）',
+    clearSearch: '清空搜索',
+    shortcuts: {
+      palette: '命令面板',
+      theme: '切换主题',
+      pageSearch: '页内搜索',
+      navigate: '移动',
+      select: '确认',
+      close: '关闭',
+    },
   },
 
   // Dashboard

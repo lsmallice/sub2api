@@ -1268,7 +1268,7 @@ onBeforeUnmount(() => {
   flex: 1 1 auto;
   flex-direction: column;
   align-items: flex-start;
-  gap: 1px;
+  gap: 3px;
 }
 
 .sidebar-brand-link {
@@ -1292,6 +1292,10 @@ onBeforeUnmount(() => {
 
 .sidebar-brand-title-link {
   border-radius: 4px;
+}
+
+.sidebar-brand-title-link:focus-visible {
+  outline-offset: 1px;
 }
 
 .sidebar-brand-home-link {

@@ -742,9 +742,9 @@ func (s *GeminiOAuthService) RefreshAccountToken(ctx context.Context, account *A
 		oauthType = "code_assist"
 	}
 
-	proxyURL, err := loadBoundAccountProxyURL(ctx, s.proxyRepo, account)
+	proxyURL, err := ResolveAccountProxyURL(ctx, account, s.proxyRepo)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("resolve account proxy: %w", err)
 	}
 
 	tokenInfo, err := s.RefreshToken(ctx, oauthType, refreshToken, proxyURL)

@@ -1,8 +1,14 @@
 # AI2Jarvis Distribution
 
-This branch adapts Kedaya v2.4.50 for AI2Jarvis. Upstream copyright notices and the
+This branch adapts Kedaya v2.5.9 for AI2Jarvis. Upstream copyright notices and the
 LGPL license are retained. The original source snapshot is preserved on
 `kedaya-v2.4.3`.
+
+## 2.5.9 Integration
+
+See the [stable merge report](merges/kedaya-v2.5.9.md) for the blue/green
+deployment checks, native IPv6 and subsite proxy compatibility, retained fixes
+and the 11 migrations required when upgrading from 2.5.3.
 
 ## 2.4.50 Integration
 
