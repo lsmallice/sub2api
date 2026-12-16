@@ -78,7 +78,7 @@
             </template>
           </SettingRow>
         </UPageCard>
-        <div class="flex justify-end"><UButton type="submit" :disabled="busy" :loading="busy" :label="t('opsAutomation.save')" /></div>
+        <div class="flex justify-end"><UButton type="submit" :disabled="busy || !groupsReady" :loading="busy" :label="t('opsAutomation.save')" /></div>
       </form>
       <USkeleton v-else-if="showInitialSkeleton && !error" class="h-48 w-full" />
     </div>
@@ -115,13 +115,16 @@ const oauthColumns = computed<TableColumn<api.OAuthDefaults>[]>(() => [
   { id: 'load_factor', header: t('opsAutomation.loadFactor') }, { id: 'groups', header: t('opsAutomation.groups') },
   { id: 'proxy', header: t('opsAutomation.proxy') }, { id: 'ws', header: t('opsAutomation.ws') },
 ])
-const serverConfigSnapshot = ref<api.OpsAutomationConfig | null>(cachedAutomation?.config ? cloneValue(cachedAutomation.config) : null)
-const loadedDraftBaseline = ref<string | null>(cachedAutomation?.config ? JSON.stringify(cachedAutomation.config) : null)
-const draft = ref<api.OpsAutomationConfig | null>(cachedAutomation?.config ? cloneValue(cachedAutomation.config) : null)
+const activeGroups = (groups: AdminGroup[]) => groups.filter(group => group.status === 'active')
+const groupOptions = ref<AdminGroup[]>(activeGroups(cachedAutomation?.groups ?? []))
+const cachedDraft = cachedAutomation?.config && cachedAutomation.groups ? cloneValue(cachedAutomation.config) : null
+if (cachedDraft) filterGroupSelections(cachedDraft, groupOptions.value)
+const loadedDraftBaseline = ref<string | null>(cachedDraft ? JSON.stringify(cachedDraft) : null)
+const draft = ref<api.OpsAutomationConfig | null>(cachedDraft)
 const loading = ref(!draft.value), busy = ref(false), error = ref(''), notice = ref('')
 const showInitialSkeleton = useDelayedLoading(loading, { delayMs: 180, hasData: () => Boolean(draft.value) })
 let alive = true, sequence = 0
-const groupOptions = ref<AdminGroup[]>(cachedAutomation?.groups ?? [])
+const groupsReady = ref(false)
 const wsOptions = computed(() => [
   { value: 'inherit', label: t('opsAutomation.ws_inherit') },
   { value: 'off', label: t('opsAutomation.ws_off') },
@@ -143,40 +146,53 @@ const hasUnsavedDraftEdits = (): boolean => (
   loadedDraftBaseline.value !== null &&
   JSON.stringify(draft.value) !== loadedDraftBaseline.value
 )
-function persistAutomationCache(cacheGen: number, configOverride?: api.OpsAutomationConfig | null) {
-  if (!isViewCacheGenerationCurrent(cacheGen)) return
-  const configSnapshot = configOverride !== undefined ? configOverride : serverConfigSnapshot.value
-  if (!configSnapshot) return
-  setViewCache<OpsAutomationCache>(OPS_AUTOMATION_CACHE_KEY, {
-    config: cloneValue(configSnapshot),
-    groups: groupOptions.value,
-  }, { generation: cacheGen })
+function filterGroupSelections(config: api.OpsAutomationConfig, groups: AdminGroup[]) {
+  const byId = new Map(groups.map(group => [group.id, group]))
+  for (const template of config.oauth) {
+    template.group_ids = (template.group_ids ?? []).filter(id => byId.get(id)?.platform === template.platform)
+  }
+  for (const rule of [config.ramp, config.ranking, config.oauth_fallback]) {
+    const targets = rule.group_ids ?? []
+    rule.group_ids = targets.filter(id => byId.has(id))
+    if (targets.length && !rule.group_ids.length) rule.enabled = false
+  }
 }
-async function loadGroups() { const cacheGen = getViewCacheGeneration(); try { const value = await groupsApi.getAll(); if (alive && isViewCacheGenerationCurrent(cacheGen)) { groupOptions.value = value; persistAutomationCache(cacheGen) } } catch (e) { if (alive && isViewCacheGenerationCurrent(cacheGen)) error.value = message(e) } }
 const message = (e: unknown) => extractApiErrorMessage(e, t('opsAutomation.failedMessage'))
 async function load(silent = false) {
   const current = ++sequence
   const cacheGen = getViewCacheGeneration()
+  groupsReady.value = false
   if (!silent && !draft.value) loading.value = true
   try {
-    const config = await api.getAutomation()
+    const [config, groups] = await Promise.all([api.getAutomation(), groupsApi.getAll()])
     if (!alive || current !== sequence || !isViewCacheGenerationCurrent(cacheGen)) return
-    error.value = ''
+    const options = activeGroups(groups)
     const freshConfig = cloneValue(config)
+    filterGroupSelections(freshConfig, options)
     const shouldApplyDraft = !silent || !hasUnsavedDraftEdits()
-    serverConfigSnapshot.value = cloneValue(freshConfig)
+    groupOptions.value = options
     loadedDraftBaseline.value = JSON.stringify(freshConfig)
     if (shouldApplyDraft) draft.value = freshConfig
-    persistAutomationCache(cacheGen, serverConfigSnapshot.value)
+    else if (draft.value) filterGroupSelections(draft.value, options)
+    setViewCache<OpsAutomationCache>(OPS_AUTOMATION_CACHE_KEY, {
+      config: cloneValue(freshConfig), groups: options,
+    }, { generation: cacheGen })
+    error.value = ''
+    groupsReady.value = true
   } catch (e) {
     if (!alive || current !== sequence || !isViewCacheGenerationCurrent(cacheGen)) return
-    if (!silent || !draft.value) error.value = message(e)
+    error.value = message(e)
   } finally {
     if (alive && current === sequence) loading.value = false
   }
 }
 async function action(fn: () => Promise<unknown>) { if (busy.value) return; busy.value = true; error.value = notice.value = ''; try { await fn(); invalidateViewCache('admin:ops-automation'); if (alive) { notice.value = t('opsAutomation.saved'); await load() } } catch (e) { if (alive) error.value = message(e) } finally { if (alive) busy.value = false } }
-async function save() { if (draft.value) await action(() => api.saveAutomation(draft.value!)) }
-onMounted(() => { void load(Boolean(draft.value)); void loadGroups(); void loadProxies() })
+async function save() {
+  if (!draft.value || !groupsReady.value) return
+  const payload = cloneValue(draft.value)
+  filterGroupSelections(payload, groupOptions.value)
+  await action(() => api.saveAutomation(payload))
+}
+onMounted(() => { void load(Boolean(draft.value)); void loadProxies() })
 onBeforeUnmount(() => { alive = false; sequence++ })
 </script>

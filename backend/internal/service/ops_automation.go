@@ -2,7 +2,7 @@ package service
 
 import (
 	"context"
-	"errors"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -69,26 +69,31 @@ func (s *OpsAutomationService) SaveConfig(ctx context.Context, c OpsAutomationCo
 	if err := ValidateOpsAutomationConfig(c); err != nil {
 		return c, err
 	}
-	for _, v := range c.OAuth {
-		for _, id := range v.GroupIDs {
-			g, err := s.groups.GetByID(ctx, id)
-			if err != nil {
-				return c, err
-			}
-			if g.Status != StatusActive || g.Platform != v.Platform {
-				return c, errors.New("OAuth template requires active same-platform groups")
-			}
+	c.OAuth = slices.Clone(c.OAuth)
+	for i := range c.OAuth {
+		v := &c.OAuth[i]
+		valid, err := availableAutomationGroups(ctx, s.groups, v.GroupIDs, v.Platform)
+		if err != nil {
+			return c, err
 		}
+		v.GroupIDs = valid
 	}
-	for _, ids := range [][]int64{c.Ramp.GroupIDs, c.Ranking.GroupIDs, c.OAuthFallback.GroupIDs} {
-		for _, id := range ids {
-			g, err := s.groups.GetByID(ctx, id)
-			if err != nil {
-				return c, err
-			}
-			if g.Status != StatusActive {
-				return c, errors.New("select active groups")
-			}
+	// Unlike OAuth defaults, these policies only make sense within a target group.
+	for _, rule := range []struct {
+		ids     *[]int64
+		enabled *bool
+	}{
+		{&c.Ramp.GroupIDs, &c.Ramp.Enabled},
+		{&c.Ranking.GroupIDs, &c.Ranking.Enabled},
+		{&c.OAuthFallback.GroupIDs, &c.OAuthFallback.Enabled},
+	} {
+		valid, err := availableAutomationGroups(ctx, s.groups, *rule.ids, "")
+		if err != nil {
+			return c, err
+		}
+		*rule.ids = valid
+		if len(valid) == 0 {
+			*rule.enabled = false
 		}
 	}
 	expected := c.Revision

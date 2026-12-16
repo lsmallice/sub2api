@@ -94,7 +94,8 @@ func ValidateOpsAutomationConfig(c OpsAutomationConfig) error {
 		if v.Concurrency < 1 || v.Concurrency > 10000 || v.Priority < 0 || v.Priority > 10000 || v.LoadFactor < 1 || v.LoadFactor > 10000 {
 			return errors.New("invalid OAuth initial fields")
 		}
-		if err := validateAutomationGroups(v.GroupIDs, v.Enabled); err != nil {
+		// An enabled template can provide scheduling defaults without binding a group.
+		if err := validateAutomationGroups(v.GroupIDs, false); err != nil {
 			return err
 		}
 	}
@@ -142,6 +143,29 @@ func loadOpsAutomation(ctx context.Context, repo SettingRepository) (OpsAutomati
 	return c, ValidateOpsAutomationConfig(c)
 }
 
+// A stale reference must not block the remaining groups. A failed lookup is
+// not evidence that the group disappeared, so never discard it on a DB error.
+func availableAutomationGroups(ctx context.Context, repo GroupRepository, ids []int64, platform string) ([]int64, error) {
+	valid := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		g, err := repo.GetByIDLite(ctx, id)
+		if errors.Is(err, ErrGroupNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if g == nil {
+			return nil, ErrServiceUnavailable
+		}
+		if g.Status != StatusActive || g.IsSelfOperated() || (platform != "" && g.Platform != platform) {
+			continue
+		}
+		valid = append(valid, id)
+	}
+	return valid, nil
+}
+
 // ApplyOAuthDefaults changes only explicitly enabled initial fields. It never
 // creates aliases, modifies prices or rewrites credentials supplied by the admin.
 func (s *adminServiceImpl) ApplyOAuthDefaults(ctx context.Context, input *CreateAccountInput) error {
@@ -160,20 +184,19 @@ func (s *adminServiceImpl) ApplyOAuthDefaults(ctx context.Context, input *Create
 	}
 	for _, v := range c.OAuth {
 		if v.Enabled && v.Platform == input.Platform {
-			for _, id := range v.GroupIDs {
-				g, err := s.groupRepo.GetByID(ctx, id)
-				if err != nil {
-					return err
-				}
-				if g.Status != StatusActive || g.Platform != v.Platform {
-					return errors.New("OAuth template group is unavailable")
-				}
+			ids, err := availableAutomationGroups(ctx, s.groupRepo, v.GroupIDs, v.Platform)
+			if err != nil {
+				return err
 			}
 			input.Concurrency = v.Concurrency
 			input.Priority = v.Priority
 			lf := v.LoadFactor
 			input.LoadFactor = &lf
-			input.GroupIDs = append([]int64(nil), v.GroupIDs...)
+			input.GroupIDs = ids
+			if len(ids) == 0 {
+				// Do not silently opt an ungrouped account into the platform default.
+				input.SkipDefaultGroupBind = true
+			}
 			if v.WSMode != "" {
 				if input.Extra == nil {
 					input.Extra = make(map[string]any)
