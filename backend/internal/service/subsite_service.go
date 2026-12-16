@@ -325,21 +325,23 @@ type SubsiteDashboardSummary struct {
 	DebtBalance         float64 `json:"debt_balance"`
 }
 
-// SubsiteUserFundingBreakdown splits a subsite downstream user's funding inflows
-// and owner-reclaimed clawbacks for display without altering users.total_recharged
-// or total_spent ledger semantics:
+// SubsiteUserFundingBreakdown splits a subsite downstream user's funding inflows,
+// settled balance-order refunds, and owner-reclaimed clawbacks for display without
+// altering users.total_recharged or total_spent ledger semantics:
 //   - OwnerTransferIn: settled direct owner-to-sub-user balance transfers (subsite_commission_ledger source_type='sub_user_transfer').
 //   - OwnerRedeemIn: used subsite-issued balance redeem codes (redeem_codes subsite_id=$1, type='balance', status='used').
 //   - OwnerClawbackOut: owner-funded balance clawbacks returned to owner / owner debt (subsite_offline_clawbacks channel='balance', SUM(debt_offset + owner_refunded)).
 //   - OwnerNetFunded: max(0, OwnerTransferIn + OwnerRedeemIn - OwnerClawbackOut), matching top-level OwnerNetFunded.
-//   - UserRecharged: max(0, TotalRecharged - OwnerRedeemIn), avoiding double-counting owner balance redeem codes that also increment users.total_recharged.
-//   - TotalFunded: UserRecharged + OwnerTransferIn + OwnerRedeemIn (reconciled gross funding received).
+//   - RefundedAmount: settled cumulative balance payment-order refunds (omitted from JSON when zero).
+//   - UserRecharged: max(0, max(0, GrossTotalRecharged - RefundedAmount) - OwnerRedeemCredited), net user self-recharge after settled refunds without double-counting owner balance redeem codes.
+//   - TotalFunded: UserRecharged + OwnerTransferIn + OwnerRedeemIn (reconciled net funding received).
 type SubsiteUserFundingBreakdown struct {
 	OwnerTransferIn  float64 `json:"owner_transfer_in"`
 	OwnerRedeemIn    float64 `json:"owner_redeem_in"`
 	OwnerClawbackOut float64 `json:"owner_clawback_out"`
 	OwnerNetFunded   float64 `json:"owner_net_funded"`
 	UserRecharged    float64 `json:"user_recharged"`
+	RefundedAmount   float64 `json:"refunded_amount,omitempty"`
 	TotalFunded      float64 `json:"total_funded"`
 }
 
@@ -356,6 +358,7 @@ type SubsiteUserSummary struct {
 	MaxBalanceClawback    float64                     `json:"max_balance_clawback"`
 	TotalSpent            float64                     `json:"total_spent"`
 	TotalRecharged        float64                     `json:"total_recharged"`
+	RefundedAmount        float64                     `json:"refunded_amount,omitempty"`
 	FundingBreakdown      SubsiteUserFundingBreakdown `json:"funding_breakdown"`
 	TotalRequests         int64                       `json:"total_requests"`
 	RestrictPublicGroups  bool                        `json:"restrict_public_groups"`
@@ -1002,6 +1005,9 @@ type SubsiteService struct {
 	autoSyncRetryCancel   context.CancelFunc
 	autoSyncRetryStopped  bool
 	autoSyncRetryBackoffs []time.Duration
+
+	wildcardGuardOnce sync.Once
+	wildcardGuard     *subsiteWildcardLocalGuard
 }
 
 // SetBonusRepository attaches the optional SubsiteBonusRepository used by R3/R4 wallet lookups.
@@ -1476,7 +1482,16 @@ func (s *SubsiteService) UpdateAdminSubsiteConfigWithWildcard(
 		if err := s.settingService.SetRawSettings(ctx, updates); err != nil {
 			return AdminSubsiteConfigResult{}, err
 		}
-		s.InvalidateCaches(ctx)
+		// Always invalidate tenant/domain caches after settings commit, even if
+		// child-domain deactivation fails and must be retried.
+		defer s.InvalidateCaches(ctx)
+	}
+	if wildcard.BaseDomains != nil && s.repo != nil {
+		if deactivator, ok := s.repo.(subsiteWildcardDomainDeactivator); ok && deactivator != nil {
+			if _, deactErr := deactivator.DeactivateWildcardDomainsNotInBasesAtomic(ctx, validatedWildcardDomains); deactErr != nil {
+				return AdminSubsiteConfigResult{}, fmt.Errorf("deactivate revoked wildcard domains: %w", deactErr)
+			}
+		}
 	}
 
 	if wildcardCfg.BaseDomains == nil {
@@ -1796,6 +1811,22 @@ func (s *SubsiteService) ResolveTenantForMiddleware(ctx context.Context, rawHost
 			}
 			return entry, nil
 		}
+		// P1-V05: Fail-closed verify wildcard domains against the current allowed
+		// wildcard base domain allowlist (including main-site/reserved conflict checks).
+		if strings.EqualFold(strings.TrimSpace(tenant.DomainType), SubsiteDomainTypeWildcard) {
+			allowed, wcErr := s.isWildcardTenantAllowed(sfCtx, tenant)
+			if wcErr != nil {
+				// Never negative-cache transient settings read failures.
+				return nil, wcErr
+			}
+			if !allowed {
+				entry := &cachedSubsiteTenantEntry{found: false, gen: gen}
+				if s.tenantCacheGen.Load() == gen {
+					s.tenantByDomainCache.Set(domain, entry, subsiteTenantCacheNegativeTTL)
+				}
+				return entry, nil
+			}
+		}
 		// Suspended/closed subsites on any previously verified/active domain MUST return
 		// found=true so SubsiteTenant middleware serves neutral 503 SUBSITE_UNAVAILABLE
 		// instead of silently falling through to the main site (even after CloseSubsite
@@ -1892,7 +1923,7 @@ func (s *SubsiteService) GetActiveTenantByID(ctx context.Context, subsiteID int6
 			}
 			return entry, nil
 		}
-		primaryDomain, domErr := s.repo.GetPrimaryActiveDomain(sfCtx, subsiteID)
+		primaryDomain, domErr := s.resolveVerifiedPrimaryActiveDomain(sfCtx, subsiteID)
 		if domErr != nil {
 			if !errors.Is(domErr, ErrSubsiteDomainNotFound) {
 				return nil, domErr
@@ -2035,10 +2066,17 @@ func (s *SubsiteService) CheckTLSAsk(ctx context.Context, rawDomain string) erro
 		}
 	}
 
-	// Gate 4: Redis rate limits (per-domain 24h + global 1m) — fail-closed if limiter is absent.
+	// Gate 4 prerequisite: fail-closed if limiter is absent.
 	if s.tlsRateLimiter == nil {
 		return ErrSubsiteTLSAskDenied
 	}
+	// Gate 5 (V-13): Per-wildcard-base-domain daily cap on new (non-active) cert issuances,
+	// deduplicated per domain and checked BEFORE Gate 4 so Gate-5 denials never burn Gate-4 quota.
+	// Active cert renewals/rechecks and already-admitted-today domains bypass this cap.
+	if !s.allowWildcardBaseNewCertTLSAsk(ctx, dom) {
+		return ErrSubsiteTLSAskDenied
+	}
+	// Gate 4: Redis rate limits (per-domain 24h + global 1m).
 	perDomainLimit, globalLimit := s.tlsRateLimits()
 	allowed, rlErr := s.tlsRateLimiter.AllowTLSAsk(ctx, domain, perDomainLimit, globalLimit)
 	if rlErr != nil || !allowed {
@@ -2262,6 +2300,15 @@ func (s *SubsiteService) ApproveSubsite(ctx context.Context, subsiteID, adminUse
 	var firstActiveID int64
 	for _, dom := range domains {
 		if dom.Status == SubsiteDomainStatusDNSVerified && dom.DNSVerifiedAt != nil {
+			if dom.IsWildcard() {
+				eligible, eligErr := s.checkActiveWildcardDomainEligibleForTLS(ctx, &dom)
+				if eligErr != nil {
+					return nil, fmt.Errorf("check wildcard domain %d eligibility on approve: %w", dom.ID, eligErr)
+				}
+				if !eligible {
+					continue
+				}
+			}
 			nextCertStatus := SubsiteCertStatusPendingCert
 			if dom.CertStatus == SubsiteCertStatusActive {
 				nextCertStatus = SubsiteCertStatusActive
@@ -2566,15 +2613,6 @@ func (s *SubsiteService) DeleteDomain(ctx context.Context, subsiteID, domainID i
 	if s == nil || s.repo == nil {
 		return ErrServiceUnavailable
 	}
-	// H-5: Atomically prevent subsite owners from bypassing an admin domain ban by
-	// deleting and re-adding the domain (eliminates TOCTOU with concurrent admin disable).
-	if atomicDeleter, ok := s.repo.(subsiteOwnerDomainDeleter); ok {
-		if err := atomicDeleter.DeleteOwnerDomainAtomic(ctx, subsiteID, domainID); err != nil {
-			return err
-		}
-		s.InvalidateCaches(ctx)
-		return nil
-	}
 	dom, err := s.repo.GetDomainByID(ctx, domainID)
 	if err != nil {
 		return err
@@ -2585,8 +2623,46 @@ func (s *SubsiteService) DeleteDomain(ctx context.Context, subsiteID, domainID i
 	if dom.Status == SubsiteDomainStatusDisabled || dom.Status == SubsiteDomainStatusRevoked {
 		return ErrSubsiteDomainDisabledCannotDelete
 	}
-	if err := s.repo.DeleteDomain(ctx, subsiteID, domainID); err != nil {
-		return err
+	// V-13: atomically reserve per-subsite delete cooldown via SetNX BEFORE deleting
+	// wildcard or verified domains to prevent concurrent delete races and rapid
+	// delete/re-claim ACME churn, releasing on DB error. Unverified mistyped custom
+	// domains (domain_type='custom' && status='pending_dns') remain freely deletable.
+	if domainRequiresDeleteCooldown(dom) {
+		acquired, reservedViaRedis := s.reserveDomainDeleteCooldown(ctx, subsiteID)
+		if !acquired {
+			return ErrSubsiteDomainDeleteCooldown
+		}
+		deleted := false
+		defer func() {
+			if !deleted {
+				s.releaseDomainDeleteCooldown(ctx, subsiteID, reservedViaRedis)
+			}
+		}()
+		// H-5: Atomically prevent subsite owners from bypassing an admin domain ban by
+		// deleting and re-adding the domain (eliminates TOCTOU with concurrent admin disable).
+		if atomicDeleter, ok := s.repo.(subsiteOwnerDomainDeleter); ok {
+			if err := atomicDeleter.DeleteOwnerDomainAtomic(ctx, subsiteID, domainID); err != nil {
+				return err
+			}
+		} else {
+			if err := s.repo.DeleteDomain(ctx, subsiteID, domainID); err != nil {
+				return err
+			}
+		}
+		deleted = true
+		s.InvalidateCaches(ctx)
+		return nil
+	}
+	// H-5: Atomically prevent subsite owners from bypassing an admin domain ban by
+	// deleting and re-adding the domain (eliminates TOCTOU with concurrent admin disable).
+	if atomicDeleter, ok := s.repo.(subsiteOwnerDomainDeleter); ok {
+		if err := atomicDeleter.DeleteOwnerDomainAtomic(ctx, subsiteID, domainID); err != nil {
+			return err
+		}
+	} else {
+		if err := s.repo.DeleteDomain(ctx, subsiteID, domainID); err != nil {
+			return err
+		}
 	}
 	s.InvalidateCaches(ctx)
 	return nil
@@ -2749,6 +2825,13 @@ func (s *SubsiteService) CheckDomainHTTPS(ctx context.Context, subsiteID, domain
 	}
 
 	now := time.Now().UTC()
+	// V-13: Record issued-cert marker whenever the domain was already active OR completed
+	// a valid TLS handshake (even on HTTP 4xx/5xx such as 503), so transient origin errors
+	// flipping cert_status to "error" can never block future Caddy renewal asks.
+	if strings.EqualFold(strings.TrimSpace(dom.CertStatus), SubsiteCertStatusActive) ||
+		(probeErr == nil && resp != nil && resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0) {
+		s.markDomainCertIssued(ctx, normalizedDomain)
+	}
 	if probeErr == nil && resp != nil && resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 && resp.StatusCode >= 200 && resp.StatusCode < 400 {
 		applied, updErr := s.repo.UpdateDomainCertStatusIfActive(ctx, dom.ID, SubsiteCertStatusActive, "", now)
 		if updErr != nil {

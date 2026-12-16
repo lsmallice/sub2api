@@ -797,8 +797,11 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
-	// Get proxy URL
-	proxyURL := boundAccountProxyURL(account)
+	// Get proxy URL (fail-closed)
+	proxyURL, err := s.resolveTestProxyURL(ctx, account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve account proxy: %s", err.Error()))
+	}
 
 	req = s.guardTestOutboundRequest(req, account)
 	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
@@ -872,7 +875,10 @@ func (s *AccountTestService) testClaudeVertexServiceAccountConnection(c *gin.Con
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 
-	proxyURL := boundAccountProxyURL(account)
+	proxyURL, err := s.resolveTestProxyURL(ctx, account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve account proxy: %s", err.Error()))
+	}
 
 	req = s.guardTestOutboundRequest(req, account)
 	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
@@ -973,7 +979,10 @@ func (s *AccountTestService) testBedrockAccountConnection(c *gin.Context, ctx co
 		}
 	}
 
-	proxyURL := boundAccountProxyURL(account)
+	proxyURL, err := s.resolveTestProxyURL(ctx, account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve account proxy: %s", err.Error()))
+	}
 
 	resp, err := s.doTestRequest(req, proxyURL, account)
 	if err != nil {
@@ -1188,8 +1197,11 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
 	credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
 
-	// Get proxy URL
-	proxyURL := boundAccountProxyURL(account)
+	// Get proxy URL (fail-closed)
+	proxyURL, err := s.resolveTestProxyURL(ctx, account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve account proxy: %s", err.Error()))
+	}
 
 	resp, err := s.doOpenAIAccountTestUpstream(req, proxyURL, account, true)
 	if err != nil {
@@ -1387,15 +1399,16 @@ func (s *AccountTestService) doTestRequest(req *http.Request, proxyURL string, a
 	return s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.resolveTestTLSProfile(account))
 }
 
-func (s *AccountTestService) grokTestDo(req *http.Request, account *Account) (*http.Response, error) {
-	return s.doTestRequest(req, s.grokTestProxyURL(account), account)
+func (s *AccountTestService) resolveTestProxyURL(ctx context.Context, account *Account) (string, error) {
+	return ResolveAccountProxyURL(ctx, account, s.proxyRepository())
 }
 
-func (s *AccountTestService) grokTestProxyURL(account *Account) string {
-	if account.ProxyID != nil && account.Proxy != nil {
-		return account.Proxy.URL()
+func (s *AccountTestService) grokTestDo(req *http.Request, account *Account) (*http.Response, error) {
+	proxyURL, err := s.resolveTestProxyURL(req.Context(), account)
+	if err != nil {
+		return nil, fmt.Errorf("resolve account proxy: %w", err)
 	}
-	return ""
+	return s.doTestRequest(req, proxyURL, account)
 }
 
 func (s *AccountTestService) prepareGrokTestSSE(c *gin.Context) {
@@ -2167,7 +2180,12 @@ func (s *AccountTestService) testGrokRealtime(c *gin.Context, ctx context.Contex
 	dialCtx, cancel := context.WithTimeout(s.guardTestOutboundContext(ctx, account), grokRealtimeProbeTimeout)
 	defer cancel()
 
-	conn, status, _, dialErr := dialer.Dial(dialCtx, wsURL, headers, s.grokTestProxyURL(account))
+	proxyURL, err := s.resolveTestProxyURL(ctx, account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve account proxy: %s", err.Error()))
+	}
+
+	conn, status, _, dialErr := dialer.Dial(dialCtx, wsURL, headers, proxyURL)
 	if dialErr != nil {
 		detail := dialErr.Error()
 		var hs *openAIWSHandshakeError
@@ -2451,7 +2469,10 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
-	proxyURL := boundAccountProxyURL(account)
+	proxyURL, err := s.resolveTestProxyURL(ctx, account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve account proxy: %s", err.Error()))
+	}
 
 	req = s.guardTestOutboundRequest(req, account)
 	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
@@ -2595,7 +2616,10 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
-	proxyURL := boundAccountProxyURL(account)
+	proxyURL, err := s.resolveTestProxyURL(ctx, account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve account proxy: %s", err.Error()))
+	}
 
 	resp, err := s.doOpenAIAccountTestUpstream(req, proxyURL, account, true)
 	if err != nil {
@@ -2735,8 +2759,11 @@ func (s *AccountTestService) testGeminiAccountConnection(c *gin.Context, account
 	// Send test_start event
 	s.sendEvent(c, TestEvent{Type: "test_start", Model: testModelID})
 
-	// Get proxy and execute request
-	proxyURL := boundAccountProxyURL(account)
+	// Get proxy and execute request (fail-closed)
+	proxyURL, err := s.resolveTestProxyURL(ctx, account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve account proxy: %s", err.Error()))
+	}
 
 	req = s.guardTestOutboundRequest(req, account)
 	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
@@ -3410,7 +3437,10 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
-	proxyURL := boundAccountProxyURL(account)
+	proxyURL, err := s.resolveTestProxyURL(ctx, account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve account proxy: %s", err.Error()))
+	}
 
 	req = s.guardTestOutboundRequest(req, account)
 	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
@@ -3546,7 +3576,10 @@ func (s *AccountTestService) testOpenAIImageOAuth(c *gin.Context, ctx context.Co
 	// 与该账号真实出站的身份不是同一个（issue #3901 的配对不变式由收口保证）。
 	enforceCodexIdentityHeadersWithUA(req.Header, credentialAccount.GetOpenAIUserAgent())
 
-	proxyURL := boundAccountProxyURL(account)
+	proxyURL, err := s.resolveTestProxyURL(ctx, account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve account proxy: %s", err.Error()))
+	}
 	resp, err := s.doOpenAIAccountTestUpstream(req, proxyURL, account, false)
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Image upstream request failed: %s", err.Error()))

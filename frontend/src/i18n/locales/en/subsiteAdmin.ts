@@ -732,6 +732,7 @@ export default {
       summaryTriggerAria: 'View funding breakdown for {email}',
       ownerTransferIn: 'Owner Transfer',
       userRecharged: 'User Recharge',
+      refundedAmount: 'Refunded',
       ownerRedeemIn: 'Redeem Code',
       ownerClawbackOut: 'Owner Clawback',
       totalFunded: 'Total Funded',
@@ -742,9 +743,20 @@ export default {
       bonusBalance: 'Bonus Balance',
       shortTransfer: 'Transfer',
       shortRecharged: 'Top-up',
+      shortRefunded: 'Ref',
       shortRedeem: 'Code',
       shortClawback: 'Deduct',
       spentAuthorityNote: 'Total spent reflects actual usage only and is unaffected by owner transfers or clawbacks.'
+    },
+    sort: {
+      createdAt: 'Joined',
+      id: 'User ID',
+      email: 'Email',
+      status: 'Status',
+      balance: 'Balance',
+      totalFunded: 'Total Funded',
+      totalRecharged: 'Net Recharged',
+      totalSpent: 'Total Spent'
     },
     allGroupsLabel: 'All Enabled Groups',
     noGroupsAllowedLabel: 'No Groups Allowed (0)',
@@ -1862,7 +1874,67 @@ export default {
     dialogSave: 'Save Override',
     clearConfirm: 'Clear custom invite rebate rate for {email}?',
     savedSuccess: 'User invite rebate rate saved',
-    clearedSuccess: 'User invite rebate override cleared'
+    clearedSuccess: 'User invite rebate override cleared',
+    tabs: {
+      overrides: 'User Overrides',
+      records: 'Subsite Rebate Details'
+    },
+    records: {
+      title: 'Subsite Rebate Details',
+      description: 'Inspect subsite referral accruals, refund reversals, and platform vs. owner excess subsidy splits.',
+      summary: {
+        totalAccrued: 'Gross Accrued',
+        platformShare: 'Net Platform Share',
+        ownerExcessShare: 'Net Owner Share',
+        totalReversed: 'Refund Reversals',
+        ownerDeductBreakdown: 'Commission {commission} · Balance {balance}'
+      },
+      actions: {
+        all: 'All Types',
+        accrue: 'Rebate Accrued',
+        refund_reversal: 'Refund Reversal'
+      },
+      sources: {
+        all: 'All Sources',
+        payment_order: 'Online Recharge',
+        redeem_code: 'Redeem Code',
+        sub_user_transfer: 'Balance Transfer',
+        adjustment: 'Rebate Adjustment'
+      },
+      statuses: {
+        all: 'All Statuses',
+        available: 'Credited',
+        frozen: 'Frozen',
+        reversed: 'Reversed'
+      },
+      filters: {
+        searchPlaceholder: 'Search inviter or invitee email, username...',
+        actionAriaLabel: 'Filter by rebate type',
+        sourceAriaLabel: 'Filter by rebate source',
+        statusAriaLabel: 'Filter by rebate status',
+        clearDateRange: 'Clear dates',
+        resetFilters: 'Reset filters'
+      },
+      columns: {
+        inviter: 'Inviter',
+        invitee: 'Invitee',
+        typeSource: 'Type & Source',
+        principal: 'Principal',
+        rebateAmount: 'Total Rebate',
+        fundingSplit: 'Funding Split',
+        status: 'Status',
+        createdAt: 'Time'
+      },
+      platformShareLabel: 'Platform',
+      ownerShareLabel: 'Owner',
+      commissionDeductedShort: 'Comm.',
+      balanceDeductedShort: 'Bal.',
+      frozenUntilShort: 'Frozen until {time}',
+      frozenTooltip: 'Scheduled to unlock into transferable quota at {time}',
+      empty: 'No subsite rebate records yet',
+      emptyFiltered: 'No subsite rebate records match the current filters',
+      loadFailed: 'Failed to load subsite rebate records'
+    }
   },
   selfOperated: {
     subtabs: {
@@ -2075,9 +2147,41 @@ export default {
       batchEditGroupsHint: 'Selected groups must match each account’s platform; mismatched accounts will be reported individually.',
       batchEditProxyLabel: 'Assign Static Proxy',
       batchEditProxyHint: 'Choose "No proxy" to switch selected accounts to direct routing; only your active static proxies can be assigned.',
+      batchEditProbeHint: 'Applies to API Key accounts only; disabling auto-probe also disables automatic rate sync.',
+      batchEditRateSyncHint: 'Applies to API Key accounts only; enabling rate sync turns on auto-probe and manages the cost multiplier automatically.',
+      batchEditRateSyncRequiresProbe: 'Cannot enable automatic rate sync while disabling upstream billing probe',
+      batchEditRateSyncConflict: 'Cannot set a manual cost multiplier while enabling automatic rate sync',
       batchEditInvalidInput: 'Invalid batch edit values (rate must be > 0; concurrency and priority must be valid integers)',
       probeBilling: 'Probe Billing',
-      batchProbeBilling: 'Batch Probe Billing',
+      batchProbeBilling: 'Sync Rates & Balances',
+      batchProbeBillingSelected: 'Probe Selected ({count})',
+      batchProbeBillingHint: 'Probe upstream declared billing rate and balance for selected accounts (or up to 20 API key accounts on this page)',
+      statusQuickFilterLabel: 'Quick operational status filter',
+      statusFilters: {
+        rateSyncEnabled: 'Rate Sync On',
+        rateSyncAnomaly: 'Rate Sync Blocked',
+        probeEnabled: 'Auto-Probe On',
+        rateGuardPaused: 'Rate Guard Paused',
+        balancePaused: 'Low-Balance Paused',
+        balanceAlerting: 'Low-Balance Alert',
+        qualityPaused: 'Quality Paused',
+        poolMode: 'Pool Mode'
+      },
+      statusBadges: {
+        rateSync: 'Rate Sync',
+        autoProbe: 'Auto-Probe',
+        autoProbeHint: 'Upstream billing auto-probe is enabled (monitors rate and balance without overwriting cost multiplier)',
+        rateGuardArmed: 'Rate Guard',
+        rateGuardArmedHint: 'Automatic scheduling pause on excessive upstream rate is armed',
+        qualityPaused: 'Quality Paused',
+        qualityPausedHint: 'Scheduling is paused by {count} active quality-monitor pause record(s)'
+      },
+      actionsMenu: {
+        enableRateSync: 'Enable Rate Sync',
+        disableRateSync: 'Disable Rate Sync',
+        enableAutoProbe: 'Enable Auto-Probe',
+        disableAutoProbe: 'Disable Auto-Probe'
+      },
       probeTriggered: 'Upstream billing probe completed',
       upstreamBillingTrustWarning: 'This rate is declared by the upstream site for the current API key. The platform cannot verify that it matches actual charges; the upstream site or an intermediary may return forged, stale, or modified data. Verify it against bills, balance changes, and actual usage.',
       probeBatchSummary: 'Batch probe complete: {success} succeeded, {failed} failed',

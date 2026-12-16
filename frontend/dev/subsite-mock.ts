@@ -2,6 +2,7 @@ import type { AdminUsageLog, Group, UpstreamBillingProbeResult, User } from '../
 import type { Channel, ModelDefaultPricing } from '../src/api/admin/channels'
 import type {
   SubsiteAffiliateConfig,
+  SubsiteAffiliateRecord,
   SubsiteAffiliateUserRate,
   SubsiteAnnouncement,
   SubsiteAuditLogItem,
@@ -536,6 +537,129 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
     { id: 910003, email: 'sub-card-user@example.test', username: '卡密用户三', status: 'active', balance_disabled: true, balance: 1.0, total_spent: 0, total_recharged: 1.0, total_requests: 0, allowed_groups: null, group_rates: {}, api_keys_count: 1, last_active_at: at(-HOUR_MS), created_at: at(-2 * DAY) },
   ]
 
+  const subsiteAffiliateRecords: SubsiteAffiliateRecord[] = [
+    {
+      id: 960106,
+      action: 'accrue',
+      source_type: 'payment_order',
+      status: 'frozen',
+      inviter_id: 910001,
+      inviter_email: 'sub-user-1@example.test',
+      inviter_username: '分站下级一',
+      invitee_id: 910002,
+      invitee_email: 'sub-user-2@example.test',
+      invitee_username: '分站下级二',
+      principal_amount: 100,
+      rebate_amount: 8,
+      platform_amount: 3,
+      subsite_owner_excess_amount: 5,
+      owner_commission_deducted: 5,
+      owner_balance_deducted: 0,
+      frozen_until: at(5 * DAY),
+      created_at: at(-1 * DAY),
+    },
+    {
+      id: 960105,
+      action: 'accrue',
+      source_type: 'payment_order',
+      status: 'available',
+      inviter_id: 910001,
+      inviter_email: 'sub-user-1@example.test',
+      inviter_username: '分站下级一',
+      invitee_id: 910002,
+      invitee_email: 'sub-user-2@example.test',
+      invitee_username: '分站下级二',
+      principal_amount: 60,
+      rebate_amount: 9,
+      platform_amount: 1.8,
+      subsite_owner_excess_amount: 7.2,
+      owner_commission_deducted: 4,
+      owner_balance_deducted: 3.2,
+      frozen_until: null,
+      created_at: at(-4 * DAY),
+    },
+    {
+      id: 960104,
+      action: 'accrue',
+      source_type: 'redeem_code',
+      status: 'available',
+      inviter_id: 910002,
+      inviter_email: 'sub-user-2@example.test',
+      inviter_username: '分站下级二',
+      invitee_id: 910003,
+      invitee_email: 'sub-card-user@example.test',
+      invitee_username: '卡密用户三',
+      principal_amount: 40,
+      rebate_amount: 3.2,
+      platform_amount: 1.2,
+      subsite_owner_excess_amount: 2,
+      owner_commission_deducted: 2,
+      owner_balance_deducted: 0,
+      frozen_until: null,
+      created_at: at(-7 * DAY),
+    },
+    {
+      id: 960103,
+      action: 'accrue',
+      source_type: 'sub_user_transfer',
+      status: 'available',
+      inviter_id: 910001,
+      inviter_email: 'sub-user-1@example.test',
+      inviter_username: '分站下级一',
+      invitee_id: 910003,
+      invitee_email: 'sub-card-user@example.test',
+      invitee_username: '卡密用户三',
+      principal_amount: 80,
+      rebate_amount: 6.4,
+      platform_amount: 2.4,
+      subsite_owner_excess_amount: 4,
+      owner_commission_deducted: 4,
+      owner_balance_deducted: 0,
+      frozen_until: null,
+      created_at: at(-10 * DAY),
+    },
+    {
+      id: 960102,
+      action: 'refund_reversal',
+      source_type: 'payment_order',
+      status: 'reversed',
+      inviter_id: 910001,
+      inviter_email: 'sub-user-1@example.test',
+      inviter_username: '分站下级一',
+      invitee_id: 910002,
+      invitee_email: 'sub-user-2@example.test',
+      invitee_username: '分站下级二',
+      principal_amount: 30,
+      rebate_amount: -2.4,
+      platform_amount: -0.9,
+      subsite_owner_excess_amount: -1.5,
+      owner_commission_deducted: -1.5,
+      owner_balance_deducted: 0,
+      frozen_until: null,
+      created_at: at(-12 * DAY),
+    },
+    {
+      id: 960101,
+      action: 'refund_reversal',
+      source_type: 'adjustment',
+      status: 'reversed',
+      inviter_id: 910002,
+      inviter_email: 'sub-user-2@example.test',
+      inviter_username: '分站下级二',
+      invitee_id: 910003,
+      invitee_email: 'sub-card-user@example.test',
+      invitee_username: '卡密用户三',
+      principal_amount: null,
+      rebate_amount: -1.2,
+      platform_amount: -0.45,
+      subsite_owner_excess_amount: -0.75,
+      owner_commission_deducted: -0.75,
+      owner_balance_deducted: 0,
+      frozen_until: null,
+      created_at: at(-15 * DAY),
+    },
+  ]
+
   const userBonusBalances = new Map<number, number>([[910001, 0], [910002, 12.5], [910003, 0]])
   const userOwnerTransferIn = new Map<number, number>([[910001, 80.0], [910002, 10.0], [910003, 0]])
   const userOwnerRedeemIn = new Map<number, number>([[910001, 20.0], [910002, 0], [910003, 1.0]])
@@ -588,7 +712,7 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
   ]
 
   const makeProbeData = (rate: number, observedAt: string) => ({
-    object: 'sub2api.key_billing' as const, schema_version: 1 as const, billing_scope: 'token' as const,
+    schema_version: 1 as const, billing_scope: 'token' as const,
     group_rate_multiplier: rate, resolved_rate_multiplier: rate, peak_rate_enabled: false,
     effective_rate_multiplier: rate, observed_at: observedAt,
   })
@@ -601,8 +725,8 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
         upstream_balance_alert: { enabled: true, threshold: 50, cooldown_minutes: 60, notify_email: true, notify_bark: true },
         upstream_billing_probe: {
           status: 'ok', received_at: at(-5 * MIN_MS), fresh_until: at(10 * MIN_MS), last_attempt_at: at(-5 * MIN_MS),
-          next_probe_at: at(5 * MIN_MS), synced_rate_multiplier: 1, upstream_kind: 'sub2api',
-          balance: { status: 'ok', source: 'sub2api_usage', received_at: at(-5 * MIN_MS), fresh_until: at(10 * MIN_MS), last_attempt_at: at(-5 * MIN_MS), data: { is_valid: true, remaining: 128.42, unit: 'USD' } },
+          next_probe_at: at(5 * MIN_MS), synced_rate_multiplier: 1, upstream_kind: 'standard_relay',
+          balance: { status: 'ok', source: 'standard_usage', received_at: at(-5 * MIN_MS), fresh_until: at(10 * MIN_MS), last_attempt_at: at(-5 * MIN_MS), data: { is_valid: true, remaining: 128.42, unit: 'USD' } },
           data: makeProbeData(1, at(-5 * MIN_MS)),
         },
       },
@@ -610,8 +734,13 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
       created_at: at(-9 * DAY), updated_at: at(-2 * HOUR_MS),
     },
     {
-      id: 9102, name: 'OpenAI 自营中转节点 #2', notes: '高并发平衡通道', platform: 'openai', type: 'upstream',
-      credentials: { base_url: 'https://api.openai.com' }, credentials_status: { api_key: true },
+      id: 9102, name: 'OpenAI 自营中转节点 #2', notes: '高并发平衡通道（池模式）', platform: 'openai', type: 'apikey',
+      credentials: { base_url: 'https://api.openai.com', pool_mode: true, pool_mode_retry_count: 2 }, credentials_status: { api_key: true },
+      pool_mode: true,
+      extra: {
+        upstream_billing_probe_enabled: true, upstream_billing_rate_sync_enabled: false,
+        upstream_rate_guard: { enabled: true, mode: 'selling_price', auto_resume: true },
+      },
       concurrency: 40, priority: 60, rate_multiplier: 1, status: 'active', schedulable: true, group_ids: [8102],
       created_at: at(-6 * DAY), updated_at: at(-HOUR_MS),
     },
@@ -626,7 +755,7 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
           status: 'ok', received_at: at(-30 * MIN_MS), fresh_until: at(10 * MIN_MS), last_attempt_at: at(-30 * MIN_MS),
           next_probe_at: at(5 * MIN_MS), synced_rate_multiplier: 1,
           rate_sync_rejected_reason: 'multiplier spike 8.5x exceeds safety threshold', rate_sync_rejected_value: 8.5,
-          rate_sync_rejected_at: at(-30 * MIN_MS), upstream_kind: 'sub2api',
+          rate_sync_rejected_at: at(-30 * MIN_MS), upstream_kind: 'standard_relay',
           data: makeProbeData(8.5, at(-30 * MIN_MS)),
         },
       },
@@ -1941,7 +2070,7 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
       last_attempt_at: nowIso,
       next_probe_at: nextIso,
       synced_rate_multiplier: rate,
-      upstream_kind: 'sub2api' as const,
+      upstream_kind: 'standard_relay' as const,
       data: makeProbeData(rate, nowIso),
     }
   }
@@ -1949,13 +2078,58 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
   function filterSelfAccounts(query: URLSearchParams, capSearch = false) {
     const rawSearch = queryLower(query, 'search')
     const search = capSearch ? rawSearch.slice(0, 100) : rawSearch
+    const statusFilter = queryLower(query, 'status')
+    const hasUpstreamBalance = ['1', 'true', 'yes', 'on'].includes(queryLower(query, 'has_upstream_balance'))
+    const nowMs = Date.now()
+    const isFuture = (iso?: string | null) => {
+      if (!iso) return false
+      const parsed = Date.parse(iso)
+      return Number.isFinite(parsed) && parsed > nowMs
+    }
+    const matchesStatus = (a: SubsiteSelfOperatedAccount) => {
+      if (!statusFilter) return true
+      switch (statusFilter) {
+        case 'active':
+          return a.status === 'active' && a.schedulable && !isFuture(a.rate_limit_reset_at) && !isFuture(a.temp_unschedulable_until)
+        case 'rate_limited':
+          return a.status === 'active' && isFuture(a.rate_limit_reset_at) && !isFuture(a.temp_unschedulable_until)
+        case 'overloaded':
+          return a.status === 'active' && isFuture(a.overload_until)
+        case 'temp_unschedulable':
+          return a.status === 'active' && isFuture(a.temp_unschedulable_until)
+        case 'unschedulable':
+          return a.status === 'active' && !a.schedulable && !isFuture(a.rate_limit_reset_at) && !isFuture(a.temp_unschedulable_until)
+        case 'expired':
+          return typeof a.expires_at === 'number' && a.expires_at * 1000 <= nowMs
+        case 'rate_sync_enabled':
+          return a.type === 'apikey' && a.extra?.upstream_billing_rate_sync_enabled === true
+        case 'probe_enabled':
+          return a.type === 'apikey' && a.extra?.upstream_billing_probe_enabled === true
+        case 'rate_sync_anomaly':
+          return a.type === 'apikey' && Boolean(a.extra?.upstream_billing_probe?.rate_sync_rejected_reason)
+        case 'rate_guard_paused':
+          return !a.schedulable && Boolean(a.extra?.upstream_rate_guard_pause)
+        case 'balance_paused':
+          return !a.schedulable && Boolean(a.extra?.upstream_balance_pause)
+        case 'balance_alerting':
+          return a.type === 'apikey' && a.extra?.upstream_balance_alert_state?.alerting === true
+        case 'quality_paused':
+          return !a.schedulable && Boolean(a.extra?.quality_pauses && Object.keys(a.extra.quality_pauses).length > 0)
+        case 'pool_mode':
+          return a.pool_mode === true || (a.credentials as Record<string, unknown> | undefined)?.pool_mode === true
+        default:
+          return a.status.toLowerCase() === statusFilter
+      }
+    }
     return filterList(selfOperatedAccounts, query, {
       exact: {
         platform: (a) => a.platform.toLowerCase(),
         type: (a) => a.type.toLowerCase(),
-        status: (a) => a.status.toLowerCase(),
       },
-      extra: (a) => !search || a.name.toLowerCase().includes(search),
+      extra: (a) =>
+        matchesStatus(a) &&
+        (!hasUpstreamBalance || (a.type === 'apikey' && typeof a.extra?.upstream_billing_probe?.balance?.data?.remaining === 'number')) &&
+        (!search || a.name.toLowerCase().includes(search) || String(a.id) === search),
     })
   }
 
@@ -2789,15 +2963,61 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
       if (method === 'GET' && path === '/api/v1/subsite-admin/users') {
         const search = (query.get('search') || '').trim().toLowerCase()
         const status = query.get('status') || ''
+        const excludeDisabled = query.get('exclude_disabled') === 'true' || query.get('exclude_disabled') === '1'
         const bd = query.get('balance_disabled') || ''
-        const filtered = downstreamUsers.filter((u) => {
-          if (status && u.status !== status) return false
-          if (bd === 'true' && !u.balance_disabled) return false
-          if (bd === 'false' && u.balance_disabled) return false
-          if (search && !`${u.email} ${u.username} ${u.id}`.toLowerCase().includes(search)) return false
-          return true
+        const sortBy = (query.get('sort_by') || 'id').trim().toLowerCase()
+        const sortDir = (query.get('sort_order') || 'desc').trim().toLowerCase() === 'asc' ? 1 : -1
+        const filtered = downstreamUsers
+          .filter((u) => {
+            if (status && u.status !== status) return false
+            if (excludeDisabled && u.status === 'disabled') return false
+            if (bd === 'true' && !u.balance_disabled) return false
+            if (bd === 'false' && u.balance_disabled) return false
+            if (search && !`${u.email} ${u.username} ${u.id}`.toLowerCase().includes(search)) return false
+            return true
+          })
+          .map(enrichDownstreamUser)
+        filtered.sort((a, b) => {
+          let cmp = 0
+          switch (sortBy) {
+            case 'id':
+              cmp = a.id - b.id
+              break
+            case 'email':
+            case 'user':
+              cmp = a.email.localeCompare(b.email)
+              break
+            case 'username':
+              cmp = (a.username || '').localeCompare(b.username || '')
+              break
+            case 'status':
+              cmp = a.status.localeCompare(b.status)
+              break
+            case 'balance':
+              cmp = a.balance - b.balance
+              break
+            case 'total_recharged':
+              cmp = a.total_recharged - b.total_recharged
+              break
+            case 'total_funded':
+            case 'funding_breakdown':
+              cmp = (a.funding_breakdown?.total_funded ?? a.total_recharged) - (b.funding_breakdown?.total_funded ?? b.total_recharged)
+              break
+            case 'total_spent':
+            case 'usage':
+              cmp = a.total_spent - b.total_spent
+              break
+            case 'created_at':
+              cmp = new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+              break
+            default:
+              cmp = a.id - b.id
+              break
+          }
+          if (cmp !== 0) return cmp * sortDir
+          return (a.id - b.id) * sortDir
         })
-        return paginate(filtered.map(enrichDownstreamUser), query)
+        return paginate(filtered, query)
       }
       const userDetail = path.match(/^\/api\/v1\/subsite-admin\/users\/(\d+)$/)
       if (method === 'GET' && userDetail) {
@@ -3850,6 +4070,84 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
           })
         return clone(paginate(rows, query))
       }
+      if (method === 'GET' && path === '/api/v1/subsite-admin/affiliate-records') {
+        const rawAction = (query.get('action') || '').trim()
+        const rawSource = (query.get('source_type') || '').trim()
+        const rawStatus = (query.get('status') || '').trim()
+        const action = rawAction === 'all' ? '' : rawAction
+        const sourceType = rawSource === 'all' ? '' : rawSource
+        const status = rawStatus === 'all' ? '' : rawStatus
+        if (action && !['accrue', 'refund_reversal'].includes(action)) {
+          throw new PreviewError(400, 'Invalid action', 'INVALID_ACTION')
+        }
+        if (sourceType && !['payment_order', 'redeem_code', 'sub_user_transfer', 'adjustment'].includes(sourceType)) {
+          throw new PreviewError(400, 'Invalid source_type', 'INVALID_SOURCE_TYPE')
+        }
+        if (status && !['frozen', 'available', 'reversed'].includes(status)) {
+          throw new PreviewError(400, 'Invalid status', 'INVALID_STATUS')
+        }
+        const search = (query.get('search') || '').trim().toLowerCase()
+        const startAt = (query.get('start_at') || '').trim()
+        const endAt = (query.get('end_at') || '').trim()
+        const startMs = startAt ? Date.parse(startAt.includes('T') ? startAt : `${startAt}T00:00:00Z`) : Number.NaN
+        const endMs = endAt ? Date.parse(endAt.includes('T') ? endAt : `${endAt}T23:59:59.999Z`) : Number.NaN
+        const filtered = subsiteAffiliateRecords.filter((item) => {
+          if (action && item.action !== action) return false
+          if (sourceType && item.source_type !== sourceType) return false
+          if (status && item.status !== status) return false
+          if (search) {
+            const hay = `${item.inviter_email} ${item.inviter_username} ${item.inviter_id} ${item.invitee_email} ${item.invitee_username} ${item.invitee_id}`.toLowerCase()
+            if (!hay.includes(search)) return false
+          }
+          const ts = Date.parse(item.created_at)
+          if (Number.isFinite(startMs) && ts < startMs) return false
+          if (Number.isFinite(endMs) && ts > endMs) return false
+          return true
+        })
+        const sortBy = (query.get('sort_by') || 'created_at').trim()
+        const sortOrder = (query.get('sort_order') || 'desc').trim().toLowerCase() === 'asc' ? 1 : -1
+        const sorted = [...filtered].sort((a, b) => {
+          const val = (r: SubsiteAffiliateRecord): number => {
+            if (sortBy === 'rebate_amount') return r.rebate_amount
+            if (sortBy === 'principal_amount') return r.principal_amount ?? 0
+            if (sortBy === 'platform_amount') return r.platform_amount
+            if (sortBy === 'subsite_owner_excess_amount') return r.subsite_owner_excess_amount
+            if (sortBy === 'frozen_until') return r.frozen_until ? Date.parse(r.frozen_until) : 0
+            return Date.parse(r.created_at)
+          }
+          return (val(a) - val(b)) * sortOrder
+        })
+        const summary = filtered.reduce(
+          (acc, r) => {
+            if (r.action === 'accrue') acc.total_accrued += Math.abs(r.rebate_amount)
+            else acc.total_reversed += Math.abs(r.rebate_amount)
+            acc.platform_amount += r.platform_amount
+            acc.subsite_owner_excess_amount += r.subsite_owner_excess_amount
+            acc.owner_commission_deducted += r.owner_commission_deducted
+            acc.owner_balance_deducted += r.owner_balance_deducted
+            return acc
+          },
+          {
+            total_accrued: 0,
+            total_reversed: 0,
+            platform_amount: 0,
+            subsite_owner_excess_amount: 0,
+            owner_commission_deducted: 0,
+            owner_balance_deducted: 0,
+          },
+        )
+        return clone({
+          ...paginate(sorted, query),
+          summary: {
+            total_accrued: roundNum(summary.total_accrued, 2),
+            total_reversed: roundNum(summary.total_reversed, 2),
+            platform_amount: roundNum(summary.platform_amount, 2),
+            subsite_owner_excess_amount: roundNum(summary.subsite_owner_excess_amount, 2),
+            owner_commission_deducted: roundNum(summary.owner_commission_deducted, 2),
+            owner_balance_deducted: roundNum(summary.owner_balance_deducted, 2),
+          },
+        })
+      }
       const affUserRateMatch = path.match(/^\/api\/v1\/subsite-admin\/users\/(\d+)\/affiliate-rate$/)
       if (affUserRateMatch) {
         const targetUid = Number(affUserRateMatch[1])
@@ -3926,6 +4224,10 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
       }
       if (method === 'POST' && path === '/api/v1/subsite-admin/self-operated/accounts/batch') {
         const action = bodyTrim(body, 'action')
+        const updates =
+          body.updates && typeof body.updates === 'object' && !Array.isArray(body.updates)
+            ? (body.updates as Record<string, unknown>)
+            : {}
         const res = runIdBatch(body.ids, (id) => {
           const idx = selfOperatedAccounts.findIndex((a) => a.id === id)
           if (idx < 0) return false
@@ -3935,7 +4237,46 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
             if (action === 'enable') acc.status = 'active'
             else if (action === 'disable') acc.status = 'disabled'
             else if (action === 'set_schedulable') acc.schedulable = Boolean(body.schedulable)
-            else if (action === 'clear_error') acc.error_message = undefined
+            else if (action === 'clear_error') {
+              acc.status = 'active'
+              acc.error_message = undefined
+              acc.rate_limited_at = null
+              acc.rate_limit_reset_at = null
+              acc.overload_until = null
+              acc.temp_unschedulable_until = null
+              acc.temp_unschedulable_reason = null
+              acc.schedulable = true
+            } else if (action === 'batch_update') {
+              const reqProbe =
+                typeof updates.probe_enabled === 'boolean'
+                  ? updates.probe_enabled
+                  : typeof body.probe_enabled === 'boolean'
+                    ? body.probe_enabled
+                    : undefined
+              const reqRateSync =
+                typeof updates.rate_sync_enabled === 'boolean'
+                  ? updates.rate_sync_enabled
+                  : typeof body.rate_sync_enabled === 'boolean'
+                    ? body.rate_sync_enabled
+                    : undefined
+              if ((reqProbe === true || reqRateSync === true) && acc.type !== 'apikey') return false
+              if (reqProbe !== undefined || reqRateSync !== undefined) {
+                const nextExtra = { ...(acc.extra ?? {}) }
+                const effProbe = reqRateSync === true ? true : reqProbe
+                const effSync = effProbe === false ? false : reqRateSync
+                if (effProbe !== undefined) nextExtra.upstream_billing_probe_enabled = effProbe
+                if (effSync !== undefined) nextExtra.upstream_billing_rate_sync_enabled = effSync
+                acc.extra = nextExtra
+              }
+              if (typeof updates.rate_multiplier === 'number') {
+                if (acc.extra?.upstream_billing_rate_sync_enabled === true) return false
+                acc.rate_multiplier = updates.rate_multiplier
+              }
+              if (typeof updates.concurrency === 'number') acc.concurrency = updates.concurrency
+              if (typeof updates.priority === 'number') acc.priority = updates.priority
+              if (typeof updates.schedulable === 'boolean') acc.schedulable = updates.schedulable
+              if (Array.isArray(updates.group_ids)) acc.group_ids = updates.group_ids.map(Number)
+            }
             acc.updated_at = new Date().toISOString()
           }
         })

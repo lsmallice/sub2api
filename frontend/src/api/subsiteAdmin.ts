@@ -328,6 +328,7 @@ export interface SubsiteUserFundingBreakdown {
   owner_clawback_out: number
   owner_net_funded: number
   user_recharged: number
+  refunded_amount?: number
   total_funded: number
 }
 
@@ -344,6 +345,7 @@ export interface SubsiteDownstreamUser {
   max_balance_clawback?: number
   total_spent: number
   total_recharged: number
+  refunded_amount?: number
   funding_breakdown?: SubsiteUserFundingBreakdown
   total_requests?: number
   allowed_groups: number[] | null
@@ -903,8 +905,24 @@ export async function deleteAnnouncement(id: number): Promise<{ message: string 
   return data
 }
 
+export type SubsiteUserSortBy =
+  | 'id'
+  | 'email'
+  | 'username'
+  | 'status'
+  | 'balance'
+  | 'total_recharged'
+  | 'total_funded'
+  | 'total_spent'
+  | 'created_at'
+
+export interface SubsiteUserListQuery extends SubsiteListQuery {
+  sort_by?: SubsiteUserSortBy | string
+  sort_order?: 'asc' | 'desc'
+}
+
 export async function listUsers(
-  params?: SubsiteListQuery,
+  params?: SubsiteUserListQuery,
 ): Promise<PaginatedResponse<SubsiteDownstreamUser>> {
   const { data } = await apiClient.get<PaginatedResponse<SubsiteDownstreamUser>>('/subsite-admin/users', {
     params,
@@ -1460,6 +1478,68 @@ export interface SubsiteAffiliateUserRateQuery extends SubsiteListQuery {
   configured_only?: boolean
 }
 
+export type SubsiteAffiliateRecordAction = 'accrue' | 'refund_reversal'
+export type SubsiteAffiliateRecordSourceType =
+  | 'payment_order'
+  | 'redeem_code'
+  | 'sub_user_transfer'
+  | 'adjustment'
+export type SubsiteAffiliateRecordStatus = 'frozen' | 'available' | 'reversed'
+
+export interface SubsiteAffiliateRecord {
+  id: number
+  action: SubsiteAffiliateRecordAction
+  source_type: SubsiteAffiliateRecordSourceType
+  status: SubsiteAffiliateRecordStatus
+  inviter_id: number
+  inviter_email: string
+  inviter_username: string
+  invitee_id: number
+  invitee_email: string
+  invitee_username: string
+  principal_amount?: number | null
+  rebate_amount: number
+  platform_amount: number
+  subsite_owner_excess_amount: number
+  owner_commission_deducted: number
+  owner_balance_deducted: number
+  frozen_until?: string | null
+  created_at: string
+}
+
+export interface SubsiteAffiliateRecordSummary {
+  total_accrued: number
+  total_reversed: number
+  platform_amount: number
+  subsite_owner_excess_amount: number
+  owner_commission_deducted: number
+  owner_balance_deducted: number
+}
+
+export interface SubsiteAffiliateRecordsResponse extends PaginatedResponse<SubsiteAffiliateRecord> {
+  summary?: SubsiteAffiliateRecordSummary
+}
+
+export interface SubsiteAffiliateRecordQuery {
+  page?: number
+  page_size?: number
+  action?: SubsiteAffiliateRecordAction | ''
+  source_type?: SubsiteAffiliateRecordSourceType | ''
+  status?: SubsiteAffiliateRecordStatus | ''
+  search?: string
+  start_at?: string
+  end_at?: string
+  timezone?: string
+  sort_by?:
+    | 'created_at'
+    | 'rebate_amount'
+    | 'principal_amount'
+    | 'platform_amount'
+    | 'subsite_owner_excess_amount'
+    | 'frozen_until'
+  sort_order?: 'asc' | 'desc'
+}
+
 export async function getAffiliateConfig(): Promise<SubsiteAffiliateConfig> {
   const { data } = await apiClient.get<SubsiteAffiliateConfig>('/subsite-admin/affiliate-config')
   return data
@@ -1500,6 +1580,30 @@ export async function deleteUserAffiliateRate(userId: number): Promise<{ message
   return data
 }
 
+export async function listAffiliateRecords(
+  params?: SubsiteAffiliateRecordQuery,
+): Promise<SubsiteAffiliateRecordsResponse> {
+  const { data } = await apiClient.get<SubsiteAffiliateRecordsResponse>(
+    '/subsite-admin/affiliate-records',
+    {
+      params: {
+        page: params?.page ?? 1,
+        page_size: params?.page_size ?? 20,
+        action: params?.action || undefined,
+        source_type: params?.source_type || undefined,
+        status: params?.status || undefined,
+        search: params?.search?.trim() || undefined,
+        start_at: params?.start_at || undefined,
+        end_at: params?.end_at || undefined,
+        timezone: params?.timezone || undefined,
+        sort_by: params?.sort_by || undefined,
+        sort_order: params?.sort_order || undefined,
+      },
+    },
+  )
+  return data
+}
+
 // ==================== R2: Self-Operated Accounts & Groups ====================
 
 export type SubsiteSelfOperatedFundingMode = 'bonus_only' | 'balance_only'
@@ -1526,7 +1630,36 @@ export interface SubsiteSelfOperatedAccount {
     upstream_billing_probe?: UpstreamBillingProbeSnapshot
     upstream_balance_alert?: UpstreamBalanceAlertConfig
     upstream_balance_alert_state?: UpstreamBalanceAlertState
+    upstream_balance_pause?: {
+      at?: string
+      threshold?: number
+      balance?: number
+      unit?: string
+      confirm_count?: number
+    }
+    upstream_rate_guard?: {
+      enabled: boolean
+      mode: 'selling_price' | 'custom' | 'both'
+      max_rate_multiplier?: number | null
+      auto_resume?: boolean
+    }
+    upstream_rate_guard_pause?: {
+      at?: string
+      reason?: string
+      upstream_rate?: number
+      rate_source?: string
+      threshold?: number
+      group_id?: number | null
+      group_name?: string
+    }
+    schedulable_manual_off?: {
+      at?: string
+      by?: number | null
+      source?: string
+    }
+    quality_pauses?: Record<string, { at?: string; reason?: string; plan_id?: number }>
   } & Record<string, unknown>)
+  pool_mode?: boolean
   concurrency: number
   current_concurrency?: number | null
   load_factor?: number | null
@@ -1544,6 +1677,11 @@ export interface SubsiteSelfOperatedAccount {
   rate_multiplier?: number | null
   status: 'active' | 'disabled' | 'error' | string
   error_message?: string
+  rate_limited_at?: string | null
+  rate_limit_reset_at?: string | null
+  overload_until?: string | null
+  temp_unschedulable_until?: string | null
+  temp_unschedulable_reason?: string | null
   last_used_at?: string | null
   expires_at?: number | null
   auto_pause_on_expired?: boolean
@@ -2413,6 +2551,8 @@ export interface BatchSelfOperatedAccountUpdates {
   schedulable?: boolean
   proxy_id?: number | null
   clear_proxy?: boolean
+  probe_enabled?: boolean
+  rate_sync_enabled?: boolean
 }
 
 export interface BatchSelfOperatedAccountsRequest {
@@ -3227,6 +3367,7 @@ export const subsiteAdminAPI = {
   getAffiliateConfig,
   updateAffiliateConfig,
   listAffiliateUserRates,
+  listAffiliateRecords,
   setUserAffiliateRate,
   deleteUserAffiliateRate,
   batchUpdateAffiliateUserRates,

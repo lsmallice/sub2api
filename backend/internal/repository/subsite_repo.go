@@ -975,6 +975,17 @@ func (r *subsiteRepository) CreateWildcardDomainAtomic(
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if _, err := tx.ExecContext(ctx, subsiteWildcardBaseDomainAdvisoryLockSQL); err != nil {
+		return fmt.Errorf("lock wildcard base domains: %w", err)
+	}
+	_, allowedSet, err := loadAllowedWildcardBaseDomainsTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if !isWildcardSubsiteDomainAllowed(d.Domain, service.SubsiteDomainTypeWildcard, d.WildcardBaseDomain, allowedSet) {
+		return service.ErrSubsiteWildcardBaseDomainNotAllowed
+	}
+
 	var lockedSubsiteID int64
 	if err := tx.QueryRowContext(ctx, `SELECT id FROM subsites WHERE id = $1 FOR UPDATE`, d.SubsiteID).Scan(&lockedSubsiteID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1069,12 +1080,116 @@ func (r *subsiteRepository) ListDomainsBySubsiteID(ctx context.Context, subsiteI
 	return out, rows.Err()
 }
 
+// subsiteWildcardBaseDomainAdvisoryLockSQL serializes wildcard base-domain
+// revocation deactivation and wildcard child-domain claims so deactivation
+// always evaluates against the authoritative committed settings row and
+// concurrent claims cannot commit under a just-revoked base domain.
+const subsiteWildcardBaseDomainAdvisoryLockSQL = `SELECT pg_advisory_xact_lock(hashtext('subsite_wildcard_base_domains'))`
+
+func loadAllowedWildcardBaseDomainsTx(ctx context.Context, q subsiteSQLQuerier) ([]string, map[string]struct{}, error) {
+	allowedSet := make(map[string]struct{})
+	var raw string
+	err := q.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = $1`, service.SettingKeySubsiteWildcardBaseDomains).Scan(&raw)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, allowedSet, nil
+		}
+		return nil, nil, fmt.Errorf("load allowed wildcard base domains: %w", err)
+	}
+	parsed := service.ParseSubsiteWildcardBaseDomains(raw)
+	normalized := make([]string, 0, len(parsed))
+	for _, base := range parsed {
+		if _, dup := allowedSet[base]; dup {
+			continue
+		}
+		allowedSet[base] = struct{}{}
+		normalized = append(normalized, base)
+	}
+	return normalized, allowedSet, nil
+}
+
+func (r *subsiteRepository) loadAllowedWildcardBaseDomains(ctx context.Context) (map[string]struct{}, error) {
+	if r == nil || r.db == nil {
+		return make(map[string]struct{}), service.ErrServiceUnavailable
+	}
+	_, allowed, err := loadAllowedWildcardBaseDomainsTx(ctx, r.db)
+	return allowed, err
+}
+
+func isWildcardSubsiteDomainAllowed(domain, domainType, wildcardBase string, allowed map[string]struct{}) bool {
+	if !strings.EqualFold(strings.TrimSpace(domainType), service.SubsiteDomainTypeWildcard) {
+		return true
+	}
+	base, err := service.NormalizeSubsiteDomain(wildcardBase)
+	if err != nil || base == "" {
+		return false
+	}
+	if _, ok := allowed[base]; !ok {
+		return false
+	}
+	normDomain := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	return strings.HasSuffix(normDomain, "."+base)
+}
+
+// DeactivateWildcardDomainsNotInBasesAtomic atomically disables all active/pending
+// child wildcard domains whose base domain is not present in the authoritative
+// committed settings allowlist and clears their is_primary flag so revoked
+// wildcard bases immediately stop serving without a stale concurrent save
+// revoking domains added by a newer settings commit.
+func (r *subsiteRepository) DeactivateWildcardDomainsNotInBasesAtomic(ctx context.Context, _ []string) (int64, error) {
+	if r == nil || r.db == nil {
+		return 0, service.ErrServiceUnavailable
+	}
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, subsiteWildcardBaseDomainAdvisoryLockSQL); err != nil {
+		return 0, fmt.Errorf("lock wildcard base domains: %w", err)
+	}
+	normalized, _, err := loadAllowedWildcardBaseDomainsTx(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+
+	var res sql.Result
+	if len(normalized) == 0 {
+		res, err = tx.ExecContext(ctx,
+			`UPDATE subsite_domains
+			    SET status = 'disabled', is_primary = FALSE, updated_at = NOW()
+			  WHERE domain_type = $1
+			    AND status NOT IN ('disabled', 'revoked')`,
+			service.SubsiteDomainTypeWildcard,
+		)
+	} else {
+		res, err = tx.ExecContext(ctx,
+			`UPDATE subsite_domains
+			    SET status = 'disabled', is_primary = FALSE, updated_at = NOW()
+			  WHERE domain_type = $1
+			    AND status NOT IN ('disabled', 'revoked')
+			    AND NOT (LOWER(BTRIM(COALESCE(wildcard_base_domain, ''))) = ANY($2))`,
+			service.SubsiteDomainTypeWildcard, pq.Array(normalized),
+		)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("deactivate revoked wildcard domains: %w", err)
+	}
+	affected, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return affected, nil
+}
+
 func (r *subsiteRepository) ListActiveDomains(ctx context.Context) ([]string, error) {
 	if r == nil || r.db == nil {
 		return []string{}, nil
 	}
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT d.domain
+		`SELECT d.domain, COALESCE(d.domain_type, 'custom'), COALESCE(d.wildcard_base_domain, '')
 		   FROM subsite_domains d
 		   JOIN subsites s ON s.id = d.subsite_id
 		  WHERE d.status = 'active' AND s.status = 'active'
@@ -1085,36 +1200,99 @@ func (r *subsiteRepository) ListActiveDomains(ctx context.Context) ([]string, er
 	}
 	defer func() { _ = rows.Close() }()
 
-	out := make([]string, 0)
+	type activeDomainRow struct {
+		domain       string
+		domainType   string
+		wildcardBase string
+	}
+	candidates := make([]activeDomainRow, 0)
+	hasWildcard := false
 	for rows.Next() {
-		var dom string
-		if err := rows.Scan(&dom); err != nil {
+		var row activeDomainRow
+		if err := rows.Scan(&row.domain, &row.domainType, &row.wildcardBase); err != nil {
 			return nil, err
 		}
-		out = append(out, dom)
+		if strings.EqualFold(strings.TrimSpace(row.domainType), service.SubsiteDomainTypeWildcard) {
+			hasWildcard = true
+		}
+		candidates = append(candidates, row)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	var allowedWildcard map[string]struct{}
+	if hasWildcard {
+		allowedWildcard, err = r.loadAllowedWildcardBaseDomains(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	out := make([]string, 0, len(candidates))
+	for _, row := range candidates {
+		if !isWildcardSubsiteDomainAllowed(row.domain, row.domainType, row.wildcardBase, allowedWildcard) {
+			continue
+		}
+		out = append(out, row.domain)
+	}
+	return out, nil
 }
 
 func (r *subsiteRepository) GetPrimaryActiveDomain(ctx context.Context, subsiteID int64) (string, error) {
 	if r == nil || r.db == nil || subsiteID <= 0 {
 		return "", service.ErrSubsiteDomainNotFound
 	}
-	var dom string
-	err := r.db.QueryRowContext(ctx,
-		`SELECT domain FROM subsite_domains
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT domain, COALESCE(domain_type, 'custom'), COALESCE(wildcard_base_domain, '')
+		   FROM subsite_domains
 		  WHERE subsite_id = $1 AND status = 'active'
-		  ORDER BY is_primary DESC, id ASC
-		  LIMIT 1`,
+		  ORDER BY is_primary DESC, id ASC`,
 		subsiteID,
-	).Scan(&dom)
+	)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return "", service.ErrSubsiteDomainNotFound
-		}
 		return "", err
 	}
-	return dom, nil
+	defer func() { _ = rows.Close() }()
+
+	type primaryDomainRow struct {
+		domain       string
+		domainType   string
+		wildcardBase string
+	}
+	candidates := make([]primaryDomainRow, 0)
+	hasWildcard := false
+	for rows.Next() {
+		var row primaryDomainRow
+		if scanErr := rows.Scan(&row.domain, &row.domainType, &row.wildcardBase); scanErr != nil {
+			return "", scanErr
+		}
+		if strings.EqualFold(strings.TrimSpace(row.domainType), service.SubsiteDomainTypeWildcard) {
+			hasWildcard = true
+		}
+		candidates = append(candidates, row)
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	if len(candidates) == 0 {
+		return "", service.ErrSubsiteDomainNotFound
+	}
+
+	var allowedWildcard map[string]struct{}
+	if hasWildcard {
+		allowedWildcard, err = r.loadAllowedWildcardBaseDomains(ctx)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	for _, row := range candidates {
+		if isWildcardSubsiteDomainAllowed(row.domain, row.domainType, row.wildcardBase, allowedWildcard) {
+			return row.domain, nil
+		}
+	}
+	return "", service.ErrSubsiteDomainNotFound
 }
 
 func (r *subsiteRepository) GetTenantByDomain(ctx context.Context, normalizedDomain string) (*service.SubsiteTenant, error) {
@@ -1128,6 +1306,7 @@ func (r *subsiteRepository) GetTenantByDomain(ctx context.Context, normalizedDom
 	var inviteRate sql.NullFloat64
 	err := r.db.QueryRowContext(ctx,
 		`SELECT s.id, s.owner_user_id, s.status, d.domain, d.status,
+		        COALESCE(d.domain_type, 'custom'), COALESCE(d.wildcard_base_domain, ''),
 		        s.site_name, s.site_subtitle, s.logo_url, s.contact_url, s.footer_text,
 		        s.model_plaza_description, s.show_main_announcements, s.show_self_operated_monitor, s.usage_ranking_public_enabled,
 		        s.rebate_mode, s.invite_rebate_enabled, s.invite_rebate_rate_percent::double precision,
@@ -1139,6 +1318,7 @@ func (r *subsiteRepository) GetTenantByDomain(ctx context.Context, normalizedDom
 		normalizedDomain,
 	).Scan(
 		&t.ID, &t.OwnerUserID, &t.Status, &t.Domain, &t.DomainStatus,
+		&t.DomainType, &t.WildcardBaseDomain,
 		&t.SiteName, &t.SiteSubtitle, &t.LogoURL, &t.ContactURL, &t.FooterText,
 		&t.ModelPlazaDescription, &showMain, &showSelfOpMonitor, &usageRankingPublic,
 		&t.RebateMode, &t.InviteRebateEnabled, &inviteRate,
@@ -1149,6 +1329,15 @@ func (r *subsiteRepository) GetTenantByDomain(ctx context.Context, normalizedDom
 			return nil, service.ErrSubsiteDomainNotFound
 		}
 		return nil, err
+	}
+	if strings.EqualFold(strings.TrimSpace(t.DomainType), service.SubsiteDomainTypeWildcard) {
+		allowedWildcard, wcErr := r.loadAllowedWildcardBaseDomains(ctx)
+		if wcErr != nil {
+			return nil, wcErr
+		}
+		if !isWildcardSubsiteDomainAllowed(t.Domain, t.DomainType, t.WildcardBaseDomain, allowedWildcard) {
+			return nil, service.ErrSubsiteDomainNotFound
+		}
 	}
 	t.ShowMainAnnouncements = &showMain
 	t.ShowSelfOperatedMonitor = &showSelfOpMonitor
@@ -3292,6 +3481,9 @@ func debitSubsiteOwnerTx(ctx context.Context, tx *sql.Tx, subsiteID, ownerUserID
 		if balanceDisabled {
 			return service.ErrBalanceDisabled
 		}
+		if err := ensureNoUnsettledPersonalAsyncOrProvisionalTx(ctx, tx, ownerUserID); err != nil {
+			return err
+		}
 		unsettledPersonal, err := sumUnsettledPersonalSettlementsQuery(ctx, tx, ownerUserID)
 		if err != nil {
 			return err
@@ -4259,7 +4451,8 @@ func (r *subsiteRepository) ListSubsiteUsers(ctx context.Context, subsiteID int6
 		args = append(args, *filter.BalanceDisabled)
 		where = append(where, fmt.Sprintf("u.balance_disabled = $%d", len(args)))
 	}
-	orderBy := "u.id DESC"
+	joinSQL, baseOrderBy := subsiteUserListSortSQL(filter.SortBy, filter.SortOrder)
+	orderBy := baseOrderBy
 	if search := strings.TrimSpace(filter.Search); search != "" {
 		pattern := "%" + escapeSQLLike(search) + "%"
 		args = append(args, pattern)
@@ -4268,7 +4461,7 @@ func (r *subsiteRepository) ListSubsiteUsers(ctx context.Context, subsiteID int6
 			args = append(args, parsedID)
 			idPos := len(args)
 			where = append(where, fmt.Sprintf(`(u.id = $%d OR u.email ILIKE $%d ESCAPE '\' OR u.username ILIKE $%d ESCAPE '\')`, idPos, p, p))
-			orderBy = fmt.Sprintf(`(u.id = $%d) DESC, u.id DESC`, idPos)
+			orderBy = fmt.Sprintf(`(u.id = $%d) DESC, %s`, idPos, baseOrderBy)
 		} else {
 			where = append(where, fmt.Sprintf(`(u.email ILIKE $%d ESCAPE '\' OR u.username ILIKE $%d ESCAPE '\')`, p, p))
 		}
@@ -4284,10 +4477,10 @@ func (r *subsiteRepository) ListSubsiteUsers(ctx context.Context, subsiteID int6
 		fmt.Sprintf(`SELECT u.id, u.email, COALESCE(u.username, ''), u.status, u.balance_disabled,
 		                    u.balance::double precision, u.total_recharged::double precision,
 		                    u.restrict_public_groups, u.subsite_id, u.last_login_at, u.created_at
-		               FROM users u
+		               FROM users u%s
 		              WHERE %s
 		              ORDER BY %s
-		              LIMIT $%d OFFSET $%d`, whereSQL, orderBy, len(args)-1, len(args)),
+		              LIMIT $%d OFFSET $%d`, joinSQL, whereSQL, orderBy, len(args)-1, len(args)),
 		args...,
 	)
 	if err != nil {
@@ -4488,6 +4681,7 @@ func (r *subsiteRepository) enrichSubsiteUserSummaries(ctx context.Context, subs
 		  GROUP BY s.user_id`,
 		pq.Array(ids),
 	)
+	refundedMap, _ := service.QuerySettledBalanceRefundTotalsByUserIDs(ctx, r.db, ids)
 
 	for i := range users {
 		uid := users[i].ID
@@ -4515,12 +4709,19 @@ func (r *subsiteRepository) enrichSubsiteUserSummaries(ctx context.Context, subs
 		}
 		users[i].BonusBalance, _ = bonusDec.Float64()
 
+		grossTotalRecharged := users[i].TotalRecharged
+		refundedDec := refundedMap[uid]
+		netTotalRecharged, refundedF := service.NetRechargedAmount(grossTotalRecharged, refundedDec)
+		users[i].TotalRecharged = netTotalRecharged
+		users[i].RefundedAmount = refundedF
+
 		breakdown, netFunded := computeSubsiteUserFundingBreakdown(
-			users[i].TotalRecharged,
+			grossTotalRecharged,
 			transferMap[uid],
 			redeemMap[uid],
 			redeemDebtMap[uid],
 			clawbackMap[uid],
+			refundedDec,
 		)
 		users[i].OwnerNetFunded = breakdown.OwnerNetFunded
 		users[i].FundingBreakdown = breakdown
@@ -4538,9 +4739,90 @@ func (r *subsiteRepository) enrichSubsiteUserSummaries(ctx context.Context, subs
 	}
 }
 
+func subsiteUserListSortSQL(sortBy, sortOrder string) (string, string) {
+	dir := "DESC"
+	if strings.EqualFold(strings.TrimSpace(sortOrder), pagination.SortOrderAsc) {
+		dir = "ASC"
+	}
+
+	const refundJoinSQL = `
+		               LEFT JOIN (
+		                   SELECT po.user_id,
+		                          COALESCE(SUM(
+		                              CASE
+		                                  WHEN po.status = 'REFUNDED' THEN
+		                                      CASE WHEN COALESCE(po.refund_amount, 0) > 0 THEN LEAST(GREATEST(po.amount, 0), po.refund_amount) ELSE GREATEST(po.amount, 0) END
+		                                  WHEN po.status = 'PARTIALLY_REFUNDED' THEN
+		                                      LEAST(GREATEST(po.amount, 0), GREATEST(COALESCE(po.refund_amount, 0), 0))
+		                                  ELSE 0
+		                              END
+		                          ), 0) AS refunded_amount
+		                     FROM payment_orders po
+		                    WHERE po.order_type = 'balance'
+		                      AND po.status IN ('REFUNDED', 'PARTIALLY_REFUNDED')
+		                      AND po.user_id IN (SELECT id FROM users WHERE subsite_id = $1 AND deleted_at IS NULL)
+		                    GROUP BY po.user_id
+		               ) refund_agg ON refund_agg.user_id = u.id`
+
+	const totalFundedJoinSQL = refundJoinSQL + `
+		               LEFT JOIN (
+		                   SELECT user_id, COALESCE(SUM(-spread_amount), 0) AS owner_transfer_in
+		                     FROM subsite_commission_ledger
+		                    WHERE subsite_id = $1
+		                      AND source_type = 'sub_user_transfer'
+		                      AND status = 'settled'
+		                      AND spread_amount < 0
+		                    GROUP BY user_id
+		               ) transfer_agg ON transfer_agg.user_id = u.id
+		               LEFT JOIN (
+		                   SELECT used_by AS user_id, COALESCE(SUM(value), 0) AS owner_redeem_in
+		                     FROM redeem_codes
+		                    WHERE subsite_id = $1
+		                      AND status = 'used'
+		                      AND type = 'balance'
+		                      AND value > 0
+		                    GROUP BY used_by
+		               ) redeem_agg ON redeem_agg.user_id = u.id`
+
+	const totalSpentJoinSQL = `
+		               LEFT JOIN (
+		                   SELECT udhu.user_id, COALESCE(SUM(udhu.actual_cost), 0) AS total_spent
+		                     FROM usage_dashboard_hourly_users udhu
+		                    WHERE udhu.user_id IN (SELECT id FROM users WHERE subsite_id = $1 AND deleted_at IS NULL)
+		                    GROUP BY udhu.user_id
+		               ) spend_agg ON spend_agg.user_id = u.id`
+
+	switch strings.ToLower(strings.TrimSpace(sortBy)) {
+	case "id":
+		return "", "u.id " + dir
+	case "email", "user":
+		return "", fmt.Sprintf("u.email %s, u.id %s", dir, dir)
+	case "username":
+		return "", fmt.Sprintf("COALESCE(u.username, '') %s, u.id %s", dir, dir)
+	case "status":
+		return "", fmt.Sprintf("u.status %s, u.id %s", dir, dir)
+	case "balance":
+		return "", fmt.Sprintf("u.balance %s, u.id %s", dir, dir)
+	case "created_at":
+		return "", fmt.Sprintf("u.created_at %s, u.id %s", dir, dir)
+	case "total_recharged":
+		expr := "GREATEST(COALESCE(u.total_recharged, 0) - COALESCE(refund_agg.refunded_amount, 0), 0)"
+		return refundJoinSQL, fmt.Sprintf("%s %s, u.id %s", expr, dir, dir)
+	case "total_funded", "funding_breakdown":
+		expr := "(GREATEST(GREATEST(COALESCE(u.total_recharged, 0) - COALESCE(refund_agg.refunded_amount, 0), 0) - COALESCE(redeem_agg.owner_redeem_in, 0), 0) + COALESCE(transfer_agg.owner_transfer_in, 0) + COALESCE(redeem_agg.owner_redeem_in, 0))"
+		return totalFundedJoinSQL, fmt.Sprintf("%s %s, u.id %s", expr, dir, dir)
+	case "total_spent", "usage":
+		expr := "COALESCE(spend_agg.total_spent, 0)"
+		return totalSpentJoinSQL, fmt.Sprintf("%s %s, u.id %s", expr, dir, dir)
+	default:
+		return "", "u.id " + dir
+	}
+}
+
 func computeSubsiteUserFundingBreakdown(
 	totalRecharged float64,
 	transferIn, redeemIn, redeemDebtRepaid, clawbackOut decimal.Decimal,
+	refundedOpt ...decimal.Decimal,
 ) (service.SubsiteUserFundingBreakdown, decimal.Decimal) {
 	transferDec := subsiteTrunc8(transferIn)
 	if transferDec.IsNegative() {
@@ -4561,6 +4843,13 @@ func computeSubsiteUserFundingBreakdown(
 	if clawbackDec.IsNegative() {
 		clawbackDec = decimal.Zero
 	}
+	var refundedDec decimal.Decimal
+	if len(refundedOpt) > 0 {
+		refundedDec = subsiteTrunc8(refundedOpt[0])
+		if refundedDec.IsNegative() {
+			refundedDec = decimal.Zero
+		}
+	}
 
 	netFunded := subsiteTrunc8(transferDec.Add(redeemDec).Sub(clawbackDec))
 	if netFunded.IsNegative() {
@@ -4571,12 +4860,17 @@ func computeSubsiteUserFundingBreakdown(
 	if !math.IsNaN(totalRecharged) && !math.IsInf(totalRecharged, 0) && totalRecharged > 0 {
 		totalRechargedDec = subsiteTrunc8(decimal.NewFromFloat(totalRecharged))
 	}
+	netTotalRechargedDec := subsiteTrunc8(totalRechargedDec.Sub(refundedDec))
+	if netTotalRechargedDec.IsNegative() {
+		netTotalRechargedDec = decimal.Zero
+	}
 	// users.total_recharged receives only the balance-credited remainder (value - debt_repaid)
 	// of redeemed subsite balance codes via redeem_service -> payDownUserDebt -> UpdateBalance.
-	// Subtract only ownerRedeemCredited so owner redeem codes are never double-counted while
-	// debt-repaid portions never under-report user_recharged or total_funded on mixed users.
+	// Subtract settled balance-order refunds and ownerRedeemCredited so owner redeem codes are
+	// never double-counted, refunded payments are deducted, and debt-repaid portions never
+	// under-report user_recharged or total_funded on mixed users.
 	ownerRedeemCreditedDec := subsiteTrunc8(redeemDec.Sub(redeemDebtDec))
-	userRechargedDec := subsiteTrunc8(totalRechargedDec.Sub(ownerRedeemCreditedDec))
+	userRechargedDec := subsiteTrunc8(netTotalRechargedDec.Sub(ownerRedeemCreditedDec))
 	if userRechargedDec.IsNegative() {
 		userRechargedDec = decimal.Zero
 	}
@@ -4587,6 +4881,7 @@ func computeSubsiteUserFundingBreakdown(
 	ownerClawbackOutF, _ := clawbackDec.Float64()
 	ownerNetFundedF, _ := netFunded.Float64()
 	userRechargedF, _ := userRechargedDec.Float64()
+	refundedF, _ := refundedDec.Float64()
 	totalFundedF, _ := totalFundedDec.Float64()
 
 	return service.SubsiteUserFundingBreakdown{
@@ -4595,6 +4890,7 @@ func computeSubsiteUserFundingBreakdown(
 		OwnerClawbackOut: ownerClawbackOutF,
 		OwnerNetFunded:   ownerNetFundedF,
 		UserRecharged:    userRechargedF,
+		RefundedAmount:   refundedF,
 		TotalFunded:      totalFundedF,
 	}, netFunded
 }
@@ -7008,6 +7304,9 @@ func (r *subsiteRepository) CreateSubsiteApplicationAtomic(ctx context.Context, 
 			return nil, service.ErrBalanceDisabled
 		}
 		_ = frozenRaw
+		if err := ensureNoUnsettledPersonalAsyncOrProvisionalTx(ctx, tx, input.UserID); err != nil {
+			return nil, err
+		}
 		unsettledPersonal, uErr := sumUnsettledPersonalSettlementsQuery(ctx, tx, input.UserID)
 		if uErr != nil {
 			return nil, fmt.Errorf("sum unsettled personal settlements: %w", uErr)

@@ -187,6 +187,7 @@ func managedAccountExtraKeysPreservedOnUpdate() []string {
 		UpstreamBalanceAlertExtraKey,
 		UpstreamBalanceAlertStateExtraKey,
 		UpstreamBalancePauseExtraKey,
+		ChanshuiQualityPausesExtraKey,
 		OpenAIMultimodalSupportedExtraKey,
 		OpenAIMultimodalCheckedAtExtraKey,
 		OpenAIMultimodalLastStatusExtraKey,
@@ -204,6 +205,7 @@ func preserveManagedAccountExtra(account *Account, normalizedExtra map[string]an
 	}
 	delete(normalizedExtra, UpstreamBalanceAlertStateExtraKey)
 	delete(normalizedExtra, UpstreamBalancePauseExtraKey)
+	delete(normalizedExtra, ChanshuiQualityPausesExtraKey)
 	delete(normalizedExtra, OpenAIMultimodalSupportedExtraKey)
 	delete(normalizedExtra, OpenAIMultimodalCheckedAtExtraKey)
 	delete(normalizedExtra, OpenAIMultimodalLastStatusExtraKey)

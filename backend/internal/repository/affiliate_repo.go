@@ -1784,17 +1784,35 @@ WHERE source_order_id = $1 AND user_id = $2 AND action = 'refund_reversal'`,
 		frozenTake := roundAffiliateQuota(orderFrozenTake + otherFrozenTake)
 		remaining = roundAffiliateQuota(remaining - otherFrozenTake)
 
-		ratioDec := decimal.NewFromFloat(ratio)
 		commRefundDec := decimal.Zero
 		balRefundDec := decimal.Zero
 		var ownerUserID int64
 		if accruedSubsiteID.Valid && accruedSubsiteID.Int64 > 0 && (accruedOwnerCommDec.IsPositive() || accruedOwnerBalDec.IsPositive()) {
-			commTarget := decimal.Min(accruedOwnerCommDec, accruedOwnerCommDec.Mul(ratioDec).Truncate(8))
-			if d := commTarget.Sub(alreadyCommDec).Truncate(8); d.IsPositive() {
+			// Compute both cumulative target and prior expected baseline with the exact
+			// same rational expression (ownerShare * part / accrued, truncated to 8 dp)
+			// so multi-stage cash-funded reversals (e.g. accrued=3, comm=1.5, ratios
+			// 20/30 -> 1) recover the full owner share without 1e-8 truncation drift
+			// while still excluding unrecovered prior debt.
+			accruedDec := decimal.NewFromFloat(accrued)
+			targetTotalDec := decimal.NewFromFloat(targetTotal)
+			alreadyRevDec := decimal.NewFromFloat(alreadyReversed)
+			scaleOwnerShare := func(ownerTotal, part decimal.Decimal) decimal.Decimal {
+				if !ownerTotal.IsPositive() || !part.IsPositive() || !accruedDec.IsPositive() {
+					return decimal.Zero
+				}
+				if part.GreaterThanOrEqual(accruedDec) {
+					return ownerTotal
+				}
+				return decimal.Min(ownerTotal, ownerTotal.Mul(part).Div(accruedDec).Truncate(8))
+			}
+			commTarget := scaleOwnerShare(accruedOwnerCommDec, targetTotalDec)
+			commBase := decimal.Max(alreadyCommDec, scaleOwnerShare(accruedOwnerCommDec, alreadyRevDec))
+			if d := commTarget.Sub(commBase).Truncate(8); d.IsPositive() {
 				commRefundDec = d
 			}
-			balTarget := decimal.Min(accruedOwnerBalDec, accruedOwnerBalDec.Mul(ratioDec).Truncate(8))
-			if d := balTarget.Sub(alreadyBalDec).Truncate(8); d.IsPositive() {
+			balTarget := scaleOwnerShare(accruedOwnerBalDec, targetTotalDec)
+			balBase := decimal.Max(alreadyBalDec, scaleOwnerShare(accruedOwnerBalDec, alreadyRevDec))
+			if d := balTarget.Sub(balBase).Truncate(8); d.IsPositive() {
 				balRefundDec = d
 			}
 			if commRefundDec.IsPositive() || balRefundDec.IsPositive() {
@@ -1898,77 +1916,44 @@ WHERE source_order_id = $1 AND user_id = $2 AND action = 'refund_reversal'`,
 		}
 
 		// If the inviter already transferred the rebate to users.balance (so
-		// aff_quota and aff_frozen_quota cannot cover delta), claw back the
-		// remainder from users.balance inside this same transaction.
-		// For subsite split-funded orders, bound the deduction to non-negative
-		// available balance so totalReversed reflects actual cash recovery and
-		// owner refunds scale proportionally instead of refunding phantom debt.
-		// For platform-only orders (no subsite split), keep full clawback so
-		// spend-then-refund abuse still records negative debt on the inviter.
+		// aff_quota and aff_frozen_quota cannot cover delta), claw back the full
+		// remainder from users.balance inside this same transaction so negative
+		// debt is tracked accurately for both main-site and subsite split orders.
+		// Track cashBalanceRecovered separately (bounded by positive pre-deduction
+		// balance) so subsite owner refunds scale strictly with actual cash
+		// recovery rather than refunding unrecovered inviter debt.
 		balanceTake := 0.0
+		cashBalanceRecovered := 0.0
 		var balanceAfter sql.NullFloat64
-		isSubsiteSplitReversal := accruedSubsiteID.Valid && accruedSubsiteID.Int64 > 0 && (accruedOwnerCommDec.IsPositive() || accruedOwnerBalDec.IsPositive())
 		if remaining > 0 {
 			if curBal, hasUser := lockedUsers[inviterID]; hasUser {
-				if isSubsiteSplitReversal {
-					maxDeduct := roundAffiliateQuota(math.Min(remaining, curBal))
-					if curBal > 0 && maxDeduct > 0 {
-						updRows, err := txClient.QueryContext(txCtx, `
-UPDATE users
-SET balance = GREATEST(balance - $1, 0), updated_at = NOW()
-WHERE id = $2 AND balance > 0
-RETURNING balance::double precision`,
-							maxDeduct, inviterID)
-						if err != nil {
-							return fmt.Errorf("deduct affiliate inviter balance: %w", err)
-						}
-						if updRows.Next() {
-							var nextBal float64
-							if err := updRows.Scan(&nextBal); err != nil {
-								_ = updRows.Close()
-								return fmt.Errorf("scan deducted affiliate inviter balance: %w", err)
-							}
-							balanceAfter = sql.NullFloat64{Float64: nextBal, Valid: true}
-							actualTaken := roundAffiliateQuota(math.Max(0, curBal-nextBal))
-							if actualTaken > maxDeduct {
-								actualTaken = maxDeduct
-							}
-							balanceTake = actualTaken
-						}
-						if err := updRows.Err(); err != nil {
-							_ = updRows.Close()
-							return fmt.Errorf("deduct affiliate inviter balance: %w", err)
-						}
-						if err := updRows.Close(); err != nil {
-							return fmt.Errorf("close deducted affiliate inviter balance rows: %w", err)
-						}
-					}
-				} else {
-					updRows, err := txClient.QueryContext(txCtx, `
+				updRows, err := txClient.QueryContext(txCtx, `
 UPDATE users
 SET balance = balance - $1, updated_at = NOW()
 WHERE id = $2
 RETURNING balance::double precision`,
-						remaining, inviterID)
-					if err != nil {
-						return fmt.Errorf("deduct affiliate inviter balance: %w", err)
-					}
-					if updRows.Next() {
-						var nextBal float64
-						if err := updRows.Scan(&nextBal); err != nil {
-							_ = updRows.Close()
-							return fmt.Errorf("scan deducted affiliate inviter balance: %w", err)
-						}
-						balanceAfter = sql.NullFloat64{Float64: nextBal, Valid: true}
-						balanceTake = remaining
-					}
-					if err := updRows.Err(); err != nil {
+					remaining, inviterID)
+				if err != nil {
+					return fmt.Errorf("deduct affiliate inviter balance: %w", err)
+				}
+				if updRows.Next() {
+					var nextBal float64
+					if err := updRows.Scan(&nextBal); err != nil {
 						_ = updRows.Close()
-						return fmt.Errorf("deduct affiliate inviter balance: %w", err)
+						return fmt.Errorf("scan deducted affiliate inviter balance: %w", err)
 					}
-					if err := updRows.Close(); err != nil {
-						return fmt.Errorf("close deducted affiliate inviter balance rows: %w", err)
+					balanceAfter = sql.NullFloat64{Float64: nextBal, Valid: true}
+					balanceTake = remaining
+					if curBal > 0 {
+						cashBalanceRecovered = roundAffiliateQuota(math.Min(remaining, curBal))
 					}
+				}
+				if err := updRows.Err(); err != nil {
+					_ = updRows.Close()
+					return fmt.Errorf("deduct affiliate inviter balance: %w", err)
+				}
+				if err := updRows.Close(); err != nil {
+					return fmt.Errorf("close deducted affiliate inviter balance rows: %w", err)
 				}
 			}
 		}
@@ -1977,12 +1962,20 @@ RETURNING balance::double precision`,
 		if totalReversed <= 0 {
 			return nil
 		}
+		actualCashRecovered := roundAffiliateQuota(availableTake + frozenTake + cashBalanceRecovered)
 
-		// If inviter clawback was partial (e.g. inviter deleted), scale owner refunds accordingly.
-		if totalReversed < delta && delta > 0 {
-			scale := decimal.NewFromFloat(totalReversed).Div(decimal.NewFromFloat(delta))
-			commRefundDec = commRefundDec.Mul(scale).Truncate(8)
-			balRefundDec = balRefundDec.Mul(scale).Truncate(8)
+		// Scale subsite owner refunds strictly in proportion to actual cash
+		// recovered (available/frozen quota + positive pre-deduction balance),
+		// never refunding unrecovered negative debt created on the inviter.
+		if actualCashRecovered < delta && delta > 0 {
+			if actualCashRecovered <= 0 {
+				commRefundDec = decimal.Zero
+				balRefundDec = decimal.Zero
+			} else {
+				scale := decimal.NewFromFloat(actualCashRecovered).Div(decimal.NewFromFloat(delta))
+				commRefundDec = commRefundDec.Mul(scale).Truncate(8)
+				balRefundDec = balRefundDec.Mul(scale).Truncate(8)
+			}
 		}
 
 		actualCommRefundDec := decimal.Zero
@@ -2667,52 +2660,79 @@ func (r *affiliateRepository) ListAffiliateRebateRecords(ctx context.Context, fi
 	if client == nil {
 		return nil, 0, errors.New("affiliate repository is not initialized")
 	}
-	where, args := buildAffiliateRecordWhere(filter, "ual.created_at", []string{
-		"inviter.email", "inviter.username", "invitee.email", "invitee.username",
-		"po.id::text", "po.out_trade_no", "po.payment_type", "po.status",
+
+	cutoff := time.Now().UTC()
+	clauses := make([]string, 0, 8)
+	args := []any{cutoff}
+	if filter.Action == "" {
+		clauses = append(clauses, "ual.action IN ('accrue', 'refund_reversal')")
+	}
+	clauses, args = appendAffiliateLedgerConditions(clauses, args, affiliateLedgerWhereOpts{
+		Action:       filter.Action,
+		SourceType:   filter.SourceType,
+		Status:       filter.Status,
+		StartAt:      filter.StartAt,
+		EndAt:        filter.EndAt,
+		EndExclusive: filter.EndExclusive,
+		Search:       filter.Search,
+		SearchColumns: []string{
+			"inviter.email", "inviter.username", "invitee.email", "invitee.username",
+			"po.id::text", "po.out_trade_no", "po.payment_type", "po.status",
+		},
 	})
+
 	baseJoin := `
 FROM user_affiliate_ledger ual
-JOIN payment_orders po ON po.id = ual.source_order_id
-JOIN users invitee ON invitee.id = ual.source_user_id
-JOIN users inviter ON inviter.id = ual.user_id
-WHERE ual.action = 'accrue'
-  AND ual.source_order_id IS NOT NULL`
-	if where != "" {
-		where = strings.Replace(where, "WHERE ", " AND ", 1)
-	}
+CROSS JOIN (SELECT $1::timestamptz AS cutoff) ref
+LEFT JOIN payment_orders po ON po.id = ual.source_order_id
+LEFT JOIN users invitee ON invitee.id = ual.source_user_id
+LEFT JOIN users inviter ON inviter.id = ual.user_id` +
+		affiliateLedgerSofrLateralJoinSQL +
+		affiliateLedgerOrderReversalLateralJoinSQL + `
+WHERE ` + strings.Join(clauses, " AND ")
 
-	countSQL := "SELECT COUNT(*) " + baseJoin + where
+	countSQL := "SELECT COUNT(*) " + baseJoin
 	countArgs := append([]any(nil), args...)
 
-	orderBy := buildAffiliateRecordOrderBy(filter, map[string]string{
-		"order":         "po.id",
-		"inviter":       "inviter.email",
-		"invitee":       "invitee.email",
-		"order_amount":  "po.amount",
-		"pay_amount":    "po.pay_amount",
-		"rebate_amount": "ual.amount",
-		"payment_type":  "po.payment_type",
-		"order_status":  "po.status",
-		"created_at":    "ual.created_at",
+	orderBy := buildAffiliateSortOrderBy(filter.SortBy, filter.SortDesc, map[string]string{
+		"order":                       "po.id",
+		"inviter":                     "inviter.email",
+		"invitee":                     "invitee.email",
+		"order_amount":                "COALESCE(po.amount, sofr.principal_amount, 0)",
+		"pay_amount":                  "COALESCE(po.pay_amount, 0)",
+		"rebate_amount":               "ual.amount",
+		"payment_type":                "po.payment_type",
+		"order_status":                "po.status",
+		"created_at":                  "ual.created_at",
+		"frozen_until":                affiliateLedgerFrozenUntilSortExpr,
+		"platform_amount":             affiliateLedgerPlatformAmountExpr,
+		"subsite_owner_excess_amount": affiliateLedgerOwnerExcessExpr,
 	}, "ual.created_at", "ual.id")
 	listArgs := append(append([]any(nil), args...), filter.PageSize, (filter.Page-1)*filter.PageSize)
 	listSQL := `
-SELECT po.id,
-       po.out_trade_no,
+SELECT ual.id,
+       ual.action,
+       (` + affiliateLedgerSourceTypeExpr + `) AS source_type,
+       (` + affiliateLedgerStatusExpr + `) AS status,
+       ual.frozen_until,
+       ual.subsite_id,
+       (` + affiliateLedgerPlatformAmountExpr + `)::double precision AS platform_amount,
+       (` + affiliateLedgerOwnerExcessExpr + `)::double precision AS subsite_owner_excess_amount,
+       COALESCE(po.id, 0),
+       COALESCE(po.out_trade_no, ''),
        ual.user_id,
        COALESCE(inviter.email, ''),
        COALESCE(inviter.username, ''),
-       ual.source_user_id,
+       COALESCE(ual.source_user_id, 0),
        COALESCE(invitee.email, ''),
        COALESCE(invitee.username, ''),
-       po.amount::double precision,
-       po.pay_amount::double precision,
+       COALESCE(po.amount, sofr.principal_amount, 0)::double precision,
+       COALESCE(po.pay_amount, 0)::double precision,
        ual.amount::double precision,
-       po.payment_type,
-       po.status,
+       COALESCE(po.payment_type, ''),
+       COALESCE(po.status, ''),
        ual.created_at
-` + baseJoin + where + `
+` + baseJoin + `
 ` + orderBy + `
 LIMIT $` + fmt.Sprint(len(listArgs)-1) + ` OFFSET $` + fmt.Sprint(len(listArgs))
 
@@ -2725,8 +2745,20 @@ LIMIT $` + fmt.Sprint(len(listArgs)-1) + ` OFFSET $` + fmt.Sprint(len(listArgs))
 
 		items := make([]service.AffiliateRebateRecord, 0)
 		for rows.Next() {
-			var item service.AffiliateRebateRecord
+			var (
+				item        service.AffiliateRebateRecord
+				frozenUntil sql.NullTime
+				subsiteID   sql.NullInt64
+			)
 			if err := rows.Scan(
+				&item.ID,
+				&item.Action,
+				&item.SourceType,
+				&item.Status,
+				&frozenUntil,
+				&subsiteID,
+				&item.PlatformAmount,
+				&item.SubsiteOwnerExcessAmount,
 				&item.OrderID,
 				&item.OutTradeNo,
 				&item.InviterID,
@@ -2744,6 +2776,13 @@ LIMIT $` + fmt.Sprint(len(listArgs)-1) + ` OFFSET $` + fmt.Sprint(len(listArgs))
 			); err != nil {
 				return nil, err
 			}
+			item.FrozenUntil = activeFrozenUntilPtr(item.Status, frozenUntil)
+			item.SubsiteID = nullableInt64Ptr(subsiteID)
+			item.PlatformAmount = roundAffiliateQuota(item.PlatformAmount)
+			item.SubsiteOwnerExcessAmount = roundAffiliateQuota(item.SubsiteOwnerExcessAmount)
+			item.OrderAmount = roundAffiliateQuota(item.OrderAmount)
+			item.PayAmount = roundAffiliateQuota(item.PayAmount)
+			item.RebateAmount = roundAffiliateQuota(item.RebateAmount)
 			items = append(items, item)
 		}
 		if err := rows.Err(); err != nil {
@@ -2957,7 +2996,11 @@ func buildAffiliateRecordWhere(filter service.AffiliateRecordFilter, timeColumn 
 	}
 	if filter.EndAt != nil {
 		args = append(args, *filter.EndAt)
-		clauses = append(clauses, fmt.Sprintf("%s <= $%d", timeColumn, len(args)))
+		op := "<="
+		if filter.EndExclusive {
+			op = "<"
+		}
+		clauses = append(clauses, fmt.Sprintf("%s %s $%d", timeColumn, op, len(args)))
 	}
 	search := strings.TrimSpace(filter.Search)
 	if search != "" && len(searchColumns) > 0 {
@@ -2975,19 +3018,7 @@ func buildAffiliateRecordWhere(filter service.AffiliateRecordFilter, timeColumn 
 }
 
 func buildAffiliateRecordOrderBy(filter service.AffiliateRecordFilter, sortColumns map[string]string, fallbackColumn, tieBreakerColumn string) string {
-	column := sortColumns[filter.SortBy]
-	if column == "" {
-		column = fallbackColumn
-	}
-	direction := "DESC"
-	if !filter.SortDesc {
-		direction = "ASC"
-	}
-	orderBy := "ORDER BY " + column + " " + direction + " NULLS LAST"
-	if tieBreakerColumn != "" && tieBreakerColumn != column {
-		orderBy += ", " + tieBreakerColumn + " " + direction
-	}
-	return orderBy
+	return buildAffiliateSortOrderBy(filter.SortBy, filter.SortDesc, sortColumns, fallbackColumn, tieBreakerColumn)
 }
 
 func queryAffiliateRecordCount(ctx context.Context, client affiliateQueryExecer, query string, args ...any) (int64, error) {

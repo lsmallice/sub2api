@@ -732,6 +732,7 @@ export default {
       summaryTriggerAria: '查看 {email} 的资金明细',
       ownerTransferIn: '站长划转',
       userRecharged: '用户充值',
+      refundedAmount: '已退款',
       ownerRedeemIn: '兑换码入账',
       ownerClawbackOut: '站长划扣',
       totalFunded: '累计入账',
@@ -742,9 +743,20 @@ export default {
       bonusBalance: '赠金余额',
       shortTransfer: '划转',
       shortRecharged: '充值',
+      shortRefunded: '退',
       shortRedeem: '码',
       shortClawback: '扣',
       spentAuthorityNote: '累计消费仅统计实际用量，不含站长划转与划扣。'
+    },
+    sort: {
+      createdAt: '注册时间',
+      id: '用户 ID',
+      email: '用户邮箱',
+      status: '账号状态',
+      balance: '当前余额',
+      totalFunded: '累计入账',
+      totalRecharged: '净充值',
+      totalSpent: '累计消费'
     },
     allGroupsLabel: '全部开放分组',
     noGroupsAllowedLabel: '已禁用全部分组（0 个）',
@@ -1862,7 +1874,67 @@ export default {
     dialogSave: '保存覆盖比例',
     clearConfirm: '确认清除 {email} 的专属邀请返利覆盖？',
     savedSuccess: '用户专属邀请返利比例已保存',
-    clearedSuccess: '已清除用户专属邀请返利比例'
+    clearedSuccess: '已清除用户专属邀请返利比例',
+    tabs: {
+      overrides: '下级用户覆盖',
+      records: '站内返利明细'
+    },
+    records: {
+      title: '站内返利明细',
+      description: '查看本分站邀请返利的入账、退款回扣及平台与站长超额补贴分摊对账明细。',
+      summary: {
+        totalAccrued: '筛选内累计入账',
+        platformShare: '平台承担净额',
+        ownerExcessShare: '站长承担净额',
+        totalReversed: '筛选内退款回扣',
+        ownerDeductBreakdown: '分润 {commission} · 余额 {balance}'
+      },
+      actions: {
+        all: '全部类型',
+        accrue: '返利入账',
+        refund_reversal: '退款回扣'
+      },
+      sources: {
+        all: '全部来源',
+        payment_order: '在线充值',
+        redeem_code: '余额兑换码',
+        sub_user_transfer: '余额划转',
+        adjustment: '返利调整'
+      },
+      statuses: {
+        all: '全部状态',
+        available: '已入账',
+        frozen: '冻结中',
+        reversed: '已回扣'
+      },
+      filters: {
+        searchPlaceholder: '搜索邀请人或被邀请人邮箱、用户名...',
+        actionAriaLabel: '按返利类型筛选',
+        sourceAriaLabel: '按返利来源筛选',
+        statusAriaLabel: '按返利状态筛选',
+        clearDateRange: '清除日期',
+        resetFilters: '重置筛选'
+      },
+      columns: {
+        inviter: '邀请人',
+        invitee: '被邀请人',
+        typeSource: '类型与来源',
+        principal: '关联本金',
+        rebateAmount: '返利总额',
+        fundingSplit: '承担拆分',
+        status: '状态',
+        createdAt: '时间'
+      },
+      platformShareLabel: '平台承担',
+      ownerShareLabel: '站长承担',
+      commissionDeductedShort: '分润',
+      balanceDeductedShort: '余额',
+      frozenUntilShort: '冻结至 {time}',
+      frozenTooltip: '该笔返利预计将于 {time} 自动解冻为可转额度',
+      empty: '暂无站内返利明细记录',
+      emptyFiltered: '当前筛选条件下没有匹配的站内返利记录',
+      loadFailed: '加载站内返利明细失败'
+    }
   },
   selfOperated: {
     subtabs: {
@@ -2075,9 +2147,41 @@ export default {
       batchEditGroupsHint: '所选分组必须与账号所属平台一致；不匹配的账号将在结果中单独报错跳过。',
       batchEditProxyLabel: '统一绑定静态代理',
       batchEditProxyHint: '选择「不使用代理」可将选中账号切换为直连；仅支持选择本分站处于启用状态的静态代理。',
+      batchEditProbeHint: '仅对 API Key 账号生效；关闭自动探测时会同步关闭自动倍率同步。',
+      batchEditRateSyncHint: '仅对 API Key 账号生效；开启时将自动启用上游计费探测并由探测结果维护成本倍率。',
+      batchEditRateSyncRequiresProbe: '开启同步上游倍率时不能同时关闭上游计费探测',
+      batchEditRateSyncConflict: '开启同步上游倍率时不能同时手动修改成本倍率',
       batchEditInvalidInput: '请检查批量编辑字段取值（倍率需大于 0，并发与优先级需为有效整数）',
       probeBilling: '探测上游计费',
-      batchProbeBilling: '批量探测计费',
+      batchProbeBilling: '一键探测计费',
+      batchProbeBillingSelected: '探测已选 ({count})',
+      batchProbeBillingHint: '批量探测已选（或当前页前 20 个 API Key）账号的上游声明倍率与余额',
+      statusQuickFilterLabel: '按运行状态快捷筛选',
+      statusFilters: {
+        rateSyncEnabled: '同步上游倍率',
+        rateSyncAnomaly: '倍率异常已拦截',
+        probeEnabled: '自动探测开启',
+        rateGuardPaused: '超倍率停用',
+        balancePaused: '低余额暂停',
+        balanceAlerting: '低余额告警',
+        qualityPaused: '质量监测暂停',
+        poolMode: '池模式'
+      },
+      statusBadges: {
+        rateSync: '同步倍率',
+        autoProbe: '自动探测',
+        autoProbeHint: '已开启上游计费自动探测（仅监控倍率与余额，不自动覆盖成本倍率）',
+        rateGuardArmed: '倍率护栏',
+        rateGuardArmedHint: '已开启上游倍率超限自动停用调度保护',
+        qualityPaused: '质量暂停',
+        qualityPausedHint: '该账号当前有 {count} 条质量监测触发的自动暂停记录'
+      },
+      actionsMenu: {
+        enableRateSync: '开启同步上游倍率',
+        disableRateSync: '关闭同步上游倍率',
+        enableAutoProbe: '开启自动探测',
+        disableAutoProbe: '关闭自动探测'
+      },
       probeTriggered: '已完成上游计费探测',
       upstreamBillingTrustWarning: '此倍率由上游站点针对当前 API Key 自行声明。系统无法验证该值是否与实际扣费一致；上游站点或中间代理可能返回伪造、过期或被篡改的数据。请结合账单、余额变化和实际用量自行核验。',
       probeBatchSummary: '批量探测完成：成功 {success} 项，失败 {failed} 项',

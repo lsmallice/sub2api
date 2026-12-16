@@ -105,6 +105,8 @@ export interface User {
   admin_access?: 'full' | 'observer' // Server-authoritative administration policy
   balance: number // User balance for API usage
   frozen_balance?: number // Balance currently held by async batch jobs
+  total_recharged?: number // Cumulative recharge net of settled balance refunds
+  refunded_amount?: number // Settled cumulative balance-order refund total
   concurrency: number // Allowed concurrent requests
   rpm_limit?: number // User-level RPM cap (0 = unlimited); effective as fallback when group has no rpm_limit
   status: 'active' | 'disabled' // Account status
@@ -224,6 +226,64 @@ export interface UserAffiliateCodeQuota {
 export interface AffiliateTransferResponse {
   transferred_quota: number
   balance: number
+}
+
+export type AffiliateRecordAction = 'accrue' | 'transfer' | 'refund_reversal'
+export type AffiliateRecordSourceType =
+  | 'payment_order'
+  | 'redeem_code'
+  | 'sub_user_transfer'
+  | 'adjustment'
+  | 'transfer'
+export type AffiliateRecordStatus = 'frozen' | 'available' | 'reversed' | 'transferred'
+
+export interface UserAffiliateRecord {
+  id: number
+  action: AffiliateRecordAction
+  source_type: AffiliateRecordSourceType
+  status: AffiliateRecordStatus
+  /** Signed delta: accrue > 0, transfer < 0, refund_reversal < 0 */
+  amount: number
+  /** Principal / credit amount (NEVER gateway pay_amount) */
+  order_amount?: number | null
+  source_user_id?: number | null
+  invitee_email: string
+  invitee_username: string
+  /** Non-null RFC3339 only when status === 'frozen' */
+  frozen_until?: string | null
+  balance_after?: number | null
+  available_quota_after?: number | null
+  frozen_quota_after?: number | null
+  history_quota_after?: number | null
+  snapshot_available: boolean
+  created_at: string
+}
+
+export interface UserAffiliateRecordSummary {
+  total_accrued: number
+  total_transferred: number
+  total_reversed: number
+  frozen_amount: number
+  available_amount: number
+}
+
+export interface UserAffiliateRecordsResponse extends PaginatedResponse<UserAffiliateRecord> {
+  summary?: UserAffiliateRecordSummary
+}
+
+export interface ListUserAffiliateRecordsParams {
+  page?: number
+  page_size?: number
+  action?: AffiliateRecordAction | ''
+  source_type?: AffiliateRecordSourceType | ''
+  status?: AffiliateRecordStatus | ''
+  source_user_id?: number
+  search?: string
+  start_at?: string
+  end_at?: string
+  timezone?: string
+  sort_by?: 'created_at' | 'amount' | 'order_amount' | 'frozen_until'
+  sort_order?: 'asc' | 'desc'
 }
 
 export interface SendVerifyCodeRequest {
@@ -1406,7 +1466,7 @@ export interface TempUnschedulableStatus {
 }
 
 export interface UpstreamBillingData {
-  object: 'sub2api.key_billing' | 'newapi.group_rate'
+  object?: 'sub2api.key_billing' | string
   schema_version: 1
   billing_scope: 'token'
   group_rate_multiplier: number
@@ -1466,10 +1526,10 @@ export interface UpstreamBillingProbeSnapshot {
   balance?: UpstreamBalanceSnapshot
 }
 
-export type UpstreamKind = 'sub2api' | 'newapi' | 'openai_compatible' | 'official' | 'custom'
+export type UpstreamKind = 'sub2api' | 'standard_relay' | 'newapi' | 'openai_compatible' | 'official' | 'custom'
 
 // Which upstream endpoint produced the balance (UpstreamBalanceSource* in upstream_kind_probe.go).
-export type UpstreamBalanceSource = 'sub2api_usage' | 'newapi_token_usage' | 'openai_billing_subscription' | 'custom_usage'
+export type UpstreamBalanceSource = 'sub2api_usage' | 'standard_usage' | 'newapi_token_usage' | 'openai_billing_subscription' | 'custom_usage'
 
 export interface UpstreamBalanceWindow {
   window: string
