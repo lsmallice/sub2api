@@ -60,11 +60,9 @@ func fmtStartup(v any) string {
 }
 
 func startOptionalBackgroundServices(startPromptAudit func(context.Context) error) {
-	disabled := service.BackgroundJobsDisabled()
 	// A serving canary still needs audit configuration and request enforcement.
 	// Its shared queue uses row locks; financial/maintenance workers stay disabled.
-	requestAudit := !service.CryptoAdminTestMode() && strings.EqualFold(strings.TrimSpace(os.Getenv("SUB2API_ENABLE_REQUEST_AUDIT")), "true")
-	if (!disabled || requestAudit) && startPromptAudit != nil {
+	if service.RequestAuditEnabled() && startPromptAudit != nil {
 		if err := startPromptAudit(context.Background()); err != nil {
 			// Keep request serving available; persisted blocking intent still fails closed.
 			log.Printf("Prompt Audit started in degraded state: %v", err)

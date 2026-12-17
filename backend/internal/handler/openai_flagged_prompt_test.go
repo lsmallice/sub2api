@@ -66,6 +66,9 @@ func newFlaggedPromptRouter(t *testing.T, cache service.GatewayCache, upstream s
 }
 
 func TestFlaggedPromptRejectsReplayAndSessionBeforeUpstream(t *testing.T) {
+	// A serving blue/green candidate owns its request logs, not scheduled jobs.
+	t.Setenv("SUB2API_DISABLE_BACKGROUND_JOBS", "true")
+	t.Setenv("SUB2API_ENABLE_REQUEST_AUDIT", "true")
 	for _, path := range []string{"/v1/responses", "/v1/chat/completions", "/v1/messages"} {
 		t.Run(path, func(t *testing.T) {
 			mr := miniredis.RunT(t)

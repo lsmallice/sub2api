@@ -1,6 +1,9 @@
 package service
 
-import "os"
+import (
+	"os"
+	"strings"
+)
 
 const disableBackgroundJobsEnv = "SUB2API_DISABLE_BACKGROUND_JOBS"
 
@@ -10,6 +13,13 @@ const disableBackgroundJobsEnv = "SUB2API_DISABLE_BACKGROUND_JOBS"
 // This does not stop jobs that are already running.
 func BackgroundJobsDisabled() bool {
 	return CryptoAdminTestMode() || parseDebugEnvBool(os.Getenv(disableBackgroundJobsEnv))
+}
+
+// RequestAuditEnabled allows a serving canary to consume its own moderation
+// queue and run prompt audit without becoming a maintenance or billing owner.
+func RequestAuditEnabled() bool {
+	return !BackgroundJobsDisabled() || (!CryptoAdminTestMode() &&
+		strings.EqualFold(strings.TrimSpace(os.Getenv("SUB2API_ENABLE_REQUEST_AUDIT")), "true"))
 }
 
 // startBackgroundJob keeps providers fully wired without starting their jobs.

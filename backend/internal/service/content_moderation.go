@@ -658,7 +658,7 @@ func NewContentModerationService(
 		workerCount:          maxContentModerationWorkerCount,
 		asyncQueueLazy:       true,
 		asyncWake:            make(chan struct{}),
-		asyncWorkersEnabled:  settingRepo != nil && repo != nil && !BackgroundJobsDisabled(),
+		asyncWorkersEnabled:  settingRepo != nil && repo != nil && RequestAuditEnabled(),
 		keyHealth:            make(map[string]*contentModerationKeyHealth),
 		adminBanNotifyLimit:  newSlidingWindowLimiter(contentModerationAdminBanNotifyLimitPerHour, time.Hour),
 		stopCh:               make(chan struct{}),
@@ -666,7 +666,7 @@ func NewContentModerationService(
 	// Start only the periodic cleanup worker eagerly; the async task queue and
 	// worker pool are allocated and started lazily on first enqueue so idle or
 	// disabled deployments pay zero queue memory and zero worker goroutines.
-	if svc.asyncWorkersEnabled {
+	if svc.asyncWorkersEnabled && !BackgroundJobsDisabled() {
 		svc.workers.Add(1)
 		go func() {
 			defer svc.workers.Done()

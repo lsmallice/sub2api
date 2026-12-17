@@ -29,6 +29,30 @@ func TestBackgroundJobsDisabled(t *testing.T) {
 	}
 }
 
+func TestRequestAuditEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		name, disabled, audit, crypto string
+		want                          bool
+	}{
+		{"owner", "false", "false", "false", true},
+		{"candidate", "true", "true", "false", true},
+		{"offline", "true", "false", "false", false},
+		{"crypto test mode", "false", "true", "true", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(disableBackgroundJobsEnv, tc.disabled)
+			t.Setenv("SUB2API_ENABLE_REQUEST_AUDIT", tc.audit)
+			t.Setenv("CRYPTO_ADMIN_TEST_MODE", tc.crypto)
+			if got := RequestAuditEnabled(); got != tc.want {
+				t.Fatalf("RequestAuditEnabled() = %t, want %t", got, tc.want)
+			}
+			if tc.disabled == "true" && !BackgroundJobsDisabled() {
+				t.Fatal("request auditing must not enable maintenance jobs")
+			}
+		})
+	}
+}
+
 func TestStartBackgroundJob(t *testing.T) {
 	t.Run("disabled leaves job stopped", func(t *testing.T) {
 		t.Setenv(disableBackgroundJobsEnv, "true")
