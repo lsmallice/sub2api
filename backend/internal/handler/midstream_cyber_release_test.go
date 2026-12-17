@@ -157,6 +157,7 @@ func TestMidStreamRelease_CyberPolicyMidStreamFailurePreservesPrecomputedPlanAnd
 
 	var weakReqBody weak.Pointer[byte]
 	router := gin.New()
+	router.Use(middleware.RequestLogger(), middleware.ClientRequestID())
 	router.Use(func(c *gin.Context) {
 		c.Set(string(middleware.ContextKeyAPIKey), key)
 		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: key.User.ID})
@@ -174,6 +175,7 @@ func TestMidStreamRelease_CyberPolicyMidStreamFailurePreservesPrecomputedPlanAnd
 
 	req := httptest.NewRequest(http.MethodPost, "/openai/v1/responses", strings.NewReader(`{"model":"gpt-5","stream":true,"input":"unique cyber midstream user turn `+strings.Repeat("z", 64<<10)+`"}`))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Client-Request-ID", "cyber-test-caller")
 
 	rec := newHandlerSSEFlushRecorder()
 	done := make(chan struct{})
@@ -214,6 +216,9 @@ func TestMidStreamRelease_CyberPolicyMidStreamFailurePreservesPrecomputedPlanAnd
 	logged := moderationRepo.logs[0]
 	moderationRepo.mu.Unlock()
 	require.Contains(t, logged.InputExcerpt, "unique cyber midstream user turn")
+	require.NotEmpty(t, logged.ClientRequestID)
+	require.Equal(t, rec.Header().Get("X-Client-Request-ID"), logged.ClientRequestID)
+	require.Equal(t, "cyber-test-caller", logged.DownstreamRequestID)
 
 	// Verify session block was recorded using precomputed block keys (second request is blocked).
 	followUp := []byte(`{"model":"gpt-5","stream":true,"input":"unique cyber midstream user turn ` + strings.Repeat("z", 64<<10) + `"}`)

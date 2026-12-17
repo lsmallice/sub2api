@@ -17,7 +17,7 @@ func TestBuildContentModerationLogWhere_BlockedIncludesAllBlockActions(t *testin
 
 	require.Empty(t, args)
 	sql := strings.Join(where, " AND ")
-	require.Contains(t, sql, "l.action IN ('block', 'keyword_block', 'hash_block')")
+	require.Contains(t, sql, "l.action IN ('block', 'keyword_block', 'hash_block', 'invalid_prompt', 'invalid_prompt_hash_blocked', 'invalid_prompt_session_blocked')")
 	require.NotContains(t, sql, "l.action = 'block'")
 }
 

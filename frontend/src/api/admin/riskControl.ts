@@ -200,6 +200,8 @@ export interface ContentModerationLog {
   engine_meta?: ModerationEngineMeta | null
   id: number
   request_id: string
+  client_request_id?: string
+  downstream_request_id?: string
   user_id: number | null
   user_email: string
   api_key_id: number | null

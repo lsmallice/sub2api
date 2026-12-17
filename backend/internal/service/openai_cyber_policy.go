@@ -88,6 +88,9 @@ func detectOpenAICyberPolicy(payload []byte) (bool, string, string) {
 }
 
 func markOpenAICyberPolicyEvent(c *gin.Context, payload []byte, upstreamStatus int, usage *OpenAIUsage) bool {
+	// WS transports share this terminal-event hook. Only cyber_policy owns
+	// the return value and its associated billing and penalty side effects.
+	markFlaggedPrompt(c, upstreamStatus, payload)
 	hit, code, message := detectOpenAICyberPolicy(payload)
 	if !hit {
 		return false

@@ -289,17 +289,16 @@ func buildEventWhere(filter EventFilter, firstIndex int) (string, []any) {
 		add(" AND e.api_key_id=$%d", *filter.APIKeyID)
 	}
 	if filter.RequestID != "" {
-		add(" AND e.request_id=$%d", filter.RequestID)
+		add(` AND (e.request_id=$%[1]d OR (e.client_request_id <> '' AND e.client_request_id=$%[1]d)
+			OR (e.downstream_request_id <> '' AND e.downstream_request_id=$%[1]d))`, filter.RequestID)
 	}
 	if filter.PromptHash != "" {
 		add(" AND e.prompt_hash=$%d", filter.PromptHash)
 	}
 	if filter.Keyword != "" {
-		add(` AND (e.request_id ILIKE $%d OR e.prompt_hash ILIKE $%d OR e.redacted_preview ILIKE $%d
-			OR e.username_snapshot ILIKE $%d OR e.user_email_snapshot ILIKE $%d OR e.api_key_name_snapshot ILIKE $%d)`, "%"+TrimRunes(filter.Keyword, 128)+"%")
-		// The clause has six placeholders but add only supplied one. Rebuild it with one shared placeholder.
-		clauses[len(clauses)-1] = fmt.Sprintf(` AND (e.request_id ILIKE $%[1]d OR e.prompt_hash ILIKE $%[1]d OR e.redacted_preview ILIKE $%[1]d
-			OR e.username_snapshot ILIKE $%[1]d OR e.user_email_snapshot ILIKE $%[1]d OR e.api_key_name_snapshot ILIKE $%[1]d)`, firstIndex+len(args)-1)
+		add(` AND (e.request_id ILIKE $%[1]d OR e.client_request_id ILIKE $%[1]d OR e.downstream_request_id ILIKE $%[1]d
+			OR e.prompt_hash ILIKE $%[1]d OR e.redacted_preview ILIKE $%[1]d OR e.username_snapshot ILIKE $%[1]d
+			OR e.user_email_snapshot ILIKE $%[1]d OR e.api_key_name_snapshot ILIKE $%[1]d)`, "%"+TrimRunes(filter.Keyword, 128)+"%")
 	}
 	if filter.StartAt != nil {
 		add(" AND e.created_at >= $%d", filter.StartAt.UTC())
@@ -317,7 +316,7 @@ func eventColumns(alias string) string {
 		%[1]s.stage,%[1]s.decision,%[1]s.risk_level,%[1]s.action,%[1]s.categories,%[1]s.matched_scanners,
 		%[1]s.scanner_scores,%[1]s.scanner_evidence,%[1]s.scanner_backend,%[1]s.scanner_version,
 		%[1]s.guard_endpoint_id,%[1]s.policy_id,%[1]s.policy_version,%[1]s.config_version,
-		%[1]s.chunk_total,%[1]s.latency_ms,%[1]s.created_at`, alias)
+		%[1]s.chunk_total,%[1]s.latency_ms,%[1]s.created_at,%[1]s.client_request_id,%[1]s.downstream_request_id`, alias)
 }
 
 // eventDetailColumns adds the full prompt, which can be large, so it is only
@@ -337,7 +336,8 @@ func scanEvent(row rowScanner, withFullPrompt ...bool) (*Event, error) {
 		&event.Snapshot.PromptHash, &event.Snapshot.RedactedPreview, &event.Snapshot.Stage, &event.Decision,
 		&event.RiskLevel, &event.Action, &categories, &matched, &scores, &evidence, &event.ScannerBackend,
 		&event.ScannerVersion, &event.GuardEndpointID, &event.PolicyID, &event.PolicyVersion,
-		&event.ConfigVersion, &event.ChunkTotal, &event.LatencyMS, &event.CreatedAt}
+		&event.ConfigVersion, &event.ChunkTotal, &event.LatencyMS, &event.CreatedAt,
+		&event.Snapshot.ClientRequestID, &event.Snapshot.DownstreamRequestID}
 	if len(withFullPrompt) > 0 && withFullPrompt[0] {
 		dest = append(dest, &event.Snapshot.FullPrompt)
 	}

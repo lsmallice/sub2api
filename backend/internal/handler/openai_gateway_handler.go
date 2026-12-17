@@ -632,6 +632,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	setOpsRequestContext(c, reqModel, reqStream)
 	setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(reqStream, false)))
 
+	if h.rejectFlaggedPrompt(c, apiKey, sessionHashBody, false) {
+		return
+	}
 	if decision := h.checkSecurityAudit(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIResponses, reqModel, body); decision != nil && !decision.AllowNextStage {
 		h.openAISecurityAuditError(c, decision)
 		return
@@ -1099,6 +1102,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			}()
 			return h.gatewayService.Forward(forwardCtx, c, account, fwdBody)
 		}(attemptBody)
+		h.recordFlaggedPrompt(c, apiKey, sessionHashBody, precomputedCyberPlan.flaggedKeys)
 		var cyberBlockBodyHTTP []byte
 		cyberPayloadHash := precomputedRequestPayloadHash
 		if service.GetOpsCyberPolicy(c) != nil {
@@ -1616,6 +1620,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	setOpsRequestContext(c, reqModel, reqStream)
 	setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(reqStream, false)))
 
+	if h.rejectFlaggedPrompt(c, apiKey, body, true) {
+		return
+	}
 	if decision := h.checkSecurityAudit(c, reqLog, apiKey, subject, service.ContentModerationProtocolAnthropicMessages, reqModel, body); decision != nil && !decision.AllowNextStage {
 		h.anthropicSecurityAuditError(c, decision)
 		return
@@ -1914,6 +1921,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			}()
 			return h.gatewayService.ForwardAsAnthropic(forwardCtx, c, account, currentForwardBody, promptCacheKey, defaultMappedModel)
 		}()
+		h.recordFlaggedPrompt(c, apiKey, body, precomputedMsgCyberPlan.flaggedKeys)
 		var cyberBlockBodyMsg []byte
 		msgCyberPayloadHash := precomputedMsgPayloadHash
 		if service.GetOpsCyberPolicy(c) != nil {
@@ -3552,6 +3560,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	setOpsRequestContext(c, reqModel, true)
 	setOpsEndpointContext(c, "", int16(service.RequestTypeWSV2))
 
+	if decision := h.flaggedPromptDecision(c, apiKey, firstMessage); decision != nil {
+		writeSecurityAuditWSError(ctx, wsConn, decision)
+		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, decision.ErrorCode)
+		return
+	}
 	if decision := h.checkSecurityAuditStage(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIResponses, reqModel, firstMessage, "first_turn"); decision != nil && !decision.AllowNextStage {
 		writeSecurityAuditWSError(ctx, wsConn, decision)
 		closeOpenAIClientWS(wsConn, securityAuditWSCloseStatus(decision), securityAuditWSCloseReason(decision))
@@ -3581,6 +3594,30 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		return
 	}
 	cyberBlockedThisConn := false
+	var flaggedUntil, lastFlaggedTurn atomic.Int64
+	recordFlaggedTurn := func(turn int, body []byte) {
+		// Both WS failure hooks can observe the same terminal frame.
+		if lastFlaggedTurn.Swap(int64(turn)) == int64(turn) {
+			return
+		}
+		if ttl := h.handleFlaggedPrompt(c, apiKey, body, nil); ttl > 0 {
+			flaggedUntil.Store(time.Now().Add(ttl).UnixNano())
+		}
+	}
+	flaggedSessionDenied := func(turn int) bool {
+		if flaggedUntil.Load() <= time.Now().UnixNano() {
+			return false
+		}
+		if enabled, _ := h.gatewayService.CyberSessionBlockRuntime(ctx); !enabled {
+			return false
+		}
+		if c.GetInt(securityAuditWSTurnContextKey) != turn {
+			c.Set(securityAuditWSTurnContextKey, turn)
+			service.BeginOpsStreamTurn(c, turn)
+		}
+		h.denyFlaggedPrompt(c, apiKey, true)
+		return true
+	}
 	cyberBlockPendingAfterFailover := false
 	var cyberTurnBodiesMu sync.Mutex
 	cyberTurnBodies := map[int][]byte{1: append([]byte(nil), firstMessage...)}
@@ -4225,6 +4262,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				}
 				c.Set(securityAuditWSTurnContextKey, turn)
 				service.BeginOpsStreamTurn(c, turn)
+				if flaggedSessionDenied(turn) {
+					return nil, service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, flaggedSessionMessage, nil)
+				}
 				setCyberTurnBody(turn, payload)
 				setTurnEstimateModel(turn, originalModel)
 				if h.grokModerationSessionBlocked(c, apiKey, firstMessage) || h.grokModerationSessionBlocked(c, apiKey, payload) {
@@ -4289,6 +4329,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					middleware2.MarkIngressRejected(c, middleware2.IngressRejectModelNotAllowed)
 					return nil, service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, fmt.Sprintf("Model %q is not available for this group", blocked), nil)
 				}
+				if decision := h.flaggedPromptDecision(c, apiKey, payload); decision != nil {
+					writeSecurityAuditWSError(ctx, wsConn, decision)
+					return nil, service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, decision.ErrorCode, nil)
+				}
 				if decision := h.checkSecurityAuditStage(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIResponses, model, payload, "subsequent_turn"); decision != nil && !decision.AllowNextStage {
 					writeSecurityAuditWSError(ctx, wsConn, decision)
 					return nil, service.NewOpenAIWSClientCloseError(securityAuditWSCloseStatus(decision), securityAuditWSCloseReason(decision), nil)
@@ -4310,6 +4354,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			},
 			BeforeUpstreamFailure: func(turn int, payload []byte, forwardErr error, _ bool) error {
 				turnBody := readCyberTurnBody(turn)
+				// Passthrough can deliver a terminal error without a response ID.
+				// Block before the client sees it, even if AfterTurn is deferred.
+				if forwardErr == nil && service.IsFlaggedPromptRejection(http.StatusOK, payload) {
+					recordFlaggedTurn(turn, turnBody)
+					return nil
+				}
 				if len(turnBody) == 0 {
 					turnBody = firstMessage
 				}
@@ -4368,6 +4418,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				return mapping.MappedModel, nil
 			},
 			BeforeTurn: func(turn int) error {
+				if flaggedSessionDenied(turn) {
+					return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, flaggedSessionMessage, nil)
+				}
 				return turnBilling.BeforeTurn(ctx, turn, func(turnCtx context.Context) error {
 					turnCap := turnZeroOutputCaptures.ensure(turn, account)
 					if turn > 1 {
@@ -4667,6 +4720,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				}()
 				turnStart := getTurnStart(turn)
 				cyberBlockBody := takeCyberTurnBody(turn)
+				if service.TakeFlaggedPrompt(c) {
+					recordFlaggedTurn(turn, cyberBlockBody)
+				}
 				// 每次 attempt 都清 cyber mark；failover 链结束前保留 recorded guard，
 				// 避免同一逻辑 turn 换号后重复落风控。CyberBlocked 必须在 submit 前
 				// 同步预捕获（task 闭包由 worker 池异步执行，届时 mark 已清除）。
@@ -6026,23 +6082,24 @@ const cyberPolicyRecordedKey = "ops_cyber_recorded"
 // cyberPolicyOpsErrorMeta carries request-scoped fields captured outside the
 // async goroutine for building the cyber ops_error_logs entry.
 type cyberPolicyOpsErrorMeta struct {
-	RequestID       string
-	ClientRequestID string
-	Platform        string
-	Model           string
-	RequestPath     string
-	Stream          bool
-	InboundEndpoint string
-	UserAgent       string
-	APIKeyPrefix    string
-	UserID          int64
-	UserSubsiteID   *int64
-	APIKeyID        int64
-	AccountID       int64
-	GroupID         *int64
-	ClientIP        string
-	CreatedAt       time.Time
-	SessionBlockKey string
+	DownstreamRequestID string
+	RequestID           string
+	ClientRequestID     string
+	Platform            string
+	Model               string
+	RequestPath         string
+	Stream              bool
+	InboundEndpoint     string
+	UserAgent           string
+	APIKeyPrefix        string
+	UserID              int64
+	UserSubsiteID       *int64
+	APIKeyID            int64
+	AccountID           int64
+	GroupID             *int64
+	ClientIP            string
+	CreatedAt           time.Time
+	SessionBlockKey     string
 }
 
 // buildCyberPolicyOpsErrorEntry builds the ops_error_logs entry for an upstream
@@ -6072,6 +6129,9 @@ func buildCyberPolicyOpsErrorEntry(meta cyberPolicyOpsErrorMeta, mark *service.C
 		ErrorSource: "upstream_http",
 		ErrorOwner:  "provider",
 		CreatedAt:   meta.CreatedAt,
+	}
+	if meta.DownstreamRequestID != "" {
+		entry.RequestHeaders = service.OpsHeaderSnapshot{"x-client-request-id": meta.DownstreamRequestID}
 	}
 	if meta.UserID > 0 {
 		entry.UserID = &meta.UserID
@@ -6123,6 +6183,9 @@ func buildCyberSessionBlockedOpsEntry(meta cyberPolicyOpsErrorMeta) *service.Ops
 	}
 	if meta.SessionBlockKey != "" {
 		entry.ErrorBody = "session_block_key=" + meta.SessionBlockKey
+	}
+	if meta.DownstreamRequestID != "" {
+		entry.RequestHeaders = service.OpsHeaderSnapshot{"x-client-request-id": meta.DownstreamRequestID}
 	}
 	if meta.UserID > 0 {
 		entry.UserID = &meta.UserID
@@ -6192,8 +6255,9 @@ func (h *OpenAIGatewayHandler) rejectIfCyberSessionBlocked(c *gin.Context, apiKe
 }
 
 type cyberSessionBlockWritePlan struct {
-	scopeKey string
-	keys     []string
+	scopeKey    string
+	keys        []string
+	flaggedKeys []string
 }
 
 func buildCyberSessionBlockWritePlan(apiKeyID int64, c *gin.Context, body []byte) cyberSessionBlockWritePlan {
@@ -6202,6 +6266,7 @@ func buildCyberSessionBlockWritePlan(apiKeyID int64, c *gin.Context, body []byte
 		plan.keys = append(plan.keys, key)
 	}
 	transcriptKeys := service.CyberSessionTranscriptBlockKeys(apiKeyID, body)
+	plan.flaggedKeys = service.FlaggedPromptBlockKeys(apiKeyID, c, body, transcriptKeys)
 	for _, key := range transcriptKeys {
 		if len(plan.keys) == 0 || key != plan.keys[0] {
 			plan.keys = append(plan.keys, key)
@@ -6243,6 +6308,7 @@ func (h *OpenAIGatewayHandler) enqueueCyberSessionBlockedOpsEntry(c *gin.Context
 	c.Set(opsDedicatedErrorRecordedKey, true)
 	meta := cyberPolicyOpsErrorMeta{Model: model, InboundEndpoint: GetInboundEndpoint(c), CreatedAt: time.Now(), SessionBlockKey: sessionBlockKey}
 	meta.RequestID = c.Writer.Header().Get("X-Request-Id")
+	meta.DownstreamRequestID = middleware2.DownstreamRequestID(c)
 	if c.Request != nil && c.Request.URL != nil {
 		meta.RequestPath = c.Request.URL.Path
 	}
@@ -6349,22 +6415,23 @@ func (h *OpenAIGatewayHandler) recordCyberPolicyIfMarkedWithPrecomputed(c *gin.C
 		apiKeyPrefix = apiKeyDisplayPrefix(apiKey)
 	}
 	opsMeta := cyberPolicyOpsErrorMeta{
-		RequestID:       requestID,
-		ClientRequestID: clientRequestID,
-		Platform:        platform,
-		Model:           model,
-		RequestPath:     requestPath,
-		Stream:          stream,
-		InboundEndpoint: inboundEndpoint,
-		UserAgent:       userAgent,
-		APIKeyPrefix:    apiKeyPrefix,
-		UserID:          userID,
-		UserSubsiteID:   userSubsiteID,
-		APIKeyID:        apiKeyID,
-		AccountID:       accountID,
-		GroupID:         groupID,
-		ClientIP:        clientIPStr,
-		CreatedAt:       time.Now(),
+		RequestID:           requestID,
+		ClientRequestID:     clientRequestID,
+		DownstreamRequestID: middleware2.DownstreamRequestID(c),
+		Platform:            platform,
+		Model:               model,
+		RequestPath:         requestPath,
+		Stream:              stream,
+		InboundEndpoint:     inboundEndpoint,
+		UserAgent:           userAgent,
+		APIKeyPrefix:        apiKeyPrefix,
+		UserID:              userID,
+		UserSubsiteID:       userSubsiteID,
+		APIKeyID:            apiKeyID,
+		AccountID:           accountID,
+		GroupID:             groupID,
+		ClientIP:            clientIPStr,
+		CreatedAt:           time.Now(),
 	}
 	if gwSvc != nil && apiKey != nil {
 		var plan cyberSessionBlockWritePlan
@@ -6410,6 +6477,8 @@ func (h *OpenAIGatewayHandler) recordCyberPolicyIfMarkedWithPrecomputed(c *gin.C
 		if cmSvc != nil {
 			cmSvc.RecordCyberPolicyEvent(ctx, service.CyberPolicyRecordInput{
 				RequestID:               requestID,
+				ClientRequestID:         clientRequestID,
+				DownstreamRequestID:     opsMeta.DownstreamRequestID,
 				UserID:                  userID,
 				UserEmail:               userEmail,
 				APIKeyID:                apiKeyID,

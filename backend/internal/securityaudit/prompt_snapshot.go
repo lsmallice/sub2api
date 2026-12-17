@@ -68,6 +68,7 @@ func extractPromptSnapshot(req Request, latestTurnOnly bool) (PromptSnapshot, er
 	}
 	return PromptSnapshot{
 		RequestID: req.RequestID, UserID: req.UserID, UsernameSnapshot: req.Username,
+		ClientRequestID: req.ClientRequestID, DownstreamRequestID: req.DownstreamRequestID,
 		UserEmailSnapshot: req.UserEmail, APIKeyID: req.APIKeyID, APIKeyNameSnapshot: req.APIKeyName,
 		GroupID: cloneInt64Ptr(req.GroupID), GroupName: req.GroupName, Provider: req.Provider,
 		Endpoint: req.Endpoint, Protocol: req.Protocol, Model: req.Model,

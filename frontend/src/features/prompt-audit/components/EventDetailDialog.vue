@@ -63,6 +63,14 @@
 
         <dl v-show="activeTab === 'technical'" class="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm" role="tabpanel">
           <dt class="text-muted">{{ t('admin.promptAudit.events.requestId') }}</dt><dd class="wrap-anywhere font-mono">{{ event.snapshot.request_id || '—' }}</dd>
+          <template v-if="event.snapshot.client_request_id">
+            <dt class="text-muted">{{ t('admin.riskControl.clientRequestId') }}</dt>
+            <dd class="wrap-anywhere font-mono select-all">{{ event.snapshot.client_request_id }}</dd>
+          </template>
+          <template v-if="event.snapshot.downstream_request_id">
+            <dt class="text-muted">{{ t('admin.riskControl.downstreamRequestId') }}</dt>
+            <dd class="wrap-anywhere font-mono select-all">{{ event.snapshot.downstream_request_id }}</dd>
+          </template>
           <dt class="text-muted">{{ t('admin.promptAudit.events.promptHash') }}</dt><dd class="wrap-anywhere font-mono">{{ event.snapshot.prompt_hash }}</dd>
           <dt class="text-muted">{{ t('admin.promptAudit.events.technical.scanner') }}</dt><dd>{{ event.scanner_backend }} · {{ event.scanner_version }}</dd>
           <dt class="text-muted">{{ t('admin.promptAudit.events.technical.policy') }}</dt><dd class="tabular-nums">{{ event.policy_id }} · v{{ event.policy_version }}</dd>

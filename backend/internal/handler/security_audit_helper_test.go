@@ -4,16 +4,89 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
+
+func TestSecurityAuditRequestIDs(t *testing.T) {
+	for _, caller := range []string{"caller-123", "", strings.Repeat("a", 65), "invalid\tcontrol"} {
+		router := gin.New()
+		router.Use(middleware2.RequestLogger(), middleware2.ClientRequestID())
+		var snapshot securityaudit.PromptSnapshot
+		router.POST("/v1/responses", func(c *gin.Context) {
+			c.Set(securityAuditWSTurnContextKey, 3)
+			req := buildSecurityAuditRequest(c, nil, middleware2.AuthSubject{UserID: 1}, "openai_responses", "gpt-test", []byte(`{"input":"hello"}`), "subsequent_turn")
+			var err error
+			snapshot, err = securityaudit.ExtractPromptSnapshot(req)
+			require.NoError(t, err)
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		req.Header.Set("X-Request-ID", "request-1")
+		req.Header.Set("X-Client-Request-ID", caller)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		require.Equal(t, "request-1:turn:3", snapshot.RequestID)
+		require.NotEmpty(t, snapshot.ClientRequestID)
+		require.Equal(t, w.Header().Get("X-Client-Request-ID"), snapshot.ClientRequestID)
+		require.NotEqual(t, caller, snapshot.ClientRequestID)
+		if caller == "caller-123" {
+			require.Equal(t, caller, snapshot.DownstreamRequestID)
+		} else {
+			require.Empty(t, snapshot.DownstreamRequestID)
+		}
+	}
+}
+
+func TestSecurityAuditTraceWithoutSessionBlocking(t *testing.T) {
+	settings := &contentModerationHandlerSettingRepo{values: map[string]string{
+		service.SettingKeyRiskControlEnabled:       "true",
+		service.SettingKeyCyberSessionBlockEnabled: "false",
+		service.SettingKeyContentModerationConfig:  `{"enabled":true,"mode":"pre_block","all_groups":true,"sample_rate":100,"keyword_blocking_mode":"keyword_only","blocked_keywords":["fixture-word"]}`,
+	}}
+	logs := &contentModerationHandlerTestRepo{}
+	moderation := service.NewContentModerationService(settings, logs, nil, nil, nil, nil, nil, nil)
+	t.Cleanup(moderation.Stop)
+	h := &OpenAIGatewayHandler{
+		gatewayService: &service.OpenAIGatewayService{}, contentModerationService: moderation,
+		securityAuditCoordinator: securityaudit.NewCoordinator(securityaudit.NewLegacyModerationAdapter(moderation), nil),
+	}
+	router := gin.New()
+	router.Use(middleware2.RequestLogger(), middleware2.ClientRequestID())
+	router.POST("/v1/responses", func(c *gin.Context) {
+		key := &service.APIKey{ID: 1, UserID: 7}
+		if c.GetHeader("X-Request-ID") == "provider" {
+			require.Zero(t, h.handleFlaggedPrompt(c, key, nil, nil))
+			return
+		}
+		d := h.checkSecurityAudit(c, nil, key, middleware2.AuthSubject{UserID: 7}, service.ContentModerationProtocolOpenAIResponses, "gpt-test", []byte(`{"input":"fixture-word"}`))
+		require.NotNil(t, d)
+		require.False(t, d.AllowNextStage)
+	})
+	for _, id := range []string{"keyword", "provider"} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		req.Header.Set("X-Request-ID", id)
+		req.Header.Set("X-Client-Request-ID", "caller-"+id)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		require.Eventually(t, func() bool { return len(logs.logSnapshot()) == 1 }, 3*time.Second, 10*time.Millisecond)
+		log := logs.logSnapshot()[0]
+		require.Equal(t, id, log.RequestID)
+		require.Equal(t, "caller-"+id, log.DownstreamRequestID)
+		require.Equal(t, w.Header().Get("X-Client-Request-ID"), log.ClientRequestID)
+		require.Equal(t, map[string]string{"keyword": "keyword_block", "provider": "invalid_prompt"}[id], log.Action)
+		logs.resetLogs()
+	}
+}
 
 func TestCachesSecurityAuditCompletionSkipsWebSocketStages(t *testing.T) {
 	require.True(t, cachesSecurityAuditCompletion("http"))

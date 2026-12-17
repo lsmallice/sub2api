@@ -1539,6 +1539,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	}
 	defer GuardUpstreamFinancialError(c, resp.StatusCode, body)()
 	body = s.redactAgentIdentitySensitiveBody(context.Background(), account, body)
+	markFlaggedPrompt(c, resp.StatusCode, body)
 	if IsGlobalIPBlacklistResponse(body) && (account == nil || account.Platform != PlatformGrok || resp.StatusCode == http.StatusForbidden) {
 		setOpsUpstreamError(c, resp.StatusCode, GlobalIPBlacklistSessionBlockedMessage(), "")
 		return nil, newGlobalIPBlacklistFailoverError(resp.StatusCode, resp.Header, body)

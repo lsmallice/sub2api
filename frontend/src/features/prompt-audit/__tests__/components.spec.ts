@@ -226,6 +226,7 @@ describe('Prompt Audit components', () => {
       created_at: '2026-07-16T00:00:00Z',
       snapshot: {
         request_id: 'req-1', user_id: 1, username: 'alice', user_email: 'alice@example.test',
+        client_request_id: 'gateway-id', downstream_request_id: 'caller-id',
         api_key_id: 2, api_key_name: 'alice-key', group_id: 3, group_name: 'Alpha', provider: 'openai',
         endpoint: '/v1/chat/completions', protocol: 'openai_chat', model: 'gpt-test',
         prompt_hash: 'a'.repeat(64), redacted_preview: 'redacted prompt body', full_prompt: 'complete unmasked prompt body', prompt_length: 20,
@@ -237,6 +238,8 @@ describe('Prompt Audit components', () => {
       global: { stubs: { BaseDialog: DialogStub } },
     })
     const panel = wrapper.get('[data-test="event-detail-tab-panel"]')
+    expect(panel.text()).toContain('gateway-id')
+    expect(panel.text()).toContain('caller-id')
     expect(panel.classes()).toContain('h-[min(62dvh,36rem)]')
     expect(panel.classes()).toContain('overflow-y-auto')
 

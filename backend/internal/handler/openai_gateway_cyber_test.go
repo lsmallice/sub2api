@@ -166,9 +166,12 @@ func TestBuildCyberSessionBlockedOpsEntry(t *testing.T) {
 
 	entryWithKey := buildCyberSessionBlockedOpsEntry(cyberPolicyOpsErrorMeta{
 		RequestID: "req-9", Model: "gpt-5", RequestPath: "/openai/v1/responses",
+		ClientRequestID: "gateway-id", DownstreamRequestID: "caller-id",
 		SessionBlockKey: "abc123",
 	})
 	require.Equal(t, "session_block_key=abc123", entryWithKey.ErrorBody)
+	require.Equal(t, "gateway-id", entryWithKey.ClientRequestID)
+	require.Equal(t, "caller-id", entryWithKey.RequestHeaders["x-client-request-id"])
 }
 
 // TestRejectIfCyberSessionBlocked_FailOpen verifies fail-open paths: nil handler

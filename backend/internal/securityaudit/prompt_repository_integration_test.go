@@ -43,7 +43,7 @@ func openPromptAuditIntegrationDB(t *testing.T) *sql.DB {
 		);
 	`)
 	require.NoError(t, err)
-	for _, name := range []string{"181_prompt_audit.sql", "182_prompt_audit_full_prompt.sql"} {
+	for _, name := range []string{"135_content_moderation.sql", "181_prompt_audit.sql", "182_prompt_audit_full_prompt.sql", "489_moderation_request_ids.sql"} {
 		migration, err := os.ReadFile(filepath.Join("..", "..", "migrations", name))
 		require.NoError(t, err)
 		// The migration runner can retry an interrupted deployment; the migration
@@ -74,6 +74,7 @@ func insertIdentity(t *testing.T, db *sql.DB, table string) int64 {
 func integrationSnapshot(seed string) PromptSnapshot {
 	return PromptSnapshot{
 		RequestID: "request-" + seed, UsernameSnapshot: "user-" + seed,
+		ClientRequestID: "gateway-" + seed, DownstreamRequestID: "caller-" + seed,
 		UserEmailSnapshot: "user-" + seed + "@example.test", APIKeyNameSnapshot: "key-" + seed,
 		GroupName: "group-" + seed, Provider: "openai", Endpoint: "/v1/chat/completions",
 		Protocol: "openai_chat", Model: "gpt-test", PromptHash: strings.Repeat(seed[:1], 64),
@@ -234,6 +235,8 @@ func TestPromptAuditRepositoryAdmissionClaimFencingAndEventTransaction(t *testin
 		rejected++
 	}
 	require.NotNil(t, accepted)
+	require.NotEmpty(t, accepted.Snapshot.ClientRequestID)
+	require.NotEmpty(t, accepted.Snapshot.DownstreamRequestID)
 	require.Equal(t, 1, rejected)
 	stats, err := repo.QueueStats(ctx)
 	require.NoError(t, err)
@@ -307,6 +310,13 @@ func TestPromptAuditRepositoryForeignKeysFiltersAndStableIdentitySnapshots(t *te
 	event, err := repo.RecordBlocking(ctx, snapshot, 7, integrationResult(EventCritical), true)
 	require.NoError(t, err)
 	require.NotNil(t, event)
+	for _, id := range []string{snapshot.RequestID, snapshot.ClientRequestID, snapshot.DownstreamRequestID} {
+		found, err := repo.ListEvents(ctx, EventFilter{RequestID: id, Keyword: id}, 1, 10)
+		require.NoError(t, err)
+		require.Len(t, found.Items, 1)
+		require.Equal(t, snapshot.ClientRequestID, found.Items[0].Snapshot.ClientRequestID)
+		require.Equal(t, snapshot.DownstreamRequestID, found.Items[0].Snapshot.DownstreamRequestID)
+	}
 
 	start, end := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
 	page, err := repo.ListEvents(ctx, EventFilter{

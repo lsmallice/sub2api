@@ -59,6 +59,11 @@ func isOpenAIDeterministicRequestError(status int, payload []byte) bool {
 		isUpstreamCorruptedGzipRequestBody400(http.StatusBadRequest, []byte(errObj.Raw)) {
 		return false
 	}
+	// A safety refusal with this exact provider code and message is final
+	// for the request, even in pools configured to retry generic HTTP 400s.
+	if flaggedPromptError(code, message) {
+		return true
+	}
 	combined := code + " " + typ + " " + message
 	for _, marker := range []string{"rate_limit", "rate limit", "quota", "usage limit", "billing", "credit", "balance",
 		"authentication", "unauthorized", "invalid_api_key", "token has expired", "token_expired", "permission",
@@ -146,6 +151,7 @@ func normalizeOpenAIRequestError(payload []byte) ([]byte, bool) {
 // existing generic-error returns without turning them into a failover request.
 func markOpenAIRequestError(c *gin.Context, status int, payload []byte) {
 	if c != nil && isOpenAIDeterministicRequestError(status, payload) {
+		markFlaggedPrompt(c, status, payload)
 		c.Set(openAIRequestErrorKey, true)
 		var usage OpenAIUsage
 		parseOpenAIWSResponseUsageFromCompletedEvent(payload, &usage)

@@ -120,7 +120,7 @@ func (s *PromptService) Enqueue(_ context.Context, req Request) error {
 		if s.metrics != nil {
 			s.metrics.IncDropped()
 		}
-		LogWarn(EventEnqueueDropped, map[string]any{"request_id": req.RequestID, "status": "dropped", "error_code": "local_enqueue_busy"})
+		LogWarn(EventEnqueueDropped, map[string]any{"request_id": req.RequestID, "client_request_id": req.ClientRequestID, "status": "dropped", "error_code": "local_enqueue_busy"})
 		return nil
 	}
 	s.lifecycleMu.Lock()

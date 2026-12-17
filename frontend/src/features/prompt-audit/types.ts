@@ -136,6 +136,8 @@ export interface PromptAuditRuntime {
 
 export interface PromptSnapshot {
   request_id: string
+  client_request_id?: string
+  downstream_request_id?: string
   user_id: number
   username: string
   user_email: string

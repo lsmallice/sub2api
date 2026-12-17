@@ -13,6 +13,19 @@ import (
 
 const clientRequestIDHeader = "X-Client-Request-ID"
 
+// DownstreamRequestID is the optional caller-supplied trace, distinct from
+// the gateway's ClientRequestID. Never use it for billing or deduplication.
+func DownstreamRequestID(c *gin.Context) string {
+	if c == nil || c.Request == nil {
+		return ""
+	}
+	id, valid := normalizeCorrelationID(c.GetHeader(clientRequestIDHeader))
+	if !valid || strings.ContainsAny(id, "\x00\r\n\t") {
+		return ""
+	}
+	return id
+}
+
 // ClientRequestID ensures every request has a unique client_request_id in request.Context().
 //
 // This is used by the Ops monitoring module for end-to-end request correlation.

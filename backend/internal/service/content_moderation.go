@@ -346,18 +346,20 @@ type ContentModerationModelFilter struct {
 }
 
 type ContentModerationCheckInput struct {
-	RequestID  string
-	UserID     int64
-	UserEmail  string
-	APIKeyID   int64
-	APIKeyName string
-	GroupID    *int64
-	GroupName  string
-	Endpoint   string
-	Provider   string
-	Model      string
-	Protocol   string
-	Body       []byte
+	RequestID           string
+	ClientRequestID     string
+	DownstreamRequestID string
+	UserID              int64
+	UserEmail           string
+	APIKeyID            int64
+	APIKeyName          string
+	GroupID             *int64
+	GroupName           string
+	Endpoint            string
+	Provider            string
+	Model               string
+	Protocol            string
+	Body                []byte
 }
 
 type ContentModerationInput struct {
@@ -426,35 +428,37 @@ type ContentModerationDecision struct {
 }
 
 type ContentModerationLog struct {
-	EngineMeta        *ContentModerationEngineMeta `json:"engine_meta,omitempty"`
-	ID                int64                        `json:"id"`
-	RequestID         string                       `json:"request_id"`
-	UserID            *int64                       `json:"user_id,omitempty"`
-	UserEmail         string                       `json:"user_email"`
-	APIKeyID          *int64                       `json:"api_key_id,omitempty"`
-	APIKeyName        string                       `json:"api_key_name"`
-	GroupID           *int64                       `json:"group_id,omitempty"`
-	GroupName         string                       `json:"group_name"`
-	Endpoint          string                       `json:"endpoint"`
-	Provider          string                       `json:"provider"`
-	Model             string                       `json:"model"`
-	Mode              string                       `json:"mode"`
-	Action            string                       `json:"action"`
-	Flagged           bool                         `json:"flagged"`
-	HighestCategory   string                       `json:"highest_category"`
-	HighestScore      float64                      `json:"highest_score"`
-	MatchedKeyword    string                       `json:"matched_keyword"`
-	CategoryScores    map[string]float64           `json:"category_scores"`
-	ThresholdSnapshot map[string]float64           `json:"threshold_snapshot"`
-	InputExcerpt      string                       `json:"input_excerpt"`
-	UpstreamLatencyMS *int                         `json:"upstream_latency_ms,omitempty"`
-	Error             string                       `json:"error"`
-	ViolationCount    int                          `json:"violation_count"`
-	AutoBanned        bool                         `json:"auto_banned"`
-	EmailSent         bool                         `json:"email_sent"`
-	UserStatus        string                       `json:"user_status"`
-	QueueDelayMS      *int                         `json:"queue_delay_ms,omitempty"`
-	CreatedAt         time.Time                    `json:"created_at"`
+	EngineMeta          *ContentModerationEngineMeta `json:"engine_meta,omitempty"`
+	ID                  int64                        `json:"id"`
+	RequestID           string                       `json:"request_id"`
+	ClientRequestID     string                       `json:"client_request_id,omitempty"`
+	DownstreamRequestID string                       `json:"downstream_request_id,omitempty"`
+	UserID              *int64                       `json:"user_id,omitempty"`
+	UserEmail           string                       `json:"user_email"`
+	APIKeyID            *int64                       `json:"api_key_id,omitempty"`
+	APIKeyName          string                       `json:"api_key_name"`
+	GroupID             *int64                       `json:"group_id,omitempty"`
+	GroupName           string                       `json:"group_name"`
+	Endpoint            string                       `json:"endpoint"`
+	Provider            string                       `json:"provider"`
+	Model               string                       `json:"model"`
+	Mode                string                       `json:"mode"`
+	Action              string                       `json:"action"`
+	Flagged             bool                         `json:"flagged"`
+	HighestCategory     string                       `json:"highest_category"`
+	HighestScore        float64                      `json:"highest_score"`
+	MatchedKeyword      string                       `json:"matched_keyword"`
+	CategoryScores      map[string]float64           `json:"category_scores"`
+	ThresholdSnapshot   map[string]float64           `json:"threshold_snapshot"`
+	InputExcerpt        string                       `json:"input_excerpt"`
+	UpstreamLatencyMS   *int                         `json:"upstream_latency_ms,omitempty"`
+	Error               string                       `json:"error"`
+	ViolationCount      int                          `json:"violation_count"`
+	AutoBanned          bool                         `json:"auto_banned"`
+	EmailSent           bool                         `json:"email_sent"`
+	UserStatus          string                       `json:"user_status"`
+	QueueDelayMS        *int                         `json:"queue_delay_ms,omitempty"`
+	CreatedAt           time.Time                    `json:"created_at"`
 }
 
 type ContentModerationLogFilter struct {
@@ -2444,27 +2448,29 @@ func (s *ContentModerationService) buildLog(input ContentModerationCheckInput, c
 		apiKeyID = cloneInt64Ptr(&input.APIKeyID)
 	}
 	return &ContentModerationLog{
-		RequestID:         input.RequestID,
-		UserID:            userID,
-		UserEmail:         input.UserEmail,
-		APIKeyID:          apiKeyID,
-		APIKeyName:        input.APIKeyName,
-		GroupID:           cloneInt64Ptr(input.GroupID),
-		GroupName:         input.GroupName,
-		Endpoint:          input.Endpoint,
-		Provider:          input.Provider,
-		Model:             input.Model,
-		Mode:              cfg.Mode,
-		Action:            action,
-		Flagged:           flagged,
-		HighestCategory:   highestCategory,
-		HighestScore:      highestScore,
-		CategoryScores:    cloneFloatMap(scores),
-		ThresholdSnapshot: cloneFloatMap(cfg.Thresholds),
-		InputExcerpt:      trimRunes(redactContentModerationSecrets(moderationLogFullText(input, text)), maxModerationLogExcerptRunes),
-		UpstreamLatencyMS: latency,
-		QueueDelayMS:      queueDelay,
-		Error:             errText,
+		RequestID:           input.RequestID,
+		ClientRequestID:     input.ClientRequestID,
+		DownstreamRequestID: input.DownstreamRequestID,
+		UserID:              userID,
+		UserEmail:           input.UserEmail,
+		APIKeyID:            apiKeyID,
+		APIKeyName:          input.APIKeyName,
+		GroupID:             cloneInt64Ptr(input.GroupID),
+		GroupName:           input.GroupName,
+		Endpoint:            input.Endpoint,
+		Provider:            input.Provider,
+		Model:               input.Model,
+		Mode:                cfg.Mode,
+		Action:              action,
+		Flagged:             flagged,
+		HighestCategory:     highestCategory,
+		HighestScore:        highestScore,
+		CategoryScores:      cloneFloatMap(scores),
+		ThresholdSnapshot:   cloneFloatMap(cfg.Thresholds),
+		InputExcerpt:        trimRunes(redactContentModerationSecrets(moderationLogFullText(input, text)), maxModerationLogExcerptRunes),
+		UpstreamLatencyMS:   latency,
+		QueueDelayMS:        queueDelay,
+		Error:               errText,
 	}
 }
 
@@ -3960,15 +3966,17 @@ func maskSecretTail(secret string) string {
 
 // CyberPolicyRecordInput 是一次 cyber_policy 硬阻断的风控记录入参。
 type CyberPolicyRecordInput struct {
-	RequestID  string
-	UserID     int64
-	UserEmail  string
-	APIKeyID   int64
-	APIKeyName string
-	GroupID    *int64
-	GroupName  string
-	Endpoint   string
-	Model      string
+	RequestID           string
+	ClientRequestID     string
+	DownstreamRequestID string
+	UserID              int64
+	UserEmail           string
+	APIKeyID            int64
+	APIKeyName          string
+	GroupID             *int64
+	GroupName           string
+	Endpoint            string
+	Model               string
 	// RequestBody 是本次请求的原始入站请求体。风控中心详情要展示
 	// 「用户最后一轮输入」，而不是上游错误文本；因此必须在这里带上原始
 	// payload，由服务层按 endpoint 解析出最后一轮用户消息。
@@ -4068,24 +4076,26 @@ func (s *ContentModerationService) RecordCyberPolicyEvent(ctx context.Context, i
 		lastUserTurn = extractCyberPolicyLastUserTurn(in.Endpoint, in.RequestBody)
 	}
 	log := &ContentModerationLog{
-		RequestID:       in.RequestID,
-		UserID:          userID,
-		UserEmail:       in.UserEmail,
-		APIKeyID:        apiKeyID,
-		APIKeyName:      in.APIKeyName,
-		GroupID:         cloneInt64Ptr(in.GroupID),
-		GroupName:       in.GroupName,
-		Endpoint:        in.Endpoint,
-		Provider:        "openai",
-		Model:           in.Model,
-		Mode:            "post_upstream",
-		Action:          ContentModerationActionCyberPolicy,
-		Flagged:         true,
-		HighestCategory: "cyber_policy",
-		HighestScore:    1.0,
-		InputExcerpt:    trimRunes(redactContentModerationSecrets(lastUserTurn), maxModerationLogExcerptRunes),
-		Error:           trimRunes(redactContentModerationSecrets(errBody), maxModerationExcerptRunes*4),
-		CreatedAt:       time.Now(),
+		RequestID:           in.RequestID,
+		ClientRequestID:     in.ClientRequestID,
+		DownstreamRequestID: in.DownstreamRequestID,
+		UserID:              userID,
+		UserEmail:           in.UserEmail,
+		APIKeyID:            apiKeyID,
+		APIKeyName:          in.APIKeyName,
+		GroupID:             cloneInt64Ptr(in.GroupID),
+		GroupName:           in.GroupName,
+		Endpoint:            in.Endpoint,
+		Provider:            "openai",
+		Model:               in.Model,
+		Mode:                "post_upstream",
+		Action:              ContentModerationActionCyberPolicy,
+		Flagged:             true,
+		HighestCategory:     "cyber_policy",
+		HighestScore:        1.0,
+		InputExcerpt:        trimRunes(redactContentModerationSecrets(lastUserTurn), maxModerationLogExcerptRunes),
+		Error:               trimRunes(redactContentModerationSecrets(errBody), maxModerationExcerptRunes*4),
+		CreatedAt:           time.Now(),
 	}
 	// 开关开时 cyber_policy 不参与封号计数：当次不判定（此处跳过），
 	// 历史行由 CountFlaggedByUserSince 的 excludeCyberPolicy 排除。

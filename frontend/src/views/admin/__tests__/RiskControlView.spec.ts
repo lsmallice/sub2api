@@ -488,6 +488,8 @@ describe('admin RiskControlView', () => {
         {
           id: 1,
           request_id: 'req-kw-obs',
+          client_request_id: 'gateway-id',
+          downstream_request_id: 'caller-id',
           user_id: 10,
           user_email: 'obs@example.com',
           api_key_id: 2,
@@ -579,6 +581,9 @@ describe('admin RiskControlView', () => {
     const engineMeta = wrapper.get('[data-test="audit-engine-meta"]').text()
     expect(engineMeta).toContain('admin.riskControl.localKeywordSource')
     expect(engineMeta).not.toContain('admin.riskControl.legacyAuditSource')
+    expect(wrapper.text()).toContain('req-kw-obs')
+    expect(wrapper.text()).toContain('gateway-id')
+    expect(wrapper.text()).toContain('caller-id')
   })
 
   it('defaults cyber_policy_exclude_from_ban_count to true when omitted by API', async () => {

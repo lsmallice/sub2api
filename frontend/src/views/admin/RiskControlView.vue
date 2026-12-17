@@ -282,7 +282,7 @@
             <template #highest-cell="{ row }">
               <div class="whitespace-nowrap">
                 <p>{{ row.original.highest_category || '-' }}</p>
-                <p class="text-xs tabular-nums text-dimmed">{{ percent(row.original.highest_score) }}</p>
+                <p v-if="row.original.highest_category !== 'invalid_prompt'" class="text-xs tabular-nums text-dimmed">{{ percent(row.original.highest_score) }}</p>
                 <p
                   v-if="row.original.matched_keyword"
                   class="mt-0.5 text-xs font-medium"
@@ -948,7 +948,21 @@
             </div>
             <div class="min-w-0">
               <dt class="text-xs text-muted">{{ t('admin.riskControl.table.highest') }}</dt>
-              <dd class="mt-1 truncate text-sm font-medium text-highlighted">{{ inputDetailRow.highest_category || '-' }} / {{ percent(inputDetailRow.highest_score) }}</dd>
+              <dd class="mt-1 truncate text-sm font-medium text-highlighted">
+                {{ inputDetailRow.highest_category || '-' }}<template v-if="inputDetailRow.highest_category !== 'invalid_prompt'"> / {{ percent(inputDetailRow.highest_score) }}</template>
+              </dd>
+            </div>
+            <div v-if="inputDetailRow.request_id" class="min-w-0 sm:col-span-2">
+              <dt class="text-xs text-muted">{{ t('admin.promptAudit.events.requestId') }}</dt>
+              <dd class="mt-1 wrap-anywhere font-mono text-sm select-all">{{ inputDetailRow.request_id }}</dd>
+            </div>
+            <div v-if="inputDetailRow.client_request_id" class="min-w-0 sm:col-span-2">
+              <dt class="text-xs text-muted">{{ t('admin.riskControl.clientRequestId') }}</dt>
+              <dd class="mt-1 wrap-anywhere font-mono text-sm select-all">{{ inputDetailRow.client_request_id }}</dd>
+            </div>
+            <div v-if="inputDetailRow.downstream_request_id" class="min-w-0 sm:col-span-2">
+              <dt class="text-xs text-muted">{{ t('admin.riskControl.downstreamRequestId') }}</dt>
+              <dd class="mt-1 wrap-anywhere font-mono text-sm select-all">{{ inputDetailRow.downstream_request_id }}</dd>
             </div>
             <div v-if="inputDetailRow.matched_keyword" class="min-w-0">
               <dt class="text-xs" :class="inputDetailRow.action === 'keyword_block' ? 'text-error' : 'text-warning'">{{ t('admin.riskControl.matchedKeyword') }}</dt>
@@ -1960,6 +1974,7 @@ function canUnbanRow(row: ContentModerationLog): boolean {
 }
 
 function inputSummaryText(row: ContentModerationLog): string {
+  if (row.highest_category === 'invalid_prompt') return row.client_request_id || row.request_id || '-'
   const text = row.input_excerpt || row.error || '-'
   if (text.length <= 80) return text
   return `${text.slice(0, 80)}…`
@@ -2240,6 +2255,7 @@ function isKeywordObserveRow(row: ContentModerationLog): boolean {
 }
 
 function fallbackAuditSource(row: ContentModerationLog): string {
+  if (row.highest_category === 'invalid_prompt') return row.action
   if (row.action === 'keyword_block' || isKeywordObserveRow(row)) {
     return t('admin.riskControl.localKeywordSource')
   }
@@ -2253,6 +2269,9 @@ function fallbackAuditSource(row: ContentModerationLog): string {
 }
 
 function resultLabel(row: ContentModerationLog): string {
+  if (row.action === 'invalid_prompt') return t('admin.riskControl.action.promptRejected')
+  if (row.action === 'invalid_prompt_hash_blocked') return t('admin.riskControl.action.promptHashBlocked')
+  if (row.action === 'invalid_prompt_session_blocked') return t('admin.riskControl.action.promptSessionBlocked')
   if (row.action === 'cyber_policy') return t('admin.riskControl.action.cyberPolicy')
   if (row.action === 'keyword_block') return t('admin.riskControl.action.keywordBlock')
   if (row.action === 'hash_block') return t('admin.riskControl.action.hashBlock')
@@ -2264,6 +2283,7 @@ function resultLabel(row: ContentModerationLog): string {
 }
 
 function resultBadgeColor(row: ContentModerationLog): BadgeColor {
+  if (row.highest_category === 'invalid_prompt') return 'error'
   if (row.action === 'block' || row.action === 'keyword_block' || row.action === 'hash_block' || row.action === 'cyber_policy') return 'error'
   if (row.action === 'error' || row.error) return 'neutral'
   if (row.flagged) return 'warning'

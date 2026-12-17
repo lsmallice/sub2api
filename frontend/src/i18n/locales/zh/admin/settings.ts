@@ -173,8 +173,8 @@ export default {
           configureLink: '前往 风控中心 配置内容审计',
           enabled: '启用风控中心',
           enabledHint: '关闭后管理员侧边栏入口隐藏，网关内容审计不会执行。',
-          cyberSessionBlock: 'cyber 会话自动屏蔽',
-          cyberSessionBlockHint: '开启后,被上游网络安全策略(cyber_policy)拦截的会话将在 TTL 内被本地屏蔽,不再发往上游。仅屏蔽该会话,不影响同 Key 其他会话。',
+          cyberSessionBlock: '安全策略会话屏蔽',
+          cyberSessionBlockHint: '上游返回 cyber_policy 或明确违反使用政策的 invalid_prompt 时，在屏蔽时长内拦截同一 Key 的相关会话和重复内容。普通参数错误不触发屏蔽。',
           cyberSessionBlockTTL: '屏蔽时长(秒)',
         },
         affiliate: {

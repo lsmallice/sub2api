@@ -87,6 +87,9 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	setOpsRequestContext(c, reqModel, reqStream)
 	setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(reqStream, false)))
 
+	if h.rejectFlaggedPrompt(c, apiKey, body, false) {
+		return
+	}
 	if decision := h.checkSecurityAudit(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIChat, reqModel, body); decision != nil && !decision.AllowNextStage {
 		h.openAISecurityAuditError(c, decision)
 		return
@@ -436,6 +439,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			}()
 			return h.gatewayService.ForwardAsChatCompletions(forwardCtx, c, account, currentForwardBody, promptCacheKey, "")
 		}()
+		h.recordFlaggedPrompt(c, apiKey, body, precomputedCyberPlan.flaggedKeys)
 		var cyberBlockBodyChat []byte
 		payloadHash := precomputedRequestPayloadHash
 		if service.GetOpsCyberPolicy(c) != nil {
