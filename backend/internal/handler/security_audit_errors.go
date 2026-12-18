@@ -15,7 +15,7 @@ import (
 )
 
 func (h *OpenAIGatewayHandler) openAISecurityAuditError(c *gin.Context, decision *securityaudit.Decision) {
-	if decision == nil {
+	if decision == nil || writeLocalPolicyHTTP(c, h.contentModerationService, localPolicyReason(decision)) {
 		return
 	}
 	if decision.Legacy != nil && decision.Legacy.Blocked {
@@ -32,7 +32,7 @@ func (h *OpenAIGatewayHandler) openAISecurityAuditError(c *gin.Context, decision
 }
 
 func (h *GatewayHandler) openAISecurityAuditError(c *gin.Context, decision *securityaudit.Decision) {
-	if decision == nil {
+	if decision == nil || writeLocalPolicyHTTP(c, h.contentModerationService, localPolicyReason(decision)) {
 		return
 	}
 	if decision.Legacy != nil && decision.Legacy.Blocked {
@@ -49,7 +49,7 @@ func (h *GatewayHandler) openAISecurityAuditError(c *gin.Context, decision *secu
 }
 
 func (h *GatewayHandler) responsesSecurityAuditError(c *gin.Context, decision *securityaudit.Decision) {
-	if decision == nil {
+	if decision == nil || writeLocalPolicyHTTP(c, h.contentModerationService, localPolicyReason(decision)) {
 		return
 	}
 	if decision.Legacy != nil && decision.Legacy.Blocked {
@@ -62,7 +62,7 @@ func (h *GatewayHandler) responsesSecurityAuditError(c *gin.Context, decision *s
 }
 
 func (h *GatewayHandler) anthropicSecurityAuditError(c *gin.Context, decision *securityaudit.Decision) {
-	if decision == nil {
+	if decision == nil || writeLocalPolicyHTTP(c, h.contentModerationService, localPolicyReason(decision)) {
 		return
 	}
 	if decision.Legacy != nil && decision.Legacy.Blocked {
@@ -79,7 +79,7 @@ func (h *GatewayHandler) anthropicSecurityAuditError(c *gin.Context, decision *s
 }
 
 func (h *OpenAIGatewayHandler) anthropicSecurityAuditError(c *gin.Context, decision *securityaudit.Decision) {
-	if decision == nil {
+	if decision == nil || writeLocalPolicyHTTP(c, h.contentModerationService, localPolicyReason(decision)) {
 		return
 	}
 	if decision.Legacy != nil && decision.Legacy.Blocked {
@@ -122,8 +122,8 @@ func googleSecurityAuditError(c *gin.Context, decision *securityaudit.Decision) 
 	}})
 }
 
-func writeSecurityAuditWSError(ctx context.Context, conn service.GatewayClientWebSocket, decision *securityaudit.Decision) {
-	if conn == nil || decision == nil {
+func (h *OpenAIGatewayHandler) writeSecurityAuditWSError(c *gin.Context, ctx context.Context, conn service.GatewayClientWebSocket, decision *securityaudit.Decision) {
+	if conn == nil || decision == nil || h.writeLocalPolicyWS(c, conn, localPolicyReason(decision)) {
 		return
 	}
 	if decision.Legacy != nil && decision.Legacy.Blocked {

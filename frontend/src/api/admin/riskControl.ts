@@ -43,6 +43,7 @@ export interface ContentModerationConfig {
   worker_count: number
   queue_size: number
   block_status: number
+  policy_response_200?: boolean
   block_message: string
   email_on_hit: boolean
   email_cooldown_minutes?: number
@@ -132,6 +133,7 @@ export interface UpdateContentModerationConfig {
   worker_count?: number
   queue_size?: number
   block_status?: number
+  policy_response_200?: boolean
   block_message?: string
   email_on_hit?: boolean
   email_cooldown_minutes?: number

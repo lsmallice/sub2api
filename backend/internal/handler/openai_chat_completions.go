@@ -439,7 +439,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			}()
 			return h.gatewayService.ForwardAsChatCompletions(forwardCtx, c, account, currentForwardBody, promptCacheKey, "")
 		}()
-		h.recordFlaggedPrompt(c, apiKey, body, precomputedCyberPlan.flaggedKeys)
+		h.recordFlaggedPrompt(c, apiKey, body, precomputedCyberPlan.flaggedKeys, precomputedCyberLastUserTurn)
 		var cyberBlockBodyChat []byte
 		payloadHash := precomputedRequestPayloadHash
 		if service.GetOpsCyberPolicy(c) != nil {

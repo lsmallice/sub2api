@@ -1585,6 +1585,12 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 		if c.GetBool(opsDedicatedErrorRecordedKey) {
 			return
 		}
+		if v, ok := c.Get(localPolicyResponseKey); ok {
+			if block, ok := v.(localPolicyResponse); ok {
+				logLocalPolicyResponse(c, ops, block)
+				return
+			}
+		}
 
 		if shouldSkipOpsErrorLogForCyber(c) {
 			return

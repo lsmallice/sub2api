@@ -26,6 +26,10 @@ import (
 const flaggedFixture = `{"error":{"type":"invalid_request_error","code":"invalid_prompt","message":"Invalid prompt: your prompt was flagged as potentially violating our usage policies. Please try again with a different prompt."}}`
 
 func newFlaggedPromptRouter(t *testing.T, cache service.GatewayCache, upstream service.HTTPUpstream, logs *contentModerationHandlerTestRepo) http.Handler {
+	return flaggedPromptRouterWithConfig(t, cache, upstream, logs, "")
+}
+
+func flaggedPromptRouterWithConfig(t *testing.T, cache service.GatewayCache, upstream service.HTTPUpstream, logs *contentModerationHandlerTestRepo, moderationConfig string) http.Handler {
 	t.Helper()
 	gid := int64(44)
 	cfg := &config.Config{RunMode: config.RunModeSimple}
@@ -34,6 +38,7 @@ func newFlaggedPromptRouter(t *testing.T, cache service.GatewayCache, upstream s
 	cfg.Gateway.FailoverOn400 = true
 	account := service.Account{ID: 2, Name: "test", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Concurrency: 10, GroupIDs: []int64{gid}, Credentials: map[string]any{"api_key": "fixture", "base_url": "https://api.example.test"}, Extra: map[string]any{"openai_passthrough": true}}
 	settingsRepo := &contentModerationHandlerSettingRepo{values: map[string]string{
+		service.SettingKeyContentModerationConfig:  moderationConfig,
 		service.SettingKeyRiskControlEnabled:       "true",
 		service.SettingKeyCyberSessionBlockEnabled: "true", service.SettingKeyCyberSessionBlockTTLSeconds: "60",
 	}}
@@ -130,7 +135,11 @@ func TestFlaggedPromptRejectsReplayAndSessionBeforeUpstream(t *testing.T) {
 				require.Equal(t, "caller-"+row.RequestID, row.DownstreamRequestID)
 				require.Equal(t, actions[row.RequestID], row.Action)
 				require.Equal(t, "risk_control_log_only", row.Mode)
-				require.Empty(t, row.InputExcerpt)
+				want := "test input"
+				if row.RequestID == "second" {
+					want = "changed input"
+				}
+				require.Equal(t, want, row.InputExcerpt)
 				require.Zero(t, row.ViolationCount)
 				delete(responses, row.RequestID)
 			}
@@ -219,7 +228,7 @@ func TestFlaggedPromptAfterPartialStream(t *testing.T) {
 	logs := &contentModerationHandlerTestRepo{}
 	router := newFlaggedPromptRouter(t, repository.NewGatewayCache(client), upstream, logs)
 	fresh := func() *http.Request {
-		body := `{"model":"gpt-5.4","stream":true,"input":"` + strings.Repeat("q", 64<<10) + `"}`
+		body := `{"model":"gpt-5.4","stream":true,"input":"partial fixture token=abcd123456789 ` + strings.Repeat("q", 64<<10) + `"}`
 		r := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("X-Client-Request-ID", "stream-caller")
@@ -248,6 +257,11 @@ func TestFlaggedPromptAfterPartialStream(t *testing.T) {
 	router.ServeHTTP(retry, fresh())
 	require.Equal(t, http.StatusForbidden, retry.Code, retry.Body.String())
 	require.Contains(t, retry.Body.String(), "invalid_prompt_hash_blocked")
+	require.Eventually(t, func() bool { return len(logs.logSnapshot()) == 2 }, 3*time.Second, 10*time.Millisecond)
+	for _, row := range logs.logSnapshot() {
+		require.Contains(t, row.InputExcerpt, "partial fixture")
+		require.NotContains(t, row.InputExcerpt, "abcd123456789")
+	}
 	require.Equal(t, int32(1), calls.Load())
 	require.Equal(t, int64(2), OpsErrorLogQueueLength())
 	for _, response := range []http.Header{out.Header(), retry.Header()} {
@@ -259,6 +273,16 @@ func TestFlaggedPromptAfterPartialStream(t *testing.T) {
 }
 
 func TestFlaggedPromptWSStopsNextTurn(t *testing.T) {
+	for _, compat := range []bool{false, true} {
+		name := "legacy"
+		if compat {
+			name = "policy"
+		}
+		t.Run(name, func(t *testing.T) { testFlaggedPromptWSStopsNextTurn(t, compat) })
+	}
+}
+
+func testFlaggedPromptWSStopsNextTurn(t *testing.T, compat bool) {
 	var calls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := coderws.Accept(w, r, nil)
@@ -281,7 +305,7 @@ func TestFlaggedPromptWSStopsNextTurn(t *testing.T) {
 		}
 	}))
 	defer upstream.Close()
-	harness := newOpenAIWSPassthroughHandlerHarness(t, upstream.URL)
+	harness := newOpenAIWSPassthroughHandlerHarnessWithPolicy(t, upstream.URL, compat)
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	require.NoError(t, harness.clientConn.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","input":"hello"}`)))
@@ -289,6 +313,11 @@ func TestFlaggedPromptWSStopsNextTurn(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(reply), "invalid_prompt")
 	require.NoError(t, harness.clientConn.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","input":"another turn"}`)))
+	if compat {
+		_, frame, readErr := harness.clientConn.Read(ctx)
+		require.NoError(t, readErr)
+		requirePolicyEvent(t, frame)
+	}
 	_, _, err = harness.clientConn.Read(ctx)
 	require.Equal(t, coderws.StatusPolicyViolation, coderws.CloseStatus(err))
 	select {

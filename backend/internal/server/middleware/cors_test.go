@@ -144,6 +144,8 @@ func TestCORS_ExposesForwardedCacheHeadersToBrowsers(t *testing.T) {
 				"msh-usage-cache-write-tokens-1h",
 				"msh-context-cache-token-saved",
 				"x-request-id",
+				"x-client-request-id",
+				"x-security-policy",
 				// Exposed before this change; must stay.
 				"etag",
 				"server-timing",

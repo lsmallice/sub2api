@@ -65,7 +65,7 @@ func TestSecurityAuditTraceWithoutSessionBlocking(t *testing.T) {
 	router.POST("/v1/responses", func(c *gin.Context) {
 		key := &service.APIKey{ID: 1, UserID: 7}
 		if c.GetHeader("X-Request-ID") == "provider" {
-			require.Zero(t, h.handleFlaggedPrompt(c, key, nil, nil))
+			require.Zero(t, h.handleFlaggedPrompt(c, key, nil, nil, ""))
 			return
 		}
 		d := h.checkSecurityAudit(c, nil, key, middleware2.AuthSubject{UserID: 7}, service.ContentModerationProtocolOpenAIResponses, "gpt-test", []byte(`{"input":"fixture-word"}`))

@@ -43,6 +43,7 @@ type contentModerationConfigRequest struct {
 	WorkerCount          *int                                                 `json:"worker_count"`
 	QueueSize            *int                                                 `json:"queue_size"`
 	BlockStatus          *int                                                 `json:"block_status"`
+	PolicyResponse200    *bool                                                `json:"policy_response_200"`
 	BlockMessage         *string                                              `json:"block_message"`
 	EmailOnHit           *bool                                                `json:"email_on_hit"`
 	EmailCooldownMinutes *int                                                 `json:"email_cooldown_minutes"`
@@ -115,6 +116,7 @@ func (h *ContentModerationHandler) UpdateConfig(c *gin.Context) {
 		WorkerCount:                    req.WorkerCount,
 		QueueSize:                      req.QueueSize,
 		BlockStatus:                    req.BlockStatus,
+		PolicyResponse200:              req.PolicyResponse200,
 		BlockMessage:                   req.BlockMessage,
 		EmailOnHit:                     req.EmailOnHit,
 		EmailCooldownMinutes:           req.EmailCooldownMinutes,

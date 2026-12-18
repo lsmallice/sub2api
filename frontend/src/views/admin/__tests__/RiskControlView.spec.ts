@@ -586,6 +586,48 @@ describe('admin RiskControlView', () => {
     expect(wrapper.text()).toContain('caller-id')
   })
 
+  it('keeps the original block status across a policy response change and reload', async () => {
+    getConfig.mockResolvedValue({ ...baseConfig(), block_status: 451 })
+    const create = () => mount(RiskControlView, {
+      global: { stubs: {
+        AppLayout: AppLayoutStub, BaseDialog: BaseDialogStub, Icon: true, Select: true,
+        Pagination: true, ModelWhitelistSelector: ModelWhitelistSelectorStub, ProxySelector: true,
+        Toggle: defineComponent({
+          props: { modelValue: Boolean }, emits: ['update:modelValue'],
+          template: '<button :aria-pressed="modelValue" @click="$emit(\'update:modelValue\', !modelValue)" />',
+        }),
+      } },
+    })
+    const open = async (wrapper: VueWrapper) => {
+      await flushPromises()
+      await pressButtonByText(wrapper, 'admin.riskControl.openSettings')
+      await pressButtonByText(wrapper, 'admin.riskControl.tabs.response')
+      await flushPromises()
+      return wrapper.get('[data-test="policy-response-200"]')
+    }
+    const first = create()
+    const toggle = await open(first)
+    expect(toggle.attributes('aria-pressed')).toBe('false')
+    await toggle.trigger('click')
+    await flushPromises()
+    expect(first.findAll('input').some(el => el.element.disabled && el.element.value === '200')).toBe(true)
+    await pressButtonByText(first, 'admin.riskControl.saveConfig')
+    await flushPromises()
+    expect(updateConfig).toHaveBeenCalledWith(expect.objectContaining({ policy_response_200: true, block_status: 451 }))
+    first.unmount()
+    getConfig.mockResolvedValue({ ...baseConfig(), policy_response_200: true, block_status: 451 })
+    const second = create()
+    const reloaded = await open(second)
+    expect(reloaded.attributes('aria-pressed')).toBe('true')
+    await reloaded.trigger('click')
+    await flushPromises()
+    expect(second.findAll('input').some(el => !el.element.disabled && el.element.value === '451')).toBe(true)
+    await pressButtonByText(second, 'admin.riskControl.saveConfig')
+    await flushPromises()
+    expect(updateConfig).toHaveBeenLastCalledWith(expect.objectContaining({ policy_response_200: false, block_status: 451 }))
+    second.unmount()
+  })
+
   it('defaults cyber_policy_exclude_from_ban_count to true when omitted by API', async () => {
     const legacyCfg = { ...baseConfig() } as Partial<ContentModerationConfig>
     delete legacyCfg.cyber_policy_exclude_from_ban_count

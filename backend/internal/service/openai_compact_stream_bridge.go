@@ -35,6 +35,12 @@ func OpenAICompactClientStreamKeyForTest() string {
 	return openAICompactClientStreamKey
 }
 
+// OpenAICompactClientWantsStream retains the original preference after the
+// upstream compact request has been normalized to non-streaming JSON.
+func OpenAICompactClientWantsStream(c *gin.Context) bool {
+	return openAICompactClientWantsStream(c)
+}
+
 func openAICompactClientWantsStream(c *gin.Context) bool {
 	if c == nil {
 		return false

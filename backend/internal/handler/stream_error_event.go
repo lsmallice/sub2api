@@ -17,6 +17,8 @@ import (
 type responsesFailedError struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
+	Type    string `json:"type,omitempty"`
+	Source  string `json:"source,omitempty"`
 }
 
 // responsesFailedBody 对齐 apicompat.makeResponsesCompletedEvent 输出的 response 子对象字段集。
@@ -39,6 +41,13 @@ type responsesFailedEvent struct {
 	Type           string              `json:"type"`
 	SequenceNumber int                 `json:"sequence_number"`
 	Response       responsesFailedBody `json:"response"`
+}
+
+func newResponsesFailure(c *gin.Context, failure responsesFailedError) responsesFailedBody {
+	return responsesFailedBody{
+		ID: synthesizeResponseID(c), Object: "response", CreatedAt: time.Now().Unix(),
+		Model: requestModel(c), Status: "failed", Output: []any{}, Error: failure,
+	}
 }
 
 // writeResponsesFailedSSE emits a `response.failed` SSE event in the OpenAI
@@ -65,18 +74,10 @@ func writeResponsesFailedSSE(c *gin.Context, errType, code, message string) bool
 
 	payload, err := json.Marshal(responsesFailedEvent{
 		Type: "response.failed",
-		Response: responsesFailedBody{
-			ID:        synthesizeResponseID(c),
-			Object:    "response",
-			CreatedAt: time.Now().Unix(),
-			Model:     requestModel(c),
-			Status:    "failed",
-			Output:    []any{},
-			Error: responsesFailedError{
-				Code:    mapResponsesErrorCode(errType, code),
-				Message: service.ClientUpstreamErrorMessageForContext(c, message),
-			},
-		},
+		Response: newResponsesFailure(c, responsesFailedError{
+			Code:    mapResponsesErrorCode(errType, code),
+			Message: service.ClientUpstreamErrorMessageForContext(c, message),
+		}),
 	})
 	if err != nil {
 		_ = c.Error(err)

@@ -83,6 +83,9 @@ func (h *OpenAIGatewayHandler) rejectIfGrokModerationSessionBlocked(c *gin.Conte
 	if !h.grokModerationSessionBlocked(c, key, body) {
 		return false
 	}
+	if writeLocalPolicyHTTP(c, h.contentModerationService, "grok_session_blocked") {
+		return true
+	}
 	h.errorResponse(c, http.StatusForbidden, "invalid_request_error", service.GrokModerationRefusalMessage())
 	return true
 }

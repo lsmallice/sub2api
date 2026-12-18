@@ -772,8 +772,13 @@
               :description="responseModeNotice.description"
             />
             <UPageCard variant="subtle">
+              <UFormField :label="t('admin.riskControl.policyResponse200')" :description="t('admin.riskControl.policyResponse200Hint')" :class="switchRowClass">
+                <Toggle v-model="configForm.policy_response_200" data-test="policy-response-200" :aria-label="t('admin.riskControl.policyResponse200')" />
+              </UFormField>
+              <USeparator />
               <UFormField :label="t('admin.riskControl.blockStatus')" :class="fieldRowClass" :ui="fieldControlUi">
-                <UInput v-model.number="configForm.block_status" type="number" min="400" max="599" class="w-full" />
+                <UInput v-if="configForm.policy_response_200" :model-value="200" disabled class="w-full" />
+                <UInput v-else v-model.number="configForm.block_status" type="number" min="400" max="599" class="w-full" />
               </UFormField>
               <USeparator />
               <UFormField :label="t('admin.riskControl.blockMessage')" :class="fieldRowClass" :ui="fieldWideUi">
@@ -1139,6 +1144,7 @@ const configForm = reactive({
   worker_count: 4,
   queue_size: 32768,
   block_status: 403,
+  policy_response_200: false,
   block_message: defaultBlockMessage(),
   email_on_hit: true,
   auto_ban_enabled: true,
@@ -1553,7 +1559,8 @@ const riskThresholdRows = computed<RiskThresholdRow[]>(() => (
 
 const inputDetailText = computed(() => {
   if (!inputDetailRow.value) return '-'
-  return inputDetailRow.value.input_excerpt || inputDetailRow.value.error || '-'
+  const row = inputDetailRow.value
+  return row.input_excerpt || row.error || (row.highest_category === 'invalid_prompt' ? t('admin.riskControl.noInputExcerpt') : '-')
 })
 
 const queueUsagePercent = computed(() => `${Math.min(100, Math.max(0, status.value?.queue_usage_percent ?? 0)).toFixed(1)}%`)
@@ -1796,6 +1803,7 @@ function applyConfig(config: ContentModerationConfig) {
   configForm.worker_count = config.worker_count || 4
   configForm.queue_size = config.queue_size || 32768
   configForm.block_status = config.block_status || 403
+  configForm.policy_response_200 = config.policy_response_200 ?? false
   configForm.block_message = config.block_message || defaultBlockMessage()
   configForm.email_on_hit = config.email_on_hit ?? true
   configForm.auto_ban_enabled = config.auto_ban_enabled ?? true
@@ -1900,6 +1908,7 @@ async function saveConfig() {
       worker_count: Number(configForm.worker_count) || 4,
       queue_size: Number(configForm.queue_size) || 32768,
       block_status: Number(configForm.block_status) || 403,
+      policy_response_200: configForm.policy_response_200,
       block_message: configForm.block_message || defaultBlockMessage(),
       email_on_hit: configForm.email_on_hit,
       auto_ban_enabled: configForm.auto_ban_enabled,
@@ -1974,7 +1983,7 @@ function canUnbanRow(row: ContentModerationLog): boolean {
 }
 
 function inputSummaryText(row: ContentModerationLog): string {
-  if (row.highest_category === 'invalid_prompt') return row.client_request_id || row.request_id || '-'
+  if (row.highest_category === 'invalid_prompt' && !row.input_excerpt) return row.client_request_id || row.request_id || '-'
   const text = row.input_excerpt || row.error || '-'
   if (text.length <= 80) return text
   return `${text.slice(0, 80)}…`
@@ -2270,7 +2279,7 @@ function fallbackAuditSource(row: ContentModerationLog): string {
 
 function resultLabel(row: ContentModerationLog): string {
   if (row.action === 'invalid_prompt') return t('admin.riskControl.action.promptRejected')
-  if (row.action === 'invalid_prompt_hash_blocked') return t('admin.riskControl.action.promptHashBlocked')
+  if (row.action === 'invalid_prompt_hash_blocked') return t('admin.riskControl.action.hashBlock')
   if (row.action === 'invalid_prompt_session_blocked') return t('admin.riskControl.action.promptSessionBlocked')
   if (row.action === 'cyber_policy') return t('admin.riskControl.action.cyberPolicy')
   if (row.action === 'keyword_block') return t('admin.riskControl.action.keywordBlock')

@@ -176,6 +176,7 @@ type ContentModerationConfig struct {
 	WorkerCount          int                                         `json:"worker_count"`
 	QueueSize            int                                         `json:"queue_size"`
 	BlockStatus          int                                         `json:"block_status"`
+	PolicyResponse200    bool                                        `json:"policy_response_200"`
 	BlockMessage         string                                      `json:"block_message"`
 	EmailOnHit           bool                                        `json:"email_on_hit"`
 	EmailCooldownMinutes int                                         `json:"email_cooldown_minutes,omitempty"`
@@ -223,6 +224,7 @@ type ContentModerationConfigView struct {
 	WorkerCount                    int                                         `json:"worker_count"`
 	QueueSize                      int                                         `json:"queue_size"`
 	BlockStatus                    int                                         `json:"block_status"`
+	PolicyResponse200              bool                                        `json:"policy_response_200"`
 	BlockMessage                   string                                      `json:"block_message"`
 	EmailOnHit                     bool                                        `json:"email_on_hit"`
 	EmailCooldownMinutes           int                                         `json:"email_cooldown_minutes,omitempty"`
@@ -324,6 +326,7 @@ type UpdateContentModerationConfigInput struct {
 	WorkerCount                    *int                                         `json:"worker_count"`
 	QueueSize                      *int                                         `json:"queue_size"`
 	BlockStatus                    *int                                         `json:"block_status"`
+	PolicyResponse200              *bool                                        `json:"policy_response_200"`
 	BlockMessage                   *string                                      `json:"block_message"`
 	EmailOnHit                     *bool                                        `json:"email_on_hit"`
 	EmailCooldownMinutes           *int                                         `json:"email_cooldown_minutes"`
@@ -761,6 +764,9 @@ func (s *ContentModerationService) UpdateConfig(ctx context.Context, input Updat
 	}
 	if input.BlockStatus != nil {
 		cfg.BlockStatus = *input.BlockStatus
+	}
+	if input.PolicyResponse200 != nil {
+		cfg.PolicyResponse200 = *input.PolicyResponse200
 	}
 	if input.BlockMessage != nil {
 		cfg.BlockMessage = strings.TrimSpace(*input.BlockMessage)
@@ -3400,6 +3406,7 @@ func (s *ContentModerationService) configView(cfg *ContentModerationConfig) *Con
 		WorkerCount:                    cfg.WorkerCount,
 		QueueSize:                      cfg.QueueSize,
 		BlockStatus:                    cfg.BlockStatus,
+		PolicyResponse200:              cfg.PolicyResponse200,
 		BlockMessage:                   cfg.BlockMessage,
 		EmailOnHit:                     cfg.EmailOnHit,
 		EmailCooldownMinutes:           cfg.EmailCooldownMinutes,
@@ -3993,6 +4000,19 @@ type CyberPolicyRecordInput struct {
 // inbound endpoint protocol.
 func ExtractCyberPolicyLastUserTurn(endpoint string, body []byte) string {
 	return extractCyberPolicyLastUserTurn(endpoint, body)
+}
+
+// LocalPolicyResponse is read only after a local denial. A missing or stale
+// configuration must not turn a real rejection into a successful generation.
+func (s *ContentModerationService) LocalPolicyResponse(ctx context.Context) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	snapshot, err := s.loadRuntimeSnapshot(ctx)
+	if err != nil || snapshot == nil || snapshot.config == nil || !snapshot.config.PolicyResponse200 {
+		return "", false
+	}
+	return snapshot.config.BlockMessage, true
 }
 
 // ShouldExtractCyberPolicyLastUserTurn reports whether RecordCyberPolicyEvent

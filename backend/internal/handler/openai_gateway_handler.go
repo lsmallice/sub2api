@@ -1102,7 +1102,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			}()
 			return h.gatewayService.Forward(forwardCtx, c, account, fwdBody)
 		}(attemptBody)
-		h.recordFlaggedPrompt(c, apiKey, sessionHashBody, precomputedCyberPlan.flaggedKeys)
+		h.recordFlaggedPrompt(c, apiKey, sessionHashBody, precomputedCyberPlan.flaggedKeys, precomputedCyberLastUserTurn)
 		var cyberBlockBodyHTTP []byte
 		cyberPayloadHash := precomputedRequestPayloadHash
 		if service.GetOpsCyberPolicy(c) != nil {
@@ -1921,7 +1921,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			}()
 			return h.gatewayService.ForwardAsAnthropic(forwardCtx, c, account, currentForwardBody, promptCacheKey, defaultMappedModel)
 		}()
-		h.recordFlaggedPrompt(c, apiKey, body, precomputedMsgCyberPlan.flaggedKeys)
+		h.recordFlaggedPrompt(c, apiKey, body, precomputedMsgCyberPlan.flaggedKeys, precomputedMsgCyberLastUserTurn)
 		var cyberBlockBodyMsg []byte
 		msgCyberPayloadHash := precomputedMsgPayloadHash
 		if service.GetOpsCyberPolicy(c) != nil {
@@ -3561,12 +3561,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	setOpsEndpointContext(c, "", int16(service.RequestTypeWSV2))
 
 	if decision := h.flaggedPromptDecision(c, apiKey, firstMessage); decision != nil {
-		writeSecurityAuditWSError(ctx, wsConn, decision)
+		h.writeSecurityAuditWSError(c, ctx, wsConn, decision)
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, decision.ErrorCode)
 		return
 	}
 	if decision := h.checkSecurityAuditStage(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIResponses, reqModel, firstMessage, "first_turn"); decision != nil && !decision.AllowNextStage {
-		writeSecurityAuditWSError(ctx, wsConn, decision)
+		h.writeSecurityAuditWSError(c, ctx, wsConn, decision)
 		closeOpenAIClientWS(wsConn, securityAuditWSCloseStatus(decision), securityAuditWSCloseReason(decision))
 		return
 	}
@@ -3584,13 +3584,17 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	// The first response.create frame is available here, so explicit IDs are
 	// checked directly and body-derived sessions use the coarse scope gate.
 	if h.grokModerationSessionBlocked(c, apiKey, firstMessage) {
+		h.writeLocalPolicyWS(c, wsConn, "grok_session_blocked")
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, service.GrokModerationRefusalMessage())
 		return
 	}
 	if cyberBlockKey := findBlockedCyberSessionKey(c.Request.Context(), h.gatewayService, apiKey.ID, c, firstMessage); cyberBlockKey != "" {
-		writeCyberSessionBlockedWSError(c.Request.Context(), wsConn)
+		compat := h.writeLocalPolicyWS(c, wsConn, "session_blocked_by_cyber_policy")
+		if !compat {
+			writeCyberSessionBlockedWSError(c.Request.Context(), wsConn)
+			h.enqueueCyberSessionBlockedOpsEntry(c, apiKey, reqModel, cyberBlockKey)
+		}
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "session blocked by cyber-security policy")
-		h.enqueueCyberSessionBlockedOpsEntry(c, apiKey, reqModel, cyberBlockKey)
 		return
 	}
 	cyberBlockedThisConn := false
@@ -3600,11 +3604,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		if lastFlaggedTurn.Swap(int64(turn)) == int64(turn) {
 			return
 		}
-		if ttl := h.handleFlaggedPrompt(c, apiKey, body, nil); ttl > 0 {
+		if ttl := h.handleFlaggedPrompt(c, apiKey, body, nil, ""); ttl > 0 {
 			flaggedUntil.Store(time.Now().Add(ttl).UnixNano())
 		}
 	}
-	flaggedSessionDenied := func(turn int) bool {
+	flaggedSessionDenied := func(turn int, payload []byte) bool {
 		if flaggedUntil.Load() <= time.Now().UnixNano() {
 			return false
 		}
@@ -3615,7 +3619,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			c.Set(securityAuditWSTurnContextKey, turn)
 			service.BeginOpsStreamTurn(c, turn)
 		}
-		h.denyFlaggedPrompt(c, apiKey, true)
+		d := h.denyFlaggedPrompt(c, apiKey, true, payload)
+		h.writeLocalPolicyWS(c, wsConn, d.ErrorCode)
 		return true
 	}
 	cyberBlockPendingAfterFailover := false
@@ -4262,18 +4267,20 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				}
 				c.Set(securityAuditWSTurnContextKey, turn)
 				service.BeginOpsStreamTurn(c, turn)
-				if flaggedSessionDenied(turn) {
+				if flaggedSessionDenied(turn, payload) {
 					return nil, service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, flaggedSessionMessage, nil)
 				}
 				setCyberTurnBody(turn, payload)
 				setTurnEstimateModel(turn, originalModel)
 				if h.grokModerationSessionBlocked(c, apiKey, firstMessage) || h.grokModerationSessionBlocked(c, apiKey, payload) {
+					h.writeLocalPolicyWS(c, wsConn, "grok_session_blocked")
 					return nil, service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, service.GrokModerationRefusalMessage(), nil)
 				}
 				// 连接级 cyber session gate 也在 BeforeRequest 先执行，使 native 与
 				// passthrough ingress 都能在 BeforeTurn 及上游写入前无副作用地拒绝。
 				// BeforeTurn 中保留同一检查作为防御式兜底。
 				if cyberBlockedThisConn {
+					h.writeLocalPolicyWS(c, wsConn, "session_blocked_by_cyber_policy")
 					return nil, service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, cyberSessionBlockedClientMsg, nil)
 				}
 				model := strings.TrimSpace(originalModel)
@@ -4330,11 +4337,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					return nil, service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, fmt.Sprintf("Model %q is not available for this group", blocked), nil)
 				}
 				if decision := h.flaggedPromptDecision(c, apiKey, payload); decision != nil {
-					writeSecurityAuditWSError(ctx, wsConn, decision)
+					h.writeSecurityAuditWSError(c, ctx, wsConn, decision)
 					return nil, service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, decision.ErrorCode, nil)
 				}
 				if decision := h.checkSecurityAuditStage(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIResponses, model, payload, "subsequent_turn"); decision != nil && !decision.AllowNextStage {
-					writeSecurityAuditWSError(ctx, wsConn, decision)
+					h.writeSecurityAuditWSError(c, ctx, wsConn, decision)
 					return nil, service.NewOpenAIWSClientCloseError(securityAuditWSCloseStatus(decision), securityAuditWSCloseReason(decision), nil)
 				}
 				if service.IsExplicitImageGenerationIntent(nil, "/v1/responses", model, payload) &&
@@ -4418,7 +4425,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				return mapping.MappedModel, nil
 			},
 			BeforeTurn: func(turn int) error {
-				if flaggedSessionDenied(turn) {
+				if flaggedUntil.Load() > 0 && flaggedSessionDenied(turn, readCyberTurnBody(turn)) {
 					return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, flaggedSessionMessage, nil)
 				}
 				return turnBilling.BeforeTurn(ctx, turn, func(turnCtx context.Context) error {
@@ -4610,6 +4617,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					// turn==1 的会话屏蔽已由握手层检查覆盖；连接内 flag 只拦截后续 turn。
 					if cyberBlockedThisConn {
 						releaseReservedOnErr()
+						h.writeLocalPolicyWS(c, wsConn, "session_blocked_by_cyber_policy")
 						return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, cyberSessionBlockedClientMsg, nil)
 					}
 					// 长连接跨峰谷/倍率刷新防护：每个 turn 按当前时刻重装门并复核
@@ -6226,6 +6234,9 @@ func (h *OpenAIGatewayHandler) rejectIfCyberSessionBlocked(c *gin.Context, apiKe
 	key := findBlockedCyberSessionKey(c.Request.Context(), h.gatewayService, apiKey.ID, c, body)
 	if key == "" {
 		return false
+	}
+	if writeLocalPolicyHTTP(c, h.contentModerationService, "session_blocked_by_cyber_policy") {
+		return true
 	}
 	// body-signal compact 心跳可能已把响应头提交为 200（cyber 检查在用户槽位
 	// 长等待之后执行）：以 response.failed 终止事件回传；未提交时停拍后照常

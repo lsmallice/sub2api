@@ -55,6 +55,8 @@ var corsExposedHeaders = []string{
 	"ETag",
 	"Server-Timing",
 	"X-Request-Id",
+	"X-Client-Request-Id",
+	"X-Security-Policy",
 	"Msh-Usage-Cache-Write-Tokens-5m",
 	"Msh-Usage-Cache-Write-Tokens-1h",
 	"Msh-Context-Cache-Token-Saved",

@@ -29,6 +29,10 @@ type openAIWSPassthroughHandlerHarness struct {
 }
 
 func newOpenAIWSPassthroughHandlerHarness(t *testing.T, upstreamURL string) *openAIWSPassthroughHandlerHarness {
+	return newOpenAIWSPassthroughHandlerHarnessWithPolicy(t, upstreamURL, false)
+}
+
+func newOpenAIWSPassthroughHandlerHarnessWithPolicy(t *testing.T, upstreamURL string, compat bool) *openAIWSPassthroughHandlerHarness {
 	t.Helper()
 	gatewayCache := testutil.NewRedisGatewayCache(t)
 
@@ -37,6 +41,9 @@ func newOpenAIWSPassthroughHandlerHarness(t *testing.T, upstreamURL string) *ope
 		service.SettingKeyCyberSessionBlockEnabled:    "true",
 		service.SettingKeyCyberSessionBlockTTLSeconds: "60",
 	}}
+	if compat {
+		settingRepo.values[service.SettingKeyContentModerationConfig] = policyConfigFixture
+	}
 	moderationRepo := &contentModerationHandlerTestRepo{}
 	moderationSvc := service.NewContentModerationService(settingRepo, moderationRepo, nil, nil, nil, nil, nil, nil)
 	t.Cleanup(moderationSvc.Stop)

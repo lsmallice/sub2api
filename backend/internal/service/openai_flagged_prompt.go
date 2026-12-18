@@ -22,9 +22,9 @@ const (
 	FlaggedPromptSessionBlocked = "invalid_prompt_session_blocked"
 )
 
-// RecordFlaggedPrompt logs only correlation metadata. The log-only mode is
-// excluded by CountFlaggedByUserSince, including after a policy change.
-func (s *ContentModerationService) RecordFlaggedPrompt(ctx context.Context, input ContentModerationCheckInput, action string) {
+// Preserve this turn's redacted excerpt, never a previous request's content.
+// The log-only mode is excluded by CountFlaggedByUserSince.
+func (s *ContentModerationService) RecordFlaggedPrompt(ctx context.Context, input ContentModerationCheckInput, action, lastTurn string) {
 	if s == nil || s.repo == nil {
 		return
 	}
@@ -32,8 +32,11 @@ func (s *ContentModerationService) RecordFlaggedPrompt(ctx context.Context, inpu
 	if err != nil || !snapshot.riskControlEnabled || !snapshot.config.includesGroup(input.GroupID) || !snapshot.config.includesModel(input.Model) {
 		return
 	}
+	if lastTurn == "" {
+		lastTurn = extractCyberPolicyLastUserTurn(input.Endpoint, input.Body)
+	}
 	input.Body = nil
-	log := s.buildLog(input, snapshot.config, action, true, FlaggedPromptRejected, 0, nil, "", nil, nil, "")
+	log := s.buildLog(input, snapshot.config, action, true, FlaggedPromptRejected, 0, nil, lastTurn, nil, nil, "")
 	log.Mode = "risk_control_log_only"
 	s.enqueueRecord(input, snapshot.config, log, "", false, false)
 }
